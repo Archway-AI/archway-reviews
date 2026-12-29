@@ -1,3 +1,14 @@
+import { DialogFooter } from "@archwayai/ui";
+import { TriangleAlert } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
+import { OneTimeDialog } from "./OneTimeDialog.tsx";
+import { Disclosure, Checkbox } from "@archwayai/ui";
+import { CHANNEL_LABELS, PARTNER_OPTIONS, partnerLabel } from "./catalog/channels.ts";
+import { catalogName, useCatalogProducts } from "./catalog/products.ts";
+import { IMPORT_VENDORS } from "./importing/vendors.ts";
+import { ProductPicker } from "./reviews/ProductPicker.tsx";
+import { ConfirmAction } from "./ConfirmAction.tsx";
+import { Card, DataTable, SidePanel } from "@archwayai/ui";
 import {
   Badge,
   Button,
@@ -8,7 +19,7 @@ import {
   DialogTitle,
   SelectField,
 } from "@archwayai/ui";
-import { FileText, Upload, X } from "lucide-react";
+import { Upload, X } from "lucide-react";
 import {
   type ChangeEvent,
   type DragEvent,
@@ -50,7 +61,6 @@ import { syndicationStatusBadge } from "./syndication-status.ts";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import { ShopAppCard } from "./catalog/ShopAppCard.tsx";
 import {
-  CopyField,
   Empty,
   Field,
   Mono,
@@ -70,7 +80,12 @@ import {
   ImportResult,
 } from "./importing/ImportResult.tsx";
 import { ServerPreview } from "./importing/ServerPreview.tsx";
-import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
+import {
+  importJobStore,
+  useImportJob,
+  type ImportOutcome,
+  type ImportJob,
+} from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
 import { FileCheck } from "./importing/FileCheck.tsx";
 import { canCheck } from "./importing/file-check.ts";
@@ -91,34 +106,19 @@ export const CATALOG_RESOURCE_KEYS = {
 const maxImportMegabytes = (name: string): number => (/\.xml$/i.test(name) ? 5 : 20);
 const GSR_MIN_REVIEWS = 100;
 
-export const CHANNEL_LABELS: Readonly<Record<SyndicationChannel, string>> = {
-  google_v2_4: "Google Product Reviews",
-  meta_commerce: "Meta Commerce",
-  tiktok_shop: "TikTok Shop",
-  retail_syndication: "Retail syndication",
-};
-
+export { CHANNEL_LABELS };
 const CHANNEL_HELP: Readonly<Record<SyndicationChannel, string>> = {
-  google_v2_4: "Sends your published reviews to Google Merchant Center.",
-  meta_commerce: "Sends your published reviews to Facebook and Instagram shops.",
-  tiktok_shop: "Sends your published reviews to TikTok Shop.",
+  google_v2_4: "Google Merchant Center",
+  meta_commerce: "Facebook and Instagram shops",
+  tiktok_shop: "TikTok Shop",
   retail_syndication: "Sends your published reviews to retail partners you connect below.",
 };
 
-const PARTNER_OPTIONS = [
-  { value: "walmart", label: "Walmart" },
-  { value: "target", label: "Target" },
-  { value: "bazaarvoice", label: "Bazaarvoice" },
-  { value: "powerreviews", label: "PowerReviews" },
-  { value: "google_seller_ratings", label: "Google Seller Ratings" },
-  { value: "shop_app", label: "Shop app" },
-] as const satisfies readonly { value: RetailSyndicationPartner; label: string }[];
-
 const TRANSPORT_OPTIONS = [
-  { value: "https_push", label: "Secure web push (HTTPS)" },
+  { value: "https_push", label: "Web address" },
   { value: "signed_put", label: "Signed upload" },
   { value: "sftp_manifest", label: "File drop (SFTP manifest)" },
-  { value: "sftp_direct", label: "SFTP direct (pinned host key)" },
+  { value: "sftp_direct", label: "Secure file transfer" },
 ] as const satisfies readonly { value: SyndicationTransport; label: string }[];
 
 const SCOPE_OPTIONS = [
@@ -132,10 +132,6 @@ const CHANNEL_OPTIONS = SYNDICATION_CHANNELS.map((value) => ({
   value,
   label: CHANNEL_LABELS[value],
 }));
-
-function partnerLabel(partner: RetailSyndicationPartner): string {
-  return PARTNER_OPTIONS.find((option) => option.value === partner)?.label ?? partner;
-}
 
 function scopeLabel(scope: ProductGroupScope): string {
   return SCOPE_OPTIONS.find((option) => option.value === scope)?.label ?? scope;
@@ -195,16 +191,14 @@ export function ImportDetailTables(props: {
   const { report } = props;
   return (
     <div className="min-w-0 space-y-3" data-import-details="">
-      <ImportRowsTable title="Rows that were left out" rows={report.unmapped} id="unmapped" />
+      <ImportRowsTable title="Why it was left out" rows={report.unmapped} id="unmapped" />
       <ImportRowsTable title="Rows that conflicted" rows={report.conflicts} id="conflicts" />
       {report.rejectedMediaUrls.length > 0 ? (
-        <details
+        <Disclosure
           className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card px-3 py-2 text-sm"
           data-import-table="rejected"
+          summary={<>Photo and video links we blocked ({report.rejectedMediaUrls.length})</>}
         >
-          <summary className="cursor-pointer font-medium">
-            Photo and video links we blocked ({report.rejectedMediaUrls.length})
-          </summary>
           <p className="mt-2 text-xs text-ds-muted">
             These links were not secure web addresses, or pointed somewhere we do not fetch from.
             The reviews were still imported without that media.
@@ -225,7 +219,7 @@ export function ImportDetailTables(props: {
               </tbody>
             </table>
           </div>
-        </details>
+        </Disclosure>
       ) : null}
     </div>
   );
@@ -244,34 +238,29 @@ function ImportRowsTable(props: {
 }) {
   if (props.rows.length === 0) return null;
   return (
-    <details
-      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card px-3 py-2 text-sm"
-      data-import-table={props.id}
-    >
-      <summary className="cursor-pointer font-medium">
-        {props.title} ({props.rows.length})
-      </summary>
+    <div data-import-table={props.id} aria-label={props.title}>
+      {" "}
       <div className="mt-2 overflow-x-auto">
         <table className="w-full text-left text-sm tabular-nums">
           <thead className="text-xs text-ds-muted">
             <tr>
-              <th className="py-1 pr-3 font-medium">Row</th>
-              <th className="py-1 pr-3 font-medium">Reason</th>
+              <th className="w-14 whitespace-nowrap py-1 pr-3 font-medium">Row</th>
+              <th className="py-1 pr-3 font-medium">Why it was left out</th>
             </tr>
           </thead>
           <tbody>
             {props.rows.map((row) => (
               <tr key={`${row.rowIndex}-${row.reason}`} className="border-t border-ds-line">
                 <td className="py-1 pr-3">{row.rowIndex + 1}</td>
-                <td className="py-1 pr-3 [overflow-wrap:anywhere]">
-                  {ROW_REASONS[row.reason] ?? row.reason}
+                <td title={row.reason} className="py-1 pr-3 [overflow-wrap:anywhere]">
+                  {ROW_REASONS[row.reason] ?? row.reason.replaceAll("_", " ")}{" "}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-    </details>
+    </div>
   );
 }
 
@@ -398,6 +387,26 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   return undefined;
 }
 
+const pictureCount = (n: number) =>
+  ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"][n] ?? n;
+
+function PictureResult({ added, omitted }: { added: number; omitted: number }) {
+  return (
+    <>
+      {omitted > 0 ? (
+        <TriangleAlert aria-hidden className="mr-2 inline size-4 text-ds-warning" />
+      ) : null}
+      <strong>
+        {pictureCount(added)} {added === 1 ? "picture" : "pictures"} copied.{" "}
+        {omitted > 0
+          ? pictureCount(omitted) + (omitted === 1 ? " was" : " were") + " left out."
+          : null}
+      </strong>{" "}
+      The imported review text is saved.
+    </>
+  );
+}
+
 /** The previous run finished every part, but the server returned no counts. */
 const allCompleted = (rows: number): Omit<ImportOutcome, "pictures"> => ({
   batchId: null,
@@ -423,9 +432,27 @@ const askBeforeLeaving = (event: BeforeUnloadEvent) => event.preventDefault();
 
 function ImportersTab() {
   const { client, navigate, notify } = useStudio();
+  const history = useResource("listImports", () => client.listImports());
+  const time = useStoreTime();
   const store = importJobStore(client);
   const job = useImportJob(store);
-  const forget = () => store.set({ status: "idle" });
+  const [previousReport, setPreviousReport] = useState<Omit<
+    Extract<ImportJob, { status: "finished" }>,
+    "pictureSource"
+  > | null>(null);
+  const forget = () => {
+    if (job.status === "finished") {
+      const { format, rowsInFile, report, completedAt } = job;
+      setPreviousReport({
+        status: "finished",
+        format,
+        rowsInFile,
+        report,
+        ...(completedAt ? { completedAt } : {}),
+      });
+    }
+    store.set({ status: "idle" });
+  };
   const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
   const [formatSource, setFormatSource] = useState<"manual" | "detected" | null>(null);
   const [payload, setPayload] = useState("");
@@ -452,6 +479,7 @@ function ImportersTab() {
       const file = { format: source, rowsInFile: isXml ? null : total };
       let rowsDone = 0;
       const before = store.get();
+      setPreviousReport(null);
       const signal = store.begin();
       const mayLeave = () => window.removeEventListener("beforeunload", askBeforeLeaving);
       store.set({ status: "running", ...file, rowsDone });
@@ -482,20 +510,15 @@ function ImportersTab() {
           ((imported.counts.mediaNotImported ?? 0) > 0 ||
             imported.counts.merged > 0 ||
             (imported.previouslyCompletedRows ?? 0) > 0);
-        const pictures = mayHavePictures
-          ? await copyPictures(
-              text,
-              ({ payload: rows }, from) =>
-                client.copyImportPictures({ format: source, payload: rows, from }),
-              (done, picturesAdded) =>
-                store.set({ status: "running", ...file, rowsDone: done, picturesAdded }),
-              signal,
-            )
-          : null;
-        if (ranBefore !== null && (!pictures || (pictures.added === 0 && gotEverything(pictures))))
-          throw ranBefore;
-        const report = { ...imported, pictures };
-        store.set({ status: "finished", ...file, report });
+        if (ranBefore !== null && !mayHavePictures) throw ranBefore;
+        const report: ImportOutcome = { ...imported, pictures: null };
+        store.set({
+          status: "finished",
+          completedAt: new Date().toISOString(),
+          ...file,
+          report,
+          ...(mayHavePictures ? { pictureSource: text } : {}),
+        });
         return report;
       } catch (error) {
         if (signal.aborted || importedBefore(error)) store.set({ status: "idle" });
@@ -530,6 +553,53 @@ function ImportersTab() {
     },
   );
 
+  const copy = useAction(
+    async () => {
+      if (job.status !== "finished" || !job.pictureSource || store.get() !== job) return;
+      const signal = store.begin();
+      const progress = (rowsDone: number, picturesAdded: number) =>
+        store.set({
+          status: "running",
+          format: job.format,
+          rowsInFile: job.rowsInFile,
+          rowsDone,
+          picturesAdded,
+        });
+      progress(0, 0);
+      window.addEventListener("beforeunload", askBeforeLeaving);
+      try {
+        const result = await copyPictures(
+          job.pictureSource,
+          ({ payload }, from) => client.copyImportPictures({ format: job.format, payload, from }),
+          progress,
+          signal,
+        );
+        if (signal.aborted) return;
+        const previous = job.report.pictures;
+        const pictures = { ...result, added: (previous?.added ?? 0) + result.added };
+        store.set({
+          status: "finished",
+          ...(job.completedAt ? { completedAt: job.completedAt } : {}),
+          format: job.format,
+          rowsInFile: job.rowsInFile,
+          report: { ...job.report, pictures },
+          ...(result.ended !== "unsupported" && !gotEverything(result)
+            ? { pictureSource: job.pictureSource }
+            : {}),
+        });
+        if (job.report.batchId === null && pictures.added === 0 && gotEverything(pictures))
+          notify({ tone: "warn", title: "This file is already imported" });
+      } catch (error) {
+        if (!signal.aborted) {
+          store.set(job);
+          throw error;
+        }
+      } finally {
+        window.removeEventListener("beforeunload", askBeforeLeaving);
+      }
+    },
+    { invalidate: false },
+  );
   const [reading, setReading] = useState(false);
   const [gate] = useState(createReadGate);
 
@@ -610,30 +680,23 @@ function ImportersTab() {
   const otherApp = format && detected && detected !== format && keptFormat !== format && detected;
 
   if (job.status === "running") return <ImportProgress {...job} />;
-  if (
-    job.status === "finished" &&
-    (job.report.counts.total > 0 || (job.report.previouslyCompletedRows ?? 0) > 0)
-  )
-    return (
-      <>
-        <ImportResult
-          {...job}
-          onSeePublished={() => navigate("reviews", { tab: "published" })}
-          onSeeQueue={() => navigate("reviews", { tab: "queue" })}
-          onAgain={() => {
-            backToForm.current = true;
-            forget();
-          }}
-        />
-        <ImportDetailTables report={job.report} />
-        {job.report.batchId === null ? null : (
-          <TechnicalDetails>
-            <p className="text-xs text-ds-muted">Batch ID</p>
-            <Mono>{job.report.batchId}</Mono>
-          </TechnicalDetails>
-        )}
-      </>
-    );
+  const last = job.status === "finished" ? job : job.status === "idle" ? previousReport : null;
+  const result =
+    last && (last.report.counts.total > 0 || (last.report.previouslyCompletedRows ?? 0) > 0) ? (
+      <ImportResult
+        details={<ImportDetailTables report={last.report} />}
+        date={last.completedAt ? time(last.completedAt) : undefined}
+        {...last}
+        onSeePublished={() => navigate("reviews", { tab: "published" })}
+        onSeeQueue={() => navigate("reviews", { tab: "queue" })}
+        onAgain={() => {
+          backToForm.current = true;
+          startOver();
+          setPreviousReport(null);
+          store.set({ status: "idle" });
+        }}
+      />
+    ) : null;
 
   const ready =
     canRunImport({ hasFormat: format !== undefined, payload, reading, fileError }) && !otherApp;
@@ -643,194 +706,285 @@ function ImportersTab() {
       : "Pick the app your CSV or XML export came from.";
 
   return (
-    <>
-      <SectionCard
-        title="Import reviews from another app"
-        description="Bring reviews and their pictures over from the tool you used before. Importing the same file twice does not create duplicates."
-      >
-        <div ref={formRef} className="max-w-sm" data-import-format-select="">
-          <Field label="Source app" hint={formatHint}>
-            {(id) => (
-              <SourceAppSelect
-                id={id}
-                value={format}
-                onChange={(next) => {
-                  forget();
-                  setFormat(next);
-                  setFormatSource("manual");
-                }}
-              />
-            )}
-          </Field>
-        </div>
+    <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      {job.status === "finished" &&
+      job.report.pictures &&
+      job.report.pictures.ended !== "unsupported" ? (
+        <p
+          className="lg:col-span-2 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+          role="status"
+        >
+          <PictureResult
+            added={job.report.pictures.added}
+            omitted={job.report.pictures.refused + job.report.pictures.failed}
+          />
+        </p>
+      ) : null}
+      <div className="min-w-0 space-y-3">
+        <SectionCard
+          title="Import reviews from another app"
+          description="Importing the same file twice does not create duplicates."
+        >
+          <div ref={formRef} className="min-w-0" data-import-format-select="">
+            <Field label="Source app" hint={formatHint}>
+              {(id) => (
+                <SourceAppSelect
+                  id={id}
+                  value={format}
+                  onChange={(next) => {
+                    forget();
+                    setFormat(next);
+                    setFormatSource("manual");
+                  }}
+                />
+              )}
+            </Field>
+          </div>
 
-        <Field label="Export file" error={fileError}>
-          {(id) => (
-            <div
-              data-import-dropzone=""
-              onDragOver={(event) => {
-                event.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={onDrop}
-              className={`min-w-0 rounded-ds-md border border-dashed px-4 py-5 transition-colors ${
-                dragging
-                  ? "border-ds-accent bg-ds-hover"
-                  : "border-ds-line-strong bg-ds-subtle hover:border-ds-muted"
-              }`}
-            >
-              <input
-                ref={fileInputRef}
-                id={id}
-                type="file"
-                accept=".csv,.xml,text/csv,application/xml"
-                className="sr-only"
-                onChange={onFile}
-              />
-              {fileInfo ? (
-                <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <FileText aria-hidden="true" className="size-4 shrink-0 text-ds-muted" />
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-ds-foreground">
-                        {fileInfo.name}
-                      </p>
-                      <p className="text-xs text-ds-muted tabular-nums">
-                        {formatFileSize(fileInfo.size)}
-                        {rowsInFile === null
-                          ? ""
-                          : ` · ${rowsInFile.toLocaleString("en-US")} ${rowsInFile === 1 ? "row" : "rows"}`}
-                      </p>
+          <Field label="Export file" error={fileError}>
+            {(id) => (
+              <div
+                data-import-dropzone=""
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={onDrop}
+                className={`min-w-0 rounded-ds-md border border-dashed px-4 py-5 transition-colors ${
+                  dragging
+                    ? "border-ds-accent bg-ds-hover"
+                    : "border-ds-line-strong bg-ds-subtle hover:border-ds-muted"
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  id={id}
+                  type="file"
+                  accept=".csv,.xml,text/csv,application/xml"
+                  className="sr-only"
+                  onChange={onFile}
+                />
+                {fileInfo ? (
+                  <div className="flex min-w-0 flex-col items-center gap-2 text-center">
+                    <div className="min-w-0 max-w-full">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-ds-foreground">
+                          {fileInfo.name}
+                        </p>
+                        <p className="text-xs text-ds-muted tabular-nums">
+                          {formatFileSize(fileInfo.size)} · Stays in your browser until you check
+                          against the store or run the import.
+                          {rowsInFile === null
+                            ? ""
+                            : ` · ${rowsInFile.toLocaleString("en-US")} ${rowsInFile === 1 ? "row" : "rows"}`}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        Change file
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label="Clear selected file"
+                        onClick={() => {
+                          forget();
+                          clearFile();
+                        }}
+                      >
+                        <X aria-hidden="true" className="size-4" />
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      Change file
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-label="Clear selected file"
-                      onClick={() => {
-                        forget();
-                        clearFile();
-                      }}
-                    >
-                      <X aria-hidden="true" className="size-4" />
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <label
-                  htmlFor={id}
-                  className="flex cursor-pointer flex-col items-center gap-1.5 text-center"
-                >
-                  <Upload aria-hidden="true" className="size-4 text-ds-muted" />
-                  <span className="text-sm font-medium text-ds-foreground">
-                    Drop a CSV or XML file, or browse
-                  </span>
-                  <span className="text-xs text-ds-muted">
-                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you check against the
-                    store or run the import.
-                  </span>
-                </label>
-              )}
-            </div>
-          )}
-        </Field>
-
-        <div>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-expanded={pasteOpen}
-            onClick={() => setPasteOpen((open) => !open)}
-          >
-            {pasteOpen ? "Hide paste box" : "Paste CSV or XML instead"}
-          </Button>
-          {pasteOpen ? (
-            <div className="mt-2">
-              <Field
-                label="Paste file contents"
-                hint="Paste the exported CSV or XML rows directly."
-              >
-                {(id) => (
-                  <textarea
-                    id={id}
-                    rows={6}
-                    value={payload}
-                    onChange={(event) => {
-                      const next = event.currentTarget.value;
-                      gate.supersede();
-                      forget();
-                      setKeptFormat(null);
-                      setReading(false);
-                      setFileError(null);
-                      setFileInfo(null);
-                      setPayload(next);
-                      if (formatSource !== "manual") {
-                        const pasted = detectImportFormat(next);
-                        if (pasted) {
-                          setFormat(pasted);
-                          setFormatSource("detected");
-                        }
-                      }
-                    }}
-                    className={`${inputClass} font-mono text-xs`}
-                  />
+                ) : (
+                  <label
+                    htmlFor={id}
+                    className="flex cursor-pointer flex-col items-center gap-1.5 text-center"
+                  >
+                    <Upload aria-hidden="true" className="size-4 text-ds-muted" />
+                    <span className="text-sm font-medium text-ds-foreground">
+                      Drop a CSV or XML file, or browse
+                    </span>
+                    <span className="text-xs text-ds-muted">
+                      Up to 20 MB, or 5 MB for XML. Stays in your browser until you check against
+                      the store or run the import.
+                    </span>
+                  </label>
                 )}
-              </Field>
+              </div>
+            )}
+          </Field>
+
+          <div>
+            {pasteOpen ? (
+              <div className="mt-2">
+                <Field
+                  label="Paste file contents"
+                  hint="Paste the exported CSV or XML rows directly."
+                >
+                  {(id) => (
+                    <textarea
+                      id={id}
+                      rows={6}
+                      value={payload}
+                      onChange={(event) => {
+                        const next = event.currentTarget.value;
+                        gate.supersede();
+                        forget();
+                        setKeptFormat(null);
+                        setReading(false);
+                        setFileError(null);
+                        setFileInfo(null);
+                        setPayload(next);
+                        if (formatSource !== "manual") {
+                          const pasted = detectImportFormat(next);
+                          if (pasted) {
+                            setFormat(pasted);
+                            setFormatSource("detected");
+                          }
+                        }
+                      }}
+                      className={`${inputClass} font-mono text-xs`}
+                    />
+                  )}
+                </Field>
+              </div>
+            ) : null}
+          </div>
+
+          {format && otherApp ? (
+            <div
+              role="alert"
+              data-import-mismatch=""
+              className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-sm"
+            >
+              <p className="font-medium text-ds-foreground">
+                This looks like a file from {sourceVendor(otherApp)}, not {sourceVendor(format)}.
+              </p>
+              <p className="text-ds-muted">
+                With the wrong app, reviews can end up on the wrong product or come in twice.
+              </p>
+              <ButtonRow>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    forget();
+                    setFormat(otherApp);
+                    setFormatSource("detected");
+                  }}
+                >
+                  Use {sourceVendor(otherApp)}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setKeptFormat(format)}>
+                  Keep {sourceVendor(format)}
+                </Button>
+              </ButtonRow>
             </div>
           ) : null}
-        </div>
 
-        {format && otherApp ? (
-          <div
-            role="alert"
-            data-import-mismatch=""
-            className="min-w-0 space-y-2 rounded-ds-md border border-ds-warning bg-ds-warning-soft px-4 py-3 text-sm"
-          >
-            <p className="font-medium text-ds-foreground">
-              This looks like a file from {sourceVendor(otherApp)}, not {sourceVendor(format)}.
+          {job.status === "stopped" && job.rowsInFile !== null ? (
+            <p role="alert" className="text-sm text-ds-foreground">
+              The import stopped after {job.rowsDone.toLocaleString("en-US")} of{" "}
+              {job.rowsInFile.toLocaleString("en-US")} rows. Run the same file again and it goes on
+              from there.
             </p>
-            <p className="text-ds-muted">
-              With the wrong app, reviews can end up on the wrong product or come in twice.
-            </p>
-            <ButtonRow>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  forget();
-                  setFormat(otherApp);
-                  setFormatSource("detected");
-                }}
-              >
-                Use {sourceVendor(otherApp)}
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => setKeptFormat(format)}>
-                Keep {sourceVendor(format)}
-              </Button>
-            </ButtonRow>
-          </div>
-        ) : null}
+          ) : null}
 
-        {job.status === "stopped" && job.rowsInFile !== null ? (
-          <p role="alert" className="text-sm text-ds-foreground">
-            The import stopped after {job.rowsDone.toLocaleString("en-US")} of{" "}
-            {job.rowsInFile.toLocaleString("en-US")} rows. Run the same file again and it goes on
-            from there.
+          <ButtonRow>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-expanded={pasteOpen}
+              onClick={() => setPasteOpen((open) => !open)}
+            >
+              {pasteOpen ? "Hide paste box" : "Paste instead"}
+            </Button>
+
+            {!ready ? (
+              <span className="text-xs text-ds-muted">
+                {reading
+                  ? "Reading the file…"
+                  : otherApp
+                    ? "Choose which app the file is from."
+                    : "Choose a source app and add a file to run."}
+              </span>
+            ) : null}
+          </ButtonRow>
+        </SectionCard>
+        {job.status === "finished" && !result ? (
+          <p role="alert" className="text-sm text-ds-danger">
+            No reviews were found in the file. Check that the source app is right and that the first
+            line still has the original column names. Then you can run the same file again.
           </p>
         ) : null}
-
+      </div>
+      <div className="min-w-0 space-y-3">
+        {result ?? (
+          <SectionCard title="Last import">
+            <p className="text-sm text-ds-muted">
+              Results and skipped rows will appear here after you run an import.
+            </p>
+          </SectionCard>
+        )}
+        <div className="min-w-0 space-y-2">
+          <ResourceView resource={history} label="import history">
+            {(rows) =>
+              rows.length ? (
+                <DataTable
+                  label="Import history"
+                  rows={rows}
+                  rowId={(r) => r.batchId}
+                  columns={[
+                    {
+                      id: "source",
+                      label: "Source",
+                      phone: "primary",
+                      cell: (r) => IMPORT_VENDORS[r.source],
+                    },
+                    {
+                      id: "started",
+                      label: "Started",
+                      phone: "secondary",
+                      cell: (r) => time(r.startedAt),
+                    },
+                    {
+                      id: "status",
+                      label: "Status",
+                      phone: "value",
+                      cell: (r) => (
+                        <Badge tone={r.status === "failed" ? "err" : "neutral"}>
+                          {r.status === "completed"
+                            ? "Completed"
+                            : r.status === "failed"
+                              ? "Failed"
+                              : "Running"}
+                        </Badge>
+                      ),
+                    },
+                  ]}
+                />
+              ) : (
+                <p className="text-sm text-ds-muted">No imports yet.</p>
+              )
+            }
+          </ResourceView>
+          <Button variant="secondary" onClick={() => navigate("activity")}>
+            Import history in Activity
+          </Button>
+        </div>
+      </div>
+      <div className="min-w-0 space-y-3 lg:col-span-2">
+        {" "}
         {!otherApp && payload.trim() && canCheck(format) ? (
           <>
             <FileCheck source={format} text={payload} />
@@ -841,35 +995,52 @@ function ImportersTab() {
             Check ratings, dates and publication status in the source file before importing.
           </p>
         )}
-
-        <ButtonRow>
-          <Button
-            variant="primary"
-            disabled={!ready || run.disabled}
-            onClick={() => {
-              if (format) void run.run(format, payload);
-            }}
-          >
-            Run import
-          </Button>
-          {!ready ? (
-            <span className="text-xs text-ds-muted">
-              {reading
-                ? "Reading the file…"
-                : otherApp
-                  ? "Choose which app the file is from."
-                  : "Choose a source app and add a file to run."}
-            </span>
-          ) : null}
-        </ButtonRow>
-      </SectionCard>
-      {job.status === "finished" ? (
-        <p role="alert" className="text-sm text-ds-danger">
-          No reviews were found in the file. Check that the source app is right and that the first
-          line still has the original column names. Then you can run the same file again.
+        <p className="text-xs text-ds-muted">
+          Star ratings and dates stay as they are in the file. Reviews that were not live in the
+          other app wait for your decision.
         </p>
+        <Button
+          variant="secondary"
+          disabled={!ready || run.disabled}
+          onClick={() => {
+            if (format) void run.run(format, payload);
+          }}
+        >
+          Run import
+        </Button>
+      </div>
+      {job.status === "finished" &&
+      job.report.pictures?.ended !== "unsupported" &&
+      (job.report.pictures || job.pictureSource) ? (
+        <div className="lg:col-span-2">
+          <SectionCard
+            title="Copy pictures"
+            description="This action covers the whole import batch."
+          >
+            {job.report.pictures ? (
+              <dl className="divide-y divide-ds-line text-sm">
+                {[
+                  ["Copied", job.report.pictures.added],
+                  ["Skipped by the provider", job.report.pictures.refused],
+                  ["Could not be copied", job.report.pictures.failed],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex justify-between py-2">
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : null}
+            {job.pictureSource ? (
+              <Button variant="secondary" disabled={copy.disabled} onClick={() => void copy.run()}>
+                Copy pictures
+              </Button>
+            ) : null}
+            <InlineError error={copy.error} />
+          </SectionCard>
+        </div>
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -887,7 +1058,64 @@ export function memberRemovalNotice(result: { readonly removed: boolean }): {
       };
 }
 
+function GroupProduct({
+  member = false,
+  id,
+  products,
+}: {
+  id: string;
+  member?: boolean;
+  products: ReturnType<typeof useCatalogProducts>;
+}) {
+  const product =
+    products.status === "ready" ? products.data.find((p) => p.productId === id) : undefined;
+  const image =
+    product &&
+    "imageUrl" in product &&
+    typeof product.imageUrl === "string" &&
+    product.imageUrl.startsWith("https://")
+      ? product.imageUrl
+      : null;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      {image ? (
+        <img
+          src={image}
+          alt=""
+          referrerPolicy="no-referrer"
+          className="size-8 rounded-ds-sm object-cover"
+        />
+      ) : null}
+      <div className="min-w-0 [overflow-wrap:anywhere]">
+        <span className="block font-normal">{product?.name || "Unnamed product"}</span>
+        {member ? (
+          <span className="block text-[13px] leading-[18px] text-ds-muted">Product ID · {id}</span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+function offerLabel(
+  shares: readonly AdminProductGroupShare[],
+  share: AdminProductGroupShare,
+  direction: "incoming" | "outgoing",
+) {
+  const incoming = direction === "incoming";
+  const name = incoming
+    ? "ownerStoreName" in share && share.ownerStoreName
+    : "targetStoreName" in share && share.targetStoreName;
+  const storeId = incoming ? "ownerTenantId" : "targetTenantId";
+  const stores = [...new Set(shares.map((item) => item[storeId]))];
+  const fallback =
+    incoming && stores.length === 1
+      ? "Another store"
+      : "Store " + (stores.indexOf(share[storeId]) + 1);
+  const label = typeof name === "string" && name.trim() ? name.trim() : fallback;
+  return label + " · Offer " + (shares.indexOf(share) + 1);
+}
 export function GroupCard(props: {
+  mode?: "details" | "sharing";
+  readonly onClose?: () => void;
   readonly group: ProductGroup;
   readonly shares: readonly AdminProductGroupShare[];
   readonly onShare: (share: AdminProductGroupShare) => void;
@@ -895,12 +1123,20 @@ export function GroupCard(props: {
 }) {
   const { client, notify } = useStudio();
   const { group } = props;
+  const [title, setTitle] = useState(group.title);
+  const [scope, setScope] = useState(group.scope);
+  const save = useAction(client.upsertProductGroup.bind(client), { success: "Group saved" });
+  const products = useCatalogProducts();
   const [sku, setSku] = useState("");
+  const [adding, setAdding] = useState(false);
   const [targetTenantId, setTargetTenantId] = useState("");
   const [targetProductId, setTargetProductId] = useState("");
   const add = useAction(client.addProductGroupMember.bind(client), {
     success: "Product added to the group",
-    onSuccess: () => setSku(""),
+    onSuccess: () => {
+      setSku("");
+      setAdding(false);
+    },
   });
   const remove = useAction(client.removeProductGroupMember.bind(client), {
     onSuccess: (result) => notify(memberRemovalNotice(result)),
@@ -917,164 +1153,248 @@ export function GroupCard(props: {
   });
   const formatTime = useStoreTime();
 
-  return (
-    <div
-      className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
-      data-group={group.groupKey}
+  const saveButton = (
+    <Button
+      variant="primary"
+      disabled={
+        !title.trim() || save.disabled || (title.trim() === group.title && scope === group.scope)
+      }
+      onClick={() => void save.run({ groupKey: group.groupKey, title: title.trim(), scope })}
     >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="font-medium">{group.title}</p>
-          <p className="text-xs text-ds-muted">
-            {scopeLabel(group.scope)} · {group.productIds.length} products · {props.shares.length}{" "}
-            shared with other stores
+      Save group
+    </Button>
+  );
+  const content = (
+    <div className="min-w-0 space-y-3" data-group={group.groupKey}>
+      {props.mode !== "sharing" ? (
+        <>
+          <Field label="Group name">
+            {(id) => (
+              <input
+                id={id}
+                className={inputClass}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            )}
+          </Field>
+          <Field label="Short code" hint="Cannot be changed later.">
+            {(id) => <input id={id} className={inputClass} value={group.groupKey} readOnly />}
+          </Field>
+          <Field label="Kind">
+            {(id) => (
+              <SelectField
+                id={id}
+                value={scope}
+                options={SCOPE_OPTIONS}
+                onValueChange={(v) => setScope(v as ProductGroupScope)}
+              />
+            )}
+          </Field>
+          <p className="text-[13px] leading-[18px] text-ds-dim">
+            {group.productIds.length} {group.productIds.length === 1 ? "product" : "products"} ·{" "}
+            {props.shares.length} shared with other stores
           </p>
-        </div>
-        <Badge tone="neutral">{scopeLabel(group.scope)}</Badge>
-      </div>
-      <ul className="flex min-w-0 flex-wrap gap-2">
-        {group.productIds.map((productId) => (
-          <li
-            key={productId}
-            className="flex min-w-0 items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-2 py-1 text-xs"
-          >
-            <Mono>{productId}</Mono>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={`Remove ${productId} from ${group.title}`}
-              disabled={remove.disabled}
-              onClick={() => void remove.run(group.groupKey, productId)}
-            >
-              Remove
-            </Button>
-          </li>
-        ))}
-        {group.productIds.length === 0 ? (
-          <li className="text-sm text-ds-muted">No products in this group yet.</li>
-        ) : null}
-      </ul>
-      <form
-        className="flex min-w-0 flex-wrap items-end gap-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const skus = splitSkus(sku);
-          if (skus.length > 0)
-            void add.run(group.groupKey, {
-              members: skus.map((productId) => ({ productId, role: "member" })),
-              preserveExistingRoles: true,
-            });
-        }}
-      >
-        <div className="min-w-0 flex-1 basis-48">
-          <Field label="Add products (SKUs)" hint="Separate several with commas.">
-            {(id) => (
-              <input
-                id={id}
-                value={sku}
-                onChange={(event) => setSku(event.currentTarget.value)}
-                className={inputClass}
-              />
-            )}
-          </Field>
-        </div>
-        <Button
-          type="submit"
-          size="sm"
-          variant="secondary"
-          disabled={add.disabled || splitSkus(sku).length === 0}
-        >
-          Add SKU
-        </Button>
-      </form>
-      <InlineError error={add.error ?? remove.error} />
-      <TechnicalDetails label="Share with another store">
-        <p className="text-xs text-ds-muted">
-          Sharing lets another store show this product's published reviews on one of its own
-          products. You can revoke it at any time. The other store must accept before anything is
-          shown.
-        </p>
-        <form
-          className="grid min-w-0 gap-2 sm:grid-cols-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void grant.run(group.groupKey, {
-              targetTenantId: targetTenantId.trim(),
-              targetProductId: targetProductId.trim(),
-            });
-          }}
-        >
-          <Field label="Other store ID">
-            {(id) => (
-              <input
-                id={id}
-                value={targetTenantId}
-                onChange={(event) => setTargetTenantId(event.currentTarget.value)}
-                className={`${inputClass} font-mono text-xs`}
-              />
-            )}
-          </Field>
-          <Field label="Their product SKU">
-            {(id) => (
-              <input
-                id={id}
-                value={targetProductId}
-                onChange={(event) => setTargetProductId(event.currentTarget.value)}
-                className={inputClass}
-              />
-            )}
-          </Field>
-          <div>
-            <Button
-              type="submit"
-              size="sm"
-              variant="secondary"
-              disabled={grant.disabled || !targetTenantId.trim() || !targetProductId.trim()}
-            >
-              Grant sharing
-            </Button>
-          </div>
-        </form>
-        <InlineError error={grant.error} />
-        {props.shares.length > 0 ? (
-          <ul className="space-y-2">
-            {props.shares.map((share) => (
+          {products.status === "error" ? <InlineError error={products.error} /> : null}
+          <ul className="divide-y divide-ds-line rounded-ds-md border border-ds-line">
+            {group.productIds.map((productId) => (
               <li
-                key={share.id}
-                className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-sm border border-ds-line bg-ds-card p-2 text-sm"
+                key={productId}
+                className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 text-sm"
               >
-                <span className="min-w-0">
-                  Shared with another store · <Mono>{share.targetProductId}</Mono> ·{" "}
-                  {share.status === "accepted"
-                    ? "Accepted"
-                    : share.status === "revoked"
-                      ? "Revoked"
-                      : "Waiting for them"}{" "}
-                  · {formatTime(share.createdAt)}
-                </span>
+                <GroupProduct member id={productId} products={products} />
                 <Button
                   size="sm"
-                  variant="danger"
-                  disabled={revoke.disabled || share.status === "revoked"}
-                  onClick={async () => {
-                    const done = await revoke.run(group.groupKey, share.id);
-                    if (done) props.onRevoked(share.id);
-                  }}
+                  variant="ghost"
+                  aria-label={`Remove ${catalogName(products, productId) ?? "product"} from ${group.title}`}
+                  disabled={remove.disabled}
+                  onClick={() => void remove.run(group.groupKey, productId)}
                 >
-                  Revoke sharing
+                  <X aria-hidden className="size-4" />
                 </Button>
               </li>
             ))}
+            {group.productIds.length === 0 ? (
+              <li className="text-sm text-ds-muted">No products in this group yet.</li>
+            ) : null}
           </ul>
-        ) : (
-          <p className="text-xs text-ds-muted">
-            Sharing you grant here is listed above after you create it. Existing sharing from
-            earlier sessions is not listed yet.
-          </p>
-        )}
-        <InlineError error={revoke.error} />
-      </TechnicalDetails>
+          {!adding && props.onClose ? (
+            <Button variant="secondary" size="sm" onClick={() => setAdding(true)}>
+              Add product
+            </Button>
+          ) : (
+            <form
+              className="flex min-w-0 flex-wrap items-end gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const skus = splitSkus(sku);
+                if (skus.length > 0)
+                  void add.run(group.groupKey, {
+                    members: skus.map((productId) => ({ productId, role: "member" })),
+                    preserveExistingRoles: true,
+                  });
+              }}
+            >
+              <div className="min-w-0 flex-1 basis-48">
+                <Field label="Add products (SKUs)" hint="Separate several with commas.">
+                  {(id) => (
+                    <input
+                      id={id}
+                      value={sku}
+                      onChange={(event) => setSku(event.currentTarget.value)}
+                      className={inputClass}
+                    />
+                  )}
+                </Field>
+              </div>
+              <Button
+                type="submit"
+                size="sm"
+                variant="secondary"
+                disabled={add.disabled || splitSkus(sku).length === 0}
+              >
+                Add product
+              </Button>
+            </form>
+          )}
+          {!props.onClose ? saveButton : null}{" "}
+          <InlineError error={add.error ?? remove.error ?? save.error} />
+        </>
+      ) : null}
+      {props.mode !== "details" ? (
+        <>
+          <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
+            <h3 className="text-sm font-medium">Share with another store</h3>
+            <form
+              className="grid min-w-0 gap-2 sm:grid-cols-[16rem_16rem] sm:max-lg:grid-cols-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void grant.run(group.groupKey, {
+                  targetTenantId: targetTenantId.trim(),
+                  targetProductId: targetProductId.trim(),
+                });
+              }}
+            >
+              <Field label="Other store ID">
+                {(id) => (
+                  <input
+                    id={id}
+                    value={targetTenantId}
+                    onChange={(event) => setTargetTenantId(event.currentTarget.value)}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+              <Field label="Their product SKU">
+                {(id) => (
+                  <input
+                    id={id}
+                    value={targetProductId}
+                    onChange={(event) => setTargetProductId(event.currentTarget.value)}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+              <p className="text-xs text-ds-muted sm:col-span-2">
+                {group.title} · Shared reviews appear only after the receiving store accepts.
+                Revoking the share does not remove the original reviews.
+              </p>
+              <div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="primary"
+                  disabled={grant.disabled || !targetTenantId.trim() || !targetProductId.trim()}
+                >
+                  Send offer
+                </Button>
+              </div>
+            </form>
+            <InlineError error={grant.error} />
+          </section>
+          <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
+            <h3 className="text-sm font-medium">Outgoing shares</h3>
+            {props.shares.length ? (
+              <DataTable
+                label="Outgoing shares"
+                rows={props.shares}
+                rowId={(share) => share.id}
+                columns={[
+                  {
+                    id: "store",
+                    label: "Store",
+                    phone: "primary",
+                    cell: (share) => offerLabel(props.shares, share, "outgoing"),
+                  },
+                  {
+                    id: "product",
+                    label: "Their product",
+                    phone: "secondary",
+                    cell: (share) => share.targetProductId,
+                  },
+                  {
+                    id: "status",
+                    label: "Status",
+                    phone: "value",
+                    cell: (share) => (
+                      <Badge
+                        tone={
+                          share.status === "accepted"
+                            ? "ok"
+                            : share.status === "pending"
+                              ? "warn"
+                              : "neutral"
+                        }
+                      >
+                        {share.status === "accepted"
+                          ? "Accepted"
+                          : share.status === "revoked"
+                            ? "Revoked"
+                            : "Pending"}
+                      </Badge>
+                    ),
+                  },
+                  {
+                    id: "actions",
+                    label: "",
+                    phone: "extra",
+                    cell: (share) =>
+                      share.status === "revoked" ? null : (
+                        <ConfirmAction
+                          label="Revoke"
+                          triggerVariant="ghost"
+                          title={"Revoke sharing for " + group.title + "?"}
+                          description={
+                            "Stop sharing with " +
+                            offerLabel(props.shares, share, "outgoing") +
+                            ". Offered " +
+                            formatTime(share.createdAt) +
+                            "."
+                          }
+                          disabled={revoke.disabled}
+                          onConfirm={async () => {
+                            const done = await revoke.run(group.groupKey, share.id);
+                            if (done) props.onRevoked(share.id);
+                          }}
+                        />
+                      ),
+                  },
+                ]}
+              />
+            ) : null}
+            <p className="text-xs text-ds-muted">Only offers made in this session are listed.</p>
+            <InlineError error={revoke.error} />
+          </section>
+        </>
+      ) : null}
     </div>
+  );
+  return props.onClose ? (
+    <SidePanel title={group.title} recordKey={group.id} footer={saveButton} onClose={props.onClose}>
+      {content}
+    </SidePanel>
+  ) : (
+    content
   );
 }
 
@@ -1097,48 +1417,61 @@ export function buildGroupInput(form: {
   };
 }
 
-function CreateGroupForm() {
+function CreateGroupForm({ close }: { close: () => void }) {
   const { client } = useStudio();
   const [groupKey, setGroupKey] = useState("");
   const [scope, setScope] = useState<ProductGroupScope>("sku_family");
   const [title, setTitle] = useState("");
-  const [members, setMembers] = useState("");
+  const [choices, setChoices] = useState<({ id: string; name: string | null } | null)[]>([
+    null,
+    null,
+  ]);
+  const [extra, setExtra] = useState("");
+  const members = [...choices.map((choice) => choice?.id), extra].filter(Boolean).join(",");
   const [touched, setTouched] = useState(false);
   const create = useAction(client.upsertProductGroup.bind(client), {
     success: "Product group saved",
     onSuccess: () => {
+      close();
       setGroupKey("");
       setTitle("");
-      setMembers("");
+      setChoices([null, null]);
+      setExtra("");
       setTouched(false);
     },
   });
-  const keyError = touched ? validateGroupKey(groupKey) : null;
+  const suggested = title
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48);
+  const keyError = touched ? validateGroupKey(groupKey || suggested) : null;
   const titleError = touched && !title.trim() ? "Enter a name for this group." : null;
   return (
-    <SectionCard
-      title="Create a product group"
-      description="Share reviews across variants or related products."
+    <form
+      className="flex min-h-full min-w-0 flex-col gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setTouched(true);
+        if (validateGroupKey(groupKey || suggested) || !title.trim()) return;
+        void create.run(
+          buildGroupInput({ groupKey: groupKey || suggested, scope, title, members }),
+        );
+      }}
     >
-      <form
-        className="grid min-w-0 gap-3 sm:grid-cols-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          setTouched(true);
-          if (validateGroupKey(groupKey) || !title.trim()) return;
-          void create.run(buildGroupInput({ groupKey, scope, title, members }));
-        }}
-      >
-        <Field label="Group name" error={titleError}>
-          {(id) => (
-            <input
-              id={id}
-              value={title}
-              onChange={(event) => setTitle(event.currentTarget.value)}
-              className={inputClass}
-            />
-          )}
-        </Field>
+      <Field label="Group name" error={titleError}>
+        {(id) => (
+          <input
+            id={id}
+            value={title}
+            onChange={(event) => setTitle(event.currentTarget.value)}
+            className={inputClass}
+          />
+        )}
+      </Field>
+      <SectionCard title="For developers">
+        {" "}
         <Field
           label="Group key"
           hint="Letters, numbers and _ : . / - only, like season/winter. It cannot be changed later."
@@ -1148,45 +1481,66 @@ function CreateGroupForm() {
             <input
               id={id}
               value={groupKey}
+              placeholder={suggested}
               onChange={(event) => setGroupKey(event.currentTarget.value)}
               className={`${inputClass} font-mono text-xs`}
             />
           )}
         </Field>
-        <Field label="Type of group">
-          {(id) => (
-            <SelectField
-              id={id}
-              options={SCOPE_OPTIONS}
-              value={scope}
-              onValueChange={(value) => setScope(value as ProductGroupScope)}
-            />
-          )}
-        </Field>
-        <Field label="Starting products (SKUs)" hint="Optional. Separate with commas.">
+        <Field label="Additional product IDs">
           {(id) => (
             <input
               id={id}
-              value={members}
-              onChange={(event) => setMembers(event.currentTarget.value)}
               className={inputClass}
+              value={extra}
+              onChange={(e) => setExtra(e.target.value)}
             />
           )}
         </Field>
-        <div className="sm:col-span-2">
-          <ButtonRow>
-            <Button type="submit" variant="primary" disabled={create.disabled}>
-              {create.pending ? "Saving…" : "Save group"}
-            </Button>
-          </ButtonRow>
-          <InlineError error={create.error} />
-        </div>
-      </form>
-    </SectionCard>
+      </SectionCard>
+      <Field
+        label="Type of group"
+        hint="Product family, Bundle, Regional store or Sister storefront."
+      >
+        {(id) => (
+          <SelectField
+            id={id}
+            options={SCOPE_OPTIONS}
+            value={scope}
+            onValueChange={(value) => setScope(value as ProductGroupScope)}
+          />
+        )}
+      </Field>
+      {choices.map((value, n) => (
+        <Field key={n} label={n ? "Second product" : "First product"}>
+          {(id) => (
+            <ProductPicker
+              id={id}
+              value={value}
+              pageReviews={[]}
+              placeholder="Choose a product"
+              onChange={(p) => setChoices((old) => old.map((c, i) => (i === n ? p : c)))}
+            />
+          )}
+        </Field>
+      ))}
+      <div className="mt-auto border-t border-ds-line pt-3">
+        <ButtonRow>
+          <Button type="submit" variant="primary" disabled={create.disabled}>
+            {create.pending ? "Saving…" : "Create group"}
+          </Button>
+          <Button type="button" disabled={create.pending} onClick={close}>
+            Cancel
+          </Button>
+        </ButtonRow>
+        <InlineError error={create.error} />
+      </div>
+    </form>
   );
 }
 
-function IncomingShares() {
+function IncomingShares({ outgoing }: { readonly outgoing: readonly AdminProductGroupShare[] }) {
+  const products = useCatalogProducts();
   const { client } = useStudio();
   const resource = useResource(CATALOG_RESOURCE_KEYS.incomingShares, () =>
     client.listIncomingShares(),
@@ -1198,77 +1552,147 @@ function IncomingShares() {
   const formatTime = useStoreTime();
   return (
     <SectionCard
-      title="Incoming shares"
-      description="Other stores can offer to share reviews on your products. Nothing appears until you accept."
+      title="Shared with another store"
+      description="Another store’s reviews show only after you accept"
     >
       <ResourceView resource={resource} label="shared reviews">
-        {(shares) =>
-          shares.length === 0 ? (
-            <Empty
-              title="No sharing offers."
-              description="When another store offers to share reviews, it will appear here."
-            />
-          ) : (
-            <ul className="space-y-2">
-              {shares.map((share) => (
-                <li
-                  key={share.id}
-                  className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
-                >
-                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                    <span className="min-w-0">
-                      From another store, for your product <Mono>{share.targetProductId}</Mono> ·
-                      offered {formatTime(share.createdAt)}
-                    </span>
-                    <Badge
-                      tone={
-                        share.status === "accepted"
-                          ? "ok"
+        {(shares) => (
+          <>
+            {" "}
+            {shares.length === 0 ? (
+              <Empty
+                title="No sharing offers."
+                description="When another store offers to share reviews, it will appear here."
+              />
+            ) : (
+              <DataTable
+                label="Shared with another store"
+                rows={shares}
+                rowId={(r) => r.id}
+                columns={[
+                  {
+                    id: "store",
+                    label: "Store",
+                    width: "40%",
+                    phone: "primary",
+                    cell: (r) => (
+                      <span className="block truncate">{offerLabel(shares, r, "incoming")}</span>
+                    ),
+                    detail: (r) => "Offered " + formatTime(r.createdAt),
+                  },
+                  {
+                    id: "product",
+                    label: "Your product",
+                    phone: "secondary",
+                    cell: (r) => <GroupProduct id={r.targetProductId} products={products} />,
+                  },
+                  {
+                    id: "status",
+                    label: "Status",
+                    phone: "value",
+                    cell: (share) => (
+                      <Badge
+                        tone={
+                          share.status === "accepted"
+                            ? "ok"
+                            : share.status === "revoked"
+                              ? "neutral"
+                              : "warn"
+                        }
+                      >
+                        {share.status === "accepted"
+                          ? "Accepted"
                           : share.status === "revoked"
-                            ? "neutral"
-                            : "warn"
-                      }
-                    >
-                      {share.status === "accepted"
-                        ? "Accepted"
-                        : share.status === "revoked"
-                          ? "Revoked"
-                          : "Waiting for you"}
-                    </Badge>
-                  </div>
-                  <ButtonRow>
+                            ? "Revoked"
+                            : "Waiting for you"}
+                      </Badge>
+                    ),
+                  },
+                  {
+                    id: "actions",
+                    label: "",
+                    width: "6rem",
+                    align: "right",
+                    phone: "extra",
+                    cell: (share) => (
+                      <div className="flex justify-end">
+                        {share.status === "pending" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={accept.disabled}
+                            onClick={() => void accept.run(share.id)}
+                          >
+                            Accept
+                          </Button>
+                        ) : null}
+                        {share.status === "accepted" ? (
+                          <ConfirmAction
+                            label="Stop"
+                            triggerVariant="ghost"
+                            title={
+                              "Stop sharing for " +
+                              (catalogName(products, share.targetProductId) ?? "this product") +
+                              "?"
+                            }
+                            description={
+                              "Reviews from " +
+                              offerLabel(shares, share, "incoming") +
+                              " will stop appearing on this product immediately. The original reviews stay in the other store."
+                            }
+                            disabled={revoke.disabled}
+                            onConfirm={() => void revoke.run(share.id)}
+                          />
+                        ) : null}
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            )}
+            {shares.length || outgoing.length ? (
+              <TechnicalDetails label="More">
+                {shares.map((share) => (
+                  <div key={share.id} className="space-y-2">
+                    <p className="text-sm font-medium">
+                      {offerLabel(shares, share, "incoming")} ·{" "}
+                      {catalogName(products, share.targetProductId) ?? "Product not known"}
+                    </p>
                     {share.status === "pending" ? (
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={accept.disabled}
-                        onClick={() => void accept.run(share.id)}
-                      >
-                        Accept
-                      </Button>
-                    ) : null}
-                    {share.status !== "revoked" ? (
-                      <Button
-                        size="sm"
-                        variant="danger"
+                      <ConfirmAction
+                        label="Decline"
+                        title={
+                          "Decline sharing for " +
+                          (catalogName(products, share.targetProductId) ?? "this product") +
+                          "?"
+                        }
+                        description={
+                          "This ends the offer from " +
+                          offerLabel(shares, share, "incoming") +
+                          " without sharing reviews."
+                        }
                         disabled={revoke.disabled}
-                        onClick={() => void revoke.run(share.id)}
-                      >
-                        Revoke
-                      </Button>
+                        onConfirm={() => void revoke.run(share.id)}
+                      />
                     ) : null}
-                  </ButtonRow>
-                  <TechnicalDetails>
                     <p className="text-xs text-ds-muted">Source store ID</p>
                     <Mono>{share.ownerTenantId}</Mono>
+                    <p className="text-xs text-ds-muted">Product ID</p>
+                    <Mono>{share.targetProductId}</Mono>
                     <p className="text-xs text-ds-muted">Share ID</p>
                     <Mono>{share.id}</Mono>
-                  </TechnicalDetails>
-                </li>
-              ))}
-            </ul>
-          )
-        }
+                  </div>
+                ))}
+                {outgoing.map((share) => (
+                  <p key={share.id}>
+                    {offerLabel(outgoing, share, "outgoing")} · <Mono>{share.targetTenantId}</Mono>{" "}
+                    · {formatTime(share.createdAt)}
+                  </p>
+                ))}
+              </TechnicalDetails>
+            ) : null}
+          </>
+        )}
       </ResourceView>
       <InlineError error={accept.error ?? revoke.error} />
     </SectionCard>
@@ -1276,50 +1700,152 @@ function IncomingShares() {
 }
 
 function GroupsTab() {
+  const [sharing, setSharing] = useState<string | null>(null);
   const { client } = useStudio();
   const groups = useResource(CATALOG_RESOURCE_KEYS.productGroups, () => client.listProductGroups());
+  const [selected, setSelected] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
   const [shares, setShares] = useState<readonly AdminProductGroupShare[]>([]);
   return (
     <>
-      <SectionCard
-        title="Product groups"
-        description="Reviews can be shared between products in the same group."
-      >
-        <ResourceView resource={groups} label="product groups">
-          {(list) =>
-            list.length === 0 ? (
-              <Empty
-                title="No product groups yet."
-                description="Create one below to share reviews between related products."
+      <PageActions>
+        <Button
+          onClick={() => {
+            setSelected(null);
+            setCreating(true);
+          }}
+        >
+          New group
+        </Button>
+      </PageActions>
+      <ResourceView resource={groups} label="product groups">
+        {(list) => {
+          const group = list.find((row) => row.id === selected);
+          return (
+            <>
+              {list.length ? (
+                <DataTable
+                  label="Product groups"
+                  rows={list}
+                  rowId={(row) => row.id}
+                  currentId={sharing ?? list[0]!.id}
+                  onOpen={(row) => {
+                    setCreating(false);
+                    setSharing(row.id);
+                    setSelected(row.id);
+                  }}
+                  columns={[
+                    {
+                      id: "name",
+                      label: "Group",
+                      width: "48%",
+                      phone: "primary",
+                      cell: (row) => row.title,
+                    },
+                    {
+                      id: "type",
+                      label: "Kind",
+                      phone: "secondary",
+                      cell: (row) => scopeLabel(row.scope),
+                    },
+                    {
+                      id: "products",
+                      label: "Products",
+                      width: "15%",
+                      align: "right",
+                      phone: "value",
+                      cell: (row) => row.productIds.length,
+                    },
+                    {
+                      id: "reviews",
+                      label: "Reviews",
+                      width: "14%",
+                      align: "right",
+                      phone: "extra",
+                      cell: () => "—",
+                    },
+                  ]}
+                />
+              ) : (
+                <Empty
+                  title="No product groups yet."
+                  description="Create a group to share reviews between related products."
+                />
+              )}
+              {group ? (
+                <GroupCard
+                  onClose={() => setSelected(null)}
+                  mode="details"
+                  key={group.id}
+                  group={group}
+                  shares={shares.filter((share) => share.groupId === group.id)}
+                  onShare={(share) => setShares((all) => [...all, share])}
+                  onRevoked={(shareId) =>
+                    setShares((all) =>
+                      all.map((share) =>
+                        share.id === shareId ? { ...share, status: "revoked" } : share,
+                      ),
+                    )
+                  }
+                />
+              ) : selected ? (
+                <p role="status">This product group is no longer available.</p>
+              ) : null}
+            </>
+          );
+        }}
+      </ResourceView>
+      <IncomingShares outgoing={shares} />
+      {groups.status === "ready" && groups.data.length ? (
+        <section className="space-y-3">
+          {groups.data
+            .filter((g) => g.id === (sharing ?? groups.data[0]!.id))
+            .map((sharedGroup) => (
+              <GroupCard
+                mode="sharing"
+                key={sharedGroup.id}
+                group={sharedGroup}
+                shares={shares.filter((share) => share.groupId === sharedGroup.id)}
+                onShare={(share) => setShares((all) => [...all, share])}
+                onRevoked={(shareId) =>
+                  setShares((all) =>
+                    all.map((share) =>
+                      share.id === shareId ? { ...share, status: "revoked" } : share,
+                    ),
+                  )
+                }
               />
-            ) : (
-              <div className="space-y-3">
-                {list.map((group) => (
-                  <GroupCard
-                    key={group.id}
-                    group={group}
-                    shares={shares.filter((share) => share.groupId === group.id)}
-                    onShare={(share) => setShares((all) => [...all, share])}
-                    onRevoked={(shareId) =>
-                      setShares((all) =>
-                        all.map((share) =>
-                          share.id === shareId ? { ...share, status: "revoked" } : share,
-                        ),
-                      )
-                    }
-                  />
-                ))}
-              </div>
-            )
-          }
-        </ResourceView>
-      </SectionCard>
-      <CreateGroupForm />
-      <IncomingShares />
+            ))}
+        </section>
+      ) : null}
+      {creating ? (
+        <SidePanel title="New group" onClose={() => setCreating(false)}>
+          <CreateGroupForm close={() => setCreating(false)} />
+        </SidePanel>
+      ) : null}
     </>
   );
 }
 
+function ShopChannel() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      role="row"
+      className="flex items-center justify-between border-t border-ds-line py-3 text-sm"
+    >
+      <span>Shop app</span>
+      <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
+        Open
+      </Button>
+      {open ? (
+        <SidePanel title="Shop app" onClose={() => setOpen(false)}>
+          <ShopAppCard />
+        </SidePanel>
+      ) : null}
+    </div>
+  );
+}
 export function FeedTokenRevealContent(props: {
   readonly channel: SyndicationChannel;
   readonly url: string;
@@ -1333,7 +1859,10 @@ export function FeedTokenRevealContent(props: {
         Copy this now. For your security it won't be shown again. The previous link keeps working
         for 7 days while you update your channel, then expires automatically.
       </p>
-      <CopyField label={`${CHANNEL_LABELS[props.channel]} feed URL`} value={props.url} />
+      <p className="text-sm">{CHANNEL_LABELS[props.channel]} feed address</p>
+      <code className="block select-all break-all rounded-ds-sm border border-ds-line p-2">
+        {props.url}
+      </code>
     </div>
   );
 }
@@ -1342,69 +1871,88 @@ export function FeedTokenRevealDialog(props: {
   readonly reveal: { readonly channel: SyndicationChannel; readonly url: string } | null;
   readonly onClose: () => void;
 }) {
+  const { reveal } = props;
+  if (!reveal) return null;
   return (
-    <Dialog
-      open={props.reveal !== null}
-      onOpenChange={(open) => (open ? undefined : props.onClose())}
+    <OneTimeDialog
+      key={reveal.url}
+      title="New feed address"
+      value={reveal.url}
+      copyLabel="Copy link"
+      description="Copy this address into your partner’s dashboard to start the feed."
+      onDismiss={props.onClose}
     >
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Your new feed URL</DialogTitle>
-          <DialogDescription>
-            Paste it into the partner's dashboard to start the feed.
-          </DialogDescription>
-        </DialogHeader>
-        {props.reveal ? (
-          <FeedTokenRevealContent channel={props.reveal.channel} url={props.reveal.url} />
-        ) : null}
-        <div className="mt-4 flex justify-end">
-          <Button variant="primary" onClick={props.onClose}>
-            I've copied it
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+      <FeedTokenRevealContent channel={reveal.channel} url={reveal.url} />
+    </OneTimeDialog>
   );
 }
 
 export function ChannelFeedCard(props: {
   readonly channel: SyndicationChannel;
   readonly status: SyndicationChannelStatus | undefined;
+  readonly pull?: AdminSyndicationAnalytics["feeds"][number] | undefined;
   readonly rotating: boolean;
   readonly onRotate: () => void;
 }) {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime(true);
   const { status } = props;
   return (
     <div
-      className="flex min-w-0 flex-col gap-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
+      role="row"
+      className="grid min-w-0 items-center gap-3 border-b border-ds-line py-3 lg:grid-cols-[2fr_2fr_6rem]"
       data-feed-channel={props.channel}
     >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <p className="font-medium">{CHANNEL_LABELS[props.channel]}</p>
-        <Badge tone={status?.configured ? "ok" : "neutral"}>
-          {status?.configured ? "Configured" : "Not set up"}
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 lg:grid lg:grid-cols-[minmax(0,1fr)_7rem]">
+        <p className="text-sm font-medium">
+          {CHANNEL_LABELS[props.channel]}
+          <span className="block text-[13px] leading-[18px] font-normal text-ds-muted">
+            {CHANNEL_HELP[props.channel]}
+          </span>
+        </p>
+        <Badge tone={status?.configured ? "ok" : "idle"}>
+          {status?.configured ? "Set up" : "Not set up"}
         </Badge>
       </div>
-      <p className="text-sm text-ds-muted">{CHANNEL_HELP[props.channel]}</p>
+
       <dl className="grid grid-cols-2 gap-2 text-sm">
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Reviews in feed</dt>
-          <dd className="font-medium tabular-nums">
-            {status ? status.publishedReviewCount.toLocaleString("en-US") : "-"}
+          <dt className="text-xs text-ds-muted lg:sr-only">Reviews in last pull</dt>
+          <dd className="tabular-nums lg:pr-3 lg:text-right">
+            {props.pull?.reviewsLastPull?.toLocaleString("en-US") ?? "—"}
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Link last changed</dt>
-          <dd className="font-medium">
-            {status?.lastRotatedAt ? formatTime(status.lastRotatedAt) : "Never"}
+          <dt className="text-xs text-ds-muted lg:sr-only">Last pulled</dt>
+          <dd>
+            {props.pull?.lastPulledAt
+              ? formatTime(props.pull.lastPulledAt)
+              : props.pull
+                ? "Never"
+                : "—"}
           </dd>
         </div>
       </dl>
       <div>
-        <Button size="sm" variant="secondary" disabled={props.rotating} onClick={props.onRotate}>
-          {props.rotating ? "Rotating…" : "Rotate feed token"}
-        </Button>
+        {status?.configured ? (
+          <ConfirmAction
+            label="New link"
+            confirmLabel="Replace link"
+            confirmVariant="primary"
+            title="Replace this feed link?"
+            description={`The previous address works for 7 more days. Update the link in ${props.channel === "google_v2_4" ? "Google" : CHANNEL_LABELS[props.channel]} when the new one is ready.`}
+            disabled={props.rotating}
+            onConfirm={props.onRotate}
+          />
+        ) : (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={props.rotating || !status}
+            onClick={props.onRotate}
+          >
+            Set up
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -1417,28 +1965,30 @@ export function GsrEligibilityCard(props: {
   const steps = eligibility.issues.map(gsrIssueCopy);
   return (
     <SectionCard
-      title="Google Seller Ratings"
-      description="Google shows a store rating in search once you have enough recent reviews."
+      title="Google store rating"
       badge={
         <Badge tone={eligibility.eligible ? "ok" : "warn"}>
           {eligibility.eligible ? "Eligible" : "Not yet eligible"}
         </Badge>
       }
     >
-      <dl className="grid gap-3 sm:grid-cols-2">
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Reviews in the last 12 months</dt>
-          <dd className="font-medium tabular-nums">
+      <dl className="divide-y divide-ds-line">
+        <div className="flex justify-between gap-2 py-1.5">
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Reviews, last 12 months</dt>
+          <dd className="text-[13px] leading-[18px] tabular-nums">
             {eligibility.reviewCount12m.toLocaleString("en-US")} of {GSR_MIN_REVIEWS} needed
           </dd>
         </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Average score of published reviews</dt>
-          <dd className="font-medium tabular-nums">
-            {eligibility.averageRating === null ? "-" : eligibility.averageRating.toFixed(2)}
+        <div className="flex justify-between gap-2 py-1.5">
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Average</dt>
+          <dd className="text-[13px] leading-[18px] tabular-nums">
+            {eligibility.averageRating === null ? "—" : eligibility.averageRating.toFixed(2)}
           </dd>
         </div>
       </dl>
+      <p className="text-[13px] leading-[18px] text-ds-dim">
+        Keep the feed up to date. Google decides whether to show a store rating.
+      </p>
       {eligibility.eligible ? (
         <p className="text-sm text-ds-muted">
           You meet Google's requirements. Connect Google Seller Ratings as a retail partner to start
@@ -1479,6 +2029,7 @@ export type TargetFormState = {
   endpointUrl: string;
   /** The saved endpoint, query redacted. Display only; it is never sent back. */
   savedEndpointUrl: string | null;
+  hasCredential?: boolean;
   enabled: boolean;
   authHeaderName: string;
   partnerAccountId: string;
@@ -1579,6 +2130,7 @@ export function targetFormFor(target: SyndicationTargetView): TargetFormState {
     transport: target.transport,
     endpointUrl: "",
     savedEndpointUrl: target.endpointUrl,
+    hasCredential: target.hasCredential,
     enabled: target.enabled,
     authHeaderName: target.authHeaderName,
     partnerAccountId: target.partnerAccountId ?? "",
@@ -1677,58 +2229,49 @@ export function targetEditorReducer(
 export function TargetRow(props: {
   readonly target: SyndicationTargetView;
   readonly busy: boolean;
-  readonly disableDisabled: boolean;
+  readonly latest?: SyndicationDeliveryView | undefined;
   readonly onEdit: () => void;
-  readonly onDisable: () => void;
 }) {
   const { target } = props;
   const formatTime = useStoreTime();
   return (
-    <li
-      className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
-      data-target={target.partner}
-    >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="font-medium">{partnerLabel(target.partner)}</p>
-          <p className="text-xs text-ds-muted [overflow-wrap:anywhere]">
-            {CHANNEL_LABELS[target.channel]} · {target.endpointUrl}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={target.enabled ? "ok" : "neutral"}>
-            {target.enabled ? "Active" : "Disabled"}
-          </Badge>
-          <Badge tone={target.hasCredential ? "ok" : "warn"}>
-            {target.hasCredential ? "Credential saved" : "No credential"}
-          </Badge>
-        </div>
-      </div>
-      <ButtonRow>
-        <Button size="sm" variant="secondary" disabled={props.busy} onClick={props.onEdit}>
+    <tr data-target={target.partner} className="border-t border-ds-line">
+      <td className="py-3">
+        <span className="font-medium">{partnerLabel(target.partner)}</span>
+        {target.enabled ? null : " · Disabled"}{" "}
+        {!target.hasCredential ? <Badge tone="warn">No credential</Badge> : null}
+        <span className="block text-[13px] leading-[18px] text-ds-muted">Published reviews</span>
+      </td>
+      <td>
+        {target.transport === "sftp_direct"
+          ? "Secure file transfer"
+          : target.transport === "sftp_manifest"
+            ? "File drop"
+            : "Web address"}
+      </td>
+      <td>
+        {props.latest ? (
+          <>
+            <Badge tone={syndicationStatusBadge(props.latest.status).tone}>
+              {syndicationStatusBadge(props.latest.status).label}
+            </Badge>{" "}
+            {formatTime(props.latest.createdAt)}
+          </>
+        ) : (
+          "—"
+        )}
+      </td>
+      <td>
+        <Button size="sm" variant="ghost" disabled={props.busy} onClick={props.onEdit}>
           Edit
         </Button>
-        {target.enabled ? (
-          <Button
-            size="sm"
-            variant="danger"
-            disabled={props.disableDisabled || props.busy}
-            onClick={props.onDisable}
-          >
-            Disable
-          </Button>
-        ) : null}
-      </ButtonRow>
-      <p className="text-xs text-ds-muted">Last changed {formatTime(target.updatedAt)}</p>
-      <TechnicalDetails>
-        <p className="text-xs text-ds-muted">Target ID</p>
-        <Mono>{target.id}</Mono>
-      </TechnicalDetails>
-    </li>
+      </td>
+    </tr>
   );
 }
 
 export function TargetForm(props: {
+  readonly onDisable?: (() => void) | undefined;
   readonly initial: TargetFormState;
   readonly editing: boolean;
   readonly onDone: () => void;
@@ -1786,7 +2329,7 @@ export function TargetForm(props: {
   const pending = save.pending || props.locked === true;
   return (
     <form
-      className="grid min-w-0 gap-3 sm:grid-cols-2"
+      className="flex min-h-full min-w-0 flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
@@ -1794,6 +2337,16 @@ export function TargetForm(props: {
         void save.run(buildTargetInput(form));
       }}
     >
+      {!props.onDisable ? (
+        <label className="flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-ds-muted sm:col-span-2">
+          <Checkbox
+            checked={form.enabled}
+            disabled={pending}
+            onCheckedChange={(checked) => set("enabled", checked === true)}
+          />
+          <span>Send reviews to this partner (Enabled)</span>
+        </label>
+      ) : null}
       <Field label="Retail partner">
         {(id) => (
           <SelectField
@@ -1831,15 +2384,17 @@ export function TargetForm(props: {
       </Field>
       {isSftp ? (
         <>
-          <Field label="SFTP host" hint="A public host name or address." error={endpointError}>
+          <Field label="Server address" hint="A public host name or address." error={endpointError}>
             {(id) => <input id={id} {...sftpText("sftpHost")} />}
           </Field>
-          <Field label="SFTP port" hint="Optional. Defaults to 22.">
-            {(id) => <input id={id} inputMode="numeric" {...sftpText("sftpPort")} />}
-          </Field>
-          <Field label="SFTP username">
-            {(id) => <input id={id} autoComplete="off" {...sftpText("sftpUsername")} />}
-          </Field>
+          <div className="grid grid-cols-[6rem_1fr] gap-2">
+            <Field label="Port" hint="Optional. Defaults to 22.">
+              {(id) => <input id={id} inputMode="numeric" {...sftpText("sftpPort")} />}
+            </Field>
+            <Field label="Username">
+              {(id) => <input id={id} autoComplete="off" {...sftpText("sftpUsername")} />}
+            </Field>
+          </div>
           <Field
             label="Remote folder"
             hint={
@@ -1850,36 +2405,10 @@ export function TargetForm(props: {
           >
             {(id) => <input id={id} {...sftpText("sftpRemotePath")} />}
           </Field>
-          <Field
-            label="Host public key"
-            hint={
-              props.editing
-                ? "Paste the host's key line again to save. Archway only trusts this key."
-                : "One line, such as ssh-ed25519 AAAA… Archway only trusts this key."
-            }
-          >
-            {(id) => (
-              <textarea
-                id={id}
-                rows={3}
-                spellCheck={false}
-                value={form.sftpHostPublicKey ?? ""}
-                onChange={(event) => set("sftpHostPublicKey", event.currentTarget.value)}
-                disabled={pending}
-                className={inputClass}
-              />
-            )}
-          </Field>
-          <Field
-            label="Host key fingerprint"
-            hint="SHA256:… from your partner. It must match the key."
-          >
-            {(id) => <input id={id} spellCheck={false} {...sftpText("sftpHostKeySha256")} />}
-          </Field>
         </>
       ) : (
         <Field
-          label={props.editing ? "New endpoint URL" : "Endpoint URL"}
+          label="Delivery address"
           hint={
             props.editing
               ? `Leave blank to keep the saved endpoint${form.savedEndpointUrl ? ` (${form.savedEndpointUrl})` : ""}. Must start with https://.`
@@ -1900,16 +2429,109 @@ export function TargetForm(props: {
           )}
         </Field>
       )}
-      <label className="flex min-w-0 items-center gap-2 text-sm sm:col-span-2">
-        <input
-          type="checkbox"
-          checked={form.enabled}
-          disabled={pending}
-          onChange={(event) => set("enabled", event.currentTarget.checked)}
-        />
-        <span>Send reviews to this partner (Enabled)</span>
-      </label>
-      <Field label="Partner account ID" hint="Optional.">
+      <SectionCard title="For developers">
+        <div className="space-y-3">
+          {isSftp ? (
+            <>
+              <Field
+                label="Host key"
+                hint={
+                  props.editing
+                    ? "Paste the host's key line again to save. Archway only trusts this key."
+                    : "One line, such as ssh-ed25519 AAAA… Archway only trusts this key."
+                }
+              >
+                {(id) => (
+                  <textarea
+                    id={id}
+                    rows={2}
+                    spellCheck={false}
+                    value={form.sftpHostPublicKey ?? ""}
+                    onChange={(event) => set("sftpHostPublicKey", event.currentTarget.value)}
+                    disabled={pending}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+              <Field
+                label="Host key fingerprint"
+                hint="SHA256:… from your partner. It must match the key."
+              >
+                {(id) => <input id={id} spellCheck={false} {...sftpText("sftpHostKeySha256")} />}
+              </Field>
+              <Field
+                label="Private key"
+                hint={
+                  props.editing
+                    ? "Leave blank to keep the saved key while the host, port, username and host key stay the same. It is never shown again."
+                    : "Paste the OpenSSH or PEM private key. Stored encrypted. It is never shown again. Passwords are not supported."
+                }
+              >
+                {(id) => (
+                  <textarea
+                    id={id}
+                    rows={2}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={
+                      form.hasCredential && form.transport === props.initial.transport
+                        ? "Saved"
+                        : undefined
+                    }
+                    value={form.credential}
+                    onChange={(event) => set("credential", event.currentTarget.value)}
+                    disabled={pending}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field
+                label="Credential header name"
+                hint="Optional. Leave blank to use the standard Authorization header."
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    value={form.authHeaderName}
+                    onChange={(event) => set("authHeaderName", event.currentTarget.value)}
+                    disabled={pending}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+              <Field
+                label="Credential"
+                hint={
+                  props.editing
+                    ? "Leave blank to keep the saved credential. It is never shown again."
+                    : "Stored encrypted. It is never shown again."
+                }
+              >
+                {(id) => (
+                  <input
+                    id={id}
+                    type="password"
+                    autoComplete="off"
+                    placeholder={
+                      form.hasCredential && form.transport === props.initial.transport
+                        ? "Saved"
+                        : undefined
+                    }
+                    value={form.credential}
+                    onChange={(event) => set("credential", event.currentTarget.value)}
+                    disabled={pending}
+                    className={inputClass}
+                  />
+                )}
+              </Field>
+            </>
+          )}
+        </div>
+      </SectionCard>{" "}
+      <Field label="Partner account (optional)" hint="Optional.">
         {(id) => (
           <input
             id={id}
@@ -1920,75 +2542,25 @@ export function TargetForm(props: {
           />
         )}
       </Field>
-      {isSftp ? (
-        <Field
-          label="Private key"
-          hint={
-            props.editing
-              ? "Leave blank to keep the saved key while the host, port, username and host key stay the same. It is never shown again."
-              : "Paste the OpenSSH or PEM private key. Stored encrypted. It is never shown again. Passwords are not supported."
-          }
-        >
-          {(id) => (
-            <textarea
-              id={id}
-              rows={5}
-              autoComplete="off"
-              spellCheck={false}
-              value={form.credential}
-              onChange={(event) => set("credential", event.currentTarget.value)}
-              disabled={pending}
-              className={inputClass}
-            />
-          )}
-        </Field>
-      ) : (
-        <>
-          <Field
-            label="Credential header name"
-            hint="Optional. Leave blank to use the standard Authorization header."
-          >
-            {(id) => (
-              <input
-                id={id}
-                value={form.authHeaderName}
-                onChange={(event) => set("authHeaderName", event.currentTarget.value)}
-                disabled={pending}
-                className={inputClass}
-              />
-            )}
-          </Field>
-          <Field
-            label="Credential"
-            hint={
-              props.editing
-                ? "Leave blank to keep the saved credential. It is never shown again."
-                : "Stored encrypted. It is never shown again."
-            }
-          >
-            {(id) => (
-              <input
-                id={id}
-                type="password"
-                autoComplete="off"
-                value={form.credential}
-                onChange={(event) => set("credential", event.currentTarget.value)}
-                disabled={pending}
-                className={inputClass}
-              />
-            )}
-          </Field>
-        </>
-      )}
-      <div className="sm:col-span-2">
+      <div className="mt-auto border-t border-ds-line pt-4">
         <ButtonRow>
           <Button type="submit" variant="primary" disabled={save.disabled || blocked || pending}>
-            {save.pending ? "Saving…" : props.editing ? "Update target" : "Add target"}
+            {save.pending ? "Saving…" : "Save partner"}
           </Button>
-          {props.editing ? (
-            <Button variant="ghost" onClick={props.onDone}>
-              Cancel
-            </Button>
+          <Button type="button" variant="secondary" disabled={pending} onClick={props.onDone}>
+            Cancel
+          </Button>
+          {props.onDisable ? (
+            <ConfirmAction
+              label="Disable"
+              triggerVariant="ghost"
+              confirmLabel="Disable partner"
+              confirmVariant="primary"
+              title={"Disable " + partnerLabel(form.partner) + "?"}
+              description="Future deliveries to this partner stop. The delivery history stays."
+              disabled={pending || blocked || save.disabled}
+              onConfirm={props.onDisable}
+            />
           ) : null}
         </ButtonRow>
         <InlineError error={save.error} />
@@ -1998,6 +2570,7 @@ export function TargetForm(props: {
 }
 
 function AddOrEditTarget(props: {
+  readonly onDisable: (target: SyndicationTargetView) => void;
   readonly list: readonly SyndicationTargetView[];
   readonly editing: { readonly nonce: number; readonly initial: TargetFormState } | null;
   readonly addNonce: number;
@@ -2006,6 +2579,7 @@ function AddOrEditTarget(props: {
   readonly blockedPartner: RetailSyndicationPartner | null;
   readonly onSavingChange: (partner: RetailSyndicationPartner, saving: boolean) => void;
 }) {
+  const formatTime = useStoreTime();
   const shared = {
     locked: props.locked,
     blockedPartner: props.blockedPartner,
@@ -2013,14 +2587,33 @@ function AddOrEditTarget(props: {
   };
   if (props.editing) {
     const nonce = props.editing.nonce;
+    const partner = props.editing.initial.partner;
+    const target = props.list.find((t) => t.partner === partner && t.enabled);
     return (
-      <TargetForm
-        key={nonce}
-        initial={props.editing.initial}
-        editing
-        onDone={() => props.onDone(nonce)}
-        {...shared}
-      />
+      <>
+        {" "}
+        {target ? (
+          <div className="text-xs text-ds-muted">
+            {" "}
+            <p className="break-all">
+              {CHANNEL_LABELS[target.channel]} · {target.endpointUrl}
+            </p>
+            <p>
+              {target.hasCredential ? "Credential saved · " : null}Last changed{" "}
+              {formatTime(target.updatedAt)}
+            </p>
+            <Mono>{target.id}</Mono>
+          </div>
+        ) : null}
+        <TargetForm
+          key={nonce}
+          initial={props.editing.initial}
+          onDisable={target ? () => props.onDisable(target) : undefined}
+          editing
+          onDone={() => props.onDone(nonce)}
+          {...shared}
+        />
+      </>
     );
   }
   const options = addablePartners(props.list);
@@ -2056,15 +2649,15 @@ export function DeliveriesTable(props: {
       />
     );
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
+    <div className="min-w-0">
+      <table className="w-full text-left text-sm tabular-nums max-sm:block max-sm:[&_tbody]:block max-sm:[&_thead]:sr-only max-sm:[&_tbody_tr]:grid max-sm:[&_tbody_tr]:grid-cols-2 max-sm:[&_tbody_tr]:gap-2 max-sm:[&_tbody_tr]:py-3">
         <thead className="text-xs text-ds-muted">
           <tr>
             <th className="py-1 pr-3 font-medium">Queued</th>
             <th className="py-1 pr-3 font-medium">Partner</th>
             <th className="py-1 pr-3 font-medium">Reviews</th>
             <th className="py-1 pr-3 font-medium">Status</th>
-            <th className="py-1 pr-3 font-medium">Details</th>
+            <th className="py-1 pr-3 font-medium">Tries</th>
           </tr>
         </thead>
         <tbody>
@@ -2077,38 +2670,49 @@ export function DeliveriesTable(props: {
                 <td className="py-2 pr-3">
                   {target ? partnerLabel(target.partner) : "Removed target"}
                 </td>
-                <td className="py-2 pr-3">{delivery.reviewCount}</td>
-                <td className="py-2 pr-3 whitespace-nowrap">
+                <td className="py-2 pr-3">
+                  <span className="sm:hidden">Reviews · </span>
+                  {delivery.reviewCount}
+                </td>
+                <td className="max-sm:col-span-2 sm:py-2 sm:pr-3">
                   <Badge className="whitespace-nowrap" tone={badge.tone}>
                     {badge.label}
                   </Badge>
                   {delivery.lastError ? (
                     <p className="mt-1 text-xs text-ds-muted [overflow-wrap:anywhere]">
-                      {delivery.lastError}
+                      {delivery.lastError.replaceAll("_", " ")}
                     </p>
                   ) : null}
                 </td>
-                <td className="py-2 pr-3">
-                  <TechnicalDetails>
-                    <p className="text-xs text-ds-muted">Delivery ID</p>
-                    <Mono>{delivery.id}</Mono>
-                    <p className="text-xs text-ds-muted">Batch key</p>
-                    <Mono>{delivery.batchKey}</Mono>
-                    <p className="text-xs text-ds-muted">Payload hash (SHA-256)</p>
-                    <Mono>{delivery.payloadSha256}</Mono>
-                    <p className="text-xs text-ds-muted">Attempts: {delivery.attempts}</p>
-                  </TechnicalDetails>
+                <td className="max-sm:col-start-2 max-sm:row-start-2 py-2">
+                  <span className="sm:hidden">Tries · </span>
+                  {delivery.attempts}
                 </td>
               </tr>
             );
           })}
         </tbody>
       </table>
+      <TechnicalDetails label="For developers">
+        {props.deliveries.map((delivery) => (
+          <div className="py-2" key={delivery.id}>
+            {formatTime(delivery.createdAt)}{" "}
+            {delivery.lastError ? <p>{delivery.lastError}</p> : null}
+            <p className="text-xs text-ds-muted">Delivery ID</p>
+            <Mono>{delivery.id}</Mono>
+            <p className="text-xs text-ds-muted">Batch key</p>
+            <Mono>{delivery.batchKey}</Mono>
+            <p className="text-xs text-ds-muted">Payload hash (SHA-256)</p>
+            <Mono>{delivery.payloadSha256}</Mono>
+            <p className="text-xs text-ds-muted">Attempts: {delivery.attempts}</p>
+          </div>
+        ))}
+      </TechnicalDetails>
     </div>
   );
 }
 
-function RetailTargets() {
+function RetailTargets({ rating }: { rating: ReactNode }) {
   const { client } = useStudio();
   const targets = useResource(CATALOG_RESOURCE_KEYS.syndicationTargets, () =>
     client.listSyndicationTargets(),
@@ -2117,6 +2721,7 @@ function RetailTargets() {
     client.listSyndicationDeliveries(),
   );
   const [editor, dispatchEditor] = useReducer(targetEditorReducer, INITIAL_TARGET_EDITOR);
+  const [adding, setAdding] = useState(false);
   const [queueTarget, setQueueTarget] = useState("");
   const [batchKey, setBatchKey] = useState(() => `manual-${new Date().toISOString().slice(0, 10)}`);
   const [summary, setSummary] = useState<string | null>(null);
@@ -2150,119 +2755,202 @@ function RetailTargets() {
   });
 
   return (
-    <SectionCard
-      title="Retail partner delivery"
-      description="Send your published reviews straight to a retail partner. Deliveries are retried automatically."
-    >
-      <ResourceView resource={targets} label="delivery targets">
-        {(list) => (
-          <>
-            {list.length === 0 ? (
-              <Empty
-                title="No retail partners connected."
-                description="Add one below to start sending reviews."
-              />
-            ) : (
-              <ul className="space-y-2">
-                {list.map((target) => (
-                  <TargetRow
-                    key={target.id}
-                    target={target}
-                    busy={busy}
-                    disableDisabled={disable.disabled}
-                    onEdit={() => dispatchEditor({ type: "edit", initial: targetFormFor(target) })}
-                    onDisable={() => void disableTarget(target)}
+    <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="min-w-0">
+        <SectionCard
+          title="Retail partners"
+          actions={
+            targets.status === "ready" ? (
+              <Button
+                variant="secondary"
+                disabled={busy || !addablePartners(targets.data).length}
+                onClick={() => setAdding(true)}
+              >
+                Add partner
+              </Button>
+            ) : null
+          }
+        >
+          <ResourceView resource={targets} label="delivery targets">
+            {(list) => (
+              <>
+                {list.length === 0 ? (
+                  <Empty
+                    title="No retail partners connected."
+                    description="Add one to start sending reviews."
                   />
-                ))}
-              </ul>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr>
+                          <th>Partner</th>
+                          <th>Sends by</th>
+                          <th>Last delivery</th>
+                          <th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {list.map((target) => (
+                          <TargetRow
+                            key={target.id}
+                            target={target}
+                            busy={busy}
+                            latest={
+                              deliveries.status === "ready"
+                                ? deliveries.data
+                                    .filter((d) => d.targetId === target.id)
+                                    .toSorted(
+                                      (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+                                    )[0]
+                                : undefined
+                            }
+                            onEdit={() =>
+                              dispatchEditor({ type: "edit", initial: targetFormFor(target) })
+                            }
+                          />
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <InlineError error={disable.error} />
+                {adding || editor.editing ? (
+                  <SidePanel
+                    title={
+                      editor.editing
+                        ? partnerLabel(editor.editing.initial.partner)
+                        : "Add a retail partner"
+                    }
+                    onClose={() => {
+                      if (!busy) {
+                        setAdding(false);
+                        dispatchEditor({ type: "finish", nonce: editor.nonce });
+                      }
+                    }}
+                  >
+                    <AddOrEditTarget
+                      onDisable={(target) => void disableTarget(target)}
+                      list={list}
+                      editing={editor.editing}
+                      addNonce={editor.nonce}
+                      onDone={(nonce) => {
+                        setAdding(false);
+                        dispatchEditor({ type: "finish", nonce });
+                      }}
+                      locked={busy}
+                      blockedPartner={editor.disabling}
+                      onSavingChange={trackSaving}
+                    />
+                  </SidePanel>
+                ) : null}
+              </>
             )}
-            <InlineError error={disable.error} />
-            <div className="min-w-0 space-y-3 border-t border-ds-line pt-4">
-              <p className="font-medium">
-                {editor.editing ? "Update a partner" : "Add a retail partner"}
-              </p>
-              <AddOrEditTarget
-                list={list}
-                editing={editor.editing}
-                addNonce={editor.nonce}
-                onDone={(nonce) => dispatchEditor({ type: "finish", nonce })}
-                locked={busy}
-                blockedPartner={editor.disabling}
-                onSavingChange={trackSaving}
-              />
-            </div>
-            <div className="min-w-0 space-y-3 border-t border-ds-line pt-4">
-              <p className="font-medium">Send reviews</p>
-              <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-                <Field label="Partner">
-                  {(id) => (
-                    <SelectField
-                      id={id}
-                      placeholder="Choose a partner"
-                      options={list
-                        .filter((target) => target.enabled)
-                        .map((target) => ({
-                          value: target.id,
-                          label: partnerLabel(target.partner),
-                        }))}
-                      value={queueTarget}
-                      onValueChange={setQueueTarget}
-                    />
-                  )}
-                </Field>
-                <Field
-                  label="Batch name"
-                  hint="Using the same name twice never sends a batch twice."
-                >
-                  {(id) => (
-                    <input
-                      id={id}
-                      value={batchKey}
-                      onChange={(event) => setBatchKey(event.currentTarget.value)}
-                      className={inputClass}
-                    />
-                  )}
-                </Field>
-              </div>
-              <ButtonRow>
-                <Button
-                  variant="secondary"
-                  disabled={enqueue.disabled || !queueTarget || !batchKey.trim()}
-                  onClick={() =>
-                    void enqueue.run({ targetId: queueTarget, batchKey: batchKey.trim() })
-                  }
-                >
-                  Queue delivery
-                </Button>
-                <Button
-                  variant="primary"
-                  disabled={dispatch.disabled}
-                  onClick={() => void dispatch.run({})}
-                >
-                  {dispatch.pending ? "Sending…" : "Send queued deliveries"}
-                </Button>
-              </ButtonRow>
-              {summary ? (
-                <p role="status" className="text-sm text-ds-foreground">
-                  {summary}
-                </p>
-              ) : null}
-              <InlineError error={enqueue.error ?? dispatch.error} />
-            </div>
-          </>
-        )}
-      </ResourceView>
-      <div className="min-w-0 space-y-2 border-t border-ds-line pt-4">
-        <p className="font-medium">Recent deliveries</p>
-        <ResourceView resource={deliveries} label="deliveries">
-          {(rows) => (
-            <ResourceView resource={targets} label="delivery targets">
-              {(list) => <DeliveriesTable deliveries={rows} targets={list} />}
-            </ResourceView>
-          )}
-        </ResourceView>
+          </ResourceView>
+        </SectionCard>
       </div>
-    </SectionCard>
+      <div className="min-w-0">{rating}</div>
+      <div className="min-w-0 lg:col-span-2">
+        <SectionCard title="Send reviews now">
+          {targets.status === "ready"
+            ? ((list: readonly SyndicationTargetView[]) => (
+                <>
+                  <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,15rem)_minmax(0,15rem)_auto]">
+                    <Field label="Partner">
+                      {(id) => (
+                        <SelectField
+                          id={id}
+                          placeholder="Choose a partner"
+                          options={list
+                            .filter((target) => target.enabled)
+                            .map((target) => ({
+                              value: target.id,
+                              label: partnerLabel(target.partner),
+                            }))}
+                          value={queueTarget}
+                          onValueChange={setQueueTarget}
+                        />
+                      )}
+                    </Field>
+                    <Field label="Name for this batch">
+                      {(id) => (
+                        <input
+                          id={id}
+                          value={batchKey}
+                          onChange={(event) => setBatchKey(event.currentTarget.value)}
+                          className={inputClass}
+                        />
+                      )}
+                    </Field>
+                    <div className="flex flex-col items-start gap-2 sm:pt-6">
+                      <Button
+                        variant="primary"
+                        disabled={enqueue.disabled || !queueTarget || !batchKey.trim()}
+                        onClick={() =>
+                          void enqueue.run({ targetId: queueTarget, batchKey: batchKey.trim() })
+                        }
+                      >
+                        Queue delivery
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        disabled={dispatch.disabled}
+                        onClick={() => void dispatch.run({})}
+                      >
+                        {dispatch.pending ? "Sending…" : "Send due deliveries"}
+                      </Button>
+                    </div>
+                  </div>
+                  {summary ? (
+                    <p role="status" className="text-sm text-ds-foreground">
+                      {summary}
+                    </p>
+                  ) : null}
+                  <InlineError error={enqueue.error ?? dispatch.error} />
+                </>
+              ))(targets.data)
+            : null}
+          <p className="text-[13px] leading-[18px] text-ds-muted">
+            <span className="text-ds-dim">The same name is never sent twice.</span> Deliveries are
+            retried automatically.
+          </p>
+        </SectionCard>
+        <div className="min-w-0 space-y-2 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">Recent deliveries</p>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={deliveries.refreshing}
+              onClick={deliveries.reload}
+            >
+              Check deliveries
+            </Button>
+          </div>
+          <ResourceView resource={deliveries} label="deliveries">
+            {(rows) => (
+              <ResourceView resource={targets} label="delivery targets">
+                {(list) => {
+                  const retrying = rows.filter((row) => row.status === "failed").length;
+                  return (
+                    <>
+                      {retrying > 0 && (
+                        <Badge tone="warn">
+                          {retrying === 1
+                            ? "One delivery will try again"
+                            : retrying + " deliveries will try again"}
+                        </Badge>
+                      )}
+                      <DeliveriesTable deliveries={rows} targets={list} />
+                    </>
+                  );
+                }}
+              </ResourceView>
+            )}
+          </ResourceView>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -2278,58 +2966,14 @@ export function SyndicationAnalyticsTables(props: {
   const { partners, feeds } = props.analytics;
   return (
     <div className="grid min-w-0 gap-4">
-      {partners.length === 0 ? (
-        <Empty
-          title="No retail partners yet."
-          description="Connect a partner below to see how its deliveries are doing."
-        />
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[36rem] text-left text-sm tabular-nums">
-            <thead className="text-xs text-ds-muted">
-              <tr>
-                <th className="py-1 pr-3 font-medium">Partner</th>
-                <th className="py-1 pr-3 font-medium">Delivered</th>
-                <th className="py-1 pr-3 font-medium">Failed</th>
-                <th className="py-1 pr-3 font-medium">Dead-lettered</th>
-                <th className="py-1 pr-3 font-medium">Pending</th>
-                <th className="py-1 pr-3 font-medium">Success rate</th>
-                <th className="py-1 pr-3 font-medium">Reviews syndicated</th>
-                <th className="py-1 pr-3 font-medium">Last successful sync</th>
-              </tr>
-            </thead>
-            <tbody>
-              {partners.map((row) => (
-                <tr key={row.targetId} className="border-t border-ds-line align-top">
-                  <td className="py-2 pr-3">
-                    {partnerLabel(row.partner)}
-                    {row.enabled ? null : (
-                      <span className="text-xs text-ds-muted"> (disabled)</span>
-                    )}
-                  </td>
-                  <td className="py-2 pr-3">{row.deliveries.delivered}</td>
-                  <td className="py-2 pr-3">{row.deliveries.failed}</td>
-                  <td className="py-2 pr-3">{row.deliveries.deadLetter}</td>
-                  <td className="py-2 pr-3">{row.deliveries.pending}</td>
-                  <td className="py-2 pr-3">{formatSuccessRate(row.successRate)}</td>
-                  <td className="py-2 pr-3">{row.reviewsSyndicated ?? "-"}</td>
-                  <td className="py-2 pr-3">
-                    {row.lastSuccessfulSyncAt ? formatTime(row.lastSuccessfulSyncAt) : "Never"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[24rem] text-left text-sm tabular-nums">
+      <div className="overflow-x-auto rounded-ds-md border border-ds-line [&_td]:p-3 [&_th]:p-3">
+        <table className="w-full  text-left text-sm tabular-nums">
           <thead className="text-xs text-ds-muted">
             <tr>
-              <th className="py-1 pr-3 font-medium">Feed</th>
+              <th className="py-1 pr-3 font-medium">Channel</th>
               <th className="py-1 pr-3 font-medium">Pulls</th>
-              <th className="py-1 pr-3 font-medium">Reviews in last pull</th>
-              <th className="py-1 pr-3 font-medium">Last pulled</th>
+
+              <th className="py-1 pr-3 font-medium">Last pull</th>
             </tr>
           </thead>
           <tbody>
@@ -2337,7 +2981,7 @@ export function SyndicationAnalyticsTables(props: {
               <tr key={feed.channel} className="border-t border-ds-line align-top">
                 <td className="py-2 pr-3">{CHANNEL_LABELS[feed.channel]}</td>
                 <td className="py-2 pr-3">{feed.pullCount}</td>
-                <td className="py-2 pr-3">{feed.reviewsLastPull ?? "-"}</td>
+
                 <td className="py-2 pr-3">
                   {feed.lastPulledAt ? formatTime(feed.lastPulledAt) : "Never"}
                 </td>
@@ -2346,6 +2990,30 @@ export function SyndicationAnalyticsTables(props: {
           </tbody>
         </table>
       </div>
+      <dl className="space-y-2 px-3 text-sm">
+        {partners.map((row) => {
+          const { delivered, failed, deadLetter, pending } = row.deliveries;
+          const failures = failed + deadLetter;
+          return (
+            <div key={row.targetId} className="flex justify-between gap-2">
+              <dt className="text-ds-muted">
+                {partnerLabel(row.partner)} delivery success{!row.enabled ? " (disabled)" : ""}
+              </dt>
+              <dd
+                className="text-right tabular-nums"
+                title={`Success rate ${formatSuccessRate(row.successRate)} · Reviews syndicated ${row.reviewsSyndicated ?? "Not known"} · Last successful sync ${row.lastSuccessfulSyncAt ? formatTime(row.lastSuccessfulSyncAt) : "Never"}`}
+              >
+                {delivered
+                  ? delivered + " of " + (delivered + failures)
+                  : "No successful deliveries"}
+                {failed ? " · " + failed + " failed" : ""}
+                {deadLetter ? " · " + deadLetter + " dead-lettered" : ""}
+                {pending ? " · " + pending + " pending" : ""}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
     </div>
   );
 }
@@ -2357,6 +3025,7 @@ function SyndicationTab() {
     client.getSyndicationAnalytics(),
   );
   const gsr = useResource(CATALOG_RESOURCE_KEYS.gsrEligibility, () => client.getGsrEligibility());
+  const [reach, setReach] = useState(false);
   const [reveal, setReveal] = useState<{ channel: SyndicationChannel; url: string } | null>(null);
   const [rotatingChannel, setRotatingChannel] = useState<SyndicationChannel | null>(null);
   const rotate = useAction(client.rotateFeedToken.bind(client), {
@@ -2370,45 +3039,108 @@ function SyndicationTab() {
   };
   return (
     <>
-      <SectionCard
-        title="Channel feeds"
-        description="Each feed is a private link that Google, Meta or TikTok reads to pick up your published reviews."
-      >
+      {session.shopifyEmbedded ? <ShopAppCard /> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-1 text-[13px] leading-[18px] text-ds-muted">
+          Feeds send published reviews. A new link replaces the old one. The previous link keeps
+          working for 7 days while you update your channel, then expires automatically. Only store
+          leads can create a new private link.
+        </p>
+        <Button variant="secondary" size="sm" onClick={() => setReach(true)}>
+          Feed reach
+        </Button>
+      </div>
+      <Card className="px-4">
+        {analytics.status === "error" ? (
+          <ResourceView resource={analytics} label="reach and health">
+            {() => null}
+          </ResourceView>
+        ) : null}
+        {analytics.status === "ready" && analytics.refreshError !== null ? (
+          <div>
+            <InlineError error={analytics.refreshError} />
+            <Button size="sm" variant="secondary" onClick={analytics.reload}>
+              Try again
+            </Button>
+          </div>
+        ) : null}
+        <Dialog open={reach} onOpenChange={setReach}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Feed reach</DialogTitle>
+              <DialogDescription>
+                Partner deliveries and feed pulls over the last 30 days.
+              </DialogDescription>
+            </DialogHeader>
+            <ResourceView resource={analytics} label="reach and health">
+              {(data) => <SyndicationAnalyticsTables analytics={data} />}
+            </ResourceView>
+            <ResourceView resource={gsr} label="Google Seller Ratings">
+              {(data) => (
+                <p className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
+                  {!data.eligible ? (
+                    <>
+                      <TriangleAlert className="inline size-4" />{" "}
+                      <strong>Google store rating eligibility unconfirmed.</strong> Google checks
+                      the store before showing a rating.{" "}
+                    </>
+                  ) : (
+                    "Google store rating · Eligible · "
+                  )}
+                  {data.reviewCount12m} reviews in the last 12 months
+                </p>
+              )}
+            </ResourceView>
+            <DialogFooter>
+              <Button variant="primary" onClick={() => setReach(false)}>
+                Done
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <ResourceView resource={feeds} label="feeds">
           {(status) => (
-            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+            <div role="table" aria-label="Channels">
+              <div
+                role="row"
+                className="hidden min-h-9 grid-cols-[2fr_2fr_6rem] items-center gap-3 border-b border-ds-line text-xs text-ds-dim lg:grid"
+              >
+                <span className="grid grid-cols-[minmax(0,1fr)_7rem] gap-2">
+                  <span>Channel</span>Status
+                </span>
+                <span className="grid grid-cols-2 gap-2">
+                  <span className="pr-3 text-right">Reviews in last pull</span>Last pulled
+                </span>
+                <span className="sr-only">Action</span>
+              </div>
               {SYNDICATION_CHANNELS.map((channel) => (
                 <ChannelFeedCard
                   key={channel}
                   channel={channel}
                   status={status[channel]}
+                  pull={
+                    analytics.status === "ready"
+                      ? analytics.data.feeds.find((f) => f.channel === channel)
+                      : undefined
+                  }
                   rotating={rotatingChannel === channel}
                   onRotate={() => void rotateChannel(channel)}
                 />
               ))}
+              {!session.shopifyEmbedded ? <ShopChannel /> : null}
             </div>
           )}
         </ResourceView>
-        <p className="text-xs text-ds-muted">
-          Rotating makes a new private link. The previous link keeps working for 7 days while you
-          update your channel, then expires automatically. Only store leads can do this.
-        </p>
         <InlineError error={rotate.error} />
-      </SectionCard>
+      </Card>
       <FeedTokenRevealDialog reveal={reveal} onClose={() => setReveal(null)} />
-      <RetailTargets />
-      <SectionCard
-        title="Reach & health"
-        description="How each partner's deliveries and each feed's pulls went over the last 30 days."
-      >
-        <ResourceView resource={analytics} label="reach and health">
-          {(data) => <SyndicationAnalyticsTables analytics={data} />}
-        </ResourceView>
-      </SectionCard>
-      <ResourceView resource={gsr} label="Google Seller Ratings">
-        {(eligibility) => <GsrEligibilityCard eligibility={eligibility} />}
-      </ResourceView>
-      <ShopAppCard />
+      <RetailTargets
+        rating={
+          <ResourceView resource={gsr} label="Google Seller Ratings">
+            {(eligibility) => <GsrEligibilityCard eligibility={eligibility} />}
+          </ResourceView>
+        }
+      />
     </>
   );
 }
@@ -2418,10 +3150,7 @@ export function CatalogView() {
   // Import is a form. The other tabs hold tables, so they use the full width.
   return (
     <Page wide={activeTab(location) !== "importers"}>
-      <PageHeader
-        title="Catalog & feeds"
-        description="Import reviews, group related products, and publish feeds to retail channels."
-      />
+      <PageHeader title="Catalog and feeds" />
       <RouteTabs
         panels={{
           importers: <ImportersTab />,

@@ -1,5 +1,20 @@
+import { ProductPicker } from "../reviews/ProductPicker.tsx";
+import { useCatalogProducts, catalogName } from "../catalog/products.ts";
+import { PageActions } from "@archwayai/ui/frame";
+import { Disclosure, Checkbox, RadioGroup } from "@archwayai/ui";
+import { DraftGuard, useLeaveDraft } from "../../DraftGuard.tsx";
+import {
+  SidePanel,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from "@archwayai/ui";
+import { SelectField } from "@archwayai/ui";
 import { Badge, Button, Switch } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   type CustomQuestion,
   type CustomQuestionInput,
@@ -8,7 +23,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
-import { Empty, Field, inputClass, Mono, ResourceView, SectionCard } from "../../ui.tsx";
+import { Empty, Field, inputClass, ResourceView } from "../../ui.tsx";
 
 export const QUESTIONS_KEY = "listCustomQuestions";
 /** The API refuses a 26th enabled question. */
@@ -22,7 +37,7 @@ const KIND_LABELS: Readonly<Record<CustomQuestionKind, string>> = {
   scale_1_5: "Scale from 1 to 5",
   single_choice: "Single choice",
   multi_choice: "Multiple choice",
-  profile_attribute: "Reviewer trait",
+  profile_attribute: "Profile attribute",
 };
 
 /** The form's working copy of a question. Numbers and lists stay as typed until save. */
@@ -375,20 +390,14 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
   if (draft.kind === "scale_1_5") {
     body = (
       <div className="min-w-0 space-y-1.5">
-        <div className="grid grid-cols-5 gap-2">
-          {[1, 2, 3, 4, 5].map((n) => (
-            <label key={n} className="flex flex-col items-center gap-1 text-xs tabular-nums">
-              <input
-                type="radio"
-                name={name}
-                value={n}
-                checked={picked[0] === String(n)}
-                onChange={() => setPicked([String(n)])}
-                aria-label={`${n} of 5`}
-              />
-              {n}
-            </label>
-          ))}
+        <div className="question-scale">
+          <RadioGroup
+            legend={<span className="sr-only">Rating out of five</span>}
+            name={name}
+            value={picked[0] ?? ""}
+            onValueChange={(value) => setPicked([value])}
+            options={["1", "2", "3", "4", "5"].map((value) => ({ value, label: value }))}
+          />
         </div>
         <div className="grid grid-cols-3 gap-2 text-xs text-ds-muted">
           <span data-scale-anchor="low" className="text-left">
@@ -407,15 +416,14 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
     body = <p className="text-xs text-ds-muted">Add options to see them here.</p>;
   } else if (draft.kind === "multi_choice") {
     body = (
-      <ul className="min-w-0 space-y-1.5">
+      <ul className="flex min-w-0 flex-wrap gap-x-4 gap-y-2">
         {options.map((option) => (
           <li key={option}>
             <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={picked.includes(option)}
                 disabled={!picked.includes(option) && picked.length >= limit}
-                onChange={(event) => pick(option, event.target.checked)}
+                onCheckedChange={(checked) => pick(option, checked === true)}
               />
               {option}
             </label>
@@ -425,21 +433,13 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
     );
   } else {
     body = (
-      <ul className="min-w-0 space-y-1.5">
-        {options.map((option) => (
-          <li key={option}>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="radio"
-                name={name}
-                checked={picked[0] === option}
-                onChange={() => setPicked([option])}
-              />
-              {option}
-            </label>
-          </li>
-        ))}
-      </ul>
+      <RadioGroup
+        legend={<span className="sr-only">Choose one</span>}
+        name={name}
+        value={picked[0] ?? ""}
+        onValueChange={(value) => setPicked([value])}
+        options={options.map((value) => ({ value, label: value }))}
+      />
     );
   }
 
@@ -448,8 +448,16 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
       data-question-preview=""
       className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
     >
-      <p className="text-xs font-medium text-ds-muted">Shopper preview</p>
-      <fieldset className="min-w-0 space-y-2">
+      <p
+        className={
+          draft.kind === "single_choice"
+            ? "text-[13px] text-ds-muted"
+            : "text-sm font-medium text-ds-foreground"
+        }
+      >
+        {draft.kind === "single_choice" ? "What shoppers see" : "Preview"}
+      </p>
+      <fieldset className="min-w-0 space-y-2 [&_.aui-radio-group]:flex [&_.aui-radio-group]:flex-wrap [&_.aui-radio-group]:gap-3">
         <legend className="text-sm font-medium text-ds-foreground">
           {prompt}
           {draft.required ? (
@@ -467,7 +475,13 @@ export function QuestionPreview(props: { readonly draft: QuestionDraft }) {
           answer.
         </p>
       ) : null}
-      <p className="text-xs text-ds-dim">Shoppers can answer on any review they write.</p>
+      <p className="text-xs text-ds-dim">
+        {draft.scope === "variants"
+          ? "Only orders for a selected variant can include this question."
+          : draft.scope === "products"
+            ? "Only reviews of selected products include this question."
+            : "Shoppers can answer on any review they write."}
+      </p>
     </div>
   );
 }
@@ -479,53 +493,96 @@ function OptionsEditor(props: {
   readonly error: string | null;
   readonly onChange: (options: readonly string[]) => void;
 }) {
-  const { options, onChange } = props;
+  const [lineMode] = useState(() => props.options.some((option) => option.includes(",")));
+  const delimiter = lineMode ? "\n" : ",";
+  const [text, setText] = useState(() =>
+    props.options.filter(Boolean).join(lineMode ? "\n" : ", "),
+  );
   return (
-    <fieldset className="min-w-0 space-y-2">
-      <legend className="text-[0.8125rem] font-medium text-ds-foreground">Options</legend>
-      <ul className="min-w-0 space-y-2">
-        {options.map((option, index) => (
-          <li key={index} className="flex min-w-0 gap-2">
-            <input
-              aria-label={`Option ${index + 1}`}
-              maxLength={40}
-              className={inputClass}
-              value={option}
-              onChange={(event) =>
-                onChange(options.map((item, at) => (at === index ? event.target.value : item)))
-              }
-            />
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={`Remove option ${index + 1}`}
-              disabled={options.length <= MIN_OPTIONS}
-              onClick={() => onChange(options.filter((_, at) => at !== index))}
-            >
-              Remove
-            </Button>
-          </li>
-        ))}
-      </ul>
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={options.length >= MAX_OPTIONS}
-          onClick={() => onChange([...options, ""])}
+    <Field
+      label="Choices"
+      hint={`${MIN_OPTIONS} to ${MAX_OPTIONS} choices, up to 40 characters each. ${lineMode ? "One per line." : "Separate choices with commas."}`}
+      error={props.error}
+    >
+      {(id) => (
+        <textarea
+          id={id}
+          rows={2}
+          className={inputClass}
+          aria-invalid={!!props.error}
+          value={text}
+          onChange={(event) => {
+            setText(event.target.value);
+            props.onChange(event.target.value.split(delimiter));
+          }}
+        />
+      )}
+    </Field>
+  );
+}
+
+function QuestionProducts(props: {
+  value: string;
+  error: string | null;
+  onChange: (value: string) => void;
+}) {
+  const products = useCatalogProducts();
+  const [names, setNames] = useState<Record<string, string>>({});
+  const ids = parseProductIds(props.value);
+  return (
+    <>
+      <Field label="Products" hint="Choose up to 500 products." error={props.error}>
+        {(id) => (
+          <div className="space-y-1">
+            {ids.map((key, i) => (
+              <div key={i} className="flex items-center justify-between gap-2 text-sm">
+                {names[key] || catalogName(products, key) || key}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => props.onChange(ids.filter((_, at) => at !== i).join("\n"))}
+                >
+                  Remove
+                </Button>
+              </div>
+            ))}
+            {ids.length < 500 ? (
+              <ProductPicker
+                id={id}
+                placeholder="Choose a product"
+                value={null}
+                pageReviews={[]}
+                onChange={(product) => {
+                  if (!product || ids.includes(product.id)) return;
+                  if (product.name)
+                    setNames((current) => ({ ...current, [product.id]: product.name! }));
+                  props.onChange([...ids, product.id].join("\n"));
+                }}
+              />
+            ) : null}
+          </div>
+        )}
+      </Field>
+      <Disclosure summary="For developers" openOnError>
+        <Field
+          label="Product IDs"
+          hint="One per line, or separated by commas. At most 500."
+          error={props.error}
         >
-          Add option
-        </Button>
-        <span className="text-xs text-ds-muted">
-          {MIN_OPTIONS} to {MAX_OPTIONS} options, up to 40 characters each.
-        </span>
-      </div>
-      {props.error ? (
-        <p role="alert" className="text-xs text-ds-danger">
-          {props.error}
-        </p>
-      ) : null}
-    </fieldset>
+          {(id) => (
+            <textarea
+              id={id}
+              rows={2}
+              className={inputClass}
+              aria-invalid={!!props.error}
+              value={props.value}
+              onChange={(event) => props.onChange(event.target.value)}
+            />
+          )}
+        </Field>
+      </Disclosure>
+    </>
   );
 }
 
@@ -538,10 +595,18 @@ function SwitchRow(props: {
   const id = useId();
   return (
     <div className="flex min-w-0 items-start gap-3">
-      <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
-      <label htmlFor={id} className="min-w-0 text-sm text-ds-foreground">
+      <Checkbox
+        id={id}
+        checked={props.checked}
+        onCheckedChange={(v) => props.onChange(v === true)}
+      />
+      <label htmlFor={id} className="min-w-0 text-[13px] leading-[18px] text-ds-muted">
         {props.label}
-        {props.hint ? <span className="block text-xs text-ds-muted">{props.hint}</span> : null}
+        {props.hint ? (
+          <span className="block text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+            {props.hint}
+          </span>
+        ) : null}
       </label>
     </div>
   );
@@ -555,7 +620,16 @@ export function QuestionEditor(props: {
   readonly onDone: () => void;
 }) {
   const { client } = useStudio();
+  const formId = useId();
+  const form = useRef<HTMLFormElement>(null);
+  const catalog = useCatalogProducts();
+  const leave = useLeaveDraft();
   const { editing } = props;
+  const [confirming, setConfirming] = useState(false);
+  const remove = useAction((id: string) => client.deleteCustomQuestion(id), {
+    success: "Question deleted",
+    onSuccess: props.onDone,
+  });
   const [draft, setDraft] = useState(props.initial);
   const [keyTouched, setKeyTouched] = useState(
     editing !== null || props.initial.attributeKey !== "",
@@ -569,6 +643,10 @@ export function QuestionEditor(props: {
     { success: editing ? "Question saved" : "Question added", onSuccess: props.onDone },
   );
   const failure = questionFailure(save.error);
+  useEffect(() => {
+    if (save.error)
+      form.current?.querySelector<HTMLElement>('[aria-invalid="true"]:not([disabled])')?.focus();
+  }, [save.error]);
   const scaleField = (
     field: "lowLabel" | "midLabel" | "highLabel",
     label: string,
@@ -580,6 +658,7 @@ export function QuestionEditor(props: {
           id={id}
           maxLength={36}
           className={inputClass}
+          aria-invalid={!!fieldError(failure, field)}
           value={draft[field]}
           onChange={(event) => set({ [field]: event.target.value })}
         />
@@ -588,19 +667,78 @@ export function QuestionEditor(props: {
   );
 
   return (
-    <SectionCard
-      title={editing ? `Edit ${editing.label}` : "New question"}
-      description="Questions are neutral and never depend on a review's star rating."
+    <SidePanel
+      title={editing ? editing.helpText || editing.label : "New question"}
+      onClose={() => leave(props.onDone)}
+      footer={
+        <div className="flex gap-2">
+          <Button
+            form={formId}
+            type="submit"
+            variant="primary"
+            size="sm"
+            disabled={save.disabled || remove.pending}
+          >
+            {save.pending ? "Saving…" : "Save question"}
+          </Button>
+          {editing ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={save.pending || remove.disabled}
+              onClick={() => setConfirming(true)}
+            >
+              Delete
+            </Button>
+          ) : (
+            <Button type="button" variant="ghost" size="sm" onClick={() => leave(props.onDone)}>
+              Cancel
+            </Button>
+          )}{" "}
+        </div>
+      }
     >
+      {editing && confirming ? (
+        <Dialog open onOpenChange={setConfirming}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Delete this buyer question?</DialogTitle>
+              <DialogDescription>
+                {editing.label} · It will stop appearing on the review form.
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
+                Cancel
+              </Button>{" "}
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={remove.disabled}
+                onClick={() => void remove.run(editing.id)}
+              >
+                {remove.pending ? "Deleting…" : "Delete question"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+      <DraftGuard
+        dirty={JSON.stringify(draft) !== JSON.stringify(props.initial)}
+        discard={props.onDone}
+      />
       <form
-        className="grid min-w-0 gap-6 lg:grid-cols-2"
+        ref={form}
+        id={formId}
+        className="grid min-w-0 gap-3"
         noValidate
         onSubmit={(event) => {
           event.preventDefault();
           void save.run();
         }}
       >
-        <div className="min-w-0 space-y-4">
+        <div className="min-w-0 space-y-3">
           {failure && failure.general.length > 0 ? (
             <div
               role="alert"
@@ -616,33 +754,24 @@ export function QuestionEditor(props: {
             </div>
           ) : null}
           <Field
-            label="Type"
-            hint={
-              editing
-                ? "The type can't change after a question is created."
-                : "Pick how shoppers answer."
-            }
-            error={fieldError(failure, "kind")}
+            label="Question"
+            hint="Leave out ratings, stars, sentiment, returns, refunds, tickets and satisfaction."
+            error={fieldError(failure, "helpText")}
           >
             {(id) => (
-              <select
+              <input
                 id={id}
+                maxLength={200}
                 className={inputClass}
-                value={draft.kind}
-                disabled={editing !== null}
-                onChange={(event) => set({ kind: event.target.value as CustomQuestionKind })}
-              >
-                {Object.entries(KIND_LABELS).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
+                aria-invalid={!!fieldError(failure, "helpText")}
+                value={draft.helpText}
+                onChange={(event) => set({ helpText: event.target.value })}
+              />
             )}
           </Field>
           <Field
-            label="Label"
-            hint="The short name on the review card, like Fit or Skin type."
+            label={draft.kind === "single_choice" ? "Short name" : "Label"}
+
             error={fieldError(failure, "label")}
           >
             {(id) => (
@@ -650,6 +779,7 @@ export function QuestionEditor(props: {
                 id={id}
                 maxLength={60}
                 className={inputClass}
+                aria-invalid={!!fieldError(failure, "label")}
                 value={draft.label}
                 onChange={(event) =>
                   set({
@@ -661,25 +791,10 @@ export function QuestionEditor(props: {
             )}
           </Field>
           <Field
-            label="Question"
-            hint="What shoppers are asked, like How did it fit?"
-            error={fieldError(failure, "helpText")}
-          >
-            {(id) => (
-              <input
-                id={id}
-                maxLength={200}
-                className={inputClass}
-                value={draft.helpText}
-                onChange={(event) => set({ helpText: event.target.value })}
-              />
-            )}
-          </Field>
-          <Field
-            label="Key"
+            label="Attribute key"
             hint={
               editing
-                ? "The key can't change after a question is created."
+                ? "Fixed once the question is saved."
                 : "Letters, numbers, - and _. It can't change later."
             }
             error={fieldError(failure, "attributeKey")}
@@ -689,6 +804,7 @@ export function QuestionEditor(props: {
                 id={id}
                 maxLength={49}
                 className={`${inputClass} font-mono text-xs`}
+                aria-invalid={!!fieldError(failure, "attributeKey")}
                 value={draft.attributeKey}
                 disabled={editing !== null}
                 onChange={(event) => {
@@ -698,11 +814,30 @@ export function QuestionEditor(props: {
               />
             )}
           </Field>
+          <Field
+            label="Answers"
+            hint={
+              editing
+                ? "The type can't change after a question is created."
+                : "Pick how shoppers answer."
+            }
+            error={fieldError(failure, "kind")}
+          >
+            {(id) => (
+              <SelectField
+                id={id}
+                disabled={editing !== null}
+                value={draft.kind}
+                onValueChange={(v) => set({ kind: v as CustomQuestionKind })}
+                options={Object.entries(KIND_LABELS).map(([value, label]) => ({ value, label }))}
+              />
+            )}
+          </Field>
           {draft.kind === "scale_1_5" ? (
-            <div className="grid min-w-0 gap-4 sm:grid-cols-3">
-              {scaleField("lowLabel", "Low end", "Point 1, like Runs Small.")}
-              {scaleField("midLabel", "Middle", "Point 3, like True to Size.")}
-              {scaleField("highLabel", "High end", "Point 5, like Runs Large.")}
+            <div className="grid min-w-0 gap-3">
+              {scaleField("lowLabel", "Lowest label", "Point 1, like Runs Small.")}
+              {scaleField("midLabel", "Middle label", "Point 3, like True to Size.")}
+              {scaleField("highLabel", "Highest label", "Point 5, like Runs Large.")}
             </div>
           ) : (
             <OptionsEditor
@@ -713,8 +848,8 @@ export function QuestionEditor(props: {
           )}
           {draft.kind === "multi_choice" ? (
             <Field
-              label="Most choices"
-              hint={`How many options a shopper can pick. 1 to ${MAX_SELECTIONS}, and no more than the options.`}
+              label="Maximum selections"
+              hint={`1 to ${MAX_SELECTIONS}, up to the number of choices.`}
               error={fieldError(failure, "maxSelections")}
             >
               {(id) => (
@@ -725,6 +860,7 @@ export function QuestionEditor(props: {
                   min={1}
                   max={MAX_SELECTIONS}
                   className={`${inputClass} tabular-nums`}
+                  aria-invalid={!!fieldError(failure, "maxSelections")}
                   value={draft.maxSelections}
                   onChange={(event) => set({ maxSelections: event.target.value })}
                 />
@@ -734,31 +870,49 @@ export function QuestionEditor(props: {
           {draft.kind === "profile_attribute" ? (
             <SwitchRow
               label="Show the answer on the review card"
-              hint="For example, Skin type: Dry next to the reviewer's name."
+
               checked={draft.displayOnReviewCard}
               onChange={(displayOnReviewCard) => set({ displayOnReviewCard })}
             />
           ) : null}
           <Field
-            label="Where it shows"
-            hint="Choose all products, selected products or specific variants of one product."
+            label={draft.kind === "single_choice" ? "Ask on" : "Where it shows"}
+
             error={fieldError(failure, "scope")}
           >
             {(id) => (
-              <select
+              <SelectField
                 id={id}
-                className={inputClass}
                 value={draft.scope}
-                onChange={(event) => set({ scope: event.target.value as QuestionDraft["scope"] })}
-              >
-                <option value="store">Every product</option>
-                <option value="products">Only these products</option>
-                <option value="variants">Only these purchased variants</option>
-              </select>
+                onValueChange={(v) => set({ scope: v as QuestionDraft["scope"] })}
+                options={[
+                  { value: "store", label: "Every product" },
+                  { value: "products", label: "Only these products" },
+                  { value: "variants", label: "Only these purchased variants" },
+                ]}
+              />
             )}
           </Field>
           {draft.scope === "variants" ? (
             <>
+              <Field label="Product">
+                {(id) => (
+                  <ProductPicker
+                    id={id}
+                    placeholder="Choose a product"
+                    value={
+                      draft.variantProductId
+                        ? {
+                            id: draft.variantProductId,
+                            name: catalogName(catalog, draft.variantProductId) ?? null,
+                          }
+                        : null
+                    }
+                    pageReviews={[]}
+                    onChange={(product) => set({ variantProductId: product?.id ?? "" })}
+                  />
+                )}
+              </Field>
               <Field
                 label="Product ID"
                 hint="Use the product ID from your store."
@@ -768,6 +922,8 @@ export function QuestionEditor(props: {
                   <input
                     id={id}
                     className={`${inputClass} font-mono text-xs`}
+                    aria-required="true"
+                    aria-invalid={!!fieldError(failure, "variantProductId")}
                     value={draft.variantProductId}
                     onChange={(event) => set({ variantProductId: event.target.value })}
                   />
@@ -783,6 +939,8 @@ export function QuestionEditor(props: {
                     id={id}
                     rows={4}
                     className={`${inputClass} font-mono text-xs`}
+                    aria-required="true"
+                    aria-invalid={!!fieldError(failure, "variantIds")}
                     value={draft.variantIds}
                     onChange={(event) => set({ variantIds: event.target.value })}
                   />
@@ -791,68 +949,52 @@ export function QuestionEditor(props: {
             </>
           ) : null}
           {draft.scope === "products" ? (
-            <Field
-              label="Product IDs"
-              hint="One per line, or separated by commas. At most 500."
+            <QuestionProducts
               error={fieldError(failure, "productIds")}
-            >
-              {(id) => (
-                <textarea
-                  id={id}
-                  rows={4}
-                  className={`${inputClass} font-mono text-xs`}
-                  value={draft.productIds}
-                  onChange={(event) => set({ productIds: event.target.value })}
-                />
-              )}
-            </Field>
+              value={draft.productIds}
+              onChange={(productIds) => set({ productIds })}
+            />
           ) : null}
           <SwitchRow
-            label="Required"
+            label={draft.kind === "single_choice" ? "Buyers must answer" : "Required"}
             hint="Buyers must answer it when they add details to a review."
             checked={draft.required}
             onChange={(required) => set({ required })}
           />
           <SwitchRow
-            label="Turned on"
-            hint={`Up to ${MAX_ENABLED_QUESTIONS} questions can be on at once.`}
+            label="Enabled"
+            hint={`Up to ${MAX_ENABLED_QUESTIONS} enabled questions.`}
             checked={draft.enabled}
             onChange={(enabled) => set({ enabled })}
           />
-          <p className="text-xs text-ds-muted">
-            Questions can&apos;t mention ratings, stars, sentiment, returns, refunds, tickets or
-            satisfaction. This keeps them neutral under FTC rules.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" variant="primary" size="sm" disabled={save.disabled}>
-              {save.pending ? "Saving…" : editing ? "Save question" : "Add question"}
-            </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={props.onDone}>
-              Cancel
-            </Button>
-          </div>
         </div>
         <div className="min-w-0">
           <QuestionPreview draft={draft} />
         </div>
       </form>
-    </SectionCard>
+    </SidePanel>
   );
 }
 
 // ---- List ----
 
-function describeScope(question: CustomQuestion): string {
-  if (question.scope === "store") return "Every product";
+function describeScope(
+  question: CustomQuestion,
+  products: ReturnType<typeof useCatalogProducts>,
+): string {
+  if (question.scope === "store") return "All";
   if (question.scope === "variants") {
     const count = question.variantIds.length;
     return count === 1 ? "1 purchased variant" : `${count} purchased variants`;
   }
   const count = question.productIds.length;
-  return count === 1 ? "1 product" : `${count} products`;
+  return count === 1
+    ? catalogName(products, question.productIds[0]!) || "1 product"
+    : `${count} products`;
 }
 
 function QuestionRow(props: {
+  readonly products: ReturnType<typeof useCatalogProducts>;
   readonly question: CustomQuestion;
   readonly position: number;
   readonly count: number;
@@ -862,98 +1004,68 @@ function QuestionRow(props: {
   readonly onEdit: () => void;
 }) {
   const { client } = useStudio();
-  const { question } = props;
-  const [confirming, setConfirming] = useState(false);
+  const { products, question } = props;
   const toggle = useAction(
     (enabled: boolean) => client.updateCustomQuestion(question.id, { enabled }),
     { success: (result) => (result.enabled ? "Question turned on" : "Question turned off") },
   );
-  const remove = useAction(() => client.deleteCustomQuestion(question.id), {
-    success: "Question deleted",
-  });
   const failure = questionFailure(toggle.error);
   return (
-    <li
-      data-question-id={question.id}
-      className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3"
-    >
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-ds-foreground">{question.label}</p>
-          {question.helpText ? <p className="text-sm text-ds-muted">{question.helpText}</p> : null}
-        </div>
-        <div className="flex items-center gap-2">
-          <Switch
-            aria-label={`Turn ${question.label} on`}
-            checked={question.enabled}
-            disabled={toggle.disabled || (!question.enabled && !props.canEnable)}
-            onCheckedChange={(enabled) => void toggle.run(enabled)}
-          />
-          <Badge tone={question.enabled ? "ok" : "neutral"}>
-            {question.enabled ? "On" : "Off"}
-          </Badge>
-        </div>
-      </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
-        <Badge tone="neutral">{KIND_LABELS[question.kind]}</Badge>
-        <Badge tone="neutral">{describeScope(question)}</Badge>
-        {question.required ? <Badge tone="neutral">Required</Badge> : null}
-        {question.kind === "profile_attribute" && question.displayOnReviewCard ? (
-          <Badge tone="neutral">On review card</Badge>
-        ) : null}
-        <Mono>{question.attributeKey}</Mono>
-      </div>
-      {failure ? (
-        <p role="alert" className="text-xs text-ds-danger">
-          {[...failure.general, ...[...failure.byField.values()].flat()].join(" ")}
+    <tr data-question-id={question.id} className="border-b border-ds-line text-sm">
+      <td className="py-3 pr-3">
+        <button type="button" className="text-left font-medium" onClick={props.onEdit}>
+          {question.helpText || question.label}
+        </button>
+        <p className="text-[13px] leading-[18px] text-ds-muted">
+          On the review card as {question.label}
         </p>
-      ) : null}
-      {confirming ? (
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-ds-foreground">
-            Delete this question? Shoppers will no longer be asked it.
-          </span>
-          <Button
-            size="sm"
-            variant="danger"
-            disabled={remove.disabled}
-            onClick={() => void remove.run()}
-          >
-            {remove.pending ? "Deleting…" : "Delete question"}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>
-            Keep it
-          </Button>
+      </td>
+      <td>{KIND_LABELS[question.kind]}</td>
+      <td>{describeScope(question, products)}</td>
+      <td>
+        {" "}
+        <Switch
+          aria-label={`Turn ${question.label} on`}
+          checked={question.enabled}
+          disabled={toggle.disabled || (!question.enabled && !props.canEnable)}
+          onCheckedChange={(enabled) => void toggle.run(enabled)}
+        />
+      </td>
+      <td>
+        {failure ? (
+          <p role="alert" className="text-xs text-ds-danger">
+            {[...failure.general, ...[...failure.byField.values()].flat()].join(" ")}
+          </p>
+        ) : null}
+        <div className="flex items-center gap-1">
+          {question.required ? <Badge tone="neutral">Required</Badge> : null}
+          {question.kind === "profile_attribute" && question.displayOnReviewCard ? (
+            <Badge tone="neutral">On review card</Badge>
+          ) : null}
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-label={`Move ${question.label} up`}
+              disabled={props.busy || props.position === 0}
+              onClick={() => props.onMove(-1)}
+            >
+              ↑
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-label={`Move ${question.label} down`}
+              disabled={props.busy || props.position === props.count - 1}
+              onClick={() => props.onMove(1)}
+            >
+              ↓
+            </Button>
+          </div>
         </div>
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label={`Move ${question.label} up`}
-            disabled={props.busy || props.position === 0}
-            onClick={() => props.onMove(-1)}
-          >
-            Move up
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label={`Move ${question.label} down`}
-            disabled={props.busy || props.position === props.count - 1}
-            onClick={() => props.onMove(1)}
-          >
-            Move down
-          </Button>
-          <Button size="sm" variant="secondary" onClick={props.onEdit}>
-            Edit
-          </Button>
-          <Button size="sm" variant="secondary" onClick={() => setConfirming(true)}>
-            Delete
-          </Button>
-        </div>
-      )}
-    </li>
+      </td>
+    </tr>
   );
 }
 
@@ -962,7 +1074,9 @@ type EditorState =
   | { readonly mode: "edit"; readonly id: number; readonly question: CustomQuestion };
 
 function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion[] }) {
+  const leave = useLeaveDraft();
   const { client, invalidate } = useStudio();
+  const products = useCatalogProducts();
   const questions = props.questions.toSorted(byOrder);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const enabledCount = questions.filter((question) => question.enabled).length;
@@ -1000,42 +1114,63 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
 
   return (
     <>
-      <SectionCard
-        title="Custom questions"
-        description="Ask verified buyers about fit, quality, or who they are. Answers can go on any review, whatever its star rating."
-        badge={
-          <Badge tone={atLimit ? "warn" : "neutral"}>
-            {enabledCount} of {MAX_ENABLED_QUESTIONS} questions on
-          </Badge>
-        }
-      >
+      <PageActions>
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => start(blankDraft("scale_1_5", !atLimit))}
+        >
+          New question
+        </Button>
+      </PageActions>
+      <div className="min-w-0 space-y-3">
         {questions.length === 0 ? (
           <Empty
             title="No custom questions yet"
             description="Start from a template below, or build your own."
           />
         ) : (
-          <ul className="min-w-0 space-y-2">
-            {questions.map((question, index) => (
-              <QuestionRow
-                key={question.id}
-                question={question}
-                position={index}
-                count={questions.length}
-                busy={reorder.disabled}
-                canEnable={!atLimit}
-                onMove={(direction) => move(index, direction)}
-                onEdit={() => setEditor({ mode: "edit", id: (editor?.id ?? 0) + 1, question })}
-              />
-            ))}
-          </ul>
+          <div className="overflow-x-auto rounded-ds-lg border border-ds-line px-4">
+            <table className="w-full text-left">
+              <thead className="text-xs text-ds-dim [&_th]:py-3 [&_th]:font-normal">
+                <tr>
+                  <th>Question</th>
+                  <th>Answers</th>
+                  <th>Asked about</th>
+                  <th>On</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {questions.map((question, index) => (
+                  <QuestionRow
+                    products={products}
+                    key={question.id}
+                    question={question}
+                    position={index}
+                    count={questions.length}
+                    busy={reorder.disabled}
+                    canEnable={!atLimit}
+                    onMove={(direction) => move(index, direction)}
+                    onEdit={() =>
+                      leave(() => setEditor({ mode: "edit", id: (editor?.id ?? 0) + 1, question }))
+                    }
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
+        <p className="text-[13px] leading-[18px] text-ds-dim">
+          {enabledCount} of {MAX_ENABLED_QUESTIONS} questions on. Questions cannot mention ratings,
+          returns or refunds.
+        </p>
         {atLimit ? (
           <p className="text-xs text-ds-muted">
             {MAX_ENABLED_QUESTIONS} questions are on. Turn one off to add or turn on another.
           </p>
         ) : null}
-      </SectionCard>
+      </div>
       {editor ? (
         <QuestionEditor
           key={editor.id}
@@ -1045,15 +1180,13 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
           onDone={() => setEditor(null)}
         />
       ) : (
-        <SectionCard
-          title="Add a question"
-          description="Start from a template and change anything, or begin with a blank question."
-        >
+        <details>
+          <summary>Templates</summary>
           <div className="grid min-w-0 gap-2 sm:grid-cols-2">
             {QUESTION_TEMPLATES.map((template) => (
               <div
                 key={template.id}
-                className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3"
+                className="min-w-0 space-y-2 border-b border-ds-line py-3 last:border-0"
               >
                 <p className="text-sm font-medium text-ds-foreground">{template.title}</p>
                 <p className="text-sm text-ds-muted">{template.description}</p>
@@ -1068,14 +1201,7 @@ function QuestionsWorkspace(props: { readonly questions: readonly CustomQuestion
               </div>
             ))}
           </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => start(blankDraft("scale_1_5", !atLimit))}
-          >
-            Blank question
-          </Button>
-        </SectionCard>
+        </details>
       )}
     </>
   );

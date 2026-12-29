@@ -107,6 +107,7 @@ it("requires a fresh confirmation for the chosen product and keeps sample writes
   const { container } = await mountShop(client);
   const input = container.querySelector("input")!;
   const review = button(container, "Review product sync");
+  expect(container.querySelector('[aria-label="Product: Choose a product"]')).not.toBeNull();
   expect(review.disabled).toBe(true);
   setValue(input, "sku-pour-over-kettle");
   click(review);

@@ -1,5 +1,16 @@
-import { Badge, Button, Switch } from "@archwayai/ui";
-import { Camera, Lock, Maximize2, ShieldCheck } from "lucide-react";
+import { Disclosure } from "@archwayai/ui";
+import { formatDay, Segmented, TechnicalDetails } from "../ui.tsx";
+import { Badge, Button, FilterChips, Switch, SelectField } from "@archwayai/ui";
+import {
+  X,
+  TriangleAlert,
+  Camera,
+  Lock,
+  Maximize2,
+  Monitor,
+  Smartphone,
+  Columns2,
+} from "lucide-react";
 import { type CSSProperties, type ReactNode, useId, useState, useSyncExternalStore } from "react";
 import type { ProfileExport, WidgetsConfig } from "../../../../../src/domain/reviews-profile.ts";
 import {
@@ -18,6 +29,7 @@ import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
 import { themeEditorLinks } from "../setup.ts";
 import {
+  ToolbarSelect,
   CopyableCodeBlock,
   CopyField,
   Field,
@@ -27,7 +39,6 @@ import {
   ResourceView,
   RouteTabs,
   SectionCard,
-  TechnicalDetails,
 } from "../ui.tsx";
 import {
   type FieldErrors,
@@ -43,17 +54,17 @@ export const CUSTOMER_ACCOUNT_EXTENSION = "archway-order-reviews";
 export type PreviewDevice = "desktop" | "mobile" | "side_by_side";
 export type PreviewSurface = "star_badge" | "reviews" | "order_status";
 
-export const PREVIEW_DEVICES: readonly { readonly id: PreviewDevice; readonly label: string }[] = [
-  { id: "desktop", label: "Desktop" },
-  { id: "mobile", label: "Mobile" },
-  { id: "side_by_side", label: "Side by side" },
-];
+export const PREVIEW_DEVICES = [
+  { id: "desktop", label: "Desktop", icon: Monitor },
+  { id: "mobile", label: "Phone", icon: Smartphone },
+  { id: "side_by_side", label: "Side by side", icon: Columns2 },
+] as const;
 
 export const PREVIEW_SURFACES: readonly { readonly id: PreviewSurface; readonly label: string }[] =
   [
-    { id: "star_badge", label: "Star rating badge" },
+    { id: "star_badge", label: "Star rating" },
     { id: "reviews", label: "Product reviews" },
-    { id: "order_status", label: "Order status prompt" },
+    { id: "order_status", label: "Order status" },
   ];
 
 export interface PreviewReview {
@@ -75,7 +86,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 5,
     title: "Pours exactly where I aim",
     body: "The gooseneck spout makes a slow, steady pour. Heats quickly and looks great on the counter.",
-    date: "Dec 12, 2026",
+    date: formatDay("2026-12-12"),
     verified: true,
     photo: true,
   },
@@ -85,7 +96,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 4,
     title: "Solid kettle, handle runs warm",
     body: "Boils fast and feels well made. The handle gets warm after a long boil, so use the grip.",
-    date: "Dec 9, 2026",
+    date: formatDay("2026-12-09"),
     verified: true,
     photo: false,
   },
@@ -95,7 +106,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 2,
     title: "Lid does not sit tight",
     body: "Brews fine, but the lid rattles and lets steam out. Support replaced it, which helped.",
-    date: "Dec 4, 2026",
+    date: formatDay("2026-12-04"),
     verified: true,
     photo: false,
   },
@@ -105,7 +116,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 5,
     title: "Daily driver",
     body: "Three months in and it looks new. The temperature display is easy to read.",
-    date: "Nov 28, 2026",
+    date: formatDay("2026-11-28"),
     verified: false,
     photo: true,
   },
@@ -115,7 +126,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 4,
     title: "Great for pour-over",
     body: "Good balance when full. A little heavy, but the pour control makes up for it.",
-    date: "Nov 21, 2026",
+    date: formatDay("2026-11-21"),
     verified: true,
     photo: false,
   },
@@ -125,7 +136,7 @@ export const PREVIEW_REVIEWS: readonly PreviewReview[] = [
     rating: 5,
     title: "Gift that landed",
     body: "Bought it for my sister and she loves it. Packaging was careful and arrived on time.",
-    date: "Nov 15, 2026",
+    date: formatDay("2026-11-15"),
     verified: true,
     photo: false,
   },
@@ -342,6 +353,7 @@ const LAYOUT_ITEM: Readonly<Record<WidgetThemeConfig["layout"], CSSProperties>> 
 };
 
 function ReviewsPreview(props: {
+  readonly compact: boolean;
   readonly widgets: WidgetsConfig;
   readonly theme: WidgetThemeConfig;
 }) {
@@ -353,7 +365,9 @@ function ReviewsPreview(props: {
   return (
     <div data-preview-surface="reviews" className="min-w-0 space-y-4 p-4">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <h4 className="text-base font-semibold">Customer reviews</h4>
+        <h4 className={props.compact ? "text-[15px] font-semibold" : "text-lg font-semibold"}>
+          Customer reviews
+        </h4>
         <PreviewStars rating={average} starStyle={theme.starStyle} />
         <span className="text-sm tabular-nums" style={THEMED.muted}>
           {average.toFixed(1)} from {count} reviews
@@ -414,7 +428,10 @@ function ReviewsPreview(props: {
                   Verified buyer
                 </span>
               ) : null}
-              <span className="text-xs" style={THEMED.muted}>
+              <span
+                className="text-[13px] leading-[18px]"
+                style={{ color: "color-mix(in srgb, var(--ar-fg) 30%, var(--ar-muted))" }}
+              >
                 {review.date}
               </span>
             </div>
@@ -504,9 +521,7 @@ function PreviewFrame(props: {
       data-preview-frame={props.mobile ? "mobile" : "desktop"}
       className={`min-w-0 overflow-hidden rounded-ds-md border border-ds-line bg-ds-card ${props.mobile ? "mx-auto w-full max-w-[375px]" : "w-full"}`}
     >
-      <div className="border-b border-ds-line bg-ds-subtle px-3 py-1.5 text-xs text-ds-muted">
-        {props.label}
-      </div>
+      <div className="sr-only">{props.label}</div>
       <div className="min-w-0 overflow-hidden">{props.children}</div>
     </div>
   );
@@ -514,6 +529,7 @@ function PreviewFrame(props: {
 
 /** Storefront preview built only from the draft widget settings and clean-room sample reviews. */
 export function WidgetPreview(props: {
+  readonly compact?: boolean;
   readonly widgets: WidgetsConfig;
   readonly device: PreviewDevice;
   readonly surface: PreviewSurface;
@@ -537,7 +553,7 @@ export function WidgetPreview(props: {
         {props.surface === "star_badge" ? (
           <StarBadgePreview theme={theme} />
         ) : (
-          <ReviewsPreview widgets={props.widgets} theme={theme} />
+          <ReviewsPreview compact={!!props.compact} widgets={props.widgets} theme={theme} />
         )}
         {props.surface === "reviews" && theme.floatingTabEnabled ? (
           <FloatingTabPreview position={theme.floatingTabPosition} />
@@ -567,32 +583,10 @@ export function WidgetPreview(props: {
   );
 }
 
-function Segmented<T extends string>(props: {
-  readonly label: string;
-  readonly options: readonly { readonly id: T; readonly label: string }[];
-  readonly value: T;
-  readonly onChange: (value: T) => void;
-}) {
-  return (
-    <div role="group" aria-label={props.label} className="flex min-w-0 flex-wrap gap-1">
-      {props.options.map((option) => (
-        <Button
-          key={option.id}
-          size="sm"
-          variant={props.value === option.id ? "ink" : "secondary"}
-          aria-pressed={props.value === option.id}
-          onClick={() => props.onChange(option.id)}
-        >
-          {option.label}
-        </Button>
-      ))}
-    </div>
-  );
-}
-
 function ToggleRow(props: {
+  readonly plain?: boolean;
   readonly label: string;
-  readonly description: string;
+  readonly description?: string;
   readonly checked: boolean;
   readonly onChange: (checked: boolean) => void;
 }) {
@@ -600,10 +594,17 @@ function ToggleRow(props: {
   return (
     <div className="flex min-w-0 items-start justify-between gap-3">
       <div className="min-w-0">
-        <label htmlFor={id} className="text-sm font-medium text-ds-foreground">
+        <label
+          htmlFor={id}
+          className={
+            props.plain ? "text-sm text-ds-foreground" : "text-sm font-medium text-ds-foreground"
+          }
+        >
           {props.label}
         </label>
-        <p className="text-xs text-ds-muted">{props.description}</p>
+        {props.description ? (
+          <p className="text-[13px] leading-[18px] text-ds-muted">{props.description}</p>
+        ) : null}
       </div>
       <Switch id={id} checked={props.checked} onCheckedChange={props.onChange} />
     </div>
@@ -612,10 +613,7 @@ function ToggleRow(props: {
 
 function ComplianceNote(props: { readonly children: ReactNode }) {
   return (
-    <li
-      data-compliance=""
-      className="flex min-w-0 items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3 py-2 text-sm text-ds-foreground"
-    >
+    <li data-compliance="" className="flex min-w-0 items-start gap-2 text-xs text-ds-muted">
       <Lock aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-muted" />
       <span className="min-w-0">{props.children}</span>
     </li>
@@ -625,8 +623,8 @@ function ComplianceNote(props: { readonly children: ReactNode }) {
 export function ComplianceIndicators() {
   return (
     <ul aria-label="Locked by policy" className="min-w-0 space-y-2">
-      <ComplianceNote>Sorted newest first so every rating gets equal placement.</ComplianceNote>
-      <ComplianceNote>Store-wide review rich snippets stay off per Google policy.</ComplianceNote>
+      <ComplianceNote>Published reviews only</ComplianceNote>
+      <ComplianceNote>Store-wide ratings stay out of search results.</ComplianceNote>
     </ul>
   );
 }
@@ -666,6 +664,19 @@ function ChoiceField<T extends string>(props: {
   readonly value: T;
   readonly onChange: (value: T) => void;
 }) {
+  if (props.label !== "Layout" && props.label !== "Tab side")
+    return (
+      <Field label={props.label}>
+        {(id) => (
+          <SelectField
+            id={id}
+            options={props.options.map(({ id: value, label }) => ({ value, label }))}
+            value={props.value}
+            onValueChange={(value) => props.onChange(value as T)}
+          />
+        )}
+      </Field>
+    );
   return (
     <div className="min-w-0 space-y-1.5">
       <p className="text-[0.8125rem] font-medium text-ds-foreground">{props.label}</p>
@@ -739,9 +750,7 @@ function NumberField(props: {
 function EditorGroup(props: { readonly title: string; readonly children: ReactNode }) {
   return (
     <fieldset className="min-w-0 space-y-4 border-t border-ds-line pt-4 first:border-t-0 first:pt-0">
-      <legend className="text-xs font-semibold tracking-wide text-ds-muted uppercase">
-        {props.title}
-      </legend>
+      <legend className="text-sm font-semibold">{props.title}</legend>
       {props.children}
     </fieldset>
   );
@@ -781,7 +790,7 @@ export function WidgetSettingsEditor(props: {
   return (
     <div className="min-w-0 space-y-6">
       {showTheme ? (
-        <EditorGroup title="Colors and style">
+        <SectionCard title="Colors and style">
           <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <ColorField
               label="Accent color"
@@ -816,12 +825,6 @@ export function WidgetSettingsEditor(props: {
             value={theme.fontFamily}
             onChange={(value) => setTheme("fontFamily", value)}
           />
-          <ChoiceField
-            label="Layout"
-            options={choiceOptions("layout")}
-            value={theme.layout}
-            onChange={(value) => setTheme("layout", value)}
-          />
           <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <NumberField
               label="Corner radius"
@@ -833,26 +836,22 @@ export function WidgetSettingsEditor(props: {
               onChange={(value) => setTheme("borderRadiusPx", value)}
             />
           </div>
-        </EditorGroup>
+          <ChoiceField
+            label="Layout"
+            options={choiceOptions("layout")}
+            value={theme.layout}
+            onChange={(value) => setTheme("layout", value)}
+          />
+        </SectionCard>
       ) : null}
       {showTheme ? (
-        <EditorGroup title="Sections">
-          {toggle("Rating histogram", "Bars for how many reviews gave each star.", "showHistogram")}
-          {toggle(
-            "AI summary",
-            "A summary of published reviews, critical themes included.",
-            "showAiSummary",
-          )}
-          {toggle(
-            "Buyer attributes",
-            "Answers such as fit or size that reviewers gave.",
-            "showAttributes",
-          )}
-          {toggle("Product Q&A", "Published questions and their answers.", "showQa")}
-          {toggle("Media strip", "A row of review photos above the list.", "showMediaStrip")}
+        <SectionCard title="Sections">
+          {toggle("Photos and video", "", "showMediaStrip")}
+          {toggle("What reviewers say", "A summary with the good and the bad", "showAiSummary")}
+          {toggle("Questions and answers", "", "showQa")}
           <ToggleRow
-            label="Floating reviews tab"
-            description="A tab on the edge of the page that jumps to the reviews."
+            label="Reviews tab at the page edge"
+
             checked={theme.floatingTabEnabled}
             onChange={(checked) => setTheme("floatingTabEnabled", checked)}
           />
@@ -864,13 +863,27 @@ export function WidgetSettingsEditor(props: {
               onChange={(value) => setTheme("floatingTabPosition", value)}
             />
           ) : null}
-        </EditorGroup>
+          {groups !== "all" ? (
+            <ToggleRow
+              label="Translate reviews for shoppers"
+              description="Reviews in other languages are machine-translated with AI and labelled as translated. The original is one click away. Needs an AI provider."
+              checked={draft.autoTranslate ?? false}
+              onChange={(autoTranslate) => onChange({ ...draft, autoTranslate })}
+            />
+          ) : null}
+          {toggle("Rating histogram", "Bars for how many reviews gave each star.", "showHistogram")}{" "}
+          {toggle(
+            "Buyer attributes",
+            "Answers such as fit or size that reviewers gave.",
+            "showAttributes",
+          )}
+        </SectionCard>
       ) : null}
       {showDisplay ? (
         <>
-          <EditorGroup title="Reviews, search and sync">
+          <div className="space-y-3">
             <NumberField
-              label="Reviews per page"
+              label="Reviews on each page"
               hint="Between 1 and 50."
               min={1}
               max={50}
@@ -879,33 +892,33 @@ export function WidgetSettingsEditor(props: {
               onChange={(pageSize) => onChange({ ...draft, pageSize })}
             />
             <ToggleRow
+              plain
               label="Verified buyer badge"
-              description="Mark reviews from customers who bought the product."
               checked={draft.showVerifiedBadge}
               onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
             />
             <ToggleRow
-              label="Photos and video"
-              description="Show the photos and videos that customers attached to their reviews."
+              plain
+              label="Customer photos"
               checked={draft.showPhotos}
               onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
             />
             <ToggleRow
-              label="Product rich snippets"
-              description="Adds JSON-LD so Google can show star ratings for products in search results."
+              plain
+              label="Star ratings in Google results"
               checked={draft.richSnippetsProductJsonLd}
               onChange={(richSnippetsProductJsonLd) =>
                 onChange({ ...draft, richSnippetsProductJsonLd })
               }
             />
             <ToggleRow
-              label="Sync ratings to product metafields"
-              description="Lets your Shopify theme and search apps read each product's rating."
+              plain
+              label="Copy ratings to Shopify products"
               checked={draft.metafieldSyncEnabled}
               onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
             />
             <ComplianceIndicators />
-          </EditorGroup>
+          </div>
           <EditorGroup title="Language">
             <ToggleRow
               label="Translate reviews for shoppers"
@@ -918,20 +931,12 @@ export function WidgetSettingsEditor(props: {
               hint="The storefront language shoppers see when their own is not detected."
             >
               {(id) => (
-                <select
+                <SelectField
                   id={id}
-                  className={`${inputClass} sm:max-w-64`}
                   value={draft.defaultLocale ?? DEFAULT_LOCALE}
-                  onChange={(event) =>
-                    onChange({ ...draft, defaultLocale: event.currentTarget.value as Locale })
-                  }
-                >
-                  {LOCALE_OPTIONS.map((option) => (
-                    <option key={option.code} value={option.code}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(v) => onChange({ ...draft, defaultLocale: v as Locale })}
+                  options={LOCALE_OPTIONS.map((o) => ({ value: o.code, label: o.label }))}
+                />
               )}
             </Field>
           </EditorGroup>
@@ -941,13 +946,17 @@ export function WidgetSettingsEditor(props: {
   );
 }
 
-function ExternalLink(props: { readonly href: string; readonly children: ReactNode }) {
+function ExternalLink(props: {
+  readonly primary?: boolean;
+  readonly href: string;
+  readonly children: ReactNode;
+}) {
   return (
     <a
       href={props.href}
       target="_blank"
       rel="noreferrer"
-      className="inline-flex rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-sm font-medium text-ds-foreground hover:bg-ds-subtle"
+      className={`inline-flex rounded-ds-sm border border-ds-line px-2.5 py-1.5 text-[13px] leading-[18px] font-medium ${props.primary ? "bg-ds-foreground text-ds-card" : "bg-ds-card text-ds-foreground hover:bg-ds-subtle"}`}
     >
       {props.children}
     </a>
@@ -957,6 +966,8 @@ function ExternalLink(props: { readonly href: string; readonly children: ReactNo
 export function ThemeEditorCard(props: {
   readonly status: AdminSetupStatus;
   readonly apiKey: string | null;
+  readonly embedDone?: boolean;
+  readonly blocksDone?: boolean;
 }) {
   const links = themeEditorLinks(
     props.status.host.shopDomain,
@@ -967,12 +978,12 @@ export function ThemeEditorCard(props: {
     {
       label: "Turn on the app embed",
       href: links.appEmbed,
-      hint: "Loads review widgets and rich snippets.",
+      hint: "Loads the widgets on your pages",
     },
     {
       label: "Add the star rating",
       href: links.starRating,
-      hint: "Shows the rating under the product title.",
+      hint: "Shows under the product title",
     },
     {
       label: "Add the reviews section",
@@ -982,18 +993,37 @@ export function ThemeEditorCard(props: {
   ];
   return (
     <SectionCard
-      title="Shopify theme editor"
-      description="Open your theme editor with each block ready to add."
+      title="Shopify theme"
+      description="Opens your theme editor with each block ready to add."
     >
       {props.status.host.shopDomain ? (
-        <ul className="min-w-0 space-y-3">
-          {items.map((item) => (
+        <ul className="min-w-0 divide-y divide-ds-line [&>li]:py-4">
+          {items.map((item, index) => (
             <li
               key={item.label}
               className="flex min-w-0 flex-wrap items-center justify-between gap-2"
             >
-              <span className="min-w-0 text-sm text-ds-muted">{item.hint}</span>
-              {item.href ? <ExternalLink href={item.href}>{item.label}</ExternalLink> : null}
+              <div>
+                <p className="text-sm font-medium">
+                  {index + 1}. {item.label}
+                </p>
+                <span className="min-w-0 text-[13px] text-ds-muted">{item.hint}</span>
+              </div>
+              {item.href ? (
+                <div className="flex items-center gap-2">
+                  {(index === 0 ? props.embedDone : props.blocksDone) ? (
+                    <Badge tone="ok">Done</Badge>
+                  ) : null}
+                  <ExternalLink
+                    primary={
+                      index === (props.embedDone ? 1 : 0) && !(index > 0 && props.blocksDone)
+                    }
+                    href={item.href}
+                  >
+                    {index === 0 ? "Open" : "Add"}
+                  </ExternalLink>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -1002,14 +1032,6 @@ export function ThemeEditorCard(props: {
           Connect your Shopify store to get theme editor links.
         </p>
       )}
-      <TechnicalDetails>
-        <p className="text-xs text-ds-muted">Extension handles used by these links.</p>
-        <ul className="font-mono text-xs break-all">
-          <li>{props.status.shopifyExtensions.appEmbed}</li>
-          <li>{props.status.shopifyExtensions.starRatingBlock}</li>
-          <li>{props.status.shopifyExtensions.productReviewsBlock}</li>
-        </ul>
-      </TechnicalDetails>
     </SectionCard>
   );
 }
@@ -1018,6 +1040,7 @@ export function CustomerAccountCard(props: {
   readonly publicApiUrl: string | null;
   readonly allowedOrigins?: readonly string[];
 }) {
+  const [open, setOpen] = useState(false);
   const allowed = props.allowedOrigins ?? [CHECKOUT_CANONICAL_API_ORIGIN];
   const checked = props.publicApiUrl
     ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
@@ -1026,23 +1049,30 @@ export function CustomerAccountCard(props: {
   const originMismatch =
     checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
   return (
-    <SectionCard
-      title="Order status page"
-      description="Add a review prompt to Shopify customer order pages."
-    >
-      <ol className="min-w-0 list-decimal space-y-1.5 pl-5 text-sm text-ds-muted">
-        <li>Open Shopify Settings, Checkout, Customize, then Customer accounts.</li>
-        <li>
-          Add the <span className="font-mono text-xs break-all">{CUSTOMER_ACCOUNT_EXTENSION}</span>{" "}
-          block to the order status page.
-        </li>
-        <li>
-          Paste the API base URL into <span className="font-mono text-xs">api_base_url</span> and
-          save.
-        </li>
-      </ol>
+    <SectionCard title="Order status page">
+      <div className="flex items-center justify-between gap-2 text-sm">
+        <div>
+          Ask for a review after checkout
+          <p className="text-xs text-ds-muted">
+            In Shopify, Settings, Checkout, Customize, then Customer accounts
+          </p>
+        </div>
+        <Button size="sm" variant="secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
+          How
+        </Button>
+      </div>
+      <div hidden={!open}>
+        <ol className="min-w-0 list-decimal space-y-1.5 pl-5 text-sm text-ds-muted">
+          <li>Open Shopify Settings, Checkout, Customize, then Customer accounts.</li>
+          <li>Add the review block to the order status page.</li>
+          <li>Paste the API base URL in the block settings and save.</li>
+        </ol>
+        <p>Setting · api_base_url</p>
+      </div>{" "}
       {api.value ? (
-        <CopyField label="API base URL for the block" value={api.value} />
+        <div hidden={!open}>
+          <CopyField label="API base URL for the block" value={api.value} />
+        </div>
       ) : checked && !checked.ok ? (
         <div
           role="alert"
@@ -1057,9 +1087,7 @@ export function CustomerAccountCard(props: {
           </p>
         </div>
       ) : (
-        <p className="text-xs text-ds-muted">
-          Set your public API URL to copy the <span className="font-mono">api_base_url</span> value.
-        </p>
+        <p className="text-xs text-ds-muted">Set your public API URL to copy it here.</p>
       )}
     </SectionCard>
   );
@@ -1120,25 +1148,26 @@ export function HeadlessEmbedCard(props: {
       </p>
     </div>
   );
+  const [open, setOpen] = useState(props.defaultOpen ?? false);
   return (
-    <SectionCard
-      title="Headless & Archway Commerce"
-      description="Embed reviews in custom storefronts with @archwayai/reviews-widgets."
-    >
-      {props.defaultOpen ? (
-        content
-      ) : (
-        <TechnicalDetails label="View embed code">{content}</TechnicalDetails>
-      )}
+    <SectionCard title="Your own storefront">
+      <div className="flex items-center justify-between gap-2 text-sm">
+        <div>
+          Add reviews with code<p className="text-xs text-ds-muted">For a headless store</p>
+        </div>
+        <Button size="sm" variant="secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
+          See the code
+        </Button>
+      </div>
+      <div hidden={!open}>{content}</div>
     </SectionCard>
   );
 }
-
 function InstallTab(props: {
   readonly setup: Resource<AdminSetupStatus> & { readonly reload: () => void };
   readonly pageSize: number;
 }) {
-  const { session } = useStudio();
+  const { session, confirmedSteps } = useStudio();
   return (
     <div className="max-w-4xl min-w-0 space-y-6">
       <ResourceView resource={props.setup} label="storefront setup">
@@ -1152,24 +1181,48 @@ function InstallTab(props: {
               defaultOpen={status.host.kind !== "shopify"}
             />
           );
-          const themeEditor = <ThemeEditorCard status={status} apiKey={session.shopifyApiKey} />;
+          const themeEditor = (
+            <ThemeEditorCard
+              embedDone={confirmedSteps.has("app_embed")}
+              blocksDone={confirmedSteps.has("theme_blocks")}
+              status={status}
+              apiKey={session.shopifyApiKey}
+            />
+          );
           const orderStatus = (
             <CustomerAccountCard
               publicApiUrl={session.publicApiUrl}
               allowedOrigins={session.customerAccountAllowedOrigins}
             />
           );
-          return status.host.kind === "shopify" ? (
+          return (
             <>
-              {themeEditor}
-              {orderStatus}
-              {headless}
-            </>
-          ) : (
-            <>
-              {headless}
-              {status.host.shopDomain ? themeEditor : null}
-              {orderStatus}
+              {status.host.kind === "shopify" ? (
+                <>
+                  {themeEditor}
+                  {orderStatus}
+                  {headless}
+                </>
+              ) : (
+                <>
+                  {headless}
+                  {status.host.shopDomain ? themeEditor : null}
+                  {orderStatus}
+                </>
+              )}
+              <div className="rounded-ds-md border border-ds-line p-4">
+                {" "}
+                <TechnicalDetails>
+                  <p className="text-xs text-ds-muted">Extension handles used by these links.</p>
+                  <ul className="font-mono text-xs break-all">
+                    <li>{status.shopifyExtensions.appEmbed}</li>
+                    <li>{status.shopifyExtensions.starRatingBlock}</li>
+                    <li>{status.shopifyExtensions.productReviewsBlock}</li>
+                  </ul>
+                  <p>Block · {CUSTOMER_ACCOUNT_EXTENSION}</p>
+                  <p>Setting · api_base_url</p>
+                </TechnicalDetails>
+              </div>
             </>
           );
         }}
@@ -1177,73 +1230,198 @@ function InstallTab(props: {
     </div>
   );
 }
-
 function DisplayTab(props: {
   readonly exported: ProfileExport;
-  readonly device: PreviewDevice;
+
   readonly groups: Exclude<WidgetEditorGroups, "all">;
 }) {
-  const { location } = useStudio();
+  const { location, setFocus, setTab, setup, session } = useStudio();
   const saved = props.exported.profile.widgets;
   const [draft, setDraft] = useState<WidgetsConfig>(saved);
+  const [device, setDevice] = useState<PreviewDevice>("desktop");
   const [surface, setSurface] = useState<PreviewSurface>("reviews");
+  const [panel, setPanel] = useState(true);
+  const display = props.groups === "display";
+  const links =
+    setup.status === "ready"
+      ? themeEditorLinks(
+          setup.data.host.shopDomain,
+          setup.data.shopifyExtensions,
+          session.shopifyApiKey,
+        )
+      : null;
+  const editor =
+    surface === "star_badge" ? links?.starRating : surface === "reviews" ? links?.reviews : null;
   const errors = validateWidgets(draft);
   const themeErrors = validateWidgetTheme(draftTheme(draft));
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  const controls = (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {display ? (
+        <>
+          <FilterChips
+            label="Preview section"
+            value={surface}
+            className="min-w-0 flex-1"
+
+            options={PREVIEW_SURFACES.map(({ id, label }) => ({
+              value: id,
+              label: <span className="text-sm">{label}</span>,
+            }))}
+            onValueChange={(value) => {
+              setSurface(value as PreviewSurface);
+              setPanel(true);
+            }}
+          />
+          {!panel ? (
+            <Button size="sm" variant="secondary" onClick={() => setPanel(true)}>
+              Widget settings
+            </Button>
+          ) : null}
+        </>
+      ) : (
+        <ToolbarSelect
+          label="Preview element"
+          value={surface}
+          className="w-40"
+          options={PREVIEW_SURFACES.map(({ id, label }) => ({ value: id, label }))}
+          onValueChange={(value) => setSurface(value as PreviewSurface)}
+        />
+      )}
+      <FilterChips
+        label="Compare devices"
+        value={device}
+        onValueChange={setDevice}
+        className="shrink-0"
+        options={PREVIEW_DEVICES.slice(0, 2).map(({ id, label, icon: Icon }) => ({
+          value: id,
+          label: (
+            <span title={label} className="flex items-center gap-1">
+              <Icon className="size-4" aria-hidden="true" />
+              <span>{label}</span>
+            </span>
+          ),
+        }))}
+      />
+      <Disclosure className="relative" summary="More">
+        <div className="absolute right-0 z-10 grid w-56 gap-2 rounded-ds-md border border-ds-line bg-ds-card p-3">
+          <Button
+            variant="secondary"
+            aria-pressed={device === "side_by_side"}
+            onClick={() => setDevice("side_by_side")}
+          >
+            Side by side
+          </Button>{" "}
+          <Button
+            size="sm"
+            variant="secondary"
+            title={location.focus ? "Exit focus mode" : "Focus mode"}
+            aria-pressed={location.focus}
+            onClick={() => setFocus(!location.focus)}
+          >
+            <Maximize2 className="size-4" aria-hidden="true" />
+            <span className="text-xs">{location.focus ? "Exit focus mode" : "Focus mode"}</span>
+          </Button>
+        </div>
+      </Disclosure>{" "}
+    </div>
+  );
+  const preview = (
+    <WidgetPreview compact={!display} widgets={draft} device={device} surface={surface} />
+  );
   return (
     <div
-      className={`grid min-w-0 gap-6 ${location.focus ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"}`}
+      className={`grid min-w-0 gap-6 ${display && !panel ? "" : location.focus ? "lg:grid-cols-[minmax(0,3fr)_minmax(0,1fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"}`}
     >
-      <div className="min-w-0">
-        <SectionCard
-          title={props.groups === "theme" ? "Theme" : "Widget settings"}
-          description="Changes show in the preview right away. They reach your storefront after you review and approve them."
-          actions={
+      <aside
+        hidden={display && !panel}
+        className={display ? "min-w-0 space-y-4 border-l border-ds-line pl-4" : "min-w-0"}
+      >
+        {display ? (
+          <div className="flex justify-between border-b border-ds-line pb-3">
+            <div className="text-sm font-semibold">
+              {PREVIEW_SURFACES.find((item) => item.id === surface)?.label}
+              <p className="text-[13px] leading-[18px] text-ds-muted font-normal">
+                {surface === "order_status" ? "After checkout" : "On product pages"}
+              </p>
+            </div>
             <Button
               size="sm"
-              variant="secondary"
-              onClick={() => setDraft({ ...draft, theme: DEFAULT_WIDGET_THEME })}
+              variant="ghost"
+              aria-label="Close widget settings"
+              onClick={() => setPanel(false)}
             >
-              Reset to defaults
+              <X className="size-4" />
             </Button>
+          </div>
+        ) : null}
+        <WidgetSettingsEditor
+          draft={draft}
+          onChange={setDraft}
+          errors={errors}
+          themeErrors={themeErrors}
+          groups={props.groups}
+        />
+        {props.groups === "display" ? (
+          <div className="space-y-2 border-t border-ds-line pt-3">
+            <h3 className="text-sm font-semibold">Add it to your theme</h3>
+            {editor ? (
+              <>
+                {session.shopifyApiKey ? (
+                  <p className="text-sm text-ds-muted">
+                    Opens the Shopify theme editor with this block ready.
+                  </p>
+                ) : null}
+                <ExternalLink href={editor}>Open theme editor</ExternalLink>
+              </>
+            ) : (
+              <Button onClick={() => setTab("install")}>Add to your store</Button>
+            )}
+          </div>
+        ) : null}
+        <ProfileApplyFlow
+          headerActions={
+            <>
+              {location.focus ? (
+                <Button size="sm" onClick={() => setFocus(false)}>
+                  Exit focus mode
+                </Button>
+              ) : null}
+              {props.groups === "theme" ? (
+                <Button
+                  size="sm"
+                  onClick={() => setDraft({ ...draft, theme: DEFAULT_WIDGET_THEME })}
+                >
+                  Use defaults
+                </Button>
+              ) : null}
+            </>
           }
-        >
-          <WidgetSettingsEditor
-            draft={draft}
-            onChange={setDraft}
-            errors={errors}
-            themeErrors={themeErrors}
-            groups={props.groups}
-          />
-          <ProfileApplyFlow
-            exported={props.exported}
-            section="widgets"
-            draft={draft}
-            invalid={hasErrors(errors) || hasErrors(themeErrors)}
-            dirty={dirty}
-            subject="Widget settings"
-          />
-        </SectionCard>
-      </div>
-      <div className="min-w-0 space-y-3 lg:sticky lg:top-4 lg:self-start">
-        <SectionCard
-          title="Storefront preview"
-          description="Live preview using sample reviews."
-          badge={
-            <Badge tone="neutral">
-              <ShieldCheck aria-hidden="true" className="mr-1 inline size-3" />
-              Published reviews only
-            </Badge>
-          }
-        >
-          <Segmented
-            label="Preview section"
-            options={PREVIEW_SURFACES}
-            value={surface}
-            onChange={setSurface}
-          />
-          <WidgetPreview widgets={draft} device={props.device} surface={surface} />
-        </SectionCard>
+          exported={props.exported}
+          section="widgets"
+          onDiscard={() => setDraft(saved)}
+          draft={draft}
+          invalid={hasErrors(errors) || hasErrors(themeErrors)}
+          dirty={dirty}
+          subject="Widget settings"
+        />
+      </aside>
+      <div className="min-w-0 space-y-3 lg:order-first lg:sticky lg:top-4 lg:self-start">
+        {display ? (
+          <>
+            {controls}
+            {preview}
+            {surface === "reviews" ? (
+              <p className="text-[13px] leading-[18px] text-ds-muted">
+                The newest reviews always come first, so every rating gets the same place.
+              </p>
+            ) : null}
+          </>
+        ) : (
+          <SectionCard title="Preview" description="With sample reviews" actions={controls}>
+            {preview}
+          </SectionCard>
+        )}
       </div>
     </div>
   );
@@ -1251,51 +1429,34 @@ function DisplayTab(props: {
 
 export function WidgetsView() {
   const { setup, location, setFocus } = useStudio();
-  const [device, setDevice] = useState<PreviewDevice>("desktop");
+
   const exported = useProfileExport();
   const tab = activeTab(location) ?? "display";
   const pageSize = exported.status === "ready" ? exported.data.profile.widgets.pageSize : 10;
   return (
     <Page wide={tab !== "install"}>
-      <PageHeader
-        title="Widgets"
-        description="Configure storefront widgets, preview changes, and install blocks."
-        actions={
-          tab !== "install" ? (
-            <>
-              <Segmented
-                label="Compare devices"
-                options={PREVIEW_DEVICES}
-                value={device}
-                onChange={setDevice}
-              />
-              <Button
-                size="sm"
-                variant={location.focus ? "ink" : "secondary"}
-                aria-pressed={location.focus}
-                onClick={() => setFocus(!location.focus)}
-              >
-                <Maximize2 aria-hidden="true" className="mr-1.5 size-3.5" />
-                Focus mode
-              </Button>
-            </>
-          ) : undefined
-        }
-      />
+      <PageHeader title="Widgets" />
+      {location.focus ? (
+        <p role="status" className="rounded-ds-md border border-ds-line p-3 text-sm">
+          <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+          <strong>Focus mode</strong> Return to your Shopify app when you finish.{" "}
+          {exported.status !== "ready" || tab === "install" ? (
+            <Button size="sm" onClick={() => setFocus(false)}>
+              Exit focus mode
+            </Button>
+          ) : null}
+        </p>
+      ) : null}
       <RouteTabs
         panels={{
           display: (
             <ResourceView resource={exported} label="widget settings">
-              {(data) => (
-                <DisplayTab key={data.version} exported={data} device={device} groups="display" />
-              )}
+              {(data) => <DisplayTab key={data.version} exported={data} groups="display" />}
             </ResourceView>
           ),
           theme: (
             <ResourceView resource={exported} label="widget theme">
-              {(data) => (
-                <DisplayTab key={data.version} exported={data} device={device} groups="theme" />
-              )}
+              {(data) => <DisplayTab key={data.version} exported={data} groups="theme" />}
             </ResourceView>
           ),
           install: <InstallTab setup={setup} pageSize={pageSize} />,

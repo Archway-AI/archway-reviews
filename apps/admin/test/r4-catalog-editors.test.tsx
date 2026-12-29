@@ -95,15 +95,11 @@ const buttonLabelled = (html: string, label: string) =>
 
 const renderRow = (busy: boolean) =>
   render(
-    <ul>
-      <TargetRow
-        target={walmart}
-        busy={busy}
-        disableDisabled={false}
-        onEdit={() => undefined}
-        onDisable={() => undefined}
-      />
-    </ul>,
+    <table>
+      <tbody>
+        <TargetRow target={walmart} busy={busy} onEdit={() => undefined} />
+      </tbody>
+    </table>,
   );
 
 const renderAddForm = (locked: boolean) => {
@@ -184,11 +180,11 @@ describe("P2-8 target editors", () => {
     expect(same.nonce).not.toBe(editingTarget.nonce);
   });
 
-  it("disables Edit and Disable on every row while a save or disable is pending", () => {
+  it("disables Edit on every row while a save or disable is pending", () => {
     expect(buttonLabelled(renderRow(true), "Edit")).toMatch(disabledAttr);
-    expect(buttonLabelled(renderRow(true), "Disable")).toMatch(disabledAttr);
+    expect(buttonLabelled(renderRow(true), "Disable")).toBe("");
     expect(buttonLabelled(renderRow(false), "Edit")).not.toMatch(disabledAttr);
-    expect(buttonLabelled(renderRow(false), "Disable")).not.toMatch(disabledAttr);
+    expect(buttonLabelled(renderRow(false), "Disable")).toBe("");
   });
 
   it("disables the Add target submit while another save or disable is pending", () => {

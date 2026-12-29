@@ -10,10 +10,11 @@ import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./
 export interface CardActions {
   readonly vote?: (review: Review, vote: HelpfulVote) => Promise<VoteCounts | null>;
   readonly report?: (review: Review, reason: string) => Promise<void>;
-  readonly openMedia?: (review: Review, mediaIndex: number) => void;
+  readonly openMedia?: (review: Review, mediaIndex: number, showVerified: boolean) => void;
 }
 
 export interface CardOptions {
+  readonly storeName?: string | null;
   readonly locale?: string | null;
   readonly showVerified: boolean;
   readonly showMedia: boolean;
@@ -29,22 +30,23 @@ export { CARD_CSS } from "./styles.ts";
 
 const votedReviews = new Map<string, HelpfulVote>();
 
-/** A gallery tile is already a button. Its lightbox has the interactive explanation. */
+/** Keep disclosures readable without opening a second control. */
 export function disclosureBadges(review: Review, showVerified: boolean, tile = false): HTMLElement {
   const insider = review.insiderLabel;
   const incentive = review.incentiveText;
   const badges = h("span", { class: "ar-badges", part: "badges" });
-  const notes: HTMLElement[] = [];
   function badge(kind: string, label: string, note: string) {
     badges.append(
       h(
         "span",
-        { class: "ar-badge ar-badge-" + kind, part: "badge badge-" + kind },
-        kind === "verified" && icon(ICONS.check, 12),
+        {
+          class: "ar-badge ar-badge-" + kind,
+          part: "badge badge-" + kind,
+          title: tile ? null : note,
+        },
         label,
       ),
     );
-    if (!tile) notes.push(h("p", null, note));
   }
   if (review.verifiedBuyer && showVerified)
     badge(
@@ -70,7 +72,7 @@ export function disclosureBadges(review: Review, showVerified: boolean, tile = f
         : incentive || t("free_product", "Incentivized Review"),
       t("note_incentive", "A reward was offered for this review."),
     );
-  return notes.length ? h("details", null, h("summary", null, badges), notes) : badges;
+  return badges;
 }
 
 export function authorName(review: Review): string {
@@ -135,8 +137,8 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
   const down = h("button", { type: "button", class: "ar-vote", part: "vote-down" });
   const paint = () => {
     const voted = votedReviews.get(review.id);
-    up.replaceChildren(icon(ICONS.thumbUp, 14), h("span", { class: "ar-num" }, yes));
-    down.replaceChildren(icon(ICONS.thumbUp, 14, "ar-turn"), h("span", { class: "ar-num" }, no));
+    up.textContent = "Yes " + yes;
+    down.textContent = "No " + no;
     up.setAttribute("aria-label", `Helpful (${yes})`);
     down.setAttribute("aria-label", `Not helpful (${no})`);
     up.setAttribute("aria-pressed", String(voted === "yes"));
@@ -296,7 +298,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
           { class: "ar-thumbs", part: "review-media" },
           media.map((item, index) =>
             mediaThumb(item, `${index + 1} of ${media.length} from ${authorName(review)}`, () =>
-              actions?.openMedia?.(review, index),
+              actions?.openMedia?.(review, index, options.showVerified),
             ),
           ),
         )
@@ -305,7 +307,14 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       h(
         "blockquote",
         { class: "ar-reply", part: "merchant-reply" },
-        h("strong", null, t("store_response", "Response from the store")),
+        h(
+          "strong",
+          null,
+          t(
+            "store_response",
+            options.storeName ? "{store} replied" : "Response from the store",
+          ).replace("{store}", () => options.storeName || "Store"),
+        ),
         reply.body,
       ),
     ),

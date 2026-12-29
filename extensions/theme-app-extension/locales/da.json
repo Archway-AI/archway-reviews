@@ -70,7 +70,7 @@
       "qa_unanswered": "Ingen svar endnu.",
       "qa_load_error": "Formularen til spørgsmål kunne ikke indlæses. Prøv igen.",
       "qa_body": "Dit spørgsmål (påkrævet)",
-      "qa_public_hint": "Dit spørgsmål kan blive vist offentligt. Undlad personlige oplysninger.",
+      "qa_public_hint": "Op til 1.000 tegn. Dit spørgsmål kan blive vist offentligt. Undlad personlige oplysninger.",
       "qa_name": "Navn (valgfrit)",
       "qa_name_hint": "Lad feltet stå tomt, hvis andre kunder ikke skal se dit navn.",
       "qa_email": "E-mail (valgfrit)",

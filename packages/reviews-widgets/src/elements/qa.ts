@@ -23,6 +23,7 @@ export function buildQa(ctx: QaContext): HTMLElement {
   const [before, after] = t("qa_asked", "Asked by {name}").split("{name}");
   const anonymous = t("qa_anonymous", "Anonymous");
   const store = t("qa_store", "Store");
+  const buyer = t("verified_buyer", "Verified Buyer");
   const slot = h("div");
   const toggle = h(
     "button",
@@ -30,7 +31,12 @@ export function buildQa(ctx: QaContext): HTMLElement {
     t("ask_question", "Ask a question"),
   );
   const note = h("p", { class: "ar-muted", role: "status" });
-  const root = h("div", { class: "ar-qa", part: "qa" }, h("div", null, toggle, note), slot);
+  const root = h(
+    "div",
+    { class: "ar-qa", part: "qa" },
+    h("div", { class: "ar-row" }, h("h2", null, t("questions", "Questions and answers")), toggle),
+    note,
+  );
 
   const list = ctx.questions.length
     ? ctx.questions.map((q) => {
@@ -68,8 +74,12 @@ export function buildQa(ctx: QaContext): HTMLElement {
                           "span",
                           { class: "ar-badge ar-badge-verified" },
                           a.authorKind === "merchant"
-                            ? store
-                            : t("verified_buyer", "Verified Buyer"),
+                            ? store === "Store"
+                              ? "Seller"
+                              : store
+                            : buyer === "Verified Buyer"
+                              ? "Buyer"
+                              : buyer,
                         )
                       : null,
                   ),
@@ -80,7 +90,7 @@ export function buildQa(ctx: QaContext): HTMLElement {
         );
       })
     : h("p", { class: "ar-empty" }, t("qa_none", "No questions yet."));
-  root.append(h("div", { class: "ar-qa" }, list));
+  root.append(h("div", null, list), slot);
 
   const closeForm = () => {
     slot.replaceChildren();

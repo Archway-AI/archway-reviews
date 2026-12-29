@@ -1,3 +1,4 @@
+import { checkoutDecimals } from "../../../src/domain/checkout-currency.ts";
 import { CANONICAL_API_ORIGIN, validateExtensionBaseUrl } from "../../shared/api-base-url.ts";
 import type {
   CheckoutBlockRenderRequest,
@@ -90,7 +91,12 @@ function stars(score: number): string {
 
 type ViewNode =
   | { type: "rating_banner"; stars: string; score: string; label: string }
-  | { type: "trust_grid"; columns: 1 | 2; items: { title: string; subtitle: string }[] }
+  | {
+      type: "trust_grid";
+      heading: string;
+      columns: 1 | 2;
+      items: { title: string; subtitle: string; trailingCheck?: boolean }[];
+    }
   | {
       type: "callout_banner";
       tone: "info" | "success" | "warning" | "neutral";
@@ -129,10 +135,20 @@ export function buildShopifyCheckoutViewModel(
         nodes.push({
           type,
           columns: block.columns,
-          items: block.items.map(({ title, subtitle }) => ({
-            title: plain(title),
-            subtitle: plain(subtitle),
-          })),
+          heading: plain(block.heading ?? ""),
+          items: block.items.map(({ icon, title, subtitle }) => {
+            const checked = icon === "shield-check";
+            const trailingCheck =
+              checked &&
+              block.slot === "thank_you_after_details" &&
+              block.columns === 1 &&
+              block.items.length === 1;
+            return {
+              title: (checked && !trailingCheck ? "✓ " : "") + plain(title),
+              subtitle: plain(subtitle),
+              ...(trailingCheck ? { trailingCheck } : {}),
+            };
+          }),
         });
         break;
       case "callout_banner":
@@ -245,9 +261,15 @@ function renderNode(node: ViewNode): CheckoutElement {
     for (const item of node.items) {
       const cell = document.createElement("s-stack");
       cell.append(element("s-text", item.title), element("s-text", item.subtitle));
-      grid.append(cell);
+      if (item.trailingCheck) {
+        grid.setAttribute("gridTemplateColumns", "1fr auto");
+        grid.append(cell, element("s-text", "✓"));
+      } else grid.append(cell);
     }
-    return grid;
+    if (!node.heading) return grid;
+    const stack = document.createElement("s-stack");
+    stack.append(element("s-heading", node.heading), grid);
+    return stack;
   }
   if (node.type === "callout_banner") {
     const banner = document.createElement("s-banner");
@@ -258,11 +280,16 @@ function renderNode(node: ViewNode): CheckoutElement {
   }
   const card = document.createElement("s-stack");
   if (node.heading) card.append(element("s-heading", node.heading));
-  card.append(
-    element("s-text", `${node.stars} “${node.quote}”`),
-    element("s-text", node.authorName),
+  const line = document.createElement("s-grid");
+  line.setAttribute("gridTemplateColumns", "1fr auto");
+  line.append(
+    element(
+      "s-text",
+      `“${node.quote}” ${node.authorName}${node.verifiedBuyer ? " · Verified buyer" : ""}`,
+    ),
+    element("s-text", node.stars),
   );
-  if (node.verifiedBuyer) card.append(element("s-badge", "Verified buyer"));
+  card.append(line);
   if (node.incentiveDisclosed) {
     card.append(element("s-text", node.incentiveDisclosure || "Incentivized review"));
   }
@@ -365,7 +392,7 @@ export default function checkoutBlocks(options?: {
       slot,
       cartToken,
       currencyCode,
-      subtotal: Math.round(amount * 100),
+      subtotal: Math.round(amount * 10 ** checkoutDecimals(currencyCode)),
       cartLines: (shopify.lines?.value ?? []).flatMap(({ merchandise, quantity }) => {
         // Custom or deleted line items have no product: skip them rather than blank the block.
         const productId = merchandise?.product?.id;

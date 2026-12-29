@@ -56,10 +56,21 @@ export function ServerPreview({ client, format, payload }: Inputs) {
     (r) => r.action === "reject" || r.action === "skip" || r.action === "hold",
   );
   return (
-    <section aria-label="Store comparison" className="space-y-2 text-sm">
+    <section
+      aria-label="Store comparison"
+      className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4 text-sm"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-medium">Store comparison</h3>
+        {current?.status === "ready" && (
+          <Button size="sm" variant="secondary" onClick={() => download(current.previews)}>
+            Download row report
+          </Button>
+        )}
+      </div>
       <Button
         size="sm"
-        variant="secondary"
+        variant="primary"
         disabled={current?.status === "busy"}
         onClick={() => void check()}
       >
@@ -92,21 +103,31 @@ export function ServerPreview({ client, format, payload }: Inputs) {
             </p>
           )}
           {issues.length > 0 && (
-            <details>
-              <summary className="cursor-pointer">Review exceptions ({issues.length})</summary>
-              <ul>
-                {issues.slice(0, 20).map((r) => (
-                  <li key={r.row}>
-                    Record {r.row} · {r.action} · {r.reason.replaceAll("_", " ")}
-                  </li>
-                ))}
-              </ul>
+            <div className="min-w-0 overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <caption className="text-left font-medium">
+                  Review exceptions ({issues.length})
+                </caption>
+                <thead>
+                  <tr>
+                    <th>Record</th>
+                    <th>Action</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {issues.slice(0, 20).map((r, i) => (
+                    <tr className="border-t border-ds-line" key={i}>
+                      <td className="py-2">{r.row}</td>
+                      <td className="pr-3 capitalize">{r.action}</td>
+                      <td>{r.reason.replaceAll("_", " ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
               {issues.length > 20 && <p>Download the report for all records.</p>}
-            </details>
+            </div>
           )}
-          <Button size="sm" variant="ghost" onClick={() => download(current.previews)}>
-            Download row report
-          </Button>
           <p className="text-xs text-ds-muted">
             Estimates use current store records. Confirm product and variant mappings with your
             catalog before importing.

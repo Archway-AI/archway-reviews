@@ -31,8 +31,8 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     label: "Reviews",
     tabs: [
       { id: "published", label: "All reviews" },
-      { id: "queue", label: "Needs review" },
-      { id: "qa", label: "Q&A" },
+      { id: "queue", label: "Waiting" },
+      { id: "qa", label: "Questions" },
     ],
   },
   widgets: {
@@ -40,28 +40,28 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/widgets",
     label: "Widgets",
     tabs: [
-      { id: "display", label: "Display" },
-      { id: "theme", label: "Theme Builder" },
-      { id: "install", label: "Install" },
+      { id: "display", label: "Widgets" },
+      { id: "theme", label: "Look" },
+      { id: "install", label: "Add to your store" },
     ],
   },
   collect: {
     id: "collect",
     path: "/collect",
-    label: "Collect",
+    label: "Requests",
     tabs: [
       { id: "requests", label: "Schedule" },
-      { id: "email", label: "Email template" },
-      { id: "sms", label: "SMS" },
-      { id: "incentives", label: "Coupons" },
+      { id: "email", label: "Email" },
+      { id: "sms", label: "Text messages" },
+      { id: "incentives", label: "Thank-you codes" },
       { id: "qr", label: "QR codes" },
-      { id: "questions", label: "Custom questions" },
+      { id: "questions", label: "Questions for buyers" },
     ],
   },
   cro: {
     id: "cro",
     path: "/cro",
-    label: "Checkout CRO",
+    label: "Checkout",
     tabs: [
       { id: "experiments", label: "Experiments" },
       { id: "blocks", label: "Blocks" },
@@ -70,26 +70,26 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
   catalog: {
     id: "catalog",
     path: "/catalog",
-    label: "Catalog & feeds",
+    label: "Catalog and feeds",
     tabs: [
       { id: "importers", label: "Import" },
       { id: "groups", label: "Product groups" },
       { id: "syndication", label: "Feeds" },
-      { id: "sampling", label: "Sampling" },
+      { id: "sampling", label: "Samples" },
     ],
   },
-  analytics: { id: "analytics", path: "/analytics", label: "Analytics", tabs: [] },
-  activity: { id: "activity", path: "/activity", label: "Activity log", tabs: [] },
+  analytics: { id: "analytics", path: "/analytics", label: "Reports", tabs: [] },
+  activity: { id: "activity", path: "/activity", label: "Activity", tabs: [] },
   settings: {
     id: "settings",
     path: "/settings",
     label: "Settings",
     tabs: [
       { id: "setup", label: "Setup" },
-      { id: "moderation", label: "Moderation" },
-      { id: "integrations", label: "Integrations" },
+      { id: "moderation", label: "Review rules" },
+      { id: "integrations", label: "Services" },
       { id: "billing", label: "Billing" },
-      { id: "config", label: "Config" },
+      { id: "config", label: "Import and export" },
     ],
   },
 };
@@ -140,7 +140,14 @@ const MOVED_TABS: Partial<
   settings: { questions: { route: "collect", tab: "questions" } },
 };
 
+/** A search result is transient. Keep customer text out of URLs and history. */
+export type SearchTarget =
+  | { kind: "review"; id: string; query: string }
+  | { kind: "product"; id: string; name: string | null }
+  | { kind: "question"; id: string };
+
 export interface StudioLocation {
+  readonly target?: SearchTarget;
   readonly route: StudioRouteId;
   /** A tab id valid for `route`, or null for the route's first tab. */
   readonly tab: string | null;

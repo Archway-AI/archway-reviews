@@ -7,7 +7,7 @@ import {
   activeAlertState,
   ActivityView,
 } from "../src/studio/views/ActivityView.tsx";
-import { deferred, mount, settle } from "./dom-harness.tsx";
+import { byText, click, deferred, mount, settle } from "./dom-harness.tsx";
 
 const sample = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
 
@@ -82,4 +82,32 @@ describe("P2-6 activeAlertState", () => {
   it("trusts each alert's flag only after a settled, error-free read", () => {
     expect(activeAlertState(ready)).toBe("ready");
   });
+});
+
+it("opens the failed retail attempt with its reason and response", async () => {
+  const { container } = await openActivity(Promise.resolve([]));
+  const row = byText(container, "tr", /Retail delivery failed/);
+  click(byText(row, "button", "Open"));
+  await settle();
+  expect(row.textContent).toContain("Will try again");
+  const panel = document.querySelector('[role="dialog"]');
+  expect(panel?.textContent).toContain("Partner endpoint returned 502");
+  expect(panel?.textContent).toContain("Last response: 502");
+});
+
+it("starts with six activities and focuses the first new row after Show more", async () => {
+  const { container } = await openActivity(sample.getModerationAlerts({ activeOnly: false }));
+  const rows = () => container.querySelectorAll("tbody tr").length;
+  expect(rows()).toBe(6);
+  for (const row of container.querySelectorAll("tbody tr")) {
+    expect(row.querySelector("td:first-child span")?.classList.contains("whitespace-nowrap")).toBe(
+      true,
+    );
+  }
+  const more = byText(container, "button", "Show more");
+  more.focus();
+  click(more);
+  await settle();
+  expect(rows()).toBeGreaterThan(6);
+  expect(document.activeElement).toBe(container.querySelectorAll("tbody tr")[6]);
 });

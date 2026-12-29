@@ -99,7 +99,7 @@ describe("moderation policy refresh after a conflict (P1 #3)", () => {
 
   it("renders the refreshed server policy values", () => {
     const html = render(<ModerationPanel />, new Map([["exportProfile", otherEditor]]));
-    expect(html).toContain('value="12"');
+    expect(html).toContain(">12 hours<");
   });
 });
 
@@ -221,22 +221,23 @@ describe("historical alerts when active alerts fail (P2 #6)", () => {
   it("shows the active-alert failure in an alert with a retry button", () => {
     const html = render(
       <ActivityLog
-        entries={buildActivityEntries([alert], [], [], "error")}
+        entries={buildActivityEntries([alert, { ...alert, id: "alert-2" }], [], [], "error")}
         filter="all"
         onFilter={() => undefined}
         errors={[
           {
             kind: "alert",
-            label: "the status of moderation alerts",
+            label: "The status of moderation alerts",
             copy: { title: "x", description: "Try again in a moment." },
             onRetry: () => undefined,
           },
         ]}
       />,
     );
-    expect(html).toContain("Couldn&#x27;t load the status of moderation alerts.");
+    expect(html).toContain("The status of moderation alerts could not load.");
     expect(html).toContain("Try again");
     expect(html).toContain("Status unavailable");
+    expect(html).toContain("2 of 2 events");
     expect(html).not.toContain("Needs a decision");
   });
 });

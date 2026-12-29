@@ -268,7 +268,7 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
     it("executes all 6 SECURITY DEFINER functions cleanly under reviews_app and resists pg_temp table and domain shadowing", async () => {
       const tag = randomBytes(4).toString("hex");
       const shopDomain = `hardened-${tag}.myshopify.com`;
-      const shopId = `${100_000_000 + Math.floor(Math.random() * 800_000_000)}`;
+      const shopId = "100000001";
       const fallbackDomain = `fallback-${tag}.myshopify.com`;
       const commerceOrg = `Commerce-Org-${tag}`;
       const tokenHash = `tok-${randomUUID()}`;

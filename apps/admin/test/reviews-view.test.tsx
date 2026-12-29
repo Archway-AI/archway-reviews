@@ -41,7 +41,11 @@ const queueItems: readonly ModerationItem[] = [
         body: "Call me at 555 0100 about the kettle.",
         submittedAt: new Date("2026-12-01T12:00:00Z"),
         screening: "flagged",
-        flags: [{ id: "flag-1", check: "personal_info", span: "555 0100", status: "open" }],
+        flags: [
+          { id: "flag-1", check: "personal_info", span: "555 0100", status: "open" },
+          { id: "flag-2", check: "spam_links", span: "example.com", status: "upheld" },
+          { id: "flag-3", check: "personal_info", span: "a@example.com", status: "cleared" },
+        ],
       },
       media: [{ id: "media-1", kind: "image", status: "pending", width: 640, height: 480 }],
     },
@@ -73,6 +77,37 @@ describe("blind queue", () => {
     <BlindQueueList items={queueItems} onPublish={() => undefined} onReject={() => undefined} />,
   );
 
+  it("shows the publication deadline separately from the decision target", () => {
+    const content = renderToStaticMarkup(
+      <BlindQueueList
+        items={queueItems}
+        formatDate={(date) => date.toISOString().slice(0, 10)}
+        alerts={[
+          {
+            id: "a",
+            reviewId: "rev-1",
+            revisionN: 2,
+            active: true,
+            kind: "decision_sla",
+            subjectKind: "product",
+            productId: "sku-pour-over-kettle",
+            screening: "flagged",
+            flagChecks: [],
+            submittedAt: new Date("2026-12-01"),
+            dueAt: new Date("2026-12-03"),
+            triggeredAt: new Date("2026-12-03"),
+            deadlineAt: new Date("2026-12-15"),
+            deadlineDays: 14,
+            decisionSlaHours: 48,
+            policyVersion: 2,
+          },
+        ]}
+      />,
+    ).replace(/<[^>]*>/g, "");
+    expect(content).toContain("Overdue");
+    expect(content).toContain("Publishes 2026-12-15");
+    expect(content).not.toContain("sku-");
+  });
   it("shows no stars, rating attributes, or rating words", () => {
     expect(html).not.toContain("<svg");
     expect(html).not.toContain("data-rating");
@@ -81,17 +116,19 @@ describe("blind queue", () => {
   });
 
   it("shows flags, the published comparison, and decision buttons", () => {
-    expect(html).toContain("Personal information: Open");
+    expect(html).toContain("Has a phone number · Open");
+    expect(html).toContain("Has a link · Confirmed");
+    expect(html).toContain("Has an email address · Cleared");
     expect(html).toContain("Currently published");
     expect(html).toContain("Pending edit");
     expect(html).toContain("Publish");
-    expect(html).toContain("Reject…");
+    expect(html).toContain("Reject");
     expect(html).toContain("Preview media");
     expect(html).toContain("Reject media");
   });
 
   it("shows the empty state", () => {
-    expect(renderToStaticMarkup(<BlindQueueList items={[]} />)).toContain("All caught up.");
+    expect(renderToStaticMarkup(<BlindQueueList items={[]} />)).toContain("No reviews waiting");
   });
 });
 
@@ -270,11 +307,11 @@ describe("decided reviews", () => {
         <ReviewsView />
       </StudioProvider>,
     );
-    expect(html).toContain("Showing 1 to 1 of 11");
-    expect(html).toContain("Previous");
-    expect(html).toContain("Next");
+    expect(html).toContain("1 of 11");
+    expect(html).not.toContain("Previous");
+    expect(html).toContain("Show more");
     expect(html).toContain('data-rating="4"');
-    expect(html).toContain("overflow-x-auto");
+    expect(html).toContain('data-slot="data-table"');
   });
 
   it("shows the whole review, its own date and your latest reply in the row", () => {
@@ -337,13 +374,15 @@ describe("decided reviews", () => {
       </StudioProvider>,
     );
     expect(html).toContain('data-queue-item="rev-1"');
-    expect(html).toContain("Active only");
+    expect(html).not.toContain("Moderation alerts");
+    expect(html).not.toContain("Decision overdue");
     expect(html).not.toContain("data-rating");
   });
 });
 
 describe("questions and AI", () => {
-  it("renders the Q&A tab and summary controls", () => {
+  it("opens a linked published question with answer and summary controls", () => {
+    const qa = runtime("qa");
     const preload = new Map<string, unknown>([
       [
         qaQueueKey("all", ""),
@@ -361,14 +400,17 @@ describe("questions and AI", () => {
       ],
     ]);
     const html = renderToStaticMarkup(
-      <StudioProvider runtime={runtime("qa")} preload={preload}>
+      <StudioProvider
+        runtime={{ ...qa, location: { ...qa.location, target: { kind: "question", id: "q-1" } } }}
+        preload={preload}
+      >
         <ReviewsView />
       </StudioProvider>,
     );
     expect(html).toContain("Is it food safe?");
     expect(html).toContain("Post answer");
     expect(html).toContain("Generate summary");
-    expect(html).toContain("Review and edit AI drafts before publishing.");
+    expect(html).toContain("A new summary replaces the one shoppers can see.");
   });
 
   it("shows balanced themes and the review range", () => {
@@ -391,8 +433,8 @@ describe("questions and AI", () => {
     );
     expect(html).toContain("Steady pour");
     expect(html).toContain("Hot handle");
-    expect(html).toContain("Based on 6 reviews, rated 2 to 5 stars.");
-    expect(html).toContain("Regenerate");
+    expect(html).toContain("From 6 published reviews. Read it before you use it.");
+    expect(html).toContain("Write it again");
   });
 
   it("lists questions without crashing on an empty list", () => {
@@ -405,7 +447,7 @@ describe("questions and AI", () => {
 it("keeps the route's tab ids, with All reviews first", () => {
   expect(STUDIO_ROUTES.reviews.tabs).toEqual([
     { id: "published", label: "All reviews" },
-    { id: "queue", label: "Needs review" },
-    { id: "qa", label: "Q&A" },
+    { id: "queue", label: "Waiting" },
+    { id: "qa", label: "Questions" },
   ]);
 });

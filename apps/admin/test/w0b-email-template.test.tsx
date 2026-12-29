@@ -104,9 +104,7 @@ const alerts = (root: ParentNode) =>
 describe("Email template tab", () => {
   it("opens with the default template and renders it with the store's name", async () => {
     const root = await openEmailTab(fakeClient());
-    expect(byText(root, '[role="tab"]', "Email template").getAttribute("aria-selected")).toBe(
-      "true",
-    );
+    expect(byText(root, '[role="tab"]', "Email").getAttribute("aria-selected")).toBe("true");
     expect(field(root, "Heading").value).toBe(DEFAULT_EMAIL_TEMPLATE.heading);
     expect(field(root, "Subject").value).toBe(DEFAULT_EMAIL_TEMPLATE.subjectTemplate);
     expect(subject(root)).toBe(`How was your order from ${STORE}?`);
@@ -137,7 +135,12 @@ describe("Email template tab", () => {
     setValue(field(root, "Subject"), "Your {{productTitle}} from {{storeName}}");
     expect(subject(root)).toBe(`Your Sample product from ${STORE}`);
     click(button(root, "Reminder"));
-    expect(subject(root)).toBe(`Quick reminder: share your review with ${STORE}`);
+    expect(field(root, "Subject").value).toBe("A quick reminder from {{storeName}}");
+    expect(subject(root)).toBe(`A quick reminder from ${STORE}`);
+    setValue(field(root, "Subject"), "Only a reminder");
+    expect(subject(root)).toBe("Only a reminder");
+    click(button(root, "First"));
+    expect(subject(root)).toBe(`Your Sample product from ${STORE}`);
   });
 
   it("previews the saved store language and keeps temporary overrides out of the template", async () => {
@@ -167,7 +170,7 @@ describe("Email template tab", () => {
     expect(subject(root)).toBe(`تذكير أخير: كيف كان طلبك من ${STORE}؟`);
     expect(srcdoc(root)).toContain('<html lang="ar" dir="rtl">');
     selectValue(choice, "");
-    click(button(root, "First email"));
+    click(button(root, "First"));
     expect(subject(root)).toBe(original);
     expect(srcdoc(root)).toContain("Keep this heading");
     expect(french.profile.widgets.defaultLocale).toBe("fr");
@@ -178,7 +181,7 @@ describe("Email template tab", () => {
     const root = await openEmailTab(fakeClient());
     expect(frame(root).dataset.previewDevice).toBe("desktop");
     expect(frame(root).className).toContain("w-[600px]");
-    click(button(root, "Mobile"));
+    click(button(root, "Phone"));
     expect(frame(root).dataset.previewDevice).toBe("mobile");
     expect(frame(root).className).toContain("w-[375px]");
   });
@@ -259,18 +262,18 @@ describe("Email template tab", () => {
     expect(RATING_GATED_COPY).toContain("same review form");
     expect(button(root, "Review changes").disabled).toBe(true);
     setValue(field(root, "Send to"), "owner@fieldworkgoods.example.com");
-    expect(button(root, "Send test email").disabled).toBe(true);
+    expect(button(root, "Send test").disabled).toBe(true);
     expect(planProfile).not.toHaveBeenCalled();
   });
 
   it("rejects a logo that is not https and a malformed accent color", async () => {
     const root = await openEmailTab(fakeClient());
-    setValue(field(root, "Logo URL"), "http://fieldworkgoods.example.com/logo.png");
+    setValue(field(root, "Logo address"), "http://fieldworkgoods.example.com/logo.png");
     expect(alerts(root).join(" ")).toContain("https://");
     setValue(field(root, "Accent color"), "#12");
     expect(alerts(root).join(" ")).toContain("hex color");
     expect(button(root, "Review changes").disabled).toBe(true);
-    setValue(field(root, "Logo URL"), "https://fieldworkgoods.example.com/logo.png");
+    setValue(field(root, "Logo address"), "https://fieldworkgoods.example.com/logo.png");
     setValue(field(root, "Accent color"), "1a2b3c");
     expect(field(root, "Accent color").value).toBe("#1A2B3C");
     expect(alerts(root)).toEqual([]);
@@ -306,7 +309,9 @@ describe("Email template tab", () => {
         emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, heading: "How was it?" },
       },
     });
-    expect(root.querySelector("[data-plan-changes]")?.textContent).toContain("Email template");
+    expect(document.body.querySelector("[data-plan-changes]")?.textContent).toContain(
+      "Email template",
+    );
   });
 
   it("resets the draft to the defaults", async () => {
@@ -316,9 +321,9 @@ describe("Email template tab", () => {
       requestPolicy: { ...policy, emailTemplate: saved },
     });
     const root = await openEmailTab(fakeClient({ exportProfile: async () => withTemplate }));
-    expect(field(root, "Button label").value).toBe("Review now");
-    click(button(root, "Reset to defaults"));
-    expect(field(root, "Button label").value).toBe(DEFAULT_EMAIL_TEMPLATE.ctaLabel);
+    expect(field(root, "Button").value).toBe("Review now");
+    click(button(root, "Use defaults"));
+    expect(field(root, "Button").value).toBe(DEFAULT_EMAIL_TEMPLATE.ctaLabel);
     expect(button(root, "Review changes").disabled).toBe(false);
   });
 
@@ -328,9 +333,11 @@ describe("Email template tab", () => {
     setValue(field(root, "Heading"), "How was your order?");
     click(button(root, "Review changes"));
     await settle();
-    const changes = root.querySelector("[data-plan-changes]")?.textContent ?? "";
+    const changes = document.body.querySelector("[data-plan-changes]")?.textContent ?? "";
     expect(changes).toContain("Email template");
-    click(button(root, "Approve and apply"));
+    expect(document.body.textContent).toContain("Your live store will not change");
+    expect(document.body.textContent).not.toContain("They go live");
+    click(button(document.body, "Apply changes"));
     await settle();
     const after = await client.exportProfile();
     expect(after.profile.requestPolicy.emailTemplate?.heading).toBe("How was your order?");
@@ -343,7 +350,7 @@ async function sendWith(reply: () => Promise<RequestEmailTestSendResult>) {
   return { root, sendTestRequestEmail };
 }
 
-describe("Send test email", () => {
+describe("Send test", () => {
   const ADDRESS = "owner@fieldworkgoods.example.com";
 
   it("captures the displayed language at the explicit test action, even if preview changes", async () => {
@@ -353,7 +360,7 @@ describe("Send test email", () => {
     selectValue(choice, "de");
     setValue(field(root, "Send to"), ADDRESS);
     expect(sendTestRequestEmail).not.toHaveBeenCalled();
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     selectValue(choice, "ja");
     expect(button(root, "Sending…").disabled).toBe(true);
     pending.resolve({ sent: true, status: "sent", provider: "capture", subject: "[Test] Hallo" });
@@ -373,11 +380,11 @@ describe("Send test email", () => {
       provider: "resend",
       subject: "[Test] Hi",
     }));
-    expect(button(root, "Send test email").disabled).toBe(true);
+    expect(button(root, "Send test").disabled).toBe(true);
     setValue(field(root, "Heading"), "Quick question");
     click(button(root, "Reminder"));
     setValue(field(root, "Send to"), ` ${ADDRESS} `);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     expect(sendTestRequestEmail).toHaveBeenCalledWith({
       to: ADDRESS,
@@ -398,7 +405,7 @@ describe("Send test email", () => {
       subject: "[Test] Hi",
     }));
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     const receipt = root.querySelector("[data-test-send-result]");
     expect(receipt?.getAttribute("data-test-send-result")).toBe("queued");
@@ -415,7 +422,7 @@ describe("Send test email", () => {
       subject: "[Test] Hi",
     }));
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     const message = root.querySelector("[data-test-send-result]")?.textContent;
     expect(message).toContain(`Klaviyo accepted the test event for ${ADDRESS}.`);
@@ -431,11 +438,11 @@ describe("Send test email", () => {
       subject: "[Test] Hi",
     }));
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     const message = root.querySelector("[data-test-send-result]")?.textContent ?? "";
-    expect(message).toContain("Test mode captured");
-    expect(message).toContain("instead of delivering");
+    expect(message).toContain("Test email captured");
+    expect(message).toContain("No email was sent.");
   });
 
   it("names the reason when the provider refuses", async () => {
@@ -447,7 +454,7 @@ describe("Send test email", () => {
       suppressReason: "missing_postal_address",
     }));
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     expect(root.querySelector('[data-test-send-result="refused"]')?.textContent).toBe(
       "English · Not sent. Amazon SES refused it: missing postal address.",
@@ -455,6 +462,7 @@ describe("Send test email", () => {
   });
 
   it.each([
+    [401, "unauthorized", "Your session expired. Reload the page to sign in again."],
     [403, "actor_not_allowed", "Only leads and moderators can send test emails."],
     [429, "rate_limited", "Wait a minute before sending another test."],
     [400, "invalid_content", "Check the email address and the template, then try again."],
@@ -463,7 +471,7 @@ describe("Send test email", () => {
       throw new ReviewsAdminApiError(status, code, "refused");
     });
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     await settle();
     expect(root.querySelector('[data-test-send-result="error"]')?.textContent).toBe(copy);
   });
@@ -472,13 +480,13 @@ describe("Send test email", () => {
     const pending = deferred<RequestEmailTestSendResult>();
     const { root, sendTestRequestEmail } = await sendWith(() => pending.promise);
     setValue(field(root, "Send to"), ADDRESS);
-    click(button(root, "Send test email"));
+    click(button(root, "Send test"));
     expect(button(root, "Sending…").disabled).toBe(true);
     click(button(root, "Sending…"));
     expect(sendTestRequestEmail).toHaveBeenCalledTimes(1);
     pending.resolve({ sent: true, status: "sent", provider: "resend", subject: "[Test] Hi" });
     await settle();
-    expect(button(root, "Send test email").disabled).toBe(false);
+    expect(button(root, "Send test").disabled).toBe(false);
   });
 });
 

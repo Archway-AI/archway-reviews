@@ -30,6 +30,14 @@ const aliasCsvRow = (ref: string, product: string, reply: string, reject = false
     "2025-01-01",
   ].join(",");
 
+const okendoRow = (visibility: string, variant: string) =>
+  "ReviewId,ProductId,VariantId,Rating,Body,Reply,ReplyIsPublic,Status,DateCreated\n" +
+  "r1,shopify-511," +
+  variant +
+  ",5,Great,Thank you," +
+  visibility +
+  ",approved,2025-01-01";
+
 describe("Review migrations and operator views", () => {
   let w: World;
   beforeAll(async () => {
@@ -257,14 +265,7 @@ describe("Review migrations and operator views", () => {
   it("preserves explicit variants, prevents reassignment and withdraws a restricted reply on overlap", async () => {
     const { id } = await w.tenant();
     const svc = importer();
-    const csv = (visibility: string, variant: string) =>
-      "ReviewId,ProductId,VariantId,Rating,Body,Reply,ReplyIsPublic,Status,DateCreated\n" +
-      "r1,shopify-511," +
-      variant +
-      ",5,Great,Thank you," +
-      visibility +
-      ",approved,2025-01-01";
-    await svc.importOkendoCsv(id, csv("true", "shopify-41"));
+    await svc.importOkendoCsv(id, okendoRow("true", "shopify-41"));
     const check = async () =>
       (
         await w.pool.query(
@@ -273,14 +274,16 @@ describe("Review migrations and operator views", () => {
         )
       ).rows;
     expect(await check()).toEqual([{ variant_id: "41", shown_on_site: true }]);
-    expect((await svc.previewCsv!(id, "okendo_csv", csv("true", "42"))).rows[0]).toMatchObject({
+    expect(
+      (await svc.previewCsv!(id, "okendo_csv", okendoRow("true", "42"))).rows[0],
+    ).toMatchObject({
       action: "reject",
       reason: "variant_conflict",
     });
-    expect((await svc.importOkendoCsv(id, csv("true", "42"))).counts.unmapped).toBe(1);
-    await svc.importOkendoCsv(id, csv("false", "41"));
+    expect((await svc.importOkendoCsv(id, okendoRow("true", "42"))).counts.unmapped).toBe(1);
+    await svc.importOkendoCsv(id, okendoRow("false", "41"));
     expect(await check()).toEqual([{ variant_id: "41", shown_on_site: false }]);
-    await svc.importOkendoCsv(id, csv("yes", "41"));
+    await svc.importOkendoCsv(id, okendoRow("yes", "41"));
     expect(await check()).toEqual([{ variant_id: "41", shown_on_site: false }]);
     const conflict =
       "ReviewId,ProductId,VariantId,Variant ID,Rating,Body,Status\nr2,511,41,42,4,Fine,approved";

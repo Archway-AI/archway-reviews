@@ -60,6 +60,7 @@ import {
   reserveMediaUploadIntent,
 } from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { storefrontRoot } from "../domain/qr-link.ts";
 import { reviewableOrder } from "./reviewable-order.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -94,6 +95,7 @@ export interface CollectionFormView {
   readonly orderId: string;
   /** The request policy's sender name. */
   readonly storeName: string | null;
+  readonly shopUrl?: string;
   readonly accentColor: EmailAccentColor;
   readonly logoUrl: string | null;
   /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
@@ -649,6 +651,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         order,
         policy,
         defaultLocale,
+        shopUrl,
         program,
         reviewed,
         questions,
@@ -671,6 +674,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           variants: current.variants,
           policy: current.policy,
           defaultLocale: profile?.widgets.defaultLocale,
+          shopUrl: profile ? storefrontRoot(profile.host)?.href : undefined,
           program: await getProgram(db, tenantId),
           reviewed: existingReviews,
           mediaTargets:
@@ -731,6 +735,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         storeName: policy.senderName,
         accentColor: template.accentColor,
         logoUrl: template.logoUrl,
+        ...(includeMediaBindings && shopUrl ? { shopUrl } : {}),
         incentiveDisclosure: reward?.disclosureText ?? null,
         ...(claims.offer === undefined && reward && ref ? { incentiveVersion: ref } : {}),
         incentiveRequiresMedia: reward?.requireMedia ?? false,

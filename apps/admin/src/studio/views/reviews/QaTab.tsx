@@ -1,8 +1,14 @@
-import { Badge, Button } from "@archwayai/ui";
-import { useRef, useState } from "react";
+import { ProductPicker } from "./ProductPicker.tsx";
+import { TriangleAlert } from "lucide-react";
+import { Checkbox, EmptyState } from "@archwayai/ui";
+import { catalogName, useCatalogProducts } from "../catalog/products.ts";
+import { initialsOf } from "../../session.ts";
+import { productLabel } from "./product.ts";
+import { Badge, Button, FilterChips, ListControls, SelectField } from "@archwayai/ui";
+import { useEffect, useRef, useState } from "react";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import type { AdminAiSummary, AdminQaQuestion } from "../../../client.ts";
-import { useAction, useResource, useStudio } from "../../runtime.tsx";
+import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
 import { Empty, Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
 import { LINT_COPY } from "./content-errors.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
@@ -11,10 +17,10 @@ import { AnswerList } from "./QaAnswers.tsx";
 export type QaFilter = AdminQaQuestion["state"] | "all";
 
 export const QA_FILTERS: readonly { readonly id: QaFilter; readonly label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "pending", label: "Pending" },
+  { id: "pending", label: "Waiting" },
   { id: "published", label: "Published" },
   { id: "hidden", label: "Hidden" },
+  { id: "all", label: "All" },
 ];
 
 export const QA_PAGE_SIZE = 50;
@@ -30,12 +36,22 @@ export function qaQueueKey(filter: QaFilter, productId: string, offset = 0): str
   })}`;
 }
 
-const STATE_TONES = { pending: "warn", published: "ok", hidden: "neutral" } as const;
-const STATE_LABELS = { pending: "Pending", published: "Published", hidden: "Hidden" } as const;
+const EMPTY_FILTER = {
+  pending: "Nothing waiting for a decision",
+  published: "No published questions",
+  hidden: "No hidden questions",
+} as const;
 
-export const AI_REVIEW_NOTE = "Review and edit AI drafts before publishing.";
+const STATE_TONES = { pending: "warn", published: "ok", hidden: "idle" } as const;
+const STATE_LABELS = { pending: "Waiting", published: "Published", hidden: "Hidden" } as const;
 
-function MerchantAnswerComposer(props: { readonly question: AdminQaQuestion }) {
+export const AI_REVIEW_NOTE =
+  "Uses at least three published reviews. A new summary replaces the one shoppers can see.";
+
+function MerchantAnswerComposer(props: {
+  readonly question: AdminQaQuestion;
+  readonly hide: React.ReactNode;
+}) {
   const { client } = useStudio();
   const [body, setBody] = useState("");
   const [name, setName] = useState("");
@@ -63,7 +79,7 @@ function MerchantAnswerComposer(props: { readonly question: AdminQaQuestion }) {
     },
   );
   return (
-    <div className="max-w-[70ch] min-w-0 space-y-2 rounded-ds-sm bg-ds-subtle p-3">
+    <div className="max-w-[70ch] min-w-0 space-y-2 border-t border-ds-line pt-3">
       <Field label="Your answer">
         {(id) => (
           <textarea
@@ -97,23 +113,25 @@ function MerchantAnswerComposer(props: { readonly question: AdminQaQuestion }) {
             </p>
           ))}
           <label className="flex items-start gap-2">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={override}
-              onChange={(event) => setOverride(event.target.checked)}
+              onCheckedChange={(checked) => setOverride(checked === true)}
             />
             <span>I reviewed this warning and want to post anyway.</span>
           </label>
         </div>
       ) : null}
-      <Button
-        size="sm"
-        variant="primary"
-        disabled={body.trim() === "" || (!lint.clean && !override) || answer.disabled}
-        onClick={() => void answer.run()}
-      >
-        {answer.pending ? "Posting…" : "Post answer"}
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={body.trim() === "" || (!lint.clean && !override) || answer.disabled}
+          onClick={() => void answer.run()}
+        >
+          {answer.pending ? "Posting…" : "Post answer"}
+        </Button>
+        {props.hide}
+      </div>
     </div>
   );
 }
@@ -123,7 +141,7 @@ export function QuestionList(props: {
   readonly formatTime: (at: Date | string | null | undefined) => string;
   readonly pending?: boolean;
   readonly onModerate?: (question: AdminQaQuestion, state: "published" | "hidden") => void;
-  readonly renderAnswers?: (question: AdminQaQuestion) => React.ReactNode;
+  readonly renderAnswers?: (question: AdminQaQuestion, hide: React.ReactNode) => React.ReactNode;
 }) {
   if (props.questions.length === 0)
     return (
@@ -132,49 +150,67 @@ export function QuestionList(props: {
         description="Customer questions appear here as they arrive."
       />
     );
+  const hide = (question: AdminQaQuestion) =>
+    question.state !== "hidden" ? (
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={props.pending}
+        onClick={() => props.onModerate?.(question, "hidden")}
+      >
+        Hide
+      </Button>
+    ) : null;
   return (
     <ul className="min-w-0 space-y-3">
-      {props.questions.map((question) => (
+      {props.questions.map((question, index) => (
         <li
           key={question.id}
+          id={"question-" + question.id}
+          tabIndex={-1}
           data-question={question.id}
           className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-4"
         >
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">
-              {question.authorDisplayName ?? "Anonymous"} · {question.productId}
-            </span>
+            <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
+              <span
+                aria-hidden="true"
+                className="grid size-8 shrink-0 place-items-center rounded-full bg-ds-subtle text-xs"
+              >
+                {initialsOf(question.authorDisplayName ?? "Anonymous")}
+              </span>
+              <span>
+                {question.authorDisplayName ?? "Anonymous"}
+                <span className="block text-xs font-normal text-ds-muted">
+                  {productLabel(question.productId, question.productName)}, asked{" "}
+                  {props.formatTime(question.submittedAt)}
+                </span>
+              </span>
+            </div>
             <Badge tone={STATE_TONES[question.state]}>{STATE_LABELS[question.state]}</Badge>
           </div>
           <p className="max-w-[70ch] text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
             {question.body}
           </p>
-          <p className="text-xs text-ds-muted tabular-nums">
-            Asked {props.formatTime(question.submittedAt)}
-          </p>
+          {props.renderAnswers?.(question, hide(question))}
           <div className="flex flex-wrap gap-2">
+            {question.state !== "published" ? (
+              <p className="w-full text-[13px] leading-[18px] text-ds-dim">
+                Publish this question before writing an answer.
+              </p>
+            ) : null}
             {question.state !== "published" ? (
               <Button
                 size="sm"
-                variant="primary"
+                variant={index === 0 && question.state === "pending" ? "primary" : "secondary"}
                 disabled={props.pending}
                 onClick={() => props.onModerate?.(question, "published")}
               >
-                Publish
+                Publish question
               </Button>
             ) : null}
-            {question.state !== "hidden" ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={props.pending}
-                onClick={() => props.onModerate?.(question, "hidden")}
-              >
-                Hide
-              </Button>
-            ) : null}
+            {question.state !== "published" || !props.renderAnswers ? hide(question) : null}
           </div>
-          {props.renderAnswers?.(question)}
         </li>
       ))}
     </ul>
@@ -214,94 +250,126 @@ export function QaPagination(props: {
 }
 
 export function AiSummaryCard(props: {
+  readonly error?: unknown;
   readonly summary: AdminAiSummary | null;
   readonly pending?: boolean;
   readonly productId: string;
   readonly onProductChange?: (productId: string) => void;
-  readonly products?: readonly string[];
+  readonly products?: readonly { value: string; label: string }[];
   readonly onGenerate?: ((force: boolean) => void) | undefined;
 }) {
   const { summary } = props;
+  const [manual, setManual] = useState(false);
+  const [chosenName, setChosenName] = useState<string | null>(null);
   const hasProduct = props.productId.trim() !== "";
   return (
-    <SectionCard
-      title="Product review summary"
-      description="Short summary of positive and critical themes for one product."
-    >
+    <SectionCard title="What reviews say">
       <Field label="Product">
         {(id) => (
-          <>
-            <input
-              id={id}
-              list={`${id}-skus`}
-              className={inputClass}
-              placeholder="sku-pour-over-kettle"
-              value={props.productId}
-              onChange={(event) => props.onProductChange?.(event.target.value)}
-            />
-            <datalist id={`${id}-skus`}>
-              {(props.products ?? []).map((sku) => (
-                <option key={sku} value={sku} />
-              ))}
-            </datalist>
-          </>
+          <SelectField
+            id={id}
+            placeholder="Choose a product"
+            value={manual ? "other" : props.productId ? "product:" + props.productId : ""}
+            options={[
+              ...(props.products ?? []).map((p) => ({ ...p, value: "product:" + p.value })),
+              { value: "other", label: "Other product…" },
+            ]}
+            onValueChange={(v) => {
+              setManual(v === "other");
+              props.onProductChange?.(v === "other" ? "" : v.slice("product:".length));
+            }}
+          />
         )}
       </Field>
-      <p className="text-xs text-ds-muted">{AI_REVIEW_NOTE}</p>
+      {manual ? (
+        <>
+          <Field label="Find a product">
+            {(id) => (
+              <ProductPicker
+                id={id}
+                placeholder="Find a product"
+                value={hasProduct ? { id: props.productId, name: chosenName } : null}
+                pageReviews={(props.products ?? []).map((p) => ({
+                  productId: p.value,
+                  productName: p.label,
+                }))}
+                onChange={(product) => {
+                  setChosenName(product?.name ?? null);
+                  props.onProductChange?.(product?.id ?? "");
+                }}
+              />
+            )}
+          </Field>
+          <details>
+            <summary className="cursor-pointer text-sm">For developers</summary>
+            <Field label="Product ID">
+              {(id) => (
+                <input
+                  id={id}
+                  className={inputClass}
+                  value={props.productId}
+                  onChange={(e) => {
+                    setChosenName(null);
+                    props.onProductChange?.(e.target.value);
+                  }}
+                />
+              )}
+            </Field>
+          </details>
+        </>
+      ) : null}
+      {summary ? (
+        <div data-ai-summary="" className="space-y-3 text-sm">
+          {[
+            { title: "Good", themes: summary.positiveThemes },
+            { title: "Not so good", themes: summary.criticalThemes },
+          ].map(({ title, themes }) => (
+            <div key={title}>
+              <p className="font-medium">{title}</p>
+              <p>{themes.length ? themes.join(". ") : "None found"}</p>
+            </div>
+          ))}
+          <p className="text-[13px] leading-[18px] text-ds-dim">
+            From {summary.sourceReviewCount} published reviews. Read it before you use it.
+          </p>
+          <p className="text-xs text-ds-muted">A new summary replaces the one shoppers can see.</p>
+        </div>
+      ) : (
+        <p className="text-xs text-ds-muted">{AI_REVIEW_NOTE}</p>
+      )}
+      {props.error ? (
+        <p role="alert" className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm">
+          <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+          <strong>{describeError(props.error).title}</strong>{" "}
+          {describeError(props.error).title === "Too few published reviews to summarize"
+            ? "Choose another product. "
+            : null}
+          {describeError(props.error).description}
+        </p>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
-          variant="primary"
+          variant="secondary"
           disabled={!hasProduct || props.pending || !props.onGenerate}
           onClick={() => props.onGenerate?.(summary !== null)}
         >
-          {props.pending ? "Working…" : summary ? "Regenerate" : "Generate summary"}
+          {props.pending ? "Working…" : summary ? "Write it again" : "Generate summary"}
         </Button>
       </div>
-      {summary ? (
-        <div data-ai-summary="" className="min-w-0 space-y-3">
-          <p className="max-w-[70ch] text-sm [overflow-wrap:anywhere]">{summary.summaryText}</p>
-          <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-            <ThemePills title="Positive themes" tone="ok" themes={summary.positiveThemes} />
-            <ThemePills title="Critical themes" tone="warn" themes={summary.criticalThemes} />
-          </div>
-          <p className="text-xs text-ds-muted tabular-nums">
-            Based on {summary.sourceReviewCount} reviews, rated {summary.minRatingSeen} to{" "}
-            {summary.maxRatingSeen} stars.
-          </p>
-        </div>
-      ) : null}
     </SectionCard>
-  );
-}
-
-function ThemePills(props: {
-  readonly title: string;
-  readonly tone: "ok" | "warn";
-  readonly themes: readonly string[];
-}) {
-  return (
-    <div className="min-w-0 space-y-1">
-      <p className="text-xs font-medium text-ds-muted">{props.title}</p>
-      {props.themes.length === 0 ? (
-        <p className="text-xs text-ds-dim">None found</p>
-      ) : (
-        <div className="flex min-w-0 flex-wrap gap-1.5">
-          {props.themes.map((theme) => (
-            <Badge key={theme} tone={props.tone}>
-              {theme}
-            </Badge>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }
 
 export function QaTab() {
   const { client } = useStudio();
   const formatTime = useStoreTime();
-  const [filter, setFilter] = useState<QaFilter>("all");
+  const {
+    location: { target },
+  } = useStudio();
+  const { setup } = useStudio();
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<QaFilter>(target?.kind === "question" ? "all" : "pending");
   const [productSearch, setProductSearch] = useState("");
   const [offset, setOffset] = useState(0);
   const [summaryProduct, setSummaryProduct] = useState("");
@@ -314,110 +382,224 @@ export function QaTab() {
       offset,
     }),
   );
+  const [missing, setMissing] = useState(false);
+  const pendingQuestion = useRef<string | null>(null);
+  useEffect(() => {
+    setMissing(false);
+    if (target?.kind !== "question") return;
+    pendingQuestion.current = target.id;
+    setFilter("all");
+    setProductSearch("");
+    setOffset(0);
+    setQuery("");
+  }, [target]);
+  const loaded = questions.status === "ready" ? questions.data : null;
+  useEffect(() => {
+    if (
+      pendingQuestion.current &&
+      loaded &&
+      filter === "all" &&
+      !productSearch &&
+      !query &&
+      offset === 0
+    ) {
+      const node = document.getElementById("question-" + pendingQuestion.current);
+      pendingQuestion.current = null;
+      setMissing(!node);
+      node?.focus();
+    }
+  }, [target, loaded, filter, productSearch, query, offset]);
   const moderate = useAction(
     (question: AdminQaQuestion, state: "published" | "hidden") =>
       client.moderateQuestion(question.id, state),
     {
+      onSuccess: (result) => {
+        if (result.state === "published" && filter !== "all") {
+          pendingQuestion.current = result.id;
+          setFilter("all");
+          setOffset(0);
+          setProductSearch("");
+          setQuery("");
+        }
+      },
       success: (result) =>
         result.state === "published" ? "Question published" : "Question hidden",
     },
   );
+  const [attemptedProduct, setAttemptedProduct] = useState("");
   const generate = useAction(
     (force: boolean) =>
       client.generateAiSummary(summaryProduct.trim(), force ? { force: true } : undefined),
-    { success: "Summary ready. Review it before use.", onSuccess: setSummary },
+    { success: "Summary ready.", onSuccess: setSummary, errorShownInline: () => true },
   );
+  const catalog = useCatalogProducts();
+  const named = (q: AdminQaQuestion) => ({
+    ...q,
+    productName: q.productName ?? catalogName(catalog, q.productId) ?? null,
+  });
+  const matches = (q: AdminQaQuestion) =>
+    [q.body, q.authorDisplayName, productLabel(q.productId, q.productName)].some((v) =>
+      v?.toLowerCase().includes(query.trim().toLowerCase()),
+    );
   const products =
     questions.status === "ready"
-      ? [...new Set(questions.data.map((question) => question.productId))]
+      ? [
+          ...new Map(
+            questions.data
+              .map(named)
+              .map((q) => [
+                q.productId,
+                { value: q.productId, label: productLabel(q.productId, q.productName) },
+              ]),
+          ).values(),
+        ]
       : [];
 
   return (
     <>
-      <SectionCard
-        title="Customer questions"
-        description="Approve questions before they appear on product pages, then post store replies."
-      >
-        <div className="flex min-w-0 flex-wrap items-end gap-3">
-          <div className="flex flex-wrap gap-2" role="group" aria-label="Question state">
-            {QA_FILTERS.map((option) => (
-              <Button
-                key={option.id}
-                size="sm"
-                variant={filter === option.id ? "primary" : "secondary"}
-                aria-pressed={filter === option.id}
-                onClick={() => {
-                  setFilter(option.id);
+      <ListControls
+        label="Search questions on this page"
+        query={query}
+        placeholder="Search questions"
+        onSearch={setQuery}
+        filters={
+          <Field label="Product ID">
+            {(id) => (
+              <input
+                id={id}
+                className={inputClass}
+                placeholder="All products"
+                value={productSearch}
+                onChange={(event) => {
+                  setProductSearch(event.target.value);
                   setOffset(0);
                 }}
-              >
-                {option.label}
-              </Button>
-            ))}
-          </div>
-          <div className="min-w-0 flex-1 sm:max-w-xs">
-            <Field label="Product (SKU)">
-              {(id) => (
-                <input
-                  id={id}
-                  className={inputClass}
-                  placeholder="All products"
-                  value={productSearch}
-                  onChange={(event) => {
-                    setProductSearch(event.target.value);
-                    setOffset(0);
-                  }}
-                />
-              )}
-            </Field>
-          </div>
-        </div>
-        <ResourceView resource={questions} label="questions">
-          {(rows) => (
-            <div className="min-w-0 space-y-3">
-              <QuestionList
-                questions={rows}
-                formatTime={formatTime}
-                pending={moderate.disabled}
-                onModerate={(question, state) => void moderate.run(question, state)}
-                renderAnswers={(question) => (
-                  <>
-                    <AnswerList question={question} />
-                    {question.state === "published" ? (
-                      <MerchantAnswerComposer question={question} />
-                    ) : null}
-                  </>
+              />
+            )}
+          </Field>
+        }
+      >
+        <FilterChips
+          label="Question state"
+          options={QA_FILTERS.map(({ id, label }) => {
+            const counts = setup.status === "ready" ? setup.data.counts : null;
+            const count =
+              id === "pending"
+                ? counts?.pendingQuestions
+                : id === "hidden"
+                  ? counts?.hiddenQuestions
+                  : id === "published"
+                    ? counts?.publishedQuestions
+                    : counts?.hiddenQuestions != null && counts.publishedQuestions != null
+                      ? counts.pendingQuestions + counts.hiddenQuestions + counts.publishedQuestions
+                      : null;
+            return { value: id, label: count == null ? label : label + " " + count };
+          })}
+          value={filter}
+          onValueChange={(v) => {
+            setFilter(v);
+            setOffset(0);
+          }}
+        />
+      </ListControls>
+      {missing ? (
+        <p role="status" className="rounded-ds-md border border-ds-line p-3 text-sm">
+          <TriangleAlert aria-hidden className="inline size-4 text-ds-danger" />{" "}
+          <strong className="font-medium">This question is no longer in the results.</strong>{" "}
+          <span className="text-[13px] leading-[18px] text-ds-muted">
+            Try another search or refresh the list.
+          </span>
+        </p>
+      ) : null}
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className={questions.status === "error" ? "min-w-0 lg:col-span-2" : "min-w-0"}>
+          <ResourceView
+            resource={questions}
+            label="questions"
+            failureTitle="Questions did not load."
+          >
+            {(rows) => (
+              <div className="min-w-0 space-y-3">
+                {!rows.length &&
+                (filter !== "all" || productSearch.trim() || query || offset > 0) ? (
+                  <EmptyState
+                    title={
+                      filter !== "all" && !productSearch.trim() && !query && !offset
+                        ? EMPTY_FILTER[filter]
+                        : "No matches on this page"
+                    }
+                    secondaryLabel="See all questions"
+                    onSecondary={() => {
+                      setQuery("");
+                      setProductSearch("");
+                      setFilter("all");
+                      setOffset(0);
+                    }}
+                  />
+                ) : query && !rows.map(named).some(matches) ? (
+                  <Empty
+                    title="No matches on this page"
+                    description="Try a different search or another page."
+                  />
+                ) : (
+                  <QuestionList
+                    questions={rows.map(named).filter(matches)}
+                    formatTime={formatTime}
+                    pending={moderate.disabled}
+                    onModerate={(question, state) => void moderate.run(question, state)}
+                    renderAnswers={(question, hide) => (
+                      <>
+                        <AnswerList question={question} />
+                        {question.state === "published" ? (
+                          <MerchantAnswerComposer question={question} hide={hide} />
+                        ) : null}
+                      </>
+                    )}
+                  />
                 )}
-              />
-              <QaPagination
-                offset={offset}
-                count={rows.length}
-                onPrevious={() => setOffset((current) => Math.max(0, current - QA_PAGE_SIZE))}
-                onNext={() =>
-                  setOffset((current) =>
-                    current + QA_PAGE_SIZE > QA_MAX_OFFSET ? current : current + QA_PAGE_SIZE,
-                  )
-                }
-              />
-            </div>
-          )}
-        </ResourceView>
+                <QaPagination
+                  offset={offset}
+                  count={rows.length}
+                  onPrevious={() => setOffset((current) => Math.max(0, current - QA_PAGE_SIZE))}
+                  onNext={() =>
+                    setOffset((current) =>
+                      current + QA_PAGE_SIZE > QA_MAX_OFFSET ? current : current + QA_PAGE_SIZE,
+                    )
+                  }
+                />
+              </div>
+            )}
+          </ResourceView>
+          {questions.status === "error" ? (
+            <OffsetRecovery
+              offset={offset}
+              onPrevious={() => setOffset((current) => Math.max(0, current - QA_PAGE_SIZE))}
+              onFirstPage={() => setOffset(0)}
+            />
+          ) : null}
+        </div>
         {questions.status === "error" ? (
-          <OffsetRecovery
-            offset={offset}
-            onPrevious={() => setOffset((current) => Math.max(0, current - QA_PAGE_SIZE))}
-            onFirstPage={() => setOffset(0)}
-          />
+          <SectionCard title="Waiting and published questions">
+            <p className="text-sm text-ds-muted">Questions unavailable</p>
+          </SectionCard>
         ) : null}
-      </SectionCard>
-      <AiSummaryCard
-        summary={summary !== null && summary.productId === summaryProduct.trim() ? summary : null}
-        pending={generate.pending}
-        productId={summaryProduct}
-        onProductChange={setSummaryProduct}
-        products={products}
-        onGenerate={generate.blocked ? undefined : (force) => void generate.run(force)}
-      />
+        <AiSummaryCard
+          error={attemptedProduct === summaryProduct.trim() ? generate.error : null}
+          summary={summary !== null && summary.productId === summaryProduct.trim() ? summary : null}
+          pending={generate.pending}
+          productId={summaryProduct}
+          onProductChange={setSummaryProduct}
+          products={products}
+          onGenerate={
+            generate.blocked
+              ? undefined
+              : (force) => {
+                  setAttemptedProduct(summaryProduct.trim());
+                  void generate.run(force);
+                }
+          }
+        />
+      </div>
     </>
   );
 }

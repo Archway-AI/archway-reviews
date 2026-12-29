@@ -146,7 +146,7 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       expect(t.sentTo().map((m) => m.subject)).toEqual(
         [
           "How was your order from Test Store?",
-          "Quick reminder: share your review with Test Store",
+          "A quick reminder from Test Store",
           "Last reminder: how was your order from Test Store?",
         ].slice(0, 1 + reminders),
       );
@@ -346,7 +346,10 @@ describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, eng
       expect(t.sentTo()).toHaveLength(2);
 
       if (resume) await t.checkpoint("reminder_2");
-      const token = /\/v1\/collect\/([^"]+)"/.exec(t.capture.htmls.at(-1)!)?.[1];
+      // The order CTA follows any product-specific links.
+      const token = [...t.capture.htmls.at(-1)!.matchAll(/\/v1\/collect\/([^"?]+)[?"]/g)].at(
+        -1,
+      )?.[1];
       expect(token).toBeTruthy();
       const collection = createCollectionService({
         pool: w.pool,

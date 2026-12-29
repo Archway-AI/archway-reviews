@@ -171,7 +171,14 @@ describe("public sampling link", () => {
     expect(await json.json()).toMatchObject({ disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT });
     const html = await publicCall(token, "GET", undefined, "text/html");
     expect(html.headers.get("content-security-policy")).toContain("default-src 'none'");
-    expect(await html.text()).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+    const page = await html.text();
+    expect(page).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+    expect(page.match(/type="radio" name="rating"/g)).toHaveLength(5);
+    expect(page).toContain('id="receipt"');
+    expect(page.indexOf('<form id="review-form">')).toBeLessThan(
+      page.indexOf("<h1>Write a review</h1>"),
+    );
+    expect(page).toContain("<h1>Thank you for your review</h1>");
 
     const posted = await publicCall(token, "POST", { rating: 1, body: "It broke on day one." });
     expect(posted.status).toBeLessThan(300);

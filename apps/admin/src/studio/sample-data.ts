@@ -1,3 +1,4 @@
+import { PLAN_CATALOG, resolveEntitlements, isPlanTier } from "../../../../src/domain/billing.ts";
 import {
   analyticsWindow,
   type AnalyticsRange,
@@ -46,7 +47,6 @@ import {
   parsePlanHashValue,
   validateProfilePlainText,
 } from "../../../../src/domain/config-preconditions.ts";
-import { hasCapability } from "../../../../src/domain/billing.ts";
 import { ReviewError } from "../../../../src/domain/errors.ts";
 import type { CheckoutLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
@@ -755,8 +755,7 @@ function emptyState(now: Date): State {
       codePrefix: "FIELDWORK",
       expiresInDays: 30,
       requireMedia: false,
-      disclosureText:
-        "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).",
+      disclosureText: "Eligible reviews can earn a thank-you coupon, whatever the rating.",
       updatedAt: new Date(now.getTime() - 20 * DAY_MS),
     },
     issuances: [],
@@ -960,88 +959,11 @@ function seedBilling(now: Date): AdminBillingSnapshot {
       billingInterval: "monthly",
       status: "active",
       externalSubscriptionId: "sample-subscription-1001",
-      monthlyOrderLimit: PLAN_ORDER_LIMITS.growth,
+      monthlyOrderLimit: PLAN_CATALOG.growth.monthlyOrderLimit,
       currentPeriodEnd: new Date(now.getTime() + 18 * DAY_MS),
       updatedAt: new Date(now.getTime() - 12 * DAY_MS),
     },
-    entitlements: entitlementsFor("growth", "active"),
-  };
-}
-
-const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], number | null>> = {
-  free: 100,
-  starter: 250,
-  growth: 2000,
-  scale: 10_000,
-  enterprise: null,
-};
-
-const PLAN_CAPABILITIES: Readonly<
-  Record<AdminBillingSubscription["planTier"], AdminBillingSnapshot["entitlements"]["capabilities"]>
-> = {
-  free: {
-    checkoutCro: false,
-    productGroups: false,
-    qaAndAi: false,
-    outboundWebhooks: false,
-    mcpAccess: false,
-    videoReviews: false,
-    incentiveCoupons: false,
-    syndicationChannels: ["google_v2_4"],
-  },
-  starter: {
-    checkoutCro: false,
-    productGroups: false,
-    qaAndAi: false,
-    outboundWebhooks: false,
-    mcpAccess: false,
-    videoReviews: false,
-    incentiveCoupons: false,
-    syndicationChannels: ["google_v2_4"],
-  },
-  growth: {
-    checkoutCro: true,
-    productGroups: true,
-    qaAndAi: true,
-    outboundWebhooks: true,
-    mcpAccess: false,
-    videoReviews: true,
-    incentiveCoupons: true,
-    syndicationChannels: ["google_v2_4", "meta_commerce"],
-  },
-  scale: {
-    checkoutCro: true,
-    productGroups: true,
-    qaAndAi: true,
-    outboundWebhooks: true,
-    mcpAccess: true,
-    videoReviews: true,
-    incentiveCoupons: true,
-    syndicationChannels: ["google_v2_4", "meta_commerce", "tiktok_shop"],
-  },
-  enterprise: {
-    checkoutCro: true,
-    productGroups: true,
-    qaAndAi: true,
-    outboundWebhooks: true,
-    mcpAccess: true,
-    videoReviews: true,
-    incentiveCoupons: true,
-    syndicationChannels: ["google_v2_4", "meta_commerce", "tiktok_shop", "retail_syndication"],
-  },
-};
-
-function entitlementsFor(
-  planTier: AdminBillingSubscription["planTier"],
-  status: AdminBillingSubscription["status"],
-): AdminBillingSnapshot["entitlements"] {
-  return {
-    planTier,
-    status,
-    active: status === "active" || status === "trial",
-    inGracePeriod: false,
-    monthlyOrderLimit: PLAN_ORDER_LIMITS[planTier],
-    capabilities: PLAN_CAPABILITIES[planTier],
+    entitlements: resolveEntitlements({ planTier: "growth", status: "active" }),
   };
 }
 
@@ -1811,6 +1733,13 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       activeAlerts: state.alerts.filter((alert) => isAlertActive(state, alert)).length,
       publishedReviews: publishedFor(state).length,
       decidedReviews: decidedReviews(state).length,
+      rejectedReviews: decidedReviews(state).filter((r) => r.state === "rejected").length,
+      hiddenReviews: decidedReviews(state).filter((r) => r.state === "unpublished").length,
+      publishedQuestions: [...state.questions.values()].filter(
+        (r) => r.question.state === "published",
+      ).length,
+      hiddenQuestions: [...state.questions.values()].filter((r) => r.question.state === "hidden")
+        .length,
       pendingQuestions: [...state.questions.values()].filter(
         (entry) => entry.question.state === "pending",
       ).length,
@@ -2849,7 +2778,7 @@ function createSubscription(
   ctx: Ctx,
   input: Parameters<ReviewsAdminClient["createBillingSubscription"]>[0],
 ): Awaited<ReturnType<ReviewsAdminClient["createBillingSubscription"]>> {
-  if (!(input.planTier in PLAN_ORDER_LIMITS)) fail(422, "invalid_content", { field: "planTier" });
+  if (!isPlanTier(input.planTier)) fail(422, "invalid_content", { field: "planTier" });
   parseHttpsUrl(input.returnUrl, "returnUrl");
   const trialDays = input.trialDays ?? 0;
   if (!Number.isInteger(trialDays) || trialDays < 0 || trialDays > 30) {
@@ -2862,7 +2791,7 @@ function createSubscription(
     billingInterval: input.billingInterval,
     status: "pending",
     externalSubscriptionId: `sample-subscription-${chargeId}`,
-    monthlyOrderLimit: PLAN_ORDER_LIMITS[input.planTier],
+    monthlyOrderLimit: PLAN_CATALOG[input.planTier].monthlyOrderLimit,
     currentPeriodEnd: null,
     updatedAt: at,
   };
@@ -4842,7 +4771,9 @@ function renderRequestEmail(state: State, input: RequestEmailPreviewInput): Requ
     collectUrl: `${SAMPLE_API_URL}${previewCollectPath(locale)}`,
     items: SAMPLE_EMAIL_ITEMS,
     incentiveDisclosure:
-      state.program.enabled && hasCapability(state.billing.entitlements, "incentiveCoupons")
+      state.program.enabled &&
+      state.billing.entitlements.active &&
+      state.billing.entitlements.capabilities.incentiveCoupons
         ? state.program.disclosureText
         : null,
     postalAddress: policy.postalAddress,

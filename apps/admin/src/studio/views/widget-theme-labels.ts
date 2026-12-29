@@ -11,10 +11,10 @@ type ChoiceKey = "starStyle" | "layout" | "colorScheme" | "fontFamily" | "floati
 export const WIDGET_THEME_CHOICE_LABELS: {
   readonly [K in ChoiceKey]: Readonly<Record<WidgetThemeConfig[K], string>>;
 } = {
-  starStyle: { stars: "Classic", rounded: "Rounded", trustpilot: "Trustpilot" },
+  starStyle: { stars: "Filled", rounded: "Rounded", trustpilot: "Trustpilot" },
   layout: { list: "List", grid: "Grid", cards: "Cards" },
-  colorScheme: { light: "Light", dark: "Dark", auto: "Auto" },
-  fontFamily: { inherit: "Store font", system: "System", serif: "Serif" },
+  colorScheme: { light: "Light", dark: "Dark", auto: "Follow the store" },
+  fontFamily: { inherit: "Same as your store", system: "System", serif: "Serif" },
   floatingTabPosition: { left: "Left", right: "Right" },
 };
 

@@ -1,3 +1,4 @@
+import { unavailableReviewLink } from "./unavailable-review-link.ts";
 import { createHash } from "node:crypto";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -20,6 +21,7 @@ import {
   contrastText,
   escapeHtml,
   isEmailAccentColor,
+  safeHttpsUrl,
 } from "../domain/email-template.ts";
 import {
   MAX_IMAGE_BYTES,
@@ -133,29 +135,37 @@ const STAR_FILL_RULES = Array.from(
 const FORM_STYLE = `
 *,*::before,*::after{box-sizing:border-box}
 [hidden]{display:none!important}
-:root{--ink:#1C1917;--body:#44403C;--muted:#69635F;--line:#E7E5E4;--canvas:#F8F7F5;--surface:#FFFFFF;--subtle:#FAFAF9;--edge:#88827E;--selection:var(--selection-light);--star:#B45309;--danger:#B91C1C;--ok:#15803D;color-scheme:light}
+:root{--ink:#1C1917;--body:#44403C;--muted:#69635F;--line:#E7E5E4;--canvas:#F5F5F4;--surface:#FFFFFF;--subtle:#FAFAF9;--edge:#88827E;--selection:var(--selection-light);--star:var(--ink);--danger:#B91C1C;--ok:#15803D;color-scheme:light}
 @media (prefers-color-scheme:dark){
-  :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:#FBBF24;--danger:#FCA5A5;--ok:#86EFAC}
+  :root{color-scheme:dark;--ink:#FAFAF9;--body:#D4D4D8;--muted:#A1A1AA;--line:rgb(250 250 249 / .1);--canvas:#09090B;--surface:#16161A;--subtle:#1C1C21;--edge:#70707A;--selection:var(--selection-dark);--star:var(--ink);--danger:#FCA5A5;--ok:#86EFAC}
 }
-body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
-.wrap{max-width:560px;margin:0 auto;padding:16px 16px 48px}
-.brand{display:flex;align-items:center;min-height:48px;padding:4px 0 16px}
-.brand img{display:block;height:40px;width:auto;max-width:200px;object-fit:contain}
-.brand span{font-size:18px;font-weight:600}
-.panel{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
+body{margin:0;background:var(--surface);color:var(--ink);font:14px/1.43 "Instrument Sans",${PAGE_FONT};-webkit-text-size-adjust:100%}
+.wrap{max-width:592px;margin:0 auto;padding:16px 16px 48px}
+.brand{display:flex;align-items:center;gap:20px;min-height:64px;padding:12px 6%;border-bottom:1px solid var(--line);background:var(--surface)}
+.brand>:first-child{margin-inline-end:auto;overflow-wrap:anywhere;min-width:0}
+.brand a,.brand button{color:var(--body);font:inherit;text-decoration:none;border:0;background:none;cursor:pointer;padding:4px 0}
+.brand a:hover,.brand button:hover{text-decoration:underline}
+#review-help{inset:70px 5% auto auto;margin:0;width:min(340px,90%);padding:16px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:14px}
+#review-help p{margin:4px 0}
+.brand img{display:block;height:40px;width:auto;max-width:min(200px,45vw);object-fit:contain}
+.brand span{font-size:14px;font-weight:600}
+.panel{min-width:0}
 h1,h2{font-size:24px;font-weight:600;letter-spacing:-.025em;line-height:1.25;margin:0 0 4px}
 .lede{margin:0 0 20px;color:var(--body)}
-.banner{margin:0 0 16px;padding:10px 14px;border:1px solid #FCD34D;border-radius:10px;background:#FEF3C7;color:#78350F;font-size:14px;font-weight:600}
+.banner strong{font-weight:600;color:var(--ink)}
+.banner svg{flex:none;margin-top:2px;color:light-dark(#92400E,#FBBF24)}
+.banner{display:flex;gap:8px;line-height:18px;margin:24px 0;padding:9px 12px;border:1px solid var(--line);border-radius:6px;background:var(--subtle);color:var(--body);font-size:13px}
 fieldset{min-width:0;margin:0 0 20px;padding:0;border:0}
-legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
+legend,.label{display:block;margin:0 0 8px;padding:0;font-size:13px;font-weight:500}
 .opt{font-weight:400;color:var(--muted)}
 .vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 .products{display:grid;gap:8px}
-.product{display:block;cursor:pointer}
-.pbox{display:flex;align-items:center;gap:12px;padding:10px;border:1.5px solid var(--edge);border-radius:12px;background:var(--surface)}
-.product input:checked+.pbox{border-color:var(--selection);box-shadow:0 0 0 1px var(--selection)}
-.product input:focus-visible+.pbox{outline:2px solid var(--ink);outline-offset:2px}
-.thumb{flex:none;width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--canvas)}
+.product:not(:has(input:checked)){display:none}
+.pbox{display:flex;align-items:center;gap:12px;padding:8px 12px;border:1px solid var(--line);border-radius:8px}
+.products select{width:100%;height:auto;padding:0 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
+.products option{padding:6px 0}
+.products label{margin-top:12px;font-size:13px;font-weight:500}
+.thumb{flex:none;width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--canvas)}
 .thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px;font-weight:600}
 .ptitle{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
 .done{flex:none;color:var(--ok);font-size:13px;font-weight:600;white-space:nowrap}
@@ -165,11 +175,11 @@ legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
 .star-row svg{fill:var(--star-fill,none);stroke:currentColor;stroke-linejoin:round;stroke-width:1.5}
 .star-row input:focus-visible+label{outline:2px solid var(--ink);outline-offset:2px;border-radius:6px}
 ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
-.caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:15px}
+.caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:13px}
 .field{margin:0 0 20px}
-.field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);color:inherit;font:inherit}
+.field input[type=text],.field textarea{display:block;width:100%;padding:7px 10px;border:1px solid var(--edge);border-radius:6px;background:var(--surface);color:inherit;font:inherit}
 .field input[type=text]:focus,.field textarea:focus{border-color:var(--selection);outline:2px solid var(--ink);outline-offset:2px}
-.field textarea{min-height:140px;resize:vertical}
+.field textarea{min-height:80px;resize:vertical}
 .field textarea::placeholder{color:var(--muted);opacity:1}
 .writing-tools{display:flex;gap:8px;align-items:center;justify-content:space-between}
 #writing-toggle{min-height:44px;padding:6px 0;border:0;background:none;color:var(--ink);font:inherit;font-size:14px;font-weight:600;text-align:start;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
@@ -188,37 +198,67 @@ ${STAR_FILL_RULES}{color:var(--star);--star-fill:currentColor}
 .choice{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 12px;border:1.5px solid var(--edge);border-radius:10px;background:var(--surface);cursor:pointer;overflow-wrap:anywhere}
 .choice input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--selection)}
 .choice input:disabled+span{color:var(--muted)}
-.drop{padding:20px 16px;border:2px dashed var(--edge);border-radius:12px;background:var(--subtle);color:var(--body);text-align:center}
+.drop{padding:20px 16px;border:1px solid var(--edge);border-radius:8px;background:var(--surface);color:var(--ink);text-align:center}
 .drop[data-over="1"]{border-color:var(--selection);background:var(--surface)}
 .drop p{margin:0}
-.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1.5px solid var(--selection);border-radius:999px;background:var(--surface);color:var(--ink);font-weight:600;cursor:pointer}
+.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer}
 #media-input:focus-visible+.pick{outline:2px solid var(--ink);outline-offset:2px}
 .hint{margin:8px 0 0;color:var(--muted);font-size:13px}
 .err{margin:8px 0 0;color:var(--danger);font-size:14px}
 .media-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin:12px 0 0;padding:0;list-style:none}
 .media-list:empty{display:none}
-.media-list li{position:relative;aspect-ratio:1;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
-.media-list img,.media-list video{display:block;width:100%;height:100%;object-fit:cover}
+.media-list li{position:relative;min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
+.media-list img,.media-list video{display:block;width:100%;aspect-ratio:1;object-fit:cover}
+.media-list li span{display:block;padding:4px;font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.media-list li span::before{content:"✓";color:var(--ok);margin-inline-end:4px}
 .rm{position:absolute;inset-block-start:4px;inset-inline-end:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
 .rm:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
-.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:14px}
-.reward strong{display:block;color:var(--ink)}
+.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--subtle);color:var(--body);font-size:13px}
+.reward strong{display:block;font-weight:500;color:var(--ink)}
 .reward p{margin:4px 0 0}
-.submit{display:block;width:100%;padding:14px 20px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:17px;font-weight:700;cursor:pointer}
+.submit{display:block;width:100%;padding:10px 16px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+#retry-btn{background:var(--ink);color:var(--surface)}
+#retry-btn:not([hidden]) + #check-btn{margin-top:8px;background:var(--surface);color:var(--ink);border:1px solid var(--line)}
 .submit:disabled{opacity:.55;cursor:not-allowed}
 .submit:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#status.banner::before{content:"⚠";color:var(--danger);align-self:center}
+.status:empty{margin:0;min-height:0}
 .status{min-height:1.5em;margin:12px 0 0;font-size:15px}
-[data-tone="error"]{color:var(--danger)}
+[data-tone="error"]:not(.banner){color:var(--danger)}
 [data-tone="ok"]{color:var(--ok)}
-.done-view{text-align:center}
+.done-view{text-align:center;margin:8vh auto 0;max-width:420px}
+.done-view .lede{margin-bottom:8px}
 .done-view:focus{outline:none}
-.tick{width:56px;height:56px;margin:4px auto 12px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:28px;line-height:56px}
-.uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
-.uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+#all-done::before{content:"";display:inline-block;width:8px;height:8px;margin-inline-end:8px;border-radius:50%;background:var(--ok)}
+#uploads .failed{padding:12px;border:1px solid var(--line);background:var(--subtle);border-radius:8px}
+.failed [data-tone=error]{color:var(--body);order:-1}
+.failed [data-tone=error]::before{content:"⚠";color:var(--danger);margin-inline-end:8px;font-weight:700}
+.uploads{margin:10px 0;padding:0;list-style:none;text-align:start}
+.uploads li{display:grid;gap:4px;padding:6px 0;border-top:1px solid var(--line);font-size:13px;line-height:18px;overflow-wrap:anywhere}
+.uploads progress+span:not([data-tone]){color:var(--muted)}
 .uploads progress{width:100%;height:8px;accent-color:var(--selection)}
-.note{margin:12px 0 0;color:var(--body);font-size:14px}
-.done-view .submit{margin-top:20px}
-@media (min-width:600px){.wrap{padding-top:32px}.panel{padding:28px}}
+.note{margin:8px 0 0;color:var(--body);font-size:14px}
+.done-view .submit{margin:12px auto 0;width:auto;max-width:100%}
+@media (min-width:600px){.wrap{padding-top:48px}}
+#review-form[data-preview="1"] .submit:disabled{border:1px solid var(--line);background:var(--surface);color:var(--ink);opacity:.55}
+.phone-pick{display:none}
+.products select:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+@media (max-width:640px){
+  .field,fieldset{margin-bottom:12px}
+  .field textarea{height:88px}
+  .products option{padding:6px 0}
+.products label{margin-top:0}
+  input,.field input[type=text],.field textarea,.products select{font-size:16px}
+  button,.pick,.scale label,.products select{min-height:44px}
+  .rm{width:44px}
+}
+@media (max-width:420px){
+  .drop{padding:0;border:0;background:none}
+  .drop>p:first-child,.desktop-pick{display:none}
+  .phone-pick{display:inline}
+  .pick{display:block;width:100%;margin:0 0 6px;border:1px solid var(--line);border-radius:6px}
+  h1,h2{font-size:18px}
+}
 @media (prefers-reduced-motion:reduce){.star-row label{transition:none}}
 `;
 
@@ -243,6 +283,7 @@ const FORM_SCRIPT = `(function () {
   var count = byId("body-count");
   var displayName = byId("display-name");
   var status = byId("status");
+  var retryBtn = byId("retry-btn");
   var fileInput = byId("media-input");
   var drop = byId("drop");
   var mediaList = byId("media-list");
@@ -295,10 +336,27 @@ const FORM_SCRIPT = `(function () {
   }
   var drafts = new Map();
   var currentProduct = selectedProduct();
+  var menu = byId("other-items");
+  if (menu) menu.addEventListener("change", function () {
+    var product = products[menu.selectedIndex];
+    if (product && product !== currentProduct) product.click();
+  });
   var busy = false;
   products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
 
-  function say(text, tone) { status.textContent = text; status.dataset.tone = tone || ""; }
+  function say(text, tone) {
+    status.dataset.tone = tone || "";
+    status.className = tone === "error" ? "banner" : "status";
+    status.textContent = text;
+    if (text === SUBMIT_ERRORS[0]) {
+      var lead = document.createElement("strong");
+      var message = document.createElement("span");
+      var end = text.search(/[.。！？!?]/);
+      lead.textContent = end < 0 ? text : text.slice(0, end + 1);
+      message.append(lead, text.slice(lead.textContent.length));
+      status.replaceChildren(message);
+    }
+  }
   function checked(list) {
     for (var i = 0; i < list.length; i++) if (list[i].checked) return list[i];
     return null;
@@ -402,6 +460,9 @@ const FORM_SCRIPT = `(function () {
         fileInput.focus();
       });
       li.appendChild(preview);
+      var caption = document.createElement("span");
+      caption.textContent = m.file.name;
+      li.appendChild(caption);
       li.appendChild(remove);
       mediaList.appendChild(li);
     });
@@ -501,6 +562,7 @@ const FORM_SCRIPT = `(function () {
     var draft = drafts.get(product);
     drafts.delete(product);
     currentProduct = product;
+    if (menu) menu.value = product.value;
     filesOnly.checked = !!draft && draft.filesOnly;
     laterUploads.textContent = "";
     writingIdea = draft ? draft.idea : "";
@@ -541,6 +603,7 @@ const FORM_SCRIPT = `(function () {
     product.dataset.reward = "0";
     var mark = product.parentNode.querySelector(".done");
     if (mark) mark.hidden = false;
+    if (menu && mark) menu.options[products.indexOf(product)].textContent = product.dataset.title + " " + mark.textContent;
   }
   function showDone(product, recovered) {
     byId("recovery-note").hidden = !recovered;
@@ -628,7 +691,16 @@ const FORM_SCRIPT = `(function () {
             var problem = UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other;
             if (later && (code === 410 || code === 401)) problem = SUBMIT_ERRORS[code];
             if (later && code === 404) problem = UPLOAD_ERRORS[409];
-            state.textContent = later ? problem : problem + " " + msg.stillSent;
+            if (later) {
+              state.textContent = problem;
+            } else {
+              li.className = "failed";
+              bar.hidden = true;
+              var lead = document.createElement("strong");
+              lead.textContent = UPLOAD_ERRORS.other;
+              state.replaceChildren(lead, " " + msg.stillSent);
+              if (problem !== UPLOAD_ERRORS.other) name.append(": " + problem);
+            }
             state.dataset.tone = "error";
           }
         });
@@ -647,7 +719,7 @@ const FORM_SCRIPT = `(function () {
     var later = filesOnly.checked;
     byId("attachment-choice").hidden = !eligible;
     filesOnly.disabled = busy || !eligible;
-    byId("review-content").hidden = byId("author-field").hidden = later;
+    byId("review-content").hidden = byId("author-field").hidden = byId("review-questions").hidden = later;
     byId("media-optional").hidden = later;
     if (rewardBanner) rewardBanner.hidden = !currentProduct || currentProduct.dataset.reward !== "1";
     attachBtn.hidden = !later;
@@ -682,6 +754,9 @@ const FORM_SCRIPT = `(function () {
     showIdea(writingIdea);
     checkBtn.hidden = !unconfirmed.has(currentProduct);
     checkBtn.disabled = busy;
+    var attempt = unconfirmed.get(currentProduct);
+    retryBtn.hidden = busy || !attempt?.payload || !attempt.checked;
+    retryBtn.disabled = retryBtn.hidden;
     updateMode();
     if (cfg.preview === "1") byId("submit-btn").disabled = true;
   }
@@ -737,7 +812,18 @@ const FORM_SCRIPT = `(function () {
       say(SUBMIT_ERRORS.other, "error");
       return status.focus();
     }
-    unconfirmed.set(product, commandId);
+    unconfirmed.set(product, { id: commandId, payload: payload });
+    sendReview(product, commandId, payload);
+  });
+
+  retryBtn.addEventListener("click", function () {
+    var attempt = unconfirmed.get(currentProduct);
+    if (busy || cfg.preview === "1" || !attempt?.payload || !attempt.checked) return;
+    attempt.checked = false;
+    sendReview(currentProduct, attempt.id, attempt.payload, true);
+  });
+
+  function sendReview(product, commandId, payload, retry) {
     setBusy(true);
     say(msg.sending);
     requestJson(cfg.submitUrl, commandId, payload).then(function (res) {
@@ -754,6 +840,10 @@ const FORM_SCRIPT = `(function () {
         say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
         return;
       }
+      if (res.status === 409) {
+        unconfirmed.set(product, { id: commandId });
+        if (retry && data?.error === "duplicate_submission") return checkReceipt(product, commandId, true);
+      }
       if (!confirmedReview(res.status, data)) return keepDraft();
       clearAttempt(product);
       say("");
@@ -768,19 +858,28 @@ const FORM_SCRIPT = `(function () {
     }, keepDraft).finally(function () {
       setBusy(false);
     });
-  });
+  }
 
-  checkBtn.addEventListener("click", async function () {
+  checkBtn.addEventListener("click", function () {
     var product = currentProduct;
-    var id = unconfirmed.get(product);
+    var id = unconfirmed.get(product)?.id;
     if (busy || !id || cfg.preview === "1") return;
     setBusy(true);
+    checkReceipt(product, id, false).finally(function () { setBusy(false); });
+  });
+
+  async function checkReceipt(product, id, automatic) {
     say(msg.waiting);
+    var attempt = unconfirmed.get(product);
+    if (attempt) attempt.checked = false;
     try {
       var res = await requestJson(cfg.receiptUrl + "?productId=" + encodeURIComponent(product.value), id);
-      if ([401, 404, 410].includes(res.status)) {
+      if (!automatic && [401, 404, 410].includes(res.status)) {
         say(SUBMIT_ERRORS[res.status], "error");
         return status.focus();
+      }
+      if (res.status === 200 && res.data?.confirmed === false && attempt?.id === id) {
+        attempt.checked = true;
       }
       if (res.status === 200 && res.data && res.data.confirmed === true) {
         clearAttempt(product);
@@ -794,18 +893,17 @@ const FORM_SCRIPT = `(function () {
       }
     } catch {
       // Unknown outcome. Keep the same command for another explicit status check.
-    } finally {
-      setBusy(false);
     }
+    if (automatic) return keepDraft();
     say(msg.pendingReceipt, "error");
     status.focus();
-  });
+  }
 
   var saved = history.state && history.state.reviewAttempts;
   if (saved && cfg.preview !== "1") {
     products.forEach(function (product) {
       var id = saved[product.dataset.scope];
-      if (typeof id === "string" && id) unconfirmed.set(product, id);
+      if (typeof id === "string" && id) unconfirmed.set(product, { id: id });
     });
     var pending = products.find(function (product) { return unconfirmed.has(product); });
     if (pending) {
@@ -823,7 +921,7 @@ const FORM_SCRIPT = `(function () {
     doneView.hidden = true;
     formView.hidden = false;
     window.scrollTo(0, 0);
-    next.focus();
+    (menu || ratings[0]).focus();
   });
 })();`;
 
@@ -977,6 +1075,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   const accept = [...IMAGE_TYPES, ...(view.allowVideo ? VIDEO_TYPES : [])].join(",");
   const preview = endpoints === null;
 
+  const shopUrl = safeHttpsUrl(view.shopUrl);
   const brand = view.logoUrl
     ? `<img src="${escapeHtml(view.logoUrl)}" alt="${escapeHtml(storeName ?? s.logoAlt)}" height="40">`
     : `<span>${escapeHtml(storeName ?? s.brandFallback)}</span>`;
@@ -989,7 +1088,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
       const scope = createHash("sha256")
         .update(JSON.stringify([endpoints?.submit, item.productId]))
         .digest("base64url");
-      return `<label class="product"><input class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
+      return `<div class="product"><input hidden class="vh" type="radio" data-scope="${scope}" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reward="${reward && item.incentiveEligible !== false ? "1" : "0"}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.mediaBinding && !preview ? ` data-media-binding="${escapeHtml(item.mediaBinding)}"` : ""}${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></div>`;
     })
     .join("\n");
 
@@ -1047,16 +1146,31 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
 <style>${style}</style>
 </head>
 <body>
+<header class="brand">
+${brand}
+${shopUrl ? `<a href="${escapeHtml(shopUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.shop)}</a>` : ""}
+<button type="button" popovertarget="review-help">${escapeHtml(s.help)}</button>
+</header>
+<div id="review-help" popover>
+<strong>${escapeHtml(s.heading)}</strong>
+<p>${escapeHtml(s.lede)}</p>
+<p>${escapeHtml(mediaHint)}</p>
+</div>
 <main class="wrap">
-<header class="brand">${brand}</header>
-${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
 <section id="form-view" class="panel" aria-labelledby="form-title">
 <h1 id="form-title">${escapeHtml(s.heading)}</h1>
 <p class="lede">${escapeHtml(s.lede)}</p>
+${preview ? `<p class="banner" role="note"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 1.5 15 14H1Z M8 5v5 M8 11v1"/></svg><span><strong>${escapeHtml(s.previewLabel)}</strong> ${escapeHtml(s.previewBanner)}</span></p>` : ""}
 <form id="review-form" novalidate autocomplete="off"${version} data-receipt-url="${escapeHtml(endpoints?.receipt ?? "")}" data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-later-url="${escapeHtml(endpoints?.laterUrl ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
-<legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
+<legend>${escapeHtml(s.yourItem)}</legend>
 ${productCards}
+${
+  items.length > 1
+    ? `<label for="other-items">${escapeHtml(s.chooseItem)}</label>
+<select id="other-items" size="${Math.min(items.length, 4)}">${items.map((item) => `<option value="${escapeHtml(item.productId)}"${item.productId === selected ? " selected" : ""}>${escapeHtml(item.title)}${item.alreadyReviewed ? ` ✓ ${escapeHtml(s.reviewed)}` : ""}</option>`).join("")}</select>`
+    : ""
+}
 </fieldset>
 <div id="attachment-choice" class="field" hidden>
 <label class="choice"><input id="files-only" type="checkbox"><span>${escapeHtml(s.filesOnly)}</span></label>
@@ -1080,14 +1194,13 @@ ${productCards}
 </div>
 <div role="status" aria-atomic="true"><p id="writing-prompt" hidden><bdi id="writing-product"></bdi><span id="writing-question"></span></p></div>
 </div>
-${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 </div>
 <div class="field">
 <span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt" id="media-optional">${escapeHtml(s.optional)}</span></span>
 <div class="drop" id="drop">
 <p>${escapeHtml(view.allowVideo ? s.dropPhotosVideo : s.dropPhotos)}</p>
 <input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
-<label class="pick" id="media-pick" for="media-input">${escapeHtml(s.chooseFiles)}</label>
+<label class="pick" id="media-pick" for="media-input"><span class="desktop-pick">${escapeHtml(s.chooseFiles)}</span><span class="phone-pick">${locale === "en" ? "Add photos" : escapeHtml(s.chooseFiles)}</span></label>
 <p class="hint">${escapeHtml(mediaHint)}</p>
 </div>
 <p class="err" id="media-error" role="alert" hidden></p>
@@ -1098,22 +1211,23 @@ ${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}
 <input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="off">
 <p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
+<div id="review-questions">${view.questions.map((q) => renderQuestion(q, selected, s)).join("\n")}</div>
 ${rewardBanner}
 <button class="submit" type="button" id="attach-btn" hidden disabled>${escapeHtml(s.attachFiles)}</button>
 <ul class="uploads" id="later-uploads" aria-label="${escapeHtml(s.uploadsLabel)}" tabindex="-1" aria-live="polite" hidden></ul>
 <button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
-<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <p class="status" id="status" role="status" tabindex="-1" aria-live="polite"></p>
+<button class="submit" type="button" id="retry-btn" hidden>${escapeHtml(s.client.tryAgain)}</button>
+<button class="submit" type="button" id="check-btn" hidden>${escapeHtml(s.client.checkReceipt)}</button>
 <noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
 </section>
 <section id="done-view" class="panel done-view" tabindex="-1" aria-labelledby="done-title" hidden>
-<div class="tick" aria-hidden="true">&#10003;</div>
 <h2 id="done-title">${escapeHtml(s.doneTitle)}</h2>
 <p class="lede">${withSlot(s.doneBody, "product", `<strong id="done-product"></strong>`)}</p>
 <p class="note" id="recovery-note" hidden>${escapeHtml(s.client.recovered)}</p>
-<ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 ${rewardNotes}
+<ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 <button class="submit" type="button" id="next-btn" hidden>${withSlot(s.nextItem, "title", `<span id="next-title"></span>`)}</button>
 <p class="note" id="all-done" hidden>${escapeHtml(s.allDone)}</p>
 </section>
@@ -1137,7 +1251,7 @@ ${rewardNotes}
   return { html, csp };
 }
 
-const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#F5F5F4;color:#1C1917;font:16px/1.5 ${PAGE_FONT}}main{max-width:440px;margin:0 auto;padding:48px 16px}.panel{padding:24px;border:1px solid #E7E5E4;border-radius:16px;background:#FFFFFF}h1{margin:0 0 8px;font-size:22px;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{width:100%;padding:14px 20px;border:0;border-radius:12px;background:#1C1917;color:#FFFFFF;font:inherit;font-weight:700;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
+const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#FFFFFF;color:#1C1917;font:14px/1.5 ${PAGE_FONT}}main{max-width:460px;margin:0 auto;padding:clamp(80px,20vh,200px) 16px 48px;text-align:center}h1{margin:0 0 8px;font-size:24px;font-weight:600;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:12px}button{padding:6px 14px;border:0;border-radius:8px;background:#1C1917;color:#FFFFFF;font:inherit;font-size:13px;font-weight:500;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
 
 const UNSUBSCRIBE_CSP = [
   "default-src 'none'",
@@ -1767,7 +1881,7 @@ export function createCollectionHandler(
 
       return respond(404, { error: "not_found" });
     } catch (error) {
-      return mapError(error);
+      return unavailableReviewLink(request, error, "collect") ?? mapError(error);
     }
   };
 }

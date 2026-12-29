@@ -1,5 +1,9 @@
-import { useSetupCounts } from "../runtime.tsx";
-import { Page, PageHeader, RouteTabs } from "../ui.tsx";
+import { ReviewsHeader } from "./reviews/ReviewsHeader.tsx";
+import { Button } from "@archwayai/ui";
+import { useState } from "react";
+import type { DecidedFilters } from "./reviews/DecidedTab.tsx";
+import { useStudio } from "../runtime.tsx";
+import { Page, PageHeader } from "../ui.tsx";
 import { DecidedTab } from "./reviews/DecidedTab.tsx";
 import { QaTab } from "./reviews/QaTab.tsx";
 import { QueueTab } from "./reviews/QueueTab.tsx";
@@ -30,28 +34,35 @@ export { EvidenceDialog, EvidenceForm } from "./reviews/EvidenceDialog.tsx";
 export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
 export function ReviewsView() {
-  const counts = useSetupCounts();
-  const tabCounts = counts
-    ? {
-        queue: counts.pendingModeration,
-        published: counts.decidedReviews,
-        qa: counts.pendingQuestions,
-      }
-    : undefined;
+  const { location, setTab, session } = useStudio();
+  const [state, setState] = useState<DecidedFilters["state"]>(
+    session.shopifyEmbedded ? "published" : "all",
+  );
+  const qa = location.tab === "qa";
+  const header = session.shopifyEmbedded ? null : <ReviewsHeader />;
   return (
     <Page wide>
-      <PageHeader
-        title="Reviews"
-        description="Manage published reviews, moderate new submissions without star ratings, and answer customer questions."
-      />
-      <RouteTabs
-        tabCounts={tabCounts}
-        panels={{
-          queue: <QueueTab />,
-          published: <DecidedTab />,
-          qa: <QaTab />,
-        }}
-      />
+      {qa ? <PageHeader title="Questions" /> : null}
+      {session.embedded && qa ? (
+        <Button size="sm" variant="ghost" onClick={() => setTab(qa ? "published" : "qa")}>
+          {qa ? "Reviews" : "Questions"}
+        </Button>
+      ) : null}
+      <div data-review-list="" className="min-w-0 space-y-4">
+        {qa ? (
+          <QaTab />
+        ) : location.tab === "queue" ? (
+          <QueueTab
+            header={header}
+            onFilter={(next) => {
+              setState(next);
+              setTab("published");
+            }}
+          />
+        ) : (
+          <DecidedTab header={header} initialState={location.target ? "all" : state} />
+        )}
+      </div>
     </Page>
   );
 }

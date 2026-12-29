@@ -19,6 +19,28 @@ const found = (value: string) => scanValueForRawSecrets({ title: value }).map((i
 
 const shopKey = ["shpat", "a1B2c3D4e5F6g7H8i9J0"].join("_");
 
+const hook = (url: string) => ({
+  outbound_webhooks: [
+    {
+      key: "hook",
+      url,
+      topics: ["review.published"],
+      signing_secret_ref: { $secretRef: "env:A" },
+    },
+  ],
+});
+
+const iconIssues = (url: string) => {
+  const item = { title: "Safe", subtitle: "Paid", icon: { url, alt: "Badge" } };
+  const block = { type: "trust_grid", columns: 2, items: [item, item] };
+  const slot = { id: "a", slot: "before_pay_button", order: 1, enabled: true, block };
+  return validateReviewsConfigV1(settings({ checkout_cro: { blocks: [slot] } })).issues;
+};
+
+const address = (password: string) => ["postgres://user", `${password}@db.example`].join(":");
+
+const scan = (text: string) => scanKit(text, { allowEnvPlaceholders: true });
+
 describe("the secret scan of the settings", () => {
   // The sizes let a slow pattern fail instead of hang.
   it.each([
@@ -57,16 +79,6 @@ describe("the secret scan of the settings", () => {
     expect(JSON.stringify(issues).length).toBeLessThan(100_000);
   });
 
-  const hook = (url: string) => ({
-    outbound_webhooks: [
-      {
-        key: "hook",
-        url,
-        topics: ["review.published"],
-        signing_secret_ref: { $secretRef: "env:A" },
-      },
-    ],
-  });
   const split = shopKey.replace("_", "_\t");
   it.each([
     ["a tab in the shop address", { host: { storefront_base_url: `https://a.example/${split}` } }],
@@ -80,16 +92,10 @@ describe("the secret scan of the settings", () => {
   });
 
   it("finds a secret parameter in the long query of an icon address", () => {
-    const check = (url: string) => {
-      const item = { title: "Safe", subtitle: "Paid", icon: { url, alt: "Badge" } };
-      const block = { type: "trust_grid", columns: 2, items: [item, item] };
-      const slot = { id: "a", slot: "before_pay_button", order: 1, enabled: true, block };
-      return validateReviewsConfigV1(settings({ checkout_cro: { blocks: [slot] } })).issues;
-    };
     const query = `https://a.example/i.png?${long("a&", 400_000)}`;
     const start = performance.now();
-    expect(check(query)).toEqual([]);
-    expect(check(`${query}to%6Ben=1`)).toMatchObject([
+    expect(iconIssues(query)).toEqual([]);
+    expect(iconIssues(`${query}to%6Ben=1`)).toMatchObject([
       { code: "RAW_SECRET_FORBIDDEN" },
       { code: "RAW_SECRET_FORBIDDEN" },
     ]);
@@ -161,8 +167,6 @@ describe("the secret scan of the settings", () => {
   });
 
   it("permits an address with a placeholder, and finds the real one after it", () => {
-    const address = (password: string) => ["postgres://user", `${password}@db.example`].join(":");
-    const scan = (text: string) => scanKit(text, { allowEnvPlaceholders: true });
     expect(scan(address("${PASS}"))).toBeNull();
     for (const before of ["", "DB_"])
       expect(scan(`${before}${address("${PASS}")},${address("pass")}`)).toBe(

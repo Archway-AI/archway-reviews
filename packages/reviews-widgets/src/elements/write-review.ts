@@ -3,7 +3,7 @@
 // and focus goes back to the button that opened it. The storefront build ships it in the forms
 // chunk that loads on first use (see lazy-forms.ts).
 
-import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
+import type { ReviewsApi } from "./api.ts";
 import { activeIn, h, icon, ICONS, stars, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
@@ -20,8 +20,14 @@ const WRITER_CSS = `
 .ar-ov{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,24px);background:var(--_overlay)}
 dialog.ar-ov{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;color:inherit}
 dialog.ar-ov::backdrop{background:none}
-.ar-dlg{position:relative;display:grid;gap:1rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
-.ar-dlg h2{margin:0;font-size:1.2rem;padding-right:2.5rem}
+.ar-dlg{font-size:14px;line-height:20px;position:relative;display:grid;gap:.75rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
+.ar-dlg .ar-btn{min-height:32px;padding:6px 12px;font-size:13px;line-height:18px;font-weight:500}
+.ar-dlg .ar-empty{font-size:13px;line-height:18px}
+.ar-dlg .ar-empty strong{font-weight:600;color:var(--_text)}
+.ar-dlg .ar-act{padding:1rem 1.25rem;margin:0 -1.25rem -1.25rem;background:var(--_surface);border-top:1px solid var(--_border)}
+.ar-dlg .ar-empty::before{content:"⚠";color:var(--ar-error,#df3939);margin-inline-end:.5rem}
+.ar-dlg>p{margin:0}
+.ar-dlg h2{margin:0;font-size:18px;line-height:24px;font-weight:600;padding-right:2.5rem}
 .ar-x{position:absolute;top:.6rem;right:.6rem}
 .ar-pick{display:flex;gap:.15rem}
 .ar-pick button{padding:.1rem;border:0;background:none;color:var(--_star-empty);line-height:0;border-radius:6px}
@@ -29,11 +35,11 @@ dialog.ar-ov::backdrop{background:none}
 .ar-opts{display:flex;flex-wrap:wrap;gap:.4rem .9rem}
 .ar-opts label{font-weight:400;display:inline-flex;gap:.35rem;align-items:center}
 .ar-files{list-style:none;margin:0;padding:0;display:grid;gap:.4rem}
-.ar-files li{display:flex;align-items:center;gap:.5rem;min-width:0;overflow-wrap:anywhere}
+.ar-files li{font-size:13px;line-height:18px;color:var(--_muted);display:flex;align-items:center;gap:.5rem;min-width:0;overflow-wrap:anywhere}
 .ar-files img{width:44px;height:44px;object-fit:cover;border-radius:6px}
 `;
 
-const RATING_LABELS = ["Poor", "Fair", "Good", "Very good", "Excellent"];
+const RATING_LABELS = ["Poor", "Fair", "Okay", "Good", "Excellent"];
 
 function picker(shape: StarShape, onPick: (n: number) => void) {
   let value = 0;
@@ -65,7 +71,7 @@ function picker(shape: StarShape, onPick: (n: number) => void) {
   });
   const el = h(
     "div",
-    { class: "ar-pick", role: "radiogroup", "aria-label": "Your rating (required)" },
+    { class: "ar-pick", role: "radiogroup", "aria-label": "Your rating" },
     buttons,
   );
   const paint = () =>
@@ -98,6 +104,20 @@ interface AskedQuestion {
  * scale's choices read as the API stores them, from the low label through the mid to the high.
  */
 function customQuestion(q: CustomQuestion): AskedQuestion {
+  if (q.kind === "profile_attribute") {
+    const menu = h(
+      "select",
+      { class: "ar-in", name: "cq-" + q.attributeKey, "aria-required": String(q.required) },
+      h("option", { value: "" }, "Choose…"),
+      q.options.map((text) => h("option", { value: text }, text)),
+    );
+    return {
+      q,
+      f: field(q.label + (q.required ? "" : " (optional)"), menu, { hint: q.helpText ?? "" }),
+      value: () => menu.value || null,
+      problem: () => (q.required && !menu.value ? "Answer this question." : null),
+    };
+  }
   const multi = q.kind === "multi_choice";
   const choices =
     q.kind === "scale_1_5" ? scaleTexts(q.lowLabel, q.midLabel, q.highLabel) : q.options;
@@ -116,7 +136,7 @@ function customQuestion(q: CustomQuestion): AskedQuestion {
   const picked = () => inputs.filter((input) => input.checked).map((input) => input.value);
   return {
     q,
-    f: field(q.label + (q.required ? " (required)" : ""), box, {
+    f: field(q.label + (q.required ? "" : " (optional)"), box, {
       group: true,
       ...(q.helpText ? { hint: q.helpText } : {}),
     }),
@@ -147,7 +167,15 @@ export interface WriteReviewContext {
   onSubmitted(detail: { state: "published" | "pending"; reviewId: string | null }): void;
 }
 
-const megabytes = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
+/** Upload limits the form enforces before sending. The API enforces its own. */
+const MEDIA_LIMITS = {
+  maxPhotos: 5,
+  maxVideos: 1,
+  maxImageBytes: 10 * 1024 * 1024,
+  maxVideoBytes: 50 * 1024 * 1024,
+} as const;
+
+const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
 
 /** Opens the modal and returns a function that closes it. */
 export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolean) => void {
@@ -156,28 +184,37 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   let files: File[] = [];
   const urls: string[] = [];
 
+  const word = h("output", { class: "ar-muted" });
   const pick = picker(ctx.shape, (n) => {
+    word.textContent = RATING_LABELS[n - 1] ?? "";
     rating = n;
     ratingField.error(null);
   });
-  const ratingField = field("Your rating (required)", pick.el, { group: true });
+  pick.el.setAttribute("aria-required", "true");
+  const ratingField = field("Your rating", pick.el, { group: true });
+  pick.el.after(word);
   const title = h("input", { type: "text", class: "ar-in", maxlength: "120" });
   const body = h("textarea", { class: "ar-in", maxlength: "5000" });
   const name = h("input", { type: "text", class: "ar-in", autocomplete: "name" });
   const email = h("input", { type: "email", class: "ar-in", autocomplete: "email" });
   const fileInput = h("input", {
     type: "file",
-    class: "ar-in",
+    hidden: true,
     accept: "image/*,video/*",
     multiple: true,
   });
   const fileList = h("ul", { class: "ar-files" });
-  const bodyField = field("Your review (required)", body);
+  body.setAttribute("aria-required", "true");
+  const bodyField = field("Your review", body);
+  name.setAttribute("aria-required", "true");
   const nameField = field("Display name (required)", name);
+  email.setAttribute("aria-required", "true");
   const emailField = field("Email (required)", email, {
     hint: "Used to confirm your purchase. It is never shown.",
   });
-  const mediaField = field(`Photos or videos (up to ${MEDIA_LIMITS.maxFiles})`, fileInput);
+  const mediaField = field("Photos or video (optional)", fileInput, {
+    hint: `Up to ${MEDIA_LIMITS.maxPhotos} photos, ${megabytes(MEDIA_LIMITS.maxImageBytes)} each, and ${MEDIA_LIMITS.maxVideos} video, ${megabytes(MEDIA_LIMITS.maxVideoBytes)}, when video is enabled.`,
+  });
   const trap = honeypot();
   const questions = h("div", { class: "ar-form" });
   const custom: AskedQuestion[] = [];
@@ -201,6 +238,12 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
           null,
           img,
           h("span", null, file.name),
+          h(
+            "span",
+            { class: "ar-muted", style: "margin-inline-start:auto" },
+            h("span", { "aria-hidden": "true" }, "● "),
+            "Ready",
+          ),
           h(
             "button",
             {
@@ -228,9 +271,12 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
         problems.push(`${file.name} is not a photo or video.`);
       } else if (file.size > limit) {
         problems.push(`${file.name} is too large. The limit is ${megabytes(limit)}.`);
-      } else if (files.length >= MEDIA_LIMITS.maxFiles) {
+      } else if (
+        files.filter((f) => f.type.startsWith("video/") === video).length >=
+        (video ? MEDIA_LIMITS.maxVideos : MEDIA_LIMITS.maxPhotos)
+      ) {
         problems.push(
-          `You can add up to ${MEDIA_LIMITS.maxFiles} files. ${file.name} was skipped.`,
+          `You can add up to ${video ? MEDIA_LIMITS.maxVideos + " video" : MEDIA_LIMITS.maxPhotos + " photos"}. ${file.name} was skipped.`,
         );
       } else {
         files.push(file);
@@ -251,6 +297,9 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     "aria-modal": "true",
     "aria-labelledby": "ar-wr-h",
   };
+  const subject = [ctx.productName, ctx.host.host.getAttribute("store-name")]
+    .filter(Boolean)
+    .join(" · ");
   const dialog = h("div", { class: "ar-dlg", ...(native ? {} : label) });
   const overlay: HTMLElement = h(
     native ? "dialog" : "div",
@@ -395,7 +444,8 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     done.addEventListener("click", () => close());
     dialog.replaceChildren(
       closeButton,
-      h("h2", { id: "ar-wr-h" }, "Thank you! Your review was submitted."),
+      h("h2", { id: "ar-wr-h" }, "Thank you. We received your review."),
+      h("p", { class: "ar-muted" }, subject),
       h(
         "p",
         { class: "ar-muted", role: "status" },
@@ -405,8 +455,17 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
       ),
       h(
         "p",
-        { class: "ar-err", role: "alert", hidden: !failed },
-        failed ? "Some photos or videos could not be uploaded." : null,
+        { class: "ar-empty", role: "alert", hidden: !failed },
+        failed
+          ? h(
+              "strong",
+              null,
+              failed === 1
+                ? "One attachment could not be added."
+                : "Some attachments could not be added.",
+            )
+          : null,
+        failed ? " Your review is already saved." : null,
       ),
       h("div", { class: "ar-act" }, done),
     );
@@ -417,13 +476,22 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     "form",
     { class: "ar-form", novalidate: true },
     ratingField.el,
-    field("Headline", title).el,
+    field("Headline (optional)", title, { hint: "Up to 120 characters." }).el,
     bodyField.el,
     nameField.el,
     emailField.el,
+    questions,
     mediaField.el,
     fileList,
-    questions,
+    h(
+      "div",
+      null,
+      h(
+        "button",
+        { type: "button", class: "ar-btn", onClick: () => fileInput.click() },
+        "Choose files",
+      ),
+    ),
     trap.el,
     formAlert,
     h(
@@ -441,7 +509,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   dialog.append(
     closeButton,
     heading,
-    h("p", { class: "ar-muted", hidden: !ctx.productName }, ctx.productName),
+    h("p", { class: "ar-muted", hidden: !subject }, subject),
     form,
   );
   overlay.prepend(h("style", null, FORM_CSS + WRITER_CSS));

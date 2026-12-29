@@ -1,10 +1,12 @@
 import {
+  Badge,
   Button,
   Checkbox,
   Dialog,
   DialogContent,
   DialogDescription,
   DialogHeader,
+  DialogFooter,
   DialogTitle,
 } from "@archwayai/ui";
 import { useState } from "react";
@@ -38,6 +40,7 @@ export type BulkIntent =
   { readonly action: "publish" } | { readonly action: "reject"; readonly reason: RejectionReason };
 
 export interface BulkTarget extends AdminBulkDecideItem {
+  readonly title?: string;
   readonly label: string;
 }
 
@@ -129,42 +132,71 @@ export function BulkBar(props: {
   readonly disabled: boolean;
   readonly onSelectAll: (all: boolean) => void;
   readonly onPublish: () => void;
-  readonly onReject: () => void;
+  readonly onReject: (reason: RejectionReason | "") => void;
   readonly onClear: () => void;
 }) {
+  const [reason, setReason] = useState<RejectionReason | "">("");
   const all = props.selected > 0 && props.selected === Math.min(props.onPage, MAX_BULK_SELECTION);
   return (
     <div
       data-bulk-bar=""
-      className="sticky top-0 z-10 mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3"
+      className={`${props.selected ? "" : "hidden sm:block"} sticky top-0 z-10 mb-4 min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3`}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <label className="flex items-center gap-2 text-sm text-ds-foreground">
+        <label className="flex flex-wrap items-center gap-2 text-sm text-ds-foreground">
           <Checkbox
             checked={all ? true : props.selected > 0 ? "indeterminate" : false}
             disabled={props.pending || props.onPage === 0}
             onCheckedChange={() => props.onSelectAll(!all)}
             aria-label="Select all on page"
           />
-          Select all on page
+          {props.selected ? (
+            <>
+              <span className="font-medium">{props.selected} selected</span>
+              <span className="text-[13px] text-ds-dim">
+                Up to {MAX_BULK_SELECTION} reviews at a time.
+              </span>
+            </>
+          ) : (
+            "Select all on page"
+          )}
         </label>
         {props.selected > 0 ? (
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
-              variant="primary"
+              variant="secondary"
               disabled={props.disabled || props.pending}
               onClick={props.onPublish}
             >
               {props.pending ? "Saving…" : `Publish selected (${props.selected})`}
             </Button>
+            <label className="flex items-center gap-2 rounded-ds-md border border-ds-line px-3 text-[13px] text-ds-dim">
+              Reason
+              <select
+                aria-label="Reason"
+                className="h-8 min-w-0 max-w-44 bg-ds-card font-medium text-ds-foreground"
+                disabled={props.disabled || props.pending}
+                value={reason}
+                onChange={(event) => setReason(event.target.value as RejectionReason | "")}
+              >
+                <option value="">Choose a reason…</option>
+                {BULK_REASONS.map((value) => (
+                  <option key={value} value={value}>
+                    {REASON_LABELS[value]}
+                  </option>
+                ))}
+              </select>
+            </label>
             <Button
               size="sm"
-              variant="secondary"
+              variant="primary"
               disabled={props.disabled || props.pending}
-              onClick={props.onReject}
+              onClick={() => props.onReject(reason)}
             >
-              Reject selected ({props.selected})
+              {reason
+                ? "Reject " + reviewCount(props.selected)
+                : "Reject selected (" + props.selected + ")"}
             </Button>
             <Button size="sm" variant="ghost" disabled={props.pending} onClick={props.onClear}>
               Clear
@@ -172,6 +204,11 @@ export function BulkBar(props: {
           </div>
         ) : null}
       </div>
+      {props.selected > 0 ? (
+        <p className="text-[13px] leading-[18px] text-ds-dim">
+          Reject selected reviews only when a check found proof for the selected reason.
+        </p>
+      ) : null}
       {props.capped ? (
         <p role="status" data-bulk-cap="" className="text-xs text-ds-muted">
           You can select up to {MAX_BULK_SELECTION} reviews at a time. Decide these first, then
@@ -184,6 +221,7 @@ export function BulkBar(props: {
 
 export function BulkOutcomeNotice(props: {
   readonly outcome: BulkOutcome;
+  readonly selected: ReadonlySet<string>;
   readonly retry: readonly BulkTarget[];
   readonly disabled: boolean;
   readonly offPage: ReadonlySet<string>;
@@ -192,6 +230,7 @@ export function BulkOutcomeNotice(props: {
   readonly onRetry: () => void;
   readonly onConfirm: (receipt: BulkReceipt) => void;
   readonly onUndo: (decisionId: string) => void;
+  readonly onRefresh?: () => void;
   readonly onDismiss: () => void;
 }) {
   const { intent, succeeded, failed } = props.outcome;
@@ -215,7 +254,7 @@ export function BulkOutcomeNotice(props: {
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="font-medium text-ds-foreground">
           {succeeded.length} {intent.action === "publish" ? "published" : "rejected"}
-          {refused > 0 ? `, ${refused} not applied` : ""}
+          {refused > 0 ? `, ${refused} could not be decided` : ""}
           {unknown > 0 ? `, ${unknown} unconfirmed` : ""}
           {undone > 0 ? `, ${undone} undone` : ""}
         </p>
@@ -223,6 +262,53 @@ export function BulkOutcomeNotice(props: {
           Dismiss
         </Button>
       </div>
+      <div className="overflow-x-auto rounded-ds-md border border-ds-line">
+        <table className="w-full text-left text-sm [&_td]:p-2 [&_th]:p-2 [&_th]:font-medium [&_tr]:border-b [&_tr]:border-ds-line">
+          <thead>
+            <tr>
+              <th>Review</th>
+              <th>Result</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {succeeded.map((row) => (
+              <tr key={row.reviewId}>
+                <td>{row.title || row.label}</td>
+                <td>
+                  <Badge tone="ok">{intent.action === "publish" ? "Published" : "Rejected"}</Badge>
+                </td>
+                <td>
+                  {row.returned
+                    ? "Status changed"
+                    : intent.action === "publish"
+                      ? "Published on your store"
+                      : "Kept off your store"}
+                </td>
+              </tr>
+            ))}
+            {failed.map((row) => (
+              <tr key={row.reviewId}>
+                <td>{row.title || row.label}</td>
+                <td>
+                  <Badge tone="err">{unconfirmed(row.code) ? "Unconfirmed" : "Skipped"}</Badge>
+                </td>
+                <td>{unconfirmed(row.code) ? "Check the decision receipt." : row.message}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {failed.length > 0 && failed.every((row) => props.selected.has(canonicalId(row.reviewId))) ? (
+        <p className="text-[13px] leading-[18px] text-ds-muted">
+          These reviews stay selected so you can check them.
+        </p>
+      ) : null}
+      {props.onRefresh ? (
+        <Button size="sm" variant="secondary" disabled={props.disabled} onClick={props.onRefresh}>
+          Refresh Waiting
+        </Button>
+      ) : null}
       {failed.length > 0 ? (
         <>
           {unknown > 0 ? (
@@ -234,7 +320,17 @@ export function BulkOutcomeNotice(props: {
           ) : null}
           <ul className="min-w-0 space-y-1">
             {failed.map((failure) => (
-              <li key={failure.reviewId} data-bulk-failed={failure.reviewId} className="min-w-0">
+              <li
+                key={failure.reviewId}
+                data-bulk-failed={failure.reviewId}
+                className={
+                  !unconfirmed(failure.code) &&
+                  failure.code !== "pending_media" &&
+                  !props.offPage.has(failure.reviewId)
+                    ? "sr-only"
+                    : "min-w-0 space-y-2 border-b border-ds-line py-2 [&_button]:block"
+                }
+              >
                 <span className="font-medium text-ds-foreground">{failure.label}</span> ·{" "}
                 <Mono>{failure.reviewId}</Mono>:{" "}
                 <span className="text-ds-muted">
@@ -297,6 +393,12 @@ export function BulkOutcomeNotice(props: {
               <li key={row.reviewId} className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0">
                   {row.label} · <Mono>{row.reviewId}</Mono>
+                  {!row.returned && (
+                    <span className="block text-[13px] text-ds-muted">
+                      {intent.action === "reject" ? "Rejected" : "Published"} · Version{" "}
+                      {row.expectedRevision}
+                    </span>
+                  )}
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
@@ -404,7 +506,7 @@ function UndoRejection({
         if (!open && !undo.pending) onCancel();
       }}
     >
-      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto [overflow-wrap:anywhere]">
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto sm:max-w-[640px] [overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle>Undo this rejection?</DialogTitle>
           <DialogDescription>
@@ -440,23 +542,25 @@ function UndoRejection({
 }
 
 export function BulkRejectDialog(props: {
+  readonly initialReason: RejectionReason | "";
   readonly onOpenChange: (open: boolean) => void;
   readonly items: readonly ModerationItem[];
   readonly pending: boolean;
   readonly disabled: boolean;
   readonly onSubmit: (reason: RejectionReason) => void;
 }) {
-  const [reason, setReason] = useState<RejectionReason | "">("");
+  const [reason, setReason] = useState<RejectionReason | "">(props.initialReason);
   const backed =
     reason === ""
       ? 0
       : props.items.filter((item) => selectableFlags(reason, item.review.pending.flags).length > 0)
           .length;
+  const remaining = props.items.length - backed;
   return (
     <Dialog open onOpenChange={props.onOpenChange}>
-      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto">
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto sm:max-w-[640px]">
         <DialogHeader>
-          <DialogTitle>Reject {reviewCount(props.items.length)}</DialogTitle>
+          <DialogTitle>Reject selected reviews?</DialogTitle>
           <DialogDescription>
             Each review must have a screening flag that matches the reason. Reviews without one are
             not rejected and are listed after you submit.
@@ -466,12 +570,13 @@ export function BulkRejectDialog(props: {
           className="min-w-0 space-y-4"
           onSubmit={(event) => {
             event.preventDefault();
-            if (reason !== "" && !props.pending && !props.disabled) props.onSubmit(reason);
+            if (reason !== "" && backed > 0 && !props.pending && !props.disabled)
+              props.onSubmit(reason);
           }}
         >
           <Field
             label="Reason"
-            hint="Only reasons a screening flag can prove are offered for many reviews at once."
+            hint="Only reasons a screening flag can prove are available for group decisions."
           >
             {(id) => (
               <select
@@ -490,24 +595,68 @@ export function BulkRejectDialog(props: {
             )}
           </Field>
           {reason !== "" ? (
-            <p data-bulk-backed="" className="text-sm text-ds-muted tabular-nums">
-              Needs a{" "}
-              {REASON_INFO[reason].flagChecks.map((check) => FLAG_CHECK_LABELS[check]).join(" or ")}{" "}
-              flag. {backed} of {reviewCount(props.items.length)} selected have one.
-            </p>
+            <>
+              <div className="overflow-hidden rounded-ds-md border border-ds-line">
+                <table className="w-full table-fixed text-left text-sm [overflow-wrap:anywhere] [&_td]:px-4 [&_td]:py-3 [&_th]:px-4 [&_th]:py-2 [&_th]:font-normal">
+                  <thead className="text-xs text-ds-dim">
+                    <tr>
+                      <th className="w-3/5">Review</th>
+                      <th>Evidence</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {props.items.map(({ review }) => {
+                      const flags = selectableFlags(reason, review.pending.flags);
+                      return (
+                        <tr key={review.id} className="border-t border-ds-line">
+                          <td>{review.pending.title || review.pending.body}</td>
+                          <td>
+                            {flags.length
+                              ? flags.map((f) => (
+                                  <div key={f.id}>
+                                    {FLAG_CHECK_LABELS[f.check]}
+                                    {f.span ? " · " + f.span : ""}
+                                  </div>
+                                ))
+                              : "No matching flag"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p
+                data-bulk-backed=""
+                className="text-[13px] leading-[18px] text-ds-muted tabular-nums"
+              >
+                {props.items.length === 1
+                  ? backed === 1
+                    ? "This review has a matching flag."
+                    : "This review has no matching flag. It stays in Waiting."
+                  : `${backed} of ${reviewCount(props.items.length)} ${backed === 1 ? "has" : "have"} a matching flag.`}
+                {props.items.length > 1 && remaining > 0
+                  ? ` ${remaining} ${remaining === 1 ? "stays" : "stay"} in the queue.`
+                  : null}
+              </p>
+            </>
           ) : null}
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={() => props.onOpenChange(false)}>
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => props.onOpenChange(false)}>
               Cancel
             </Button>
             <Button
               type="submit"
               variant="danger"
-              disabled={reason === "" || props.pending || props.disabled}
+              disabled={backed === 0 || props.pending || props.disabled}
             >
-              {props.pending ? "Saving…" : `Reject ${reviewCount(props.items.length)}`}
+              {props.pending
+                ? "Saving…"
+                : reason !== "" && backed === 0
+                  ? "Nothing to reject"
+                  : `Reject ${reviewCount(reason === "" ? props.items.length : backed)}`}
             </Button>
-          </div>
+          </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>

@@ -1,3 +1,4 @@
+import { checkoutDecimals } from "./checkout-currency.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { formatReviewCount } from "./checkout-cro-spec.ts";
 import { isSafeKey } from "./content.ts";
@@ -41,6 +42,7 @@ export interface RenderedTrustGridBlock {
   readonly slot: CheckoutBlockSlot;
   readonly order: number;
   readonly type: "trust_grid";
+  readonly heading?: string;
   readonly columns: 1 | 2;
   readonly items: readonly {
     readonly icon: BuiltinTrustIcon | { readonly url: string; readonly alt: string };
@@ -358,6 +360,7 @@ export function renderCheckoutBlockSpec(params: {
         order,
         type: "trust_grid",
         columns: spec.columns,
+        ...(spec.heading ? { heading: spec.heading } : {}),
         items: spec.items,
         ...expPart,
       };
@@ -498,27 +501,6 @@ export function parseCheckoutBlockRenderRequest(raw: unknown): CheckoutBlockRend
   };
 }
 
-const ZERO_DECIMAL_CURRENCIES = new Set([
-  "BIF",
-  "CLP",
-  "DJF",
-  "GNF",
-  "ISK",
-  "JPY",
-  "KMF",
-  "KRW",
-  "MGA",
-  "PYG",
-  "RWF",
-  "UGX",
-  "VND",
-  "VUV",
-  "XAF",
-  "XOF",
-  "XPF",
-]);
-const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
-
 function parseCommerceSubtotalToMinor(raw: unknown, currencyCode: unknown): number {
   if (typeof raw === "number") return raw;
   if (typeof raw !== "string") {
@@ -527,12 +509,7 @@ function parseCommerceSubtotalToMinor(raw: unknown, currencyCode: unknown): numb
   const trimmed = raw.trim();
   const match = /^(\d{1,12})(?:\.(\d{1,3}))?$/.exec(trimmed);
   if (!match) throw new ReviewError("invalid_command", { field: "subtotal" });
-  const decimals =
-    typeof currencyCode === "string" && ZERO_DECIMAL_CURRENCIES.has(currencyCode)
-      ? 0
-      : typeof currencyCode === "string" && THREE_DECIMAL_CURRENCIES.has(currencyCode)
-        ? 3
-        : 2;
+  const decimals = typeof currencyCode === "string" ? checkoutDecimals(currencyCode) : 2;
   const whole = Number(match[1]);
   const fracRaw = match[2] ?? "";
   if (fracRaw.length > decimals) {

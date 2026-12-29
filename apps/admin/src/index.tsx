@@ -1,3 +1,6 @@
+import { fromHundredths } from "./hundredths.ts";
+import { variantName } from "./studio/views/cro/model.ts";
+import { MetricStrip, Disclosure } from "@archwayai/ui";
 import {
   ArchwayAppShell,
   ArchwayMark,
@@ -8,6 +11,7 @@ import {
   CardDescription,
   CardFooter,
   CardHeader,
+  EmptyState,
   CardTitle,
   Checkbox,
   Label,
@@ -78,14 +82,15 @@ export function BlindModerationQueuePanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Blind Moderation Queue</CardTitle>
-            <CardDescription>
-              FTC 16 CFR 465 rating-blind queue — ratings remain hidden until a decision is
-              recorded.
-            </CardDescription>
           </div>
           <Badge tone="accent">{props.items.length} pending</Badge>
         </div>
       </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          FTC 16 CFR 465 rating-blind queue — ratings remain hidden until a decision is recorded.
+        </CardDescription>
+      </div>
       <CardContent className="space-y-4">
         {props.items.length === 0 ? (
           <p className="text-sm opacity-75">Queue clear — no pending reviews or edits.</p>
@@ -249,13 +254,14 @@ export function ModerationAlertsPanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Moderation Alerts</CardTitle>
-            <CardDescription>
-              Decision SLA breaches and reviews still flagged at day 3 or day 10 (FTC 16 CFR 465
-              blind).
-            </CardDescription>
           </div>
           <Badge tone="accent">{props.alerts.length} alerts</Badge>
         </div>
+      </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          Decision SLA breaches and reviews still flagged at day 3 or day 10 (FTC 16 CFR 465 blind).
+        </CardDescription>
         {props.onToggleActiveOnly ? (
           <div className="flex flex-wrap gap-2" role="group" aria-label="Alert history filter">
             {[
@@ -274,7 +280,7 @@ export function ModerationAlertsPanel(props: {
             ))}
           </div>
         ) : null}
-      </CardHeader>
+      </div>
       <CardContent className="space-y-3">
         {props.alerts.length === 0 ? (
           <p className="text-sm opacity-75">
@@ -374,60 +380,84 @@ function inWords(
   }));
 }
 
+type RequestHealthCounts = {
+  readonly byState: Readonly<Record<string, number>>;
+  readonly byExitReason: Readonly<Record<string, number>>;
+};
+const primary = ["sent", "submitted", "not_requested"] as const;
+
+export function RequestHealthDetails(props: RequestHealthCounts) {
+  const others = inWords(props.byState, REQUEST_STATE_WORDS).filter(
+    (row) => !primary.some((name) => row.name === name),
+  );
+  const exits = inWords(props.byExitReason, EXIT_REASON_WORDS);
+  return (
+    <dl className="mt-3 grid min-w-0 gap-2 text-sm [overflow-wrap:anywhere]">
+      {[...others, ...exits].map(({ name, label, count }) => (
+        <div className="flex justify-between gap-3" key={name}>
+          <dt className="min-w-0">{label}</dt>
+          <dd>{count.toLocaleString("en-US")}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function RequestHealthCard(props: {
+  readonly summaryOnly?: boolean;
+  readonly recent?: { sent: number; reviewed: number } | null;
   readonly byState: Readonly<Record<string, number>>;
   readonly byExitReason: Readonly<Record<string, number>>;
 }) {
   const states = inWords(props.byState, REQUEST_STATE_WORDS);
   const exits = inWords(props.byExitReason, EXIT_REASON_WORDS);
 
+  const top = exits.toSorted((a, b) => b.count - a.count)[0];
+
+  const others = states.filter((row) => !primary.some((name) => row.name === name));
+  if (!states.length && !exits.length && !props.recent?.sent)
+    return (
+      <p className="text-sm text-ds-muted">
+        No requests yet. They show up here once an order is fulfilled or delivered.
+      </p>
+    );
   return (
-    <Card className="min-w-0 [overflow-wrap:anywhere]">
-      <CardHeader>
-        <CardTitle>Requests so far</CardTitle>
-        <CardDescription>
-          Every review request and reminder of this store, and where it stands.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {states.length === 0 ? (
-          <p className="text-sm opacity-70">
-            No requests yet. They show up here once an order is fulfilled or delivered.
-          </p>
-        ) : (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {states.map(({ name, label, count }) => (
-              <div
-                key={name}
-                className="min-w-0 rounded-ds-md border border-ds-line p-3 [overflow-wrap:anywhere]"
-              >
-                <div className="text-xs opacity-70">{label}</div>
-                <div className="text-2xl font-semibold tabular-nums">{count}</div>
-              </div>
-            ))}
-          </div>
-        )}
-        {exits.length === 0 ? null : (
-          <>
-            <Separator />
-            <div>
-              <h4 className="mb-2 text-sm font-semibold">Why some were not sent</h4>
-              <div className="flex flex-wrap gap-2">
-                {exits.map(({ name, label, count }) => (
-                  <Badge
-                    key={name}
-                    tone="neutral"
-                    className="min-w-0 max-w-full [overflow-wrap:anywhere]"
-                  >
-                    {label}: {count}
-                  </Badge>
-                ))}
-              </div>
-            </div>
-          </>
-        )}
-      </CardContent>
-    </Card>
+    <div className="space-y-2">
+      <MetricStrip
+        label="Store requests and reminders"
+        className="sm:grid-cols-3"
+        items={primary.map((name) => {
+          const { recent } = props;
+          if (recent !== undefined && name !== "not_requested") {
+            if (name === "sent")
+              return { label: "Sent, 30 days", value: recent?.sent.toLocaleString("en-US") ?? "—" };
+            return {
+              label: REQUEST_STATE_WORDS[name],
+              value: recent?.reviewed.toLocaleString("en-US") ?? "—",
+              caption: recent?.sent
+                ? ((100 * recent.reviewed) / recent.sent).toFixed(1) + "%"
+                : "—",
+            };
+          }
+          return {
+            label: REQUEST_STATE_WORDS[name],
+            value: (props.byState[name] ?? 0).toLocaleString("en-US"),
+            ...(name === "not_requested" && top?.count
+              ? { caption: "Most common reason · " + top.label }
+              : name === "sent"
+                ? { caption: "Current status, including reminders" }
+                : {}),
+          };
+        })}
+      />
+      {!props.summaryOnly &&
+      (others.some((row) => row.count > 0) || exits.some((row) => row.count > 0)) ? (
+        <details>
+          <summary className="cursor-pointer text-sm text-ds-muted">Request details</summary>
+          <RequestHealthDetails {...props} />
+        </details>
+      ) : null}
+    </div>
   );
 }
 
@@ -439,6 +469,7 @@ function fmtPct(value: number | null): string {
 
 /** Checkout CRO Experiments & Server-Truthful Lift Dashboard (Unit R3). */
 export function CheckoutCroLiftDashboard(props: {
+  readonly name?: string;
   readonly report: CheckoutLiftReport;
   readonly onRefreshRollups?: () => void;
 }) {
@@ -454,84 +485,95 @@ export function CheckoutCroLiftDashboard(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle className="break-words">
-              Checkout CRO Lift{" "}
+              Checkout results{" "}
               <span aria-hidden="true" className="mx-1">
                 ·
               </span>{" "}
-              <span className="font-mono break-all">{props.report.experimentId}</span>
+              {props.name ?? variantName(props.report.experimentId)}
             </CardTitle>
             <CardDescription className="[overflow-wrap:anywhere]">
-              Completion counts each cart once. Average order value counts each order. Control{" "}
-              {props.report.controlVariantKey ?? "unavailable"}.
+              Completion counts each cart once. Average order value counts each order.
               {currencyCode
                 ? ` Amounts in ${currencyCode}.`
                 : currencyCode === null
                   ? " Revenue is hidden because the order amounts cannot be compared in a single currency."
-                  : " Revenue needs orders with a confirmed currency."}
+                  : props.report.variants.every((v) => v.orders === 0)
+                    ? " No orders yet. Waiting for the first order."
+                    : " Revenue needs orders with a confirmed currency."}
             </CardDescription>
           </div>
           {props.onRefreshRollups ? (
             <Button size="sm" variant="secondary" onClick={props.onRefreshRollups}>
-              Refresh Rollups
+              Check latest results
             </Button>
           ) : null}
         </div>
       </CardHeader>
-      <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full whitespace-nowrap text-left text-sm tabular-nums [overflow-wrap:normal]">
-            <thead>
-              <tr className="border-b">
-                <th className="px-2 py-2">Variant</th>
-                <th className="px-2 py-2">Sessions</th>
-                <th className="px-2 py-2">Orders</th>
-                <th className="px-2 py-2">Completion</th>
-                <th className="px-2 py-2">RPS</th>
-                <th className="px-2 py-2">AOV</th>
-                <th className="px-2 py-2">Lift vs Control</th>
-                <th className="px-2 py-2">Significance</th>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription className="[overflow-wrap:anywhere]">
+          Based on recorded orders · Control:{" "}
+          {variantName(props.report.controlVariantKey ?? "none")}
+        </CardDescription>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full whitespace-nowrap text-left text-sm tabular-nums [overflow-wrap:normal]">
+          <thead className="text-xs text-ds-dim [&_th]:font-normal">
+            <tr className="border-b">
+              <th className="px-2 py-2">Variant</th>
+              <th className="px-2 py-2" title="Checkout sessions">
+                Sessions
+              </th>
+              <th className="px-2 py-2">Orders</th>
+              <th className="px-2 py-2">Orders per 100 sessions</th>
+              <th className="px-2 py-2">Revenue per session</th>
+              <th className="px-2 py-2">Average order</th>
+              <th className="px-2 py-2">Lift vs Control</th>
+              <th className="px-2 py-2">Significance</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.report.variants.map((v) => (
+              <tr key={v.variantKey} className="border-b last:border-0">
+                <td className="px-2 py-2 font-medium">{variantName(v.variantKey)}</td>
+                <td className="px-2 py-2">{v.sessions.toLocaleString("en-US")}</td>
+                <td className="px-2 py-2">{v.orders.toLocaleString("en-US")}</td>
+                <td className="px-2 py-2">
+                  {v.sessions ? `${(v.completionRate * 100).toFixed(1)}%` : "—"}
+                </td>
+                <td className="px-2 py-2">{v.sessions ? money(v.revenuePerSessionCents) : "—"}</td>
+                <td className="px-2 py-2">{v.orders ? money(v.aovCents) : "—"}</td>
+                <td className="px-2 py-2">
+                  {v === control
+                    ? "Baseline"
+                    : v.sessions && control?.sessions && v.liftVsControl
+                      ? `${fmtPct(v.liftVsControl.completionRateRelative)} order rate` +
+                        (currencyCode
+                          ? ` · ${fmtPct(v.liftVsControl.rpsRelative)} revenue per session`
+                          : "")
+                      : "—"}
+                </td>
+                <td className="px-2 py-2">
+                  {v === control ? (
+                    <Badge tone="neutral">Control</Badge>
+                  ) : v.sessions && control?.sessions && v.liftVsControl ? (
+                    <Badge tone={v.liftVsControl.isStatisticallySignificant ? "ok" : "neutral"}>
+                      {v.liftVsControl.isStatisticallySignificant
+                        ? `Significant (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`
+                        : `Collecting (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`}
+                    </Badge>
+                  ) : (
+                    "—"
+                  )}
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {props.report.variants.map((v) => (
-                <tr key={v.variantKey} className="border-b last:border-0">
-                  <td className="px-2 py-2 font-medium">{v.variantKey}</td>
-                  <td className="px-2 py-2">{v.sessions.toLocaleString("en-US")}</td>
-                  <td className="px-2 py-2">{v.orders.toLocaleString("en-US")}</td>
-                  <td className="px-2 py-2">
-                    {v.sessions ? `${(v.completionRate * 100).toFixed(1)}%` : "—"}
-                  </td>
-                  <td className="px-2 py-2">
-                    {v.sessions ? money(v.revenuePerSessionCents) : "—"}
-                  </td>
-                  <td className="px-2 py-2">{v.orders ? money(v.aovCents) : "—"}</td>
-                  <td className="px-2 py-2">
-                    {v === control
-                      ? "Baseline"
-                      : v.sessions && control?.sessions && v.liftVsControl
-                        ? `${fmtPct(v.liftVsControl.completionRateRelative)} CR` +
-                          (currencyCode ? ` · ${fmtPct(v.liftVsControl.rpsRelative)} RPS` : "")
-                        : "—"}
-                  </td>
-                  <td className="px-2 py-2">
-                    {v === control ? (
-                      <Badge tone="neutral">Control</Badge>
-                    ) : v.sessions && control?.sessions && v.liftVsControl ? (
-                      <Badge tone={v.liftVsControl.isStatisticallySignificant ? "ok" : "neutral"}>
-                        {v.liftVsControl.isStatisticallySignificant
-                          ? `Significant (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`
-                          : `Collecting (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`}
-                      </Badge>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </CardContent>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <Disclosure className="text-xs text-ds-muted" summary="For developers">
+        orders/create · {props.report.experimentId} ·{" "}
+        {props.report.variants.map((v) => v.variantKey).join(", ")}
+      </Disclosure>{" "}
     </Card>
   );
 }
@@ -591,13 +633,15 @@ export function ImporterReportPanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Import Batch · {props.report.source}</CardTitle>
-            <CardDescription>
-              Idempotent derived-key import with erasure tombstone &amp; SSRF media guards.
-            </CardDescription>
           </div>
           <Badge tone="ok">{counts.created} created</Badge>
         </div>
       </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          Idempotent derived-key import with erasure tombstone &amp; SSRF media guards.
+        </CardDescription>
+      </div>
       <CardContent className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-sm tabular-nums">
         <div>Total rows: {counts.total}</div>
         <div>Published: {counts.publishedOnImport}</div>
@@ -631,16 +675,18 @@ export function ProfileConfigDiffPanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Config-as-Code · reviews-profile.json</CardTitle>
-            <CardDescription>
-              Base version v{props.baseVersion} · Plan hash{" "}
-              <span className="font-mono break-all">{props.planHash.slice(0, 12)}</span>
-            </CardDescription>
           </div>
           <Badge tone={props.changes.length > 0 ? "accent" : "ok"}>
             {props.changes.length} changes
           </Badge>
         </div>
       </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          Base version v{props.baseVersion} · Plan hash{" "}
+          <span className="font-mono break-all">{props.planHash.slice(0, 12)}</span>
+        </CardDescription>
+      </div>
       <CardContent className="space-y-2">
         {props.changes.length === 0 ? (
           <p className="text-sm opacity-75">No drift — live configuration matches profile.</p>
@@ -721,16 +767,18 @@ export function ReplyComposerPanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Reply Composer</CardTitle>
-            <CardDescription>
-              FTC 16 CFR 465.7(a) lint runs on every draft — no coercion, refund-for-removal offers,
-              or legal threats.
-            </CardDescription>
           </div>
           <Badge tone={lint.clean ? "ok" : "err"}>
             {lint.clean ? "Lint clean" : `${lint.hits.length} FTC finding(s)`}
           </Badge>
         </div>
       </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          FTC 16 CFR 465.7(a) lint runs on every draft — no coercion, refund-for-removal offers, or
+          legal threats.
+        </CardDescription>
+      </div>
       <CardContent className="space-y-3">
         {props.reviewExcerpt ? (
           <blockquote className="min-w-0 rounded-md border p-2 text-sm opacity-80 [overflow-wrap:anywhere]">
@@ -815,10 +863,6 @@ export function ProductGroupsPanel(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>Product Review Groups</CardTitle>
-            <CardDescription>
-              Share published reviews across SKU families, bundles, and sister storefronts. Every
-              rating from 1 to 5 flows into the rollup.
-            </CardDescription>
           </div>
           {props.onCreateGroup ? (
             <Button size="sm" variant="secondary" onClick={props.onCreateGroup}>
@@ -827,6 +871,12 @@ export function ProductGroupsPanel(props: {
           ) : null}
         </div>
       </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
+        <CardDescription>
+          Share published reviews across SKU families, bundles, and sister storefronts. Every rating
+          from 1 to 5 flows into the rollup.
+        </CardDescription>
+      </div>
       <CardContent className="space-y-2">
         {props.groups.length === 0 ? (
           <p className="text-sm opacity-75">No product groups yet.</p>
@@ -881,12 +931,14 @@ export function SyndicationFeedsPanel(props: {
     <Card className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
         <CardTitle>Syndication Feeds</CardTitle>
+      </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
         <CardDescription>
           Low-star reviews are never dropped from any channel (16 CFR 465). After you rotate a
           token, the previous link keeps working for 7 days while you update your channel, then
           expires automatically.
         </CardDescription>
-      </CardHeader>
+      </div>
       <CardContent className="space-y-2">
         {SYNDICATION_CHANNELS.map((channel) => {
           const s = props.status?.[channel];
@@ -973,10 +1025,12 @@ export function QaModerationPanel(props: QaModerationProps) {
     <Card className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
         <CardTitle>Product Q&amp;A</CardTitle>
+      </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
         <CardDescription>
           Moderate questions without ratings. Publish a question before posting a public answer.
         </CardDescription>
-      </CardHeader>
+      </div>
       <CardContent className="space-y-4">
         {!props.questions.length ? (
           <p className="text-sm opacity-75">No questions in this queue.</p>
@@ -1045,13 +1099,15 @@ export function AiGovernancePanel({
       <Card className="min-w-0 [overflow-wrap:anywhere]">
         <CardHeader>
           <CardTitle>AI Review Summary</CardTitle>
+        </CardHeader>
+        <div className="px-4 pt-3 space-y-2">
           {summary ? (
             <CardDescription className="tabular-nums">
               <span className="font-mono break-all">{summary.productId}</span> ·{" "}
               {summary.sourceReviewCount} reviews · {summary.minRatingSeen}–{summary.maxRatingSeen}★
             </CardDescription>
           ) : null}
-        </CardHeader>
+        </div>
         {summary ? (
           <>
             <CardContent className="space-y-3 text-sm">
@@ -1095,8 +1151,10 @@ export function AiGovernancePanel({
       <Card className="min-w-0 [overflow-wrap:anywhere]">
         <CardHeader>
           <CardTitle>AI Draft Reply</CardTitle>
-          <CardDescription>Human approval required — never auto-posted or emailed</CardDescription>
         </CardHeader>
+        <div className="px-4 pt-3 space-y-2">
+          <CardDescription>Human approval required — never auto-posted or emailed</CardDescription>
+        </div>
         {draft ? (
           <>
             <CardContent className="space-y-3 text-sm">
@@ -1132,7 +1190,7 @@ function rewardLabel(
     case "percentage_off":
       return `${reward.rewardValue}% off`;
     case "fixed_amount_off":
-      return `${reward.currencyCode} ${(reward.rewardValue / 100).toFixed(2)} off`;
+      return `${reward.currencyCode} ${fromHundredths(reward.rewardValue).toFixed(2)} off`;
     case "free_shipping":
       return "Free shipping";
     case "loyalty_points":
@@ -1156,10 +1214,12 @@ export function IncentivesPanel({
             {program.enabled ? "Enabled" : "Disabled"}
           </Badge>
         </div>
+      </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
         <CardDescription>
           Equal reward for all 1–5 star reviews · FTC 16 CFR 465 auto-disclosed
         </CardDescription>
-      </CardHeader>
+      </div>
       <CardContent className="space-y-4 text-sm tabular-nums">
         <Badge tone="accent">FTC 16 CFR 465 · Equal reward for all 1–5★ reviews</Badge>
         <dl className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4">
@@ -1264,12 +1324,14 @@ export function IntegrationsAndBillingPanel({
             Upgrade
           </Button>
         </div>
+      </CardHeader>
+      <div className="px-4 pt-3 space-y-2">
         <CardDescription>
           Plan <span className="capitalize">{planTier}</span> ·{" "}
           {billing.subscription.billingInterval} ·{" "}
           <Badge tone={active ? "ok" : "warn"}>{status.replaceAll("_", " ")}</Badge>
         </CardDescription>
-      </CardHeader>
+      </div>
       <CardContent className="space-y-4 text-sm">
         <p>
           Monthly order limit{" "}
@@ -1452,10 +1514,7 @@ function WorkspaceSection(props: {
       {props.children ??
         (empty ? (
           <Card className="min-w-0 [overflow-wrap:anywhere]">
-            <CardHeader>
-              <CardTitle>{empty.title}</CardTitle>
-              <CardDescription>{empty.description}</CardDescription>
-            </CardHeader>
+            <EmptyState title={empty.title} description={empty.description} />
           </Card>
         ) : null)}
     </section>
@@ -1534,10 +1593,12 @@ export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
           <Card className="min-w-0 [overflow-wrap:anywhere]">
             <CardHeader>
               <CardTitle>Importers</CardTitle>
+            </CardHeader>
+            <div className="px-4 pt-3 space-y-2">
               <CardDescription>
                 Idempotent vendor imports with erasure tombstones &amp; SSRF media guards.
               </CardDescription>
-            </CardHeader>
+            </div>
             <CardContent>
               <ImportFormatPicker
                 {...pick("selected", props.selectedImportFormat)}

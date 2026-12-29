@@ -293,6 +293,10 @@ describe("Wave 15 silent Console OIDC passthrough & anti-loop cooldown", () => {
     expect(fallback.querySelector("[data-sign-in]")).not.toBeNull();
     expect(fallback.querySelector("[data-sign-in-reason='cooldown']")).not.toBeNull();
 
+    act(() => fallback.querySelector<HTMLButtonElement>("[data-sign-in]")!.click());
+    expect(fallback.textContent).toContain("Opening Archway Console…");
+    expect(fallback.textContent).toContain("Use your Console account to open Reviews.");
+
     // Explicit ?signed_out=1 renders calm signed-out fallback without redirecting.
     cleanup?.();
     const signedOutEnv = makeAuthEnv({ search: "?signed_out=1" });
@@ -310,6 +314,9 @@ describe("Wave 15 silent Console OIDC passthrough & anti-loop cooldown", () => {
     const errorContainer = mount(<SignInScreen auth={errorAuth} />);
     await settle();
     expect(errorEnv.assign).not.toHaveBeenCalled();
+    expect(
+      errorContainer.querySelector("[data-sign-in-error]")?.classList.contains("text-ds-danger"),
+    ).toBe(true);
     expect(errorContainer.querySelector("[data-sign-in-error]")?.textContent).toMatch(
       /cancelled or access was denied/i,
     );
@@ -462,9 +469,9 @@ describe("Wave 15 unified shell chrome (initials, friendly store name, title, Sh
       />,
     );
     await settle();
-    expect(container.querySelector(".aui-frame__store-label")?.textContent).toContain(
-      "Fieldwork Goods",
-    );
+    expect(
+      container.querySelector(".aui-frame__store .aui-frame-menu__label")?.textContent,
+    ).toContain("Fieldwork Goods");
     expect(container.querySelector("button.aui-frame__person")?.textContent).toBe("MW");
     expect(container.querySelector("[data-shadow-banner]")).not.toBeNull();
     expect(container.querySelector("[data-shadow-badge]")?.textContent).toContain("Shadow");
@@ -526,12 +533,13 @@ describe("Wave 15 /reviews default tab & formatted counts", () => {
         <ReviewsView />
       </StudioProvider>,
     );
-    expect(html).toContain('data-tab="published"');
+    expect(html).toContain('data-status-chip="published"');
     expect(html).toContain("4,820");
-    expect(html).toContain("All reviews");
+    expect(html).toContain('data-status-chip="all"');
     expect(html).toContain('data-tab-count="queue"');
-    expect(html).toMatch(/data-tab-count="published"[^>]*>5,200</);
-    expect(html).toContain('data-tab-count="qa"');
+    expect(html).toMatch(/data-tab-count="all"[^>]*>5,200</);
+    expect(html).toMatch(/data-tab-count="published"[^>]*>4,820</);
+    expect(html).toContain("Questions waiting");
 
     // Explicit ?tab=queue overrides the smart default.
     const queuePreload = new Map<string, unknown>([
@@ -547,7 +555,7 @@ describe("Wave 15 /reviews default tab & formatted counts", () => {
         <ReviewsView />
       </StudioProvider>,
     );
-    expect(explicitQueue).toContain("All caught up.");
+    expect(explicitQueue).toContain("No reviews waiting");
   });
 });
 
@@ -558,7 +566,7 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
     expect(shouldCollapseOverviewSetup({ publishedReviews: 0, shadowMode: true })).toBe(true);
   });
 
-  it("shows expanded setup card on Day-0 (0 published, non-shadow) and quiet collapsible strip on active/shadow stores", () => {
+  it("links to setup in Needs you on new, shadow and active stores", () => {
     const day0Status: AdminSetupStatus = setupStatus({
       counts: {
         pendingModeration: 0,
@@ -580,10 +588,9 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
         <OverviewView />
       </StudioProvider>,
     );
-    expect(day0Html).toContain("Finish setup");
+    expect(day0Html).toContain("setup steps are left");
     expect(day0Html).not.toContain("data-overview-setup-strip");
 
-    // Shadow mode with 0 published reviews collapses into quiet strip.
     const shadowHtml = renderToStaticMarkup(
       <StudioProvider
         runtime={makeRuntime({ session: { mode: "live", shadowMode: true } })}
@@ -592,11 +599,11 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
         <OverviewView />
       </StudioProvider>,
     );
-    expect(shadowHtml).toContain("data-overview-setup-strip");
-    expect(shadowHtml).toContain("View setup");
+    expect(shadowHtml).not.toContain("data-overview-setup-strip");
+    expect(shadowHtml).toContain("setup steps are left");
     expect(shadowHtml).not.toContain('role="progressbar"');
 
-    // Active store with published reviews collapses and toggles open via "View setup".
+    const navigate = vi.fn();
     const activeStatus: AdminSetupStatus = setupStatus({
       counts: {
         pendingModeration: 0,
@@ -612,28 +619,18 @@ describe("Wave 15 quiet Day-0 -> Active Overview lifecycle", () => {
     });
     const container = mount(
       <StudioProvider
-        runtime={makeRuntime({ session: { mode: "live", shadowMode: false } })}
+        runtime={{ ...makeRuntime({ session: { mode: "live", shadowMode: false } }), navigate }}
         preload={new Map([[SETUP_STATUS_KEY, activeStatus]])}
       >
         <OverviewView />
       </StudioProvider>,
     );
-    expect(
-      container.querySelector("[data-overview-setup-strip]")?.getAttribute("data-setup-collapsed"),
-    ).toBe("true");
-    expect(container.textContent).toContain("2,450 published reviews");
+    expect(container.textContent).toContain("2,450");
     expect(container.querySelector('[role="progressbar"]')).toBeNull();
-
-    const toggle = container.querySelector<HTMLButtonElement>("[data-setup-toggle]");
-    expect(toggle?.textContent).toContain("View setup");
-    act(() => toggle?.click());
-    expect(
-      container.querySelector("[data-overview-setup-strip]")?.getAttribute("data-setup-collapsed"),
-    ).toBe("false");
-    expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
-    expect(toggle?.textContent).toContain("Hide setup");
-
-    act(() => toggle?.click());
-    expect(container.querySelector('[role="progressbar"]')).toBeNull();
+    const open = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Open",
+    );
+    act(() => open?.click());
+    expect(navigate).toHaveBeenCalledWith("settings", { tab: "setup" });
   });
 });

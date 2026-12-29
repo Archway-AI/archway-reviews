@@ -78,6 +78,7 @@
 
   <archway-reviews
     product-id="{{ product.id | escape }}"
+    store-name="{{ shop.name | escape }}"
     product-name="{{ product.title | escape }}"
     product-url="{{ product.url | escape }}"
     theme="{{ block.settings.theme_mode | default: 'light' | escape }}"

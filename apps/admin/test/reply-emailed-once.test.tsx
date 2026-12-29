@@ -99,24 +99,22 @@ describe("an emailed reply that is not on the site", () => {
       mounted.push(view);
       await settle();
       const { container } = view;
-      const send = () => byText(container, "button", "Send reply") as HTMLButtonElement;
-      setValue(
-        textareaByLabel(container, "Your reply"),
-        "Please check the status of this request.",
-      );
+      const send = (label: "Post reply" | "Send email") =>
+        byText<HTMLButtonElement>(container, "button", label);
+      setValue(textareaByLabel(container, "Reply"), "Please check the status of this request.");
       if (!onOpen) {
-        expect(send().disabled).toBe(false);
+        expect(send("Post reply").disabled).toBe(false);
         view.rerender(composer(true));
         await settle();
       }
       expect(container.textContent).toContain("Choose where to send this reply");
-      expect(send().disabled).toBe(true);
+      expect(send("Post reply").disabled).toBe(true);
       view.rerender(composer(false));
       await settle();
-      expect(send().disabled).toBe(true);
+      expect(send("Post reply").disabled).toBe(true);
       expect(postReply).not.toHaveBeenCalled();
       click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
-      expect(send().disabled).toBe(false);
+      expect(send("Post reply").disabled).toBe(false);
     },
   );
 
@@ -131,11 +129,12 @@ describe("an emailed reply that is not on the site", () => {
     mounted.push(view);
     await settle();
     const { container } = view;
-    const body = () => textareaByLabel(container, "Your reply");
-    const send = () => byText(container, "button", "Send reply") as HTMLButtonElement;
+    const body = () => textareaByLabel(container, "Reply");
+    const send = (label: "Post reply" | "Send email") =>
+      byText<HTMLButtonElement>(container, "button", label);
     setValue(body(), "Thank you.");
     if (end === "complete") {
-      click(send());
+      click(send("Post reply"));
       await settle();
       expect(postReply).toHaveBeenCalledOnce();
     } else {
@@ -148,7 +147,7 @@ describe("an emailed reply that is not on the site", () => {
     view.rerender(composer(true));
     await settle();
     setValue(body(), "Follow up privately.");
-    expect(send().disabled).toBe(true);
+    expect(send("Post reply").disabled).toBe(true);
     expect(container.textContent).toContain("Choose where to send this reply");
   });
 
@@ -207,13 +206,20 @@ describe("an emailed reply that is not on the site", () => {
     const row = (id: string) =>
       container.querySelector<HTMLElement>(`[data-reply="${id}"]`) as HTMLElement;
 
-    setValue(textareaByLabel(container, "Your reply"), "Sorry.");
+    setValue(textareaByLabel(container, "Reply"), "Sorry.");
     click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
     expect(container.textContent).toContain("Private email to the buyer only");
     click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
     expect(container.textContent).toContain("Visible publicly and emailed to the buyer");
     setValue(container.querySelector('input[type="email"]') as HTMLInputElement, "sam@example.com");
-    click(byText(container, "button", "Send reply"));
+    expect(container.textContent).toContain(
+      "Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review.",
+    );
+    const show = container.querySelector('[aria-label="Show publicly on site"]')!;
+    click(show);
+    expect(byText<HTMLButtonElement>(container, "button", "Send email").disabled).toBe(false);
+    click(show);
+    click(byText(container, "button", "Post and email"));
     await settle();
 
     expect(postReply).toHaveBeenCalledExactlyOnceWith(item.id, {
@@ -233,21 +239,25 @@ describe("an emailed reply that is not on the site", () => {
 
     // It cannot be taken back, so the first click only asks.
     expect(showReply).not.toHaveBeenCalled();
-    expect(row("mail").textContent).toContain("Everyone will be able to read it");
-    expect(row("mail").textContent).toContain("cannot be taken off again on its own");
-    click(byText(row("mail"), "button", "Cancel"));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "Everyone will be able to read it",
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      "cannot be taken off again on its own",
+    );
+    click(byText(document.body, "button", "Cancel"));
     await settle();
     expect(showReply).not.toHaveBeenCalled();
 
     click(byText(row("older"), "button", "Show on site"));
-    click(byText(row("older"), "button", "Yes, show it"));
+    click(byText(document.querySelector("[role=dialog]")!, "button", "Show on site"));
     await settle();
     expect(showReply).toHaveBeenCalledExactlyOnceWith(item.id, "older");
     expect(row("older").textContent).toContain("Shown on site");
     expect(row("mail").querySelector('[data-reply-notice="mail"]')?.textContent).toBe(NOTICE);
 
     click(byText(row("mail"), "button", "Show on site"));
-    click(byText(row("mail"), "button", "Yes, show it"));
+    click(byText(document.querySelector("[role=dialog]")!, "button", "Show on site"));
     await settle();
 
     expect(showReply).toHaveBeenCalledTimes(2);
@@ -274,12 +284,12 @@ describe("an emailed reply that is not on the site", () => {
     click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
     click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
     for (const draft of ["First", "Second", "Third", "Fourth"]) {
-      setValue(textareaByLabel(container, "Your reply"), draft);
+      setValue(textareaByLabel(container, "Reply"), draft);
       setValue(
         container.querySelector('input[type="email"]') as HTMLInputElement,
         "sam@example.com",
       );
-      click(byText(container, "button", "Send reply"));
+      click(byText(container, "button", "Post and email"));
       await settle();
     }
     expect(postReply).toHaveBeenCalledTimes(4);
@@ -318,11 +328,11 @@ describe("an emailed reply that is not on the site", () => {
     mounted.push(view);
     const { container } = view;
     await settle();
-    setValue(textareaByLabel(container, "Your reply"), confirmed.body);
+    setValue(textareaByLabel(container, "Reply"), confirmed.body);
     click(container.querySelector('[aria-label="Email privately to buyer"]') as Element);
     click(container.querySelector('[aria-label="Show publicly on site"]') as Element);
     setValue(container.querySelector('input[type="email"]') as HTMLInputElement, "sam@example.com");
-    click(byText(container, "button", "Send reply"));
+    click(byText(container, "button", "Post and email"));
     await settle();
     expect(container.querySelector('[data-reply="confirmed"]')?.textContent).toContain(
       "Shown on site",
@@ -392,10 +402,10 @@ describe("showing a reply whose text only a lead may publish", () => {
     const { container } = view;
 
     click(byText(container, "button", "Show on site"));
-    click(byText(container, "button", "Yes, show it"));
+    click(byText(document.querySelector("[role=dialog]")!, "button", "Show on site"));
     await settle();
 
-    expect(container.querySelector('[data-reply="mail"]')?.textContent).toContain(
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
       "Replies can't threaten a reviewer.",
     );
   });

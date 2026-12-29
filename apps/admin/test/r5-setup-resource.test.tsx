@@ -8,7 +8,7 @@ import {
   type ReviewsAdminClient,
 } from "../src/client.ts";
 import { STUDIO_ROUTE_IDS, type StudioRouteId } from "../src/studio/routes.ts";
-import { useAction, useTenant } from "../src/studio/runtime.tsx";
+import { useAction, useStudio, useTenant } from "../src/studio/runtime.tsx";
 import { parseStudioSession } from "../src/studio/session.ts";
 import { StudioApp, type StudioViews } from "../src/studio/StudioApp.tsx";
 import { OverviewView } from "../src/studio/views/OverviewView.tsx";
@@ -50,8 +50,13 @@ afterEach(() => mounted.splice(0).forEach((unmount) => unmount()));
 
 function mountStudio(client: ReviewsAdminClient) {
   const mutation = vi.fn(async () => "done");
-  const probe: { tenant?: string; action?: ReturnType<typeof useAction<[], string>> } = {};
+  const probe: {
+    reload?: () => void;
+    tenant?: string;
+    action?: ReturnType<typeof useAction<[], string>>;
+  } = {};
   function Overview() {
+    probe.reload = useStudio().setup.reload;
     probe.tenant = useTenant().state;
     probe.action = useAction(mutation, { invalidate: false });
     return <OverviewView />;
@@ -215,11 +220,45 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     expect(setupReads).toHaveLength(2);
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
-    expect(menu()).toContain("Finish setup");
-    expect(container.textContent).toContain("2 steps left.");
+    expect(menu()).toContain("Reviews settings");
+    expect(container.textContent).toContain("Needs you");
+    expect(container.textContent).toContain("2 setup steps are left");
     await act(async () => {
       expect(await probe.action?.run()).toBe("done");
     });
     expect(mutation).toHaveBeenCalledOnce();
   });
+});
+
+it("announces loading queue counts until the first setup response", async () => {
+  const { container } = mountStudio(clientReturning(wire(setupStatus())));
+  for (const label of ["Reviews", "Questions"]) {
+    expect(container.querySelector(`[aria-label="${label}, count loading"]`)).not.toBeNull();
+  }
+  await settle();
+  expect(container.querySelector('[aria-label$=", count loading"]')).toBeNull();
+});
+
+it("hides stale queue counts after a failed refresh and restores fresh counts", async () => {
+  let online = true;
+  const { client } = clientWith(() => (online ? json(wire(setupStatus())) : new Error("Offline")));
+  const { container, probe } = mountStudio(client);
+  const queues = () =>
+    ["Reviews", "Questions"].map(
+      (label) => byText(container, "nav a span", label).closest("a")?.textContent,
+    );
+  await settle();
+  expect(queues()).toEqual(["Reviews4", "Questions2"]);
+
+  online = false;
+  act(() => probe.reload?.());
+  expect(queues()).toEqual(["Reviews…", "Questions…"]);
+  await settle();
+  expect(probe.tenant).toBe("unverified");
+  expect(queues()).toEqual(["Reviews", "Questions"]);
+
+  online = true;
+  act(() => probe.reload?.());
+  await settle();
+  expect(queues()).toEqual(["Reviews4", "Questions2"]);
 });

@@ -15,7 +15,7 @@ afterEach(() => {
 
 async function openQrTab(client: Partial<ReviewsAdminClient>) {
   const runtime = {
-    ...runtimeFor(client),
+    ...runtimeFor({ listProducts: async () => [], ...client }),
     session: sampleStudioSession(),
     location: { route: "collect", tab: "qr", focus: false, embedded: false } as const,
   };
@@ -49,7 +49,7 @@ describe("QR codes tab in sample mode", () => {
     expect(root.textContent).toContain(QR_HELPER_COPY);
     expect(preview(root)).toBeNull();
 
-    click(button(root, "Generate code"));
+    click(button(root, "Make code"));
     await settle();
 
     const img = preview(root)!;
@@ -78,7 +78,7 @@ describe("QR codes tab in sample mode", () => {
     ) {
       downloads.push({ href: this.href, download: this.download });
     });
-    click(button(root, "Download SVG"));
+    click(button(root, "Download"));
     expect(downloads).toEqual([{ href: "blob:qr-test", download: "archway-reviews-qr-store.svg" }]);
     expect(created[0]?.type).toBe("image/svg+xml");
     expect(await created[0]?.text()).toBe(svg);
@@ -86,16 +86,16 @@ describe("QR codes tab in sample mode", () => {
 
   it("generates a product code from a product ID", async () => {
     const root = await openQrTab(createSampleReviewsAdminClient());
-    click(button(root, "Product"));
-    expect(button(root, "Generate code").disabled).toBe(true);
+    click(root.querySelector('input[value="product"]')!);
+    expect(button(root, "Make code").disabled).toBe(true);
     setValue(field(root, "Product ID or SKU"), "bad id");
     expect(root.textContent).toContain("Use up to 128 letters");
-    expect(button(root, "Generate code").disabled).toBe(true);
+    expect(button(root, "Make code").disabled).toBe(true);
 
     setValue(field(root, "Product ID or SKU"), "sku-ceramic-mug-12oz");
-    click(button(root, "Generate code"));
+    click(button(root, "Make code"));
     await settle();
-    expect(preview(root)?.getAttribute("alt")).toBe("QR code for product sku-ceramic-mug-12oz");
+    expect(preview(root)?.getAttribute("alt")).toBe("QR code for Ceramic mug, 12 oz");
     expect(field(root, "Link in the code").value).toContain(
       "/qr/sku-ceramic-mug-12oz?utm_source=qr",
     );
@@ -104,20 +104,28 @@ describe("QR codes tab in sample mode", () => {
 
   it("carries an optional product page path and checks it inline", async () => {
     const root = await openQrTab(createSampleReviewsAdminClient());
-    click(button(root, "Product"));
+    click(root.querySelector('input[value="product"]')!);
     setValue(field(root, "Product ID or SKU"), "sku-ceramic-mug-12oz");
-    const path = field(root, "Product page path");
+    const path = field(root, "Product page (optional)");
+    click(button(root, "Make code"));
+    await settle();
+    const last = preview(root)?.src;
+    expect(last).toBeTruthy();
     expect(path.placeholder).toBe("/products/your-product");
 
     for (const bad of ["//evil.com", "/\\evil.com", "https://evil.com", "/a?b", "/a#b"]) {
       setValue(path, bad);
+      expect(preview(root)?.src).toBe(last);
+      expect(root.textContent, bad).toContain(
+        "Enter a page on your store, such as /products/stone-mug.",
+      );
       expect(root.textContent, bad).toContain("Start with /");
-      expect(button(root, "Generate code").disabled).toBe(true);
+      expect(button(root, "Make code").disabled).toBe(true);
     }
 
     setValue(path, "/products/ceramic-mug");
     expect(root.textContent).not.toContain("Start with /");
-    click(button(root, "Generate code"));
+    click(button(root, "Make code"));
     await settle();
     expect(field(root, "Link in the code").value).toBe(
       "https://reviews.fieldworkgoods.example.com/v1/pk_sample_fieldwork/qr/sku-ceramic-mug-12oz?p=/products/ceramic-mug&utm_source=qr&utm_medium=packaging",
@@ -133,12 +141,12 @@ describe("QR codes tab in sample mode", () => {
         return sample.getProductQrCode(productId, path);
       },
     });
-    click(button(root, "Product"));
+    click(root.querySelector('input[value="product"]')!);
     setValue(field(root, "Product ID or SKU"), "mug");
-    click(button(root, "Generate code"));
+    click(button(root, "Make code"));
     await settle();
-    setValue(field(root, "Product page path"), " /products/mug ");
-    click(button(root, "Generate code"));
+    setValue(field(root, "Product page (optional)"), " /products/mug ");
+    click(button(root, "Make code"));
     await settle();
     expect(calls).toEqual([
       ["mug", undefined],
@@ -162,7 +170,7 @@ describe("QR codes tab in sample mode", () => {
         throw new ReviewsAdminApiError(409, "storefront_not_configured", "no storefront");
       },
     });
-    click(button(root, "Generate code"));
+    click(button(root, "Make code"));
     await settle();
     expect(byText(root, '[role="alert"]', /^Add your storefront URL/)).toBeTruthy();
     expect(preview(root)).toBeNull();

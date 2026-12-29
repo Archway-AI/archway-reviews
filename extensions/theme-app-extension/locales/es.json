@@ -70,7 +70,7 @@
       "qa_unanswered": "Aún no hay respuestas.",
       "qa_load_error": "No se pudo cargar el formulario de preguntas. Inténtalo de nuevo.",
       "qa_body": "Tu pregunta (obligatoria)",
-      "qa_public_hint": "Tu pregunta podría publicarse. No incluyas datos personales.",
+      "qa_public_hint": "Hasta 1.000 caracteres. Tu pregunta podría publicarse. No incluyas datos personales.",
       "qa_name": "Nombre (opcional)",
       "qa_name_hint": "Deja este campo en blanco si no quieres que otros compradores vean tu nombre.",
       "qa_email": "Correo electrónico (opcional)",

@@ -126,12 +126,17 @@ describe("P2-07 a failed conflict reconciliation never leaves Retry stuck", () =
     });
     const { button } = await mountQueue([a], { getModerationItem, decideReview });
 
-    click(button(a.review.id, "Reject…"));
+    click(button(a.review.id, "Reject"));
+    expect(dialog()?.textContent).toContain(
+      "The review stays hidden and the buyer is not emailed.",
+    );
     fillNote(NOTE);
     click(submitButton());
     await settle();
 
-    const retry = byText<HTMLButtonElement>(conflictAlert() as HTMLElement, "button", "Retry");
+    const retry = byText<HTMLButtonElement>(conflictAlert() as HTMLElement, "button", "Try again");
+    expect(retry.closest("form")).not.toBeNull();
+    expect(retry.type).toBe("button");
     expect(retry.disabled).toBe(false);
     click(retry);
     await settle();
@@ -162,7 +167,7 @@ describe("P2-08 pending decisions are tracked per review and per evidence sessio
     gates.get(b.review.id)?.resolve({} as Decided);
     await settle();
     expect(button(a.review.id, "Publish").disabled).toBe(true);
-    expect(button(a.review.id, "Reject…").disabled).toBe(true);
+    expect(button(a.review.id, "Reject").disabled).toBe(true);
     expect(button(b.review.id, "Publish").disabled).toBe(false);
 
     gates.get(a.review.id)?.resolve({} as Decided);
@@ -176,14 +181,14 @@ describe("P2-08 pending decisions are tracked per review and per evidence sessio
     const decideReview = vi.fn().mockReturnValueOnce(gate.promise).mockResolvedValueOnce({});
     const { button } = await mountQueue([a, b], { decideReview });
 
-    click(button(a.review.id, "Reject…"));
+    click(button(a.review.id, "Reject"));
     fillNote(NOTE);
     click(submitButton());
     expect(submitButton().textContent).toBe("Saving…");
     click(byText(dialog() as HTMLElement, "button", "Cancel"));
     await settle();
 
-    click(button(b.review.id, "Reject…"));
+    click(button(b.review.id, "Reject"));
     fillNote(REPLACEMENT);
     expect(submitButton().textContent).toBe("Reject review");
     expect(submitButton().disabled).toBe(false);
@@ -223,7 +228,7 @@ describe("P2-09 a stale reconciliation never closes a replacement evidence sessi
       });
       const { button } = await mountQueue([a], { getModerationItem, decideReview });
 
-      click(button(a.review.id, "Reject…"));
+      click(button(a.review.id, "Reject"));
       fillNote(NOTE);
       click(submitButton());
       await settle();
@@ -231,7 +236,7 @@ describe("P2-09 a stale reconciliation never closes a replacement evidence sessi
 
       click(byText(dialog() as HTMLElement, "button", "Cancel"));
       await settle();
-      click(button(a.review.id, "Reject…"));
+      click(button(a.review.id, "Reject"));
       fillNote(REPLACEMENT);
 
       reload.resolve();
@@ -273,7 +278,7 @@ describe.each(["restore", "reject"] as const)(
 
         click(button(a.review.id, action === "restore" ? "Restore media" : "Reject media"));
         expect(moderateReviewMedia).toHaveBeenCalledWith(a.review.id, media.id, action);
-        click(button(a.review.id, "Reject…"));
+        click(button(a.review.id, "Reject"));
         fillNote(NOTE);
 
         mediaGate.reject(new ReviewsAdminApiError(409, "stale_revision", "Revision changed"));
@@ -326,6 +331,21 @@ describe("P2-03 uppercase alert UUIDs match lowercase queue reviews", () => {
       (el) => el.dataset.queueItem?.toLowerCase() === LOWER,
     );
 
+  it("filters to overdue decisions and restores the queue", async () => {
+    const [a, b] = await twoItems();
+    const { view } = await mountQueue([withId(a, LOWER), b], {
+      getModerationAlerts: async () => [{ ...(await alert()), active: true, kind: "decision_sla" }],
+    });
+    expect(view.container.textContent).toContain("1 decision is overdue");
+    expect(view.container.textContent).toContain(
+      a.review.authorDisplayName + "’s deadline passed.",
+    );
+    click(byText(view.container, "button", "Show overdue"));
+    expect(view.container.querySelectorAll("[data-queue-item]")).toHaveLength(1);
+    expect(cardsFor(view.container)).toHaveLength(1);
+    click(byText(view.container, "button", "Show all"));
+    expect(view.container.querySelectorAll("[data-queue-item]")).toHaveLength(2);
+  });
   it("highlights the queued review once and scrolls to its canonical id", async () => {
     const [a, b] = await twoItems();
     const scrolled: string[] = [];

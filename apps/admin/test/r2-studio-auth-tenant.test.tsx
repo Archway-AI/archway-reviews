@@ -489,12 +489,12 @@ describe("P1 #1 sign-in gate", () => {
     expect(authGate(gateway, "unauthorized")).toBe("unauthenticated");
   });
 
-  it("renders the Sign in with Archway Console screen", () => {
+  it("renders the Continue with Archway screen", () => {
     const { env } = authEnv();
     const html = renderToStaticMarkup(
       <SignInScreen auth={createStudioAuth(OIDC, env)} failed={true} />,
     );
-    expect(html).toContain("Sign in with Archway Console");
+    expect(html).toContain("Continue with Archway");
     expect(html).toContain("data-sign-in-error");
   });
 });

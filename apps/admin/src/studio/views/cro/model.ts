@@ -30,7 +30,7 @@ export const STATUS_LABELS: Readonly<Record<ExperimentStatus, string>> = {
   draft: "Draft",
   running: "Running",
   paused: "Paused",
-  concluded: "Concluded",
+  concluded: "Ended",
 };
 
 export function slotLabel(slot: string): string {
@@ -146,4 +146,9 @@ export function nextId(prefix: string, taken: readonly string[]): string {
     const id = `${prefix}-${n}`;
     if (!used.has(id)) return id;
   }
+}
+
+export function variantName(key: string): string {
+  const words = key.replace(/[-_]+/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }

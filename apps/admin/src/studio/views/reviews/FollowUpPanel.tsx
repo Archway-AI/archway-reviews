@@ -1,3 +1,4 @@
+import { ReviewSection } from "./ReviewSection.tsx";
 import { Button } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -7,7 +8,7 @@ import {
 } from "../../../../../../src/domain/review-follow-up.ts";
 import { ReviewsAdminApiError, type ReviewsAdminClient } from "../../../client.ts";
 import { canMutate, useStudio, useTenant } from "../../runtime.tsx";
-import { Field, inputClass, SectionCard, useStoreTime } from "../../ui.tsx";
+import { Field, inputClass, useStoreTime } from "../../ui.tsx";
 
 interface Draft {
   client: ReviewsAdminClient;
@@ -102,7 +103,7 @@ function VerifiedFollowUp({ reviewId, disabled = false, reloadList }: FollowUpPa
     }
   }
   return (
-    <SectionCard
+    <ReviewSection
       title="Team follow-up"
       description="Only this store’s review team can see these details. Nothing here is sent to the shopper."
     >
@@ -261,6 +262,6 @@ function VerifiedFollowUp({ reviewId, disabled = false, reloadList }: FollowUpPa
           )}
         </fieldset>
       )}
-    </SectionCard>
+    </ReviewSection>
   );
 }

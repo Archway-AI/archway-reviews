@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReviewsAdminApiError } from "../src/client.ts";
 import type { AdminReviewReplyPage, ReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { DecidedTab } from "../src/studio/views/reviews/DecidedTab.tsx";
@@ -19,6 +20,21 @@ function show(...args: Parameters<typeof mount>) {
   return view;
 }
 
+it("gates a denied review list before showing filters", async () => {
+  const { container } = show(<DecidedTab />, {
+    client: {
+      ...sample,
+      listDecidedReviews: async () => {
+        throw new ReviewsAdminApiError(403, "actor_not_allowed", "Denied");
+      },
+    },
+  });
+  await settle();
+  expect(container.textContent).toContain("You do not have access to Reviews");
+  expect(container.textContent).toContain("Ask a store admin to check your Reviews access.");
+  expect(container.textContent).not.toMatch(/make this change|Published/);
+  expect(byText(container, "button", "Try again")).toBeTruthy();
+});
 const reply = (n: number): AdminReviewReplyPage["items"][number] => ({
   id: `reply-${n}`,
   body: `Reply number ${n}`,
@@ -162,7 +178,7 @@ describe("P2-11 Decided tab pagination", () => {
     });
     const { container } = show(<DecidedTab />, { client: { ...sample, listDecidedReviews } });
     await settle();
-    click(byText(container, "button", "Next"));
+    click(byText(container, "button", "Show more"));
     await settle();
     expect(listDecidedReviews).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 10 }));
     expect(container.querySelector("[role=alert]")).not.toBeNull();
@@ -181,7 +197,7 @@ describe("P2-11 Decided tab pagination", () => {
     });
     const { container } = show(<DecidedTab />, { client: { ...sample, listDecidedReviews } });
     await settle();
-    click(byText(container, "button", "Next"));
+    click(byText(container, "button", "Show more"));
     await settle();
     click(byText(container, "button", "Previous"));
     await settle();
@@ -194,7 +210,7 @@ describe("P2-11 Decided tab pagination", () => {
     const listDecidedReviews = vi.fn(async (): Promise<Page> => cut);
     const { container } = show(<DecidedTab />, { client: { ...sample, listDecidedReviews } });
     await settle();
-    click(byText(container, "button", "Next"));
+    click(byText(container, "button", "Show more"));
     await settle();
     expect(listDecidedReviews).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 4 }));
   });
@@ -211,9 +227,9 @@ describe("P2-11 Decided tab pagination", () => {
       const { container } = show(<DecidedTab />, { client: { ...sample, listDecidedReviews } });
       const lastOffset = () => listDecidedReviews.mock.lastCall?.[0]?.offset;
       await settle();
-      click(byText(container, "button", "Next"));
+      click(byText(container, "button", "Show more"));
       await settle();
-      click(byText(container, "button", "Next"));
+      click(byText(container, "button", "Show more"));
       await settle();
       expect(lastOffset()).toBe(14);
       expect(container.querySelector("[data-offset-recovery]") !== null).toBe(failAt14);

@@ -110,10 +110,15 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
       ) : (
         <>
           <p className="font-medium">Team reply templates</p>
-          {hasBody ? (
-            <p>Clear your draft before inserting a template.</p>
-          ) : (
+          {hasBody && available.length > 0 && <p>Clear your draft before inserting a template.</p>}
+          {!hasBody && available.length > 0 && (
             <p>Choose a draft, then review the text and destination before sending.</p>
+          )}
+          {!library.canManage && blocked.includes(true) && (
+            <p role="status" className="text-ds-warning">
+              {available.length ? "Some templates" : "All templates"} failed the reply checks. Ask a
+              store lead to correct them.
+            </p>
           )}
           {!templates.length && <p>No templates saved for this store.</p>}
           {repair && (
@@ -211,6 +216,9 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
               </div>
             </div>
           ))}
+          {edit && library.canManage && (
+            <p>Finish or cancel this edit to edit or remove another template.</p>
+          )}
           {library.canManage &&
             !repair &&
             remove === undefined &&
@@ -277,6 +285,7 @@ function Library({ client, disabled, hasBody, insert }: Props & { client: Review
               )}
               <Button
                 size="sm"
+                variant="primary"
                 disabled={!valid || busy || disabled || !!error}
                 onClick={() => void request(next)}
               >

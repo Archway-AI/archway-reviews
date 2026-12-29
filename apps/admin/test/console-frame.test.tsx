@@ -92,9 +92,11 @@ const hrefs = (container: HTMLElement, selector: string) =>
   [...container.querySelectorAll(selector)].map((a) => a.getAttribute("href"));
 
 const button = (label: string) =>
-  [...document.querySelectorAll<HTMLElement>("button, [role='option'], [role='menuitem']")].find(
-    (node) => node.textContent?.startsWith(label),
-  );
+  [
+    ...document.querySelectorAll<HTMLElement>(
+      "button, [role='option'], [role='menuitem'], [role='menuitemradio']",
+    ),
+  ].find((node) => node.textContent?.startsWith(label));
 
 /** The account menu opens from the keyboard, which needs no pointer geometry. */
 async function openAccount(container: HTMLElement) {
@@ -139,19 +141,34 @@ describe("Reviews in the shared menu", () => {
     expect(container.querySelector("[data-route='widgets']")).not.toBeNull();
   });
 
+  it("keeps one sample badge beside the title after navigation", async () => {
+    const { container } = await open(answer, live({ mode: "sample", consoleUrl: null }), null);
+    const badge = () => container.querySelectorAll("h1 + [data-workspace-mode=sample]");
+    expect(badge()).toHaveLength(1);
+    act(() =>
+      container.querySelector<HTMLAnchorElement>(".aui-frame__menu a[href='/widgets']")?.click(),
+    );
+    await settle();
+    expect(container.querySelector("h1")?.textContent).toBe("Widgets");
+    expect(badge()).toHaveLength(1);
+  });
   it("jumps from the header's search and signs out from the account menu", async () => {
     const { container, auth } = await open(answer);
     expect(container.querySelector(".aui-frame__actions")).toBeNull();
-    act(() => button("Jump to")?.click());
-    expect(document.querySelector("#studio-command-list")).not.toBeNull();
-    act(() => button("Widgets")?.click());
+    act(() => button("Search Reviews")?.click());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+    expect(button("Edit widgets in focus mode")).toBeDefined();
+    act(() => button("Edit widgets in focus mode")?.click());
     await settle();
     expect(container.querySelector("[data-route='widgets']")).not.toBeNull();
     await openAccount(container);
-    act(() => button("Use dark mode")?.click());
+    act(() => button("Dark")?.click());
     await settle();
     expect(document.documentElement.getAttribute("data-ds-mode")).toBe("dark");
-    await openAccount(container);
+    act(() => button("Auto")?.click());
+    expect(localStorage.getItem("archway-shell:theme")).toBe("auto");
     act(() => button("Sign out")?.click());
     expect(auth?.signOut).toHaveBeenCalledTimes(1);
   });
@@ -162,17 +179,19 @@ describe("Reviews in the shared menu", () => {
     const page = container.querySelector("[data-stub-view]");
     expect(container.querySelector(".aui-frame")).not.toBeNull();
     expect(container.querySelector("[data-rail]")).toBeNull();
-    expect(container.querySelector(".aui-frame__where-org")?.textContent).toBe(
+    expect(container.querySelector(".aui-frame__org .aui-frame-menu__label")?.textContent).toBe(
       "Loading organization",
     );
     /* The store the app itself knows, named before Console has said anything. */
-    expect(container.querySelector(".aui-frame__store-label")?.textContent).toContain(
-      "fieldworkgoods.myshopify.com",
-    );
+    expect(
+      container.querySelector(".aui-frame__store .aui-frame-menu__label")?.textContent,
+    ).toContain("fieldworkgoods.myshopify.com");
 
     await act(async () => respond(await answer()));
     await settle();
-    expect(container.querySelector(".aui-frame__where-org")?.textContent).toBe("Fieldwork Group");
+    expect(container.querySelector(".aui-frame__org .aui-frame-menu__label")?.textContent).toBe(
+      "Fieldwork Group",
+    );
     expect(container.querySelector("[data-stub-view]")).toBe(page);
     expect(mounts).toBe(1);
   });
@@ -198,7 +217,7 @@ describe("Reviews in the shared menu", () => {
     expect(frameCalls()).toHaveLength(1);
     expect(container.querySelector(".aui-frame")).not.toBeNull();
     expect(container.querySelector("[data-rail]")).toBeNull();
-    expect(container.querySelector(".aui-frame__where-org")?.textContent).toBe(
+    expect(container.querySelector(".aui-frame__org .aui-frame-menu__label")?.textContent).toBe(
       "Organization unavailable",
     );
     expect(container.querySelector("[data-stub-view]")).not.toBeNull();
@@ -234,12 +253,15 @@ describe("Reviews in the shared menu", () => {
     const { container, frameCalls } = await open(answer, session, auth);
     expect(frameCalls()).toHaveLength(0);
     expect(hrefs(container, ".aui-frame__menu a[aria-current='page']")).toEqual(["/reviews"]);
-    expect(container.querySelector(".aui-frame__where-org")).toBeNull();
+    expect(
+      container.querySelector(".aui-frame__org .aui-frame-menu__label")?.textContent,
+    ).toBeTruthy();
+    expect(container.querySelector(".aui-frame__org button")).toBeNull();
     expect(container.querySelector("[data-workspace-mode='sample']") !== null).toBe(
       session.mode === "sample",
     );
     await openAccount(container);
-    expect(button("Use dark mode")).toBeDefined();
+    expect(button("Dark")).toBeDefined();
     expect(button("Sign out") !== undefined).toBe(canSignOut);
   });
 });

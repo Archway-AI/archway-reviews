@@ -114,13 +114,26 @@ export function BulkHistory({
         <DialogHeader>
           <DialogTitle className="pr-7">Decision history</DialogTitle>
           <DialogDescription>
-            Review <Mono>{row.reviewId}</Mono> · revision {row.expectedRevision}
+            Review <Mono>{row.reviewId}</Mono>
           </DialogDescription>
         </DialogHeader>
+        <dl className="flex flex-wrap gap-6 text-sm">
+          <div>
+            <dt className="text-[13px] text-ds-muted">Version</dt>
+            <dd>{row.expectedRevision}</dd>
+          </div>
+          <div>
+            <dt className="text-[13px] text-ds-muted">Requested action</dt>
+            <dd>{intent.action === "publish" ? "Publish" : "Reject"}</dd>
+          </div>
+        </dl>
         {records === undefined ? (
           <p role="status">Checking decision history…</p>
         ) : records === null ? (
-          <p role="alert">We couldn’t confirm this decision. Close this window and check again.</p>
+          <p role="alert" className="rounded-ds-md border border-ds-warning p-3 text-sm">
+            <strong>No verified receipt.</strong> We couldn’t confirm this decision. Close this
+            window and check again.
+          </p>
         ) : (
           <>
             <ol className="space-y-3 text-sm">

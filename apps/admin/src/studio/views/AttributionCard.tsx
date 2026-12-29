@@ -1,16 +1,17 @@
+import { Disclosure } from "@archwayai/ui";
 import { formatMoney } from "../money.ts";
 export { formatMoney, minorUnits } from "../money.ts";
 import type { AdminAttributionSummary } from "../../client.ts";
 import { useResource, useStudio } from "../runtime.tsx";
-import { Empty, Kpi, ResourceView, SectionCard } from "../ui.tsx";
+import { formatDay, Empty, Kpi, ResourceView } from "../ui.tsx";
 
 export const ATTRIBUTION_DAYS = 30;
 /** Cache and preload identity for the card's one request (the key names the call and its arguments). */
 export const ATTRIBUTION_RESOURCE_KEY = `getAttributionSummary:{"days":${ATTRIBUTION_DAYS}}`;
 
 export const ATTRIBUTION_METHOD_COPY =
-  "Counts orders where the shopper used the reviews widget for a product they then bought, within 7 days. Revenue includes only those products' line items.";
-export const VIEW_ONLY_LABEL = "Viewed reviews only (not counted as influenced)";
+  "Counts orders where the shopper used the reviews widget for a product they then bought, within 7 days. Revenue includes only those products' line items. View-only orders are not counted as influenced.";
+export const VIEW_ONLY_LABEL = "View-only orders";
 
 const PERCENT = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 
@@ -61,7 +62,7 @@ export function AttributionSummaryView(props: { readonly summary: AdminAttributi
   return (
     <div className="min-w-0 space-y-4">
       <p className="text-xs text-ds-muted">
-        Last {summary.days} days, {summary.from} to {summary.to}
+        Last {summary.days} days, {formatDay(summary.from)} to {formatDay(summary.to)}
       </p>
       {isEmpty(summary) ? (
         <Empty
@@ -70,7 +71,7 @@ export function AttributionSummaryView(props: { readonly summary: AdminAttributi
         />
       ) : (
         <>
-          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="metric-rows">
             <Kpi
               label="Influenced revenue"
               value={revenue.value}
@@ -83,7 +84,7 @@ export function AttributionSummaryView(props: { readonly summary: AdminAttributi
               caption="Used the widget, then bought"
             />
             <Kpi
-              label="Influenced conversion rate"
+              label="Influenced conversion"
               value={formatRate(summary.influencedConversionRate)}
               caption={conversionCaption}
               unavailableLabel={conversionCaption}
@@ -109,7 +110,7 @@ export function AttributionSummaryView(props: { readonly summary: AdminAttributi
               ))}
             </ul>
           ) : null}
-          <dl className="flex min-w-0 flex-wrap items-baseline justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3">
+          <dl className="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
             <dt className="text-sm text-ds-muted">{VIEW_ONLY_LABEL}</dt>
             <dd className="text-sm font-medium tabular-nums text-ds-foreground">
               {count(summary.viewOnlyOrders)} {summary.viewOnlyOrders === 1 ? "order" : "orders"}
@@ -133,13 +134,14 @@ export function AttributionCard() {
     client.getAttributionSummary({ days: ATTRIBUTION_DAYS }),
   );
   return (
-    <SectionCard
-      title="Review-influenced revenue"
-      description="Orders from shoppers who used the reviews widget on the product they bought."
-    >
-      <ResourceView resource={resource} label="review-influenced revenue">
+    <Disclosure className="summary-card" summary="Review-influenced revenue">
+      <ResourceView
+        resource={resource}
+        label="review-influenced revenue"
+        failureTitle="Revenue did not load."
+      >
         {(summary) => <AttributionSummaryView summary={summary} />}
       </ResourceView>
-    </SectionCard>
+    </Disclosure>
   );
 }

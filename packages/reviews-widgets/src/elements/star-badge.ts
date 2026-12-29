@@ -56,13 +56,16 @@ export class ArchwayStarBadge extends ArchwayElement {
     const text = reviewCount(count);
     const label =
       count === 0 ? noReviews : `${value === null ? "" : `${ratingLabel(value)}, `}${text}`;
+    const showValue = value !== null && boolAttr(this, "show-value", true);
     const content = [
       stars(average, { shape: starShape(this) }),
-      value !== null && boolAttr(this, "show-value", true)
-        ? h("span", { class: "ar-num" }, value)
-        : null,
+      showValue ? h("span", { class: "ar-num" }, value) : null,
       boolAttr(this, "show-count", true)
-        ? h("span", { class: "ar-muted ar-num" }, count === 0 ? noReviews : `(${text})`)
+        ? h(
+            "span",
+            { class: "ar-muted ar-num" },
+            count === 0 ? noReviews : showValue ? `· ${text}` : text,
+          )
         : null,
     ];
     const attrs = { class: "ar-sb", part: "badge", "aria-label": label };

@@ -9,7 +9,6 @@ import { h, icon, ICONS } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { cardActions, loadPage, once, resolveScope } from "./all-reviews.ts";
 import { DEFAULT_QUERY, type ReviewPage, type Scope } from "./types.ts";
-import type { ReviewsApi } from "./api.ts";
 
 export const CAROUSEL_TAG = "archway-reviews-carousel";
 
@@ -79,18 +78,18 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
         query: { ...DEFAULT_QUERY, withMedia },
         limit: intAttr(this, "limit", 12, 1, 50),
       });
-      if (run === this.#run) this.#render(api, page, scope, withMedia);
+      if (run === this.#run) this.#render(page, scope, withMedia);
     } catch {
       // The slot keeps any server-rendered reviews visible.
     }
   }
 
-  #render(api: ReviewsApi, page: ReviewPage, scope: Scope, withMedia: boolean): void {
+  #render(page: ReviewPage, scope: Scope, withMedia: boolean): void {
     const { reviews, config } = page;
     this.hidden = !reviews.length;
     if (this.hidden) return;
     const shape = starShape(this);
-    const actions = cardActions(api, () => reviews, config, shape, { locale: this.widgetLocale });
+    const actions = cardActions(() => reviews);
     const slide = t("carousel_slide", "slide");
     const position = t("carousel_position", "{index} of {total}").replaceAll(
       "{total}",

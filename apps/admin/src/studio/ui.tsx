@@ -1,3 +1,6 @@
+import { TriangleAlert } from "lucide-react";
+import { ReviewsAdminApiError } from "../client.ts";
+import { DataTable } from "@archwayai/ui";
 import {
   Badge,
   Button,
@@ -7,12 +10,21 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  DialogFooter,
+  Disclosure,
+  FilterChips,
+  RatingStars as Stars,
+  Select,
+  SelectTrigger,
+  SelectContent,
+  SelectItem,
+  SelectValue,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
 } from "@archwayai/ui";
-import { Star } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
 import {
   createContext,
   type ReactNode,
@@ -21,6 +33,7 @@ import {
   useId,
   useMemo,
   useState,
+  useRef,
 } from "react";
 import { STUDIO_ROUTES, activeTab, type StudioRouteId } from "./routes.ts";
 import {
@@ -76,17 +89,11 @@ export function ShadowModeBanner(props: { readonly active?: boolean | undefined 
   );
 }
 
-export function SampleModeBanner() {
-  const { session } = useStudio();
-  if (session.mode !== "sample") return null;
+export function SampleModeBadge() {
   return (
-    <div
-      role="note"
-      data-sample-banner=""
-      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-accent-soft px-4 py-3 text-sm text-ds-foreground [overflow-wrap:anywhere]"
-    >
-      {SAMPLE_MODE_COPY}
-    </div>
+    <Badge tone="accent" data-workspace-mode="sample" title={SAMPLE_MODE_COPY}>
+      Sample data
+    </Badge>
   );
 }
 
@@ -99,12 +106,19 @@ export function PageHeader(props: {
   readonly actions?: ReactNode;
 }) {
   const inFrame = useContext(InFrame);
-  if (inFrame && !props.description && !props.actions) return null;
+  const { session } = useStudio();
+  if (inFrame && props.actions) return <PageActions>{props.actions}</PageActions>;
+  if (inFrame && !props.description) return null;
   return (
     <div className="flex min-w-0 flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
         {inFrame ? null : (
-          <h1 className="text-xl font-semibold tracking-tight text-ds-foreground">{props.title}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold tracking-tight text-ds-foreground">
+              {props.title}
+            </h1>
+            {session.mode === "sample" ? <SampleModeBadge /> : null}
+          </div>
         )}
         {props.description ? (
           <p className="mt-1 text-sm text-ds-muted [overflow-wrap:anywhere]">{props.description}</p>
@@ -146,34 +160,42 @@ export function Page(props: { readonly children: ReactNode; readonly wide?: bool
  * known count in `tabCounts` shows it as a pill; an unknown count shows nothing.
  */
 export function RouteTabs(props: {
+  readonly notice?: ReactNode;
   readonly panels: Readonly<Record<string, ReactNode>>;
   readonly tabCounts?: Readonly<Record<string, number | null | undefined>> | undefined;
 }) {
   const { location, setTab } = useStudio();
+  const inFrame = useContext(InFrame);
   const route = STUDIO_ROUTES[location.route];
   const current = location.tab ?? activeTab(location) ?? "";
+  if (inFrame && location.route === "catalog" && current === "sampling")
+    return <>{props.panels[current]}</>;
+  if (inFrame && location.route === "settings") return <>{props.panels[current]}</>;
   return (
     <Tabs value={current} onValueChange={setTab} className="min-w-0">
-      <div className="-mx-1 overflow-x-auto px-1 pb-1">
-        <TabsList aria-label={`${route.label} sections`} className="w-max min-w-full sm:min-w-0">
-          {route.tabs.map((tab) => {
-            const count = props.tabCounts?.[tab.id];
-            return (
-              <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
-                <span>{tab.label}</span>
-                {typeof count === "number" && Number.isFinite(count) ? (
-                  <span
-                    data-tab-count={tab.id}
-                    className="ml-1.5 rounded-full bg-ds-subtle px-1.5 py-0.5 font-sans text-xs font-medium tabular-nums text-ds-muted"
-                  >
-                    {formatCount(count)}
-                  </span>
-                ) : null}
-              </TabsTrigger>
-            );
-          })}
+      <div className="min-w-0">
+        <TabsList variant="page" aria-label={`${route.label} sections`} className="w-full min-w-0">
+          {route.tabs
+            .filter((tab) => !inFrame || tab.id !== "sampling")
+            .map((tab) => {
+              const count = props.tabCounts?.[tab.id];
+              return (
+                <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
+                  <span>{tab.label}</span>
+                  {typeof count === "number" && Number.isFinite(count) ? (
+                    <span
+                      data-tab-count={tab.id}
+                      className="ml-1.5 rounded-full bg-ds-subtle px-1.5 py-0.5 font-sans text-xs font-medium tabular-nums text-ds-muted"
+                    >
+                      {formatCount(count)}
+                    </span>
+                  ) : null}
+                </TabsTrigger>
+              );
+            })}
         </TabsList>
       </div>
+      {props.notice}
       {route.tabs.map((tab) => (
         <TabsContent key={tab.id} value={tab.id} className="mt-4 min-w-0 space-y-6">
           {props.panels[tab.id] ?? null}
@@ -187,29 +209,44 @@ export function RouteTabs(props: {
 export function ResourceView<T>(props: {
   readonly resource: Resource<T> & { readonly reload: () => void };
   readonly label: string;
+  readonly failureTitle?: string;
   readonly children: (data: T) => ReactNode;
 }) {
   const { resource } = props;
   if (resource.status === "ready") return <>{props.children(resource.data)}</>;
   if (resource.status === "loading")
     return (
-      <div
-        role="status"
-        aria-live="polite"
-        className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-6 text-sm text-ds-muted"
-      >
-        Loading {props.label}…
-      </div>
+      <DataTable
+        state="loading"
+        rows={[]}
+        rowId={() => ""}
+        columns={[]}
+        label={props.label + "…"}
+      />
     );
-  const copy = describeError(resource.error);
+  const copy =
+    resource.error instanceof ReviewsAdminApiError &&
+    resource.error.status === 403 &&
+    resource.error.code !== "store_selection_required"
+      ? {
+          title: "You do not have access to " + props.label,
+          description: "Ask a store admin to check your access.",
+        }
+      : describeError(resource.error);
   return (
     <div
       role="alert"
-      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-6 text-sm"
+      className="flex flex-wrap items-center gap-3 min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
     >
-      <p className="font-medium text-ds-foreground">{copy.title}</p>
-      <p className="mt-1 text-ds-muted">{copy.description}</p>
-      <Button className="mt-3" size="sm" variant="secondary" onClick={resource.reload}>
+      <TriangleAlert aria-hidden="true" className="size-4 text-ds-danger" />
+      <div className="min-w-40 flex-1">
+        <span className="font-medium text-ds-foreground">{props.failureTitle ?? copy.title}</span>{" "}
+        <span className="text-ds-muted">
+          {props.failureTitle ? copy.title + ". " : null}
+          {copy.description}
+        </span>
+      </div>
+      <Button size="sm" variant="secondary" onClick={resource.reload}>
         Try again
       </Button>
     </div>
@@ -252,12 +289,9 @@ export function Kpi(props: {
 /** Hashes, UUIDs and raw payloads stay behind this disclosure. */
 export function TechnicalDetails(props: { readonly children: ReactNode; readonly label?: string }) {
   return (
-    <details className="group min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2 text-sm">
-      <summary className="cursor-pointer select-none font-medium text-ds-muted">
-        {props.label ?? "View technical details"}
-      </summary>
-      <div className="mt-2 min-w-0 space-y-2">{props.children}</div>
-    </details>
+    <Disclosure openOnError summary={props.label ?? "For developers"}>
+      {props.children}
+    </Disclosure>
   );
 }
 
@@ -310,6 +344,8 @@ export function CopyableCodeBlock(props: {
 }
 
 export function CopyField(props: {
+  readonly action?: ReactNode;
+  readonly copyLabel?: string;
   readonly label: string;
   readonly value: string;
   readonly mono?: boolean;
@@ -318,17 +354,38 @@ export function CopyField(props: {
   const [copied, setCopied] = useState(false);
   return (
     <div className="min-w-0 space-y-1.5">
-      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
+      <label
+        htmlFor={id}
+        className={
+          props.action
+            ? "sr-only"
+            : "block text-[0.8125rem] leading-[1.125rem] font-medium text-ds-foreground"
+        }
+      >
         {props.label}
       </label>
-      <div className="flex min-w-0 gap-2">
+      <div
+        className={
+          props.action ? "flex min-w-0 flex-wrap gap-2" : "flex min-w-0 flex-col gap-2 sm:flex-row"
+        }
+      >
+        {props.action && (
+          <p className="w-full text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]">
+            {props.value}
+          </p>
+        )}
         <input
           id={id}
           readOnly
           value={props.value}
-          className={`${inputClass} flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`}
+          className={
+            props.action
+              ? "sr-only focus:not-sr-only focus:w-full"
+              : `${inputClass} sm:flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`
+          }
           onFocus={(event) => event.currentTarget.select()}
         />
+        {props.action}{" "}
         <Button
           size="md"
           variant="secondary"
@@ -339,7 +396,7 @@ export function CopyField(props: {
             });
           }}
         >
-          {copied ? "Copied" : "Copy"}
+          {copied ? "Copied" : (props.copyLabel ?? "Copy")}
         </Button>
       </div>
     </div>
@@ -352,6 +409,8 @@ export function CopyField(props: {
  * the authenticated setup payload, and approval stays blocked until that store is confirmed.
  */
 export function ApplyApproval(props: {
+  readonly cancel?: ReactNode;
+  readonly details?: ReactNode;
   readonly summary: ReactNode;
   readonly disabled?: boolean;
   readonly pending?: boolean;
@@ -361,46 +420,10 @@ export function ApplyApproval(props: {
   const { session } = useStudio();
   const tenant = useTenant();
   const blocked = tenantBlock(tenant);
-  return (
-    <div
-      data-apply-approval=""
-      data-tenant-state={tenant.state}
-      className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4 text-sm"
-    >
-      <div className="min-w-0 text-ds-foreground">{props.summary}</div>
-      <dl className="grid min-w-0 gap-2 sm:grid-cols-3">
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Store</dt>
-          <dd data-apply-store="" className="font-medium [overflow-wrap:anywhere]">
-            {tenant.store.name}
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Domain</dt>
-          <dd data-apply-domain="" className="font-medium [overflow-wrap:anywhere]">
-            {tenant.store.domain || "Not confirmed yet"}
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Timezone</dt>
-          <dd data-apply-timezone="" className="font-medium [overflow-wrap:anywhere]">
-            {tenant.store.timezone ?? "Not known"}
-          </dd>
-        </div>
-      </dl>
-      {blocked ? (
-        <div
-          role="alert"
-          data-tenant-block=""
-          className={`min-w-0 rounded-ds-md border bg-ds-card p-3 ${tenant.state === "mismatch" ? "border-ds-danger" : "border-ds-line"}`}
-        >
-          <p className="font-medium text-ds-foreground">{blocked.title}</p>
-          <p className="mt-0.5 text-xs text-ds-muted">{blocked.description}</p>
-        </div>
-      ) : null}
-      {session.mode === "sample" ? (
-        <p className="text-xs text-ds-muted">Sample mode only. Your live store will not change.</p>
-      ) : null}
+  const controls = (
+    <>
+      {" "}
+      {props.cancel}{" "}
       <Button
         variant="primary"
         size="sm"
@@ -409,29 +432,91 @@ export function ApplyApproval(props: {
       >
         {props.pending ? "Applying…" : (props.approveLabel ?? "Approve and apply")}
       </Button>
-    </div>
+    </>
+  );
+  return (
+    <>
+      {" "}
+      <div
+        data-apply-approval=""
+        data-tenant-state={tenant.state}
+        className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4 text-sm"
+      >
+        <div className="min-w-0 text-ds-foreground">{props.summary}</div>
+        <dl
+          className={
+            props.cancel
+              ? "flex flex-wrap gap-x-3 text-sm [&_dt]:sr-only"
+              : "grid min-w-0 gap-2 sm:grid-cols-3"
+          }
+        >
+          <div className="min-w-0">
+            <dt className="text-xs text-ds-muted">Store</dt>
+            <dd data-apply-store="" className="font-medium [overflow-wrap:anywhere]">
+              {tenant.store.name}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-xs text-ds-muted">Domain</dt>
+            <dd data-apply-domain="" className="font-medium [overflow-wrap:anywhere]">
+              {tenant.store.domain || "Not confirmed yet"}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-xs text-ds-muted">Timezone</dt>
+            <dd data-apply-timezone="" className="font-medium [overflow-wrap:anywhere]">
+              {tenant.store.timezone ?? "Not known"}
+            </dd>
+          </div>
+        </dl>
+        {blocked ? (
+          <div
+            role="alert"
+            data-tenant-block=""
+            className={`min-w-0 rounded-ds-md border bg-ds-card p-3 ${tenant.state === "mismatch" ? "border-ds-danger" : "border-ds-line"}`}
+          >
+            <p className="font-medium text-ds-foreground">{blocked.title}</p>
+            <p className="mt-0.5 text-xs text-ds-muted">{blocked.description}</p>
+          </div>
+        ) : null}
+        {session.mode === "sample" ? (
+          <p className="text-xs text-ds-muted">
+            Sample mode only. Your live store will not change.
+          </p>
+        ) : null}
+        {props.details}
+        {!props.cancel ? controls : null}
+      </div>
+      {props.cancel ? <DialogFooter>{controls}</DialogFooter> : null}
+    </>
   );
 }
 
 /** Star rating for decided reviews only. Never render this in the blind queue (16 CFR 465). */
 export function RatingStars(props: { readonly rating: number }) {
-  const rating = Math.max(0, Math.min(5, Math.round(props.rating)));
+  return <Stars showCount={false} rating={props.rating} data-rating={props.rating} />;
+}
+
+export function ToolbarSelect(props: {
+  readonly label: string;
+  readonly className: string;
+  readonly value: string;
+  readonly options: readonly { readonly label: string; readonly value: string }[];
+  readonly onValueChange: (value: string) => void;
+}) {
   return (
-    <span
-      role="img"
-      aria-label={`${rating} out of 5 stars`}
-      data-rating={rating}
-      className="inline-flex items-center gap-0.5 text-ds-accent"
-    >
-      {[1, 2, 3, 4, 5].map((n) => (
-        <Star
-          key={n}
-          aria-hidden="true"
-          className="size-3.5"
-          fill={n <= rating ? "currentColor" : "none"}
-        />
-      ))}
-    </span>
+    <Select value={props.value} onValueChange={props.onValueChange}>
+      <SelectTrigger aria-label={props.label} className={props.className}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {props.options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -448,7 +533,6 @@ export function SectionCard(props: {
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle>{props.title}</CardTitle>
-            {props.description ? <CardDescription>{props.description}</CardDescription> : null}
           </div>
           {props.badge || props.actions ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -457,6 +541,7 @@ export function SectionCard(props: {
             </div>
           ) : null}
         </div>
+        {props.description ? <CardDescription>{props.description}</CardDescription> : null}
       </CardHeader>
       {props.children ? (
         <CardContent className="min-w-0 space-y-4">{props.children}</CardContent>
@@ -485,27 +570,52 @@ export function StatusBadge(props: {
   );
 }
 
+function dateFormatter(timeZone: string | undefined, withTime: boolean) {
+  const year = new Intl.DateTimeFormat("en-GB", { year: "numeric", timeZone });
+  const options: Intl.DateTimeFormatOptions = {
+    timeZone,
+    day: "numeric",
+    month: "short",
+    ...(withTime ? { hour: "2-digit", minute: "2-digit" } : {}),
+  };
+  const short = new Intl.DateTimeFormat("en-GB", options);
+  const long = new Intl.DateTimeFormat("en-GB", { ...options, year: "numeric" });
+  return (date: Date) =>
+    (year.format(date) === year.format(Date.now()) ? short : long)
+      .format(date)
+      .replaceAll(" ", "\u00a0");
+}
+const calendarDate = dateFormatter("UTC", false);
+/** Calendar days are already scoped to a reporting period. Never shift them to local midnight. */
+export function formatDay(iso: string | Date | number) {
+  return calendarDate(new Date(iso));
+}
+
 /**
  * Formats an instant in the store's timezone, so every timestamp matches the merchant's clock.
  * When that zone is not known it uses the viewer's, and `Page` says so.
  */
-export function useStoreTime(): (at: Date | string | null | undefined) => string {
+export function useStoreTime(
+  withTime: boolean | "full" = false,
+): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
   const formatter = useMemo(
     () =>
-      new Intl.DateTimeFormat("en-US", {
-        timeZone: session.timezone ?? undefined,
-        dateStyle: "medium",
-        timeStyle: "short",
-      }),
-    [session.timezone],
+      withTime === "full"
+        ? new Intl.DateTimeFormat("en-US", {
+            timeZone: session.timezone ?? undefined,
+            dateStyle: "medium",
+            timeStyle: "short",
+          }).format
+        : dateFormatter(session.timezone ?? undefined, withTime),
+    [session.timezone, withTime],
   );
   return useCallback(
     (at: Date | string | null | undefined) => {
       if (!at) return "-";
       const date = typeof at === "string" ? new Date(at) : at;
       if (Number.isNaN(date.getTime())) return "-";
-      return formatter.format(date);
+      return formatter(date);
     },
     [formatter],
   );
@@ -521,16 +631,19 @@ export function Field(props: {
   const id = useId();
   return (
     <div className="min-w-0 space-y-1.5">
-      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
+      <label
+        htmlFor={id}
+        className="block text-[0.8125rem] leading-[1.125rem] font-medium text-ds-foreground"
+      >
         {props.label}
       </label>
       {props.children(id)}
       {props.error ? (
-        <p role="alert" className="text-xs text-ds-danger">
+        <p role="alert" className="text-[13px] leading-[18px] text-ds-danger">
           {props.error}
         </p>
       ) : props.hint ? (
-        <p className="text-xs text-ds-muted">{props.hint}</p>
+        <p className="text-[0.8125rem] leading-[1.125rem] text-ds-dim">{props.hint}</p>
       ) : null}
     </div>
   );
@@ -538,3 +651,36 @@ export function Field(props: {
 
 export const inputClass =
   "studio-field block w-full min-w-0 rounded-ds-sm border border-ds-line-strong bg-ds-card px-3 text-sm text-ds-foreground placeholder:text-ds-dim transition-colors hover:border-ds-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground disabled:cursor-not-allowed disabled:opacity-50";
+
+export function Segmented<T extends string>(props: {
+  label: string;
+  options: readonly { id: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  return (
+    <FilterChips
+      label={props.label}
+      value={props.value}
+      options={props.options.map(({ id, label }) => ({ value: id, label }))}
+      onValueChange={props.onChange}
+    />
+  );
+}
+
+/** Controlled dialogs have no Radix trigger to receive focus on close. */
+export function useDialogFocus() {
+  const opener = useRef<HTMLElement | null>(null);
+  return {
+    onOpenAutoFocus: () => {
+      opener.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    },
+    onCloseAutoFocus: (event: Event) => {
+      if (opener.current?.isConnected) {
+        event.preventDefault();
+        opener.current.focus({ preventScroll: true });
+      }
+    },
+  };
+}

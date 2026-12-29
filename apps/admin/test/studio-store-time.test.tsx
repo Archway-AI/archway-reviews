@@ -17,7 +17,7 @@ const FRAMES = {
 const SENTENCE = "Times are shown in your time zone.";
 
 function TimedPage() {
-  const formatTime = useStoreTime();
+  const formatTime = useStoreTime(true);
   return (
     <Page>
       <time>{formatTime("2026-12-24T23:35:00Z")}</time>
@@ -53,6 +53,11 @@ function screen(session: StudioSession, route: StudioRouteId = "reviews") {
 
 describe("times in the Studio", () => {
   beforeEach(() => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 11, 26));
+    return () => clock.mockRestore();
+  });
+
+  beforeEach(() => {
     vi.stubEnv("TZ", "Asia/Tokyo");
   });
   afterEach(() => {
@@ -65,14 +70,14 @@ describe("times in the Studio", () => {
       ["a setting that is not a zone", { REVIEWS_STORE_TIMEZONE: "Central Time" }],
     ])("uses the viewer's zone and says so once with %s", (_case, env) => {
       const shown = screen(browserSession({ ...LIVE, ...env }, query));
-      expect(shown.time).toBe("Dec 25, 2026, 8:35 AM");
+      expect(shown.time).toBe("25 Dec, 08:35");
       expect(shown.sentences).toBe(1);
       expect(shown.zoneField).toBe("Not known");
     });
 
     it.each([
-      ["America/Chicago", "Dec 24, 2026, 5:35 PM"],
-      ["UTC", "Dec 24, 2026, 11:35 PM"],
+      ["America/Chicago", "24 Dec, 17:35"],
+      ["UTC", "24 Dec, 23:35"],
     ])("keeps a set store zone of %s", (zone, time) => {
       const shown = screen(browserSession({ ...LIVE, REVIEWS_STORE_TIMEZONE: zone }, query));
       expect(shown.time).toBe(time);

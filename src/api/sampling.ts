@@ -1,3 +1,4 @@
+import { unavailableReviewLink } from "./unavailable-review-link.ts";
 import { createHash } from "node:crypto";
 import { requireLead } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -227,19 +228,39 @@ const escapeHtml = (text: string): string =>
     .replaceAll("'", "&#39;");
 
 const FORM_STYLE = `
-    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
-    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
-    input,select,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
-    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
-    .disclosure{padding:.75rem;background:#f3f4f6;border-radius:6px}
+    body{font-size:14px;line-height:1.43;font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#1c1917;background:#ffffff}
+    h1{font-size:24px;font-weight:600;margin:0}
+    .disclosure+p,#receipt p,#rating-word{color:#57534e}
+    label,legend,strong{font-weight:500;font-size:13px}
+    label{display:block;margin-top:1rem;margin-bottom:.25rem}
+    input,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
+    input,textarea{color:inherit}button{font-size:13px;margin-top:1.25rem;background:#1c1917;color:#ffffff;border:none;cursor:pointer;font-weight:500}
+    .disclosure{font-weight:500} .hint{color:#78716c;font-size:13px;margin:.25rem 0}
     .status{margin-top:1rem;font-size:.95rem}
+    fieldset{padding:0;margin:1.25rem 0;border:0}
+    legend{padding:0}
+    .stars{display:flex;gap:4px}
+    .stars input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
+    .stars label{cursor:pointer;font-size:32px;line-height:1.4;margin:0;padding:0 4px}
+    .stars input:checked~input+label{color:#d1d5db}
+    .stars input:focus-visible+label{outline:2px solid currentColor}
+    .product{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere;border:1px solid #8884;border-radius:8px;padding:.5rem .75rem;margin-top:6px}.product span{background:#8882;padding:10px 14px;border-radius:6px}
+    #receipt{text-align:center;margin:12vh auto;outline:none}
+    [hidden]{display:none}
+    @media(prefers-color-scheme:dark){body{color-scheme:dark;background:#181818;color:#fafafa}.hint,.disclosure+p,#receipt p,#rating-word{color:#ccc}button{background:#fafafa;color:#181818}.stars input:checked~input+label{color:#777}}
   `;
 
 const FORM_SCRIPT = `
+    document.getElementById("review-form").addEventListener("change", function(e){
+      if(e.target.name==="rating") document.getElementById("rating-word").textContent=e.target.nextElementSibling.title;
+    });
     document.getElementById("review-form").addEventListener("submit", async function (e) {
       e.preventDefault();
       var form = e.currentTarget;
       var status = document.getElementById("status");
+      var button = form.querySelector("button");
+      if (button.disabled) return;
+      button.disabled = true;
       status.textContent = "Submitting…";
       var payload = {
         rating: Number(form.rating.value),
@@ -253,10 +274,16 @@ const FORM_SCRIPT = `
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
         });
-        status.textContent = res.ok ? "Thank you! Your review has been submitted." : "Could not submit review. Please check your details and try again.";
+        if(res.ok){
+          form.hidden=true;
+          document.getElementById("receipt").hidden=false;
+          document.getElementById("receipt").focus();
+          return;
+        }
+        status.textContent = "Could not submit review. Please check your details and try again.";
       } catch (_err) {
         status.textContent = "Network error submitting review. Please try again.";
-      }
+      } finally { button.disabled = false; }
     });
   `;
 
@@ -281,31 +308,33 @@ function renderForm(view: {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
-  <title>Write a Review</title>
+  <title>Write a review</title>
   <style>${FORM_STYLE}</style>
 </head>
 <body>
-  <h1>Write a Review</h1>
-  <p class="disclosure">${escapeHtml(view.disclosureText)}</p>
-  <p>Share what you honestly think. Any rating is welcome.</p>
   <form id="review-form">
-    <label for="rating">Rating (1 to 5)</label>
-    <select id="rating" name="rating" required>
-      <option value="5">5 — Excellent</option>
-      <option value="4">4 — Good</option>
-      <option value="3">3 — Okay</option>
-      <option value="2">2 — Fair</option>
-      <option value="1">1 — Poor</option>
-    </select>
+    <h1>Write a review</h1>
+    <p class="disclosure">${escapeHtml(view.disclosureText)}</p>
+    <p>Share what you honestly think. Any rating is welcome.</p>
+    <strong>Your item</strong>
+    <p class="product"><span aria-hidden="true">${escapeHtml([...view.productId][0]?.toUpperCase() ?? "")}</span>${escapeHtml(view.productId)}</p>
+    <fieldset><legend>Your rating</legend><div class="stars">
+    ${["Poor", "Fair", "Okay", "Good", "Excellent"].map((word, i) => `<input type="radio" name="rating" id="rating-${i + 1}" value="${i + 1}" required${i === 4 ? " checked" : ""} aria-label="${i + 1} of 5, ${word}"><label for="rating-${i + 1}" title="${word}"><span aria-hidden="true">&#9733;</span></label>`).join("")}
+    </div><p class="hint" id="rating-word">Excellent</p></fieldset>
     <label for="title">Headline (optional)</label>
     <input id="title" name="title" maxlength="200" />
-    <label for="body">Your honest review</label>
+    <label for="body">Your review</label>
     <textarea id="body" name="body" rows="5" required maxlength="5000"></textarea>
     <label for="authorDisplayName">Display name (optional)</label>
     <input id="authorDisplayName" name="authorDisplayName" maxlength="100" />
-    <button type="submit">Submit Review</button>
+    <p class="hint">Shown with your review.</p>
+    <button type="submit">Submit review</button>
     <p id="status" class="status" role="status" aria-live="polite"></p>
   </form>
+  <section hidden id="receipt" tabindex="-1" role="status">
+    <h1>Thank you for your review</h1>
+    <p>We received your review for <bdi>${escapeHtml(view.productId)}</bdi>.</p>
+  </section>
   <script>${FORM_SCRIPT}</script>
 </body>
 </html>`;
@@ -390,7 +419,7 @@ export function createPublicSamplingHandler(deps: PublicSamplingHandlerDeps) {
 
       return respond(404, { error: "not_found" });
     } catch (error) {
-      return mapError(error);
+      return unavailableReviewLink(request, error, "sample") ?? mapError(error);
     }
   };
 }

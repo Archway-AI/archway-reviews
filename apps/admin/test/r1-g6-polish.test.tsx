@@ -48,30 +48,27 @@ function status(kind: "shopify" | "commerce"): AdminSetupStatus {
 
 describe("A.4 dark-mode badge tones", () => {
   const css = readFileSync(new URL("../src/studio/styles.css", import.meta.url), "utf8");
-  const dark = css.slice(css.indexOf('[data-ds-surface="app"][data-ds-mode="dark"]'));
-  const darkBlock = dark.slice(0, dark.indexOf("}"));
   it.each([
-    ["--ds-success", "#86efac"],
-    ["--ds-success-soft", "rgb(134 239 172 / 14%)"],
-    ["--ds-warning", "#fcd34d"],
-    ["--ds-warning-soft", "rgb(252 211 77 / 14%)"],
-    ["--ds-danger", "#fda4af"],
-    ["--ds-danger-soft", "rgb(253 164 175 / 14%)"],
-    ["--ds-accent", "#5eead4"],
-    ["--ds-accent-soft", "rgb(94 234 212 / 14%)"],
-  ])("dark mode sets %s to %s", (token, value) => {
-    expect(darkBlock).toContain(`${token}: ${value};`);
+    "--ds-success",
+    "--ds-success-soft",
+    "--ds-warning",
+    "--ds-warning-soft",
+    "--ds-danger",
+    "--ds-danger-soft",
+    "--ds-accent",
+    "--ds-accent-soft",
+  ])("inherits %s from the shared theme", (token) => {
+    expect(css).toContain('@import "@archwayai/ui/styles.css"');
+    expect(css).not.toContain(token + ":");
   });
 });
 
 describe("A.5 spacing polish", () => {
-  it("puts a gap between the Experiment label and select", () => {
+  it("names the experiment table", () => {
     const html = renderToStaticMarkup(
       <ExperimentSwitcher experiments={[]} value="" onChange={() => {}} />,
     );
-    expect(html).toMatch(
-      /<div class="[^"]*\bgap-2\b[^"]*"><label[^>]*>Experiment<\/label>.*<button/,
-    );
+    expect(html).toContain("Experiments");
   });
 
   it("separates the CRO dashboard title dot from its neighbours", () => {
@@ -80,10 +77,10 @@ describe("A.5 spacing polish", () => {
         report={{ experimentId: "exp-trust-grid", controlVariantKey: null, variants: [] }}
       />,
     );
-    expect(html).toMatch(/Checkout CRO Lift <span[^>]*mx-1[^>]*>·<\/span>/);
+    expect(html).toMatch(/Checkout results <span[^>]*mx-1[^>]*>·<\/span>/);
   });
 
-  it("left-aligns the text action links in the setup checklist", () => {
+  it("keeps manual actions quiet in the setup checklist", () => {
     const html = render(
       <SetupChecklistCard
         progress={setupProgress(status("shopify"), new Set(), null)}
@@ -91,7 +88,7 @@ describe("A.5 spacing polish", () => {
         onOpenRoute={() => {}}
       />,
     );
-    expect(html).toMatch(/class="[^"]*\bpx-0\b[^"]*"[^>]*>Go to /);
+    expect(html).toMatch(/class="[^"]*text-ds-muted[^"]*"[^>]*>Mark as done/);
   });
 });
 
@@ -202,9 +199,9 @@ describe("P2 #21 historical alerts", () => {
 
 describe("consistent form field heights", () => {
   const css = readFileSync(new URL("../src/studio/styles.css", import.meta.url), "utf8");
-  it("locks input and select controls to the same 2.25rem height and strips native select chrome", () => {
+  it("locks input and select controls to the same 2.25rem height and keeps the native select indicator", () => {
     expect(css).toContain("input.studio-field,\nselect.studio-field {\n  height: 2.25rem;");
-    expect(css).toContain("select.studio-field {\n  appearance: none;");
+    expect(css).not.toContain("select.studio-field {\n  appearance: none;");
     expect(css).toContain('input.studio-field[type="number"] {\n  appearance: textfield;');
   });
 });

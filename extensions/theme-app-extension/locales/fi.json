@@ -70,7 +70,7 @@
       "qa_unanswered": "Ei vielä vastauksia.",
       "qa_load_error": "Kysymyslomaketta ei voitu ladata. Yritä uudelleen.",
       "qa_body": "Kysymyksesi (pakollinen)",
-      "qa_public_hint": "Kysymyksesi voi näkyä julkisesti. Älä kirjoita siihen henkilötietoja.",
+      "qa_public_hint": "Enintään 1 000 merkkiä. Kysymyksesi voi näkyä julkisesti. Älä kirjoita siihen henkilötietoja.",
       "qa_name": "Nimi (valinnainen)",
       "qa_name_hint": "Jätä kenttä tyhjäksi, jos et halua nimesi näkyvän muille asiakkaille.",
       "qa_email": "Sähköpostiosoite (valinnainen)",

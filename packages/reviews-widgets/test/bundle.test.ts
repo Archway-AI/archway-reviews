@@ -65,16 +65,16 @@ describe("widgets bundle", () => {
     const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
     const forms = text("packages/reviews-widgets/dist/archway-reviews-forms.js");
     expect(iife).toContain("archway-reviews-forms.js");
-    expect(iife).not.toContain("Your rating (required)");
+    expect(iife).not.toContain("Headline (optional)");
     expect(iife).not.toContain("Your question (required)");
+    expect(forms).toContain("Headline (optional)");
     expect(iife).not.toContain("Send report");
     expect(forms).toContain("Send report");
-    expect(forms).toContain("Your rating (required)");
     expect(forms).toContain("Your question (required)");
     expect(forms).toContain("ArchwayReviewsForms");
     expect(forms).not.toContain("innerHTML");
     expect(text("extensions/theme-app-extension/assets/archway-reviews-forms.js")).toBe(forms);
-    expect(text("examples/widgets-showcase.html")).toContain("Your rating (required)");
+    expect(text("examples/widgets-showcase.html")).toContain("Headline (optional)");
   });
 
   it("reads theme strings in the storefront script and the forms chunk, without the key list", () => {

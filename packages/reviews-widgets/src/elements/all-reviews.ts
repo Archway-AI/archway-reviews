@@ -17,7 +17,6 @@ import {
   STARS,
   mediaItems,
   type DisplayConfig,
-  type HelpfulVote,
   type Histogram,
   type RatingSummary,
   type Review,
@@ -71,25 +70,22 @@ export function once(fn: () => void): () => void {
 
 /** Opens the shared lightbox on one review media item, among every loaded item. */
 export function cardActions(
-  api: ReviewsApi,
   reviews: () => readonly Review[],
-  config: DisplayConfig,
-  shape: StarShape,
-  wire: { locale?: string | null; vote?: boolean; report?: boolean } = {},
+  api?: ReviewsApi,
+  onOpen?: (review: Review) => void,
 ): CardActions {
+  const openMedia = (review: Review, mediaIndex: number, showVerified: boolean) => {
+    onOpen?.(review);
+    const items = mediaItems(reviews());
+    const id = review.media[mediaIndex]?.id;
+    const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
+    openLightbox(items, Math.max(0, at), { showVerified });
+  };
+  if (!api) return { openMedia };
   return {
-    openMedia: (review, mediaIndex) => {
-      const items = mediaItems(reviews());
-      const id = review.media[mediaIndex]?.id;
-      const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-      openLightbox(items, Math.max(0, at), {
-        showVerified: config.showVerifiedBadge,
-        shape,
-        locale: wire.locale ?? null,
-      });
-    },
-    ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
-    ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
+    openMedia,
+    vote: (review, vote) => api.vote(review.id, vote),
+    report: (review, reason) => api.report(review.id, reason),
   };
 }
 
@@ -134,7 +130,11 @@ export function ratingHead(
         "span",
         { class: "ar-sum-meta" },
         stars(summary.average, { size: 20, shape }),
-        h("span", { class: "ar-muted" }, reviewCount(summary.count, "Based on ")),
+        h(
+          "span",
+          { class: "ar-muted" },
+          reviewCount(summary.count, filter === undefined ? "Based on " : ""),
+        ),
         summary.verifiedCount === undefined
           ? null
           : h(
@@ -184,6 +184,22 @@ export function ratingHead(
   );
 }
 
+export function ratingMenu(pick: (value: Star | null) => void) {
+  const menu = h(
+    "select",
+    {
+      class: "ar-in",
+      "data-k": "rating",
+      part: "rating",
+      "aria-label": t("rating_breakdown", "All ratings"),
+      onChange: () => pick(STARS.find((n) => String(n) === menu.value) ?? null),
+    },
+    h("option", { value: "" }, t("all", "All ratings")),
+    STARS.map((n) => h("option", { value: String(n) }, starLabel(n))),
+  );
+  return menu;
+}
+
 export function reviewSort(className: string, onSort: (value: Sort) => void): HTMLSelectElement {
   const select = h(
     "select",
@@ -213,6 +229,7 @@ export function noMatches(clear: () => void): HTMLElement {
 
 interface Shell {
   readonly chip: HTMLButtonElement;
+  readonly rating: HTMLSelectElement;
   readonly list: HTMLElement;
   readonly more: HTMLButtonElement;
   readonly status: HTMLElement;
@@ -299,11 +316,7 @@ export class ArchwayAllReviews extends ArchwayElement {
     if (!shell) return;
     const scope = resolveScope(this);
     const shape = starShape(this);
-    const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
-      locale: this.widgetLocale,
-      vote: true,
-      report: true,
-    });
+    const actions = cardActions(() => this.#reviews, api);
     const cards = fresh.map((review) =>
       reviewCard(review, {
         locale: this.widgetLocale,
@@ -321,9 +334,10 @@ export class ArchwayAllReviews extends ArchwayElement {
       shell.list.replaceChildren(...cards);
     } else {
       shell.list.replaceChildren(
-        this.#query.withMedia
+        this.#query.withMedia || this.#query.rating
           ? noMatches(() => {
-              this.#requery({ ...this.#query, withMedia: false });
+              shell.rating.value = "";
+              this.#requery({ ...this.#query, withMedia: false, rating: null });
               shell.chip.focus();
             })
           : h("p", { class: "ar-empty", role: "status" }, t("no_reviews", "No reviews yet.")),
@@ -339,37 +353,39 @@ export class ArchwayAllReviews extends ArchwayElement {
   #build(summary: RatingSummary): void {
     const shape = starShape(this);
     const locale = this.widgetLocale;
-    const heading =
-      this.getAttribute("heading")?.trim() || t("customer_reviews", "Customer reviews");
+    const heading = this.getAttribute("heading")?.trim() || t("customer_reviews", "All reviews");
     const chip = h(
       "button",
       {
         type: "button",
-        class: "ar-chip",
+        class: "ar-btn ar-vote",
         part: "chip",
         "aria-pressed": "false",
         onClick: () => this.#requery({ ...this.#query, withMedia: !this.#query.withMedia }),
       },
       t("with_media", "With photos & video"),
     );
-    const select = reviewSort("ar-sort", (sort) => this.#requery({ ...this.#query, sort }));
+    const select = reviewSort("ar-in", (sort) => this.#requery({ ...this.#query, sort }));
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = moreButton(
-      t("show_more", "Show more reviews"),
-      true,
-      () => void this.#load("more"),
-    );
+    const more = moreButton(t("show_more", "Show more"), true, () => void this.#load("more"));
     const status = h("p", { class: "ar-sr", role: "status" });
-    this.#shell = { chip, list, more, status };
+    const rating = ratingMenu((rating) => this.#requery({ ...this.#query, rating }));
+    this.#shell = { chip, rating, list, more, status };
     this.mount(
       h(
         "section",
-        { class: "ar-all", part: "all-reviews", ...(locale ? langDir(locale) : {}) },
+        { class: "ar-list", part: "all-reviews", ...(locale ? langDir(locale) : {}) },
         h("h2", { class: "ar-h" }, heading),
         ratingHead(summary, shape),
-        h("div", { class: "ar-filters", part: "filters" }, chip, select),
+        h(
+          "div",
+          { class: "ar-filters", part: "filters" },
+          h("label", {}, t("rating_breakdown", "Rating"), rating),
+          h("label", {}, t("sort_reviews", "Sort by"), select),
+        ),
+        chip,
         list,
-        h("div", { class: "ar-more" }, more),
+        more,
         status,
       ),
     );

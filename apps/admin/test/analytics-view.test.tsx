@@ -1,5 +1,6 @@
+import { percent } from "../src/studio/views/analytics/words.ts";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
 import { createReviewsAdminClient } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
@@ -43,6 +44,11 @@ const weekLabels = (...days: number[]) =>
   }).map(({ label }) => label);
 
 describe("Analytics", () => {
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 11, 26));
+    return () => clock.mockRestore();
+  });
+
   it("shows the numbers of a store that only imported its reviews", () => {
     const html = render();
     expect(html).toContain("2,460");
@@ -53,7 +59,7 @@ describe("Analytics", () => {
     expect(html).toContain("Imported from Judge.me");
     expect(html).toContain(">Linen apron<");
     expect(html).toContain(">Product 81234<");
-    expect(html).toContain("December 1, 2026");
+    expect(html).toContain("1\u00a0Dec");
   });
 
   it("says so when there is nothing to show", () => {
@@ -149,7 +155,7 @@ describe("Analytics", () => {
       ),
     );
     expect(rows).toEqual([
-      ["Product ID", "Submitted", "Published"],
+      ["Product", "Submitted", "Published"],
       [key, "Submitted3", "Published2 (67%)"],
       [numeric, "Submitted2", "Published0 (0%)"],
     ]);
@@ -223,11 +229,8 @@ describe("Analytics", () => {
     const at = { startAt: new Date("2026-12-01T00:00:00Z"), count: 1 };
     const labels = (unit: ReviewAnalytics["unit"]) =>
       timelineColumns({ ...data, unit, timeline: [at] })[0]?.label;
-    expect(weekLabels(4, 7)).toEqual([
-      "December 4, 2026 to December 6, 2026",
-      "Week of December 7, 2026",
-    ]);
-    expect(weekLabels(6, 7)[0]).toBe("December 6, 2026");
+    expect(weekLabels(4, 7)).toEqual(["4\u00a0Dec to 6\u00a0Dec", "Week of 7\u00a0Dec"]);
+    expect(weekLabels(6, 7)[0]).toBe("6\u00a0Dec");
     expect(labels("month")).toBe("December 2026");
     expect(labels("year")).toBe("2026");
   });
@@ -254,4 +257,10 @@ describe("Analytics", () => {
       }
     }
   });
+});
+
+it("distinguishes small nonzero shares from zero", () => {
+  expect(percent(0, 1204)).toBe("0%");
+  expect(percent(1, 1204)).toBe("<1%");
+  expect(percent(11, 1204)).toBe("<1%");
 });

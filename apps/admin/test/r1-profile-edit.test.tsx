@@ -134,8 +134,10 @@ describe("decision target limit (P2 #18)", () => {
         <ModerationPanel />
       </StudioProvider>,
     );
-    expect(html).toContain('max="336"');
-    expect(html).toContain("1 to 336");
+    expect(html.match(/role="combobox"/g)).toHaveLength(2);
+    expect(html).toContain("1 to 336 hours");
+    expect(html).toContain("1 to 14 days");
+    expect(html).toContain("Common swear words");
     expect(html).not.toContain("168");
     const policy = { ...exported.profile.publishPolicy, decision_sla_hours: 336 };
     expect(parsePublishPolicy(policy).ok).toBe(true);

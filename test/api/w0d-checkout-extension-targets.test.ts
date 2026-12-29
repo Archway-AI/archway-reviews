@@ -3,6 +3,7 @@ import type pg from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import checkoutBlocks, {
   SLOTS_BY_TARGET,
+  buildShopifyCheckoutViewModel,
   fetchShopifyCheckoutBlocks,
   slotForTarget,
 } from "../../extensions/checkout-ui-extension/src/CheckoutBlocks.ts";
@@ -187,6 +188,27 @@ describe("surface entry points", () => {
     expect(rendered[0]?.cartLines).toEqual([{ productId: "7", variantId: "6", quantity: 3 }]);
   });
 
+  it.each([
+    ["JPY", 123, 123],
+    ["USD", 12.34, 1234],
+    ["KWD", 12.345, 12345],
+  ] as const)(
+    "passes the checkout subtotal in %s minor units",
+    async (currencyCode, amount, subtotal) => {
+      rendered.length = 0;
+      const nodes = stubHost({
+        checkoutToken: signal("co-1"),
+        cost: { subtotalAmount: signal({ amount, currencyCode }) },
+        lines: signal([]),
+        attributes: signal([]),
+        instructions: signal({ attributes: { canUpdateAttributes: false } }),
+      });
+      checkoutBlocks({ allowedOrigins: [apiBaseUrl] });
+      await vi.waitFor(() => expect(nodes.at(-1)?.length).toBe(1));
+      expect(rendered[0]).toMatchObject({ currencyCode, subtotal });
+    },
+  );
+
   it("checkout still uses the merchant's slot and the checkout token", async () => {
     rendered.length = 0;
     const nodes = stubHost({
@@ -248,5 +270,25 @@ describe("surface entry points", () => {
       await fetchShopifyCheckoutBlocks({ ...options, fetchImpl: fetchSpy as typeof fetch }),
     ).toEqual(fallback);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+it("separates the check from the title of a single thank-you trust row", () => {
+  const [row] = buildShopifyCheckoutViewModel({
+    blocks: [
+      {
+        type: "trust_grid",
+        id: "care",
+        slot: "thank_you_after_details",
+        order: 0,
+        columns: 1,
+        items: [
+          { icon: "shield-check", title: "Packed with care", subtitle: "Returns within 30 days" },
+        ],
+      },
+    ],
+  });
+  expect(row).toMatchObject({
+    items: [{ title: "Packed with care", subtitle: "Returns within 30 days", trailingCheck: true }],
   });
 });
