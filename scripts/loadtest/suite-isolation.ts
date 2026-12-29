@@ -279,7 +279,7 @@ async function rlsIsolationSweep(
     tally.crossTenantProbes,
   );
   checks.equal(
-    "RLS isolation: no pooled connection keeps app.workspace_id or app.tenant_id after release",
+    "RLS isolation: inspected primary application pool connections have neither app.workspace_id nor app.tenant_id set",
     leakedSettings,
     0,
   );

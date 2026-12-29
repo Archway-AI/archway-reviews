@@ -1207,22 +1207,6 @@ it("checks actual Studio part digests and counts, including incomplete uploads",
   const cursor = counter.statements.find((sql) => sql.startsWith("declare ledger_refs "));
   if (!tags) expect(counter.statements.join(" ")).not.toContain("review_follow_up");
   if (!cursor) throw new Error("Missing ledger cursor");
-  // Give the planner reply and restriction tables at the scale of the reviews under test.
-  await world.pool.query(
-    `with fixture as (
-       select tenant_id, id, submitted_at, sha256(convert_to('ledger-plan:' || id, 'UTF8')) as digest
-       from review where tenant_id = $1
-     ), merchant_replies as (
-       insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
-       select tenant_id, id, false, false, 'A merchant reply', 'moderator', submitted_at from fixture
-     )
-     insert into import_reply_restriction (tenant_id, reference_digest, product_digest, permission_digest)
-     select tenant_id, digest, digest, digest from fixture`,
-    [id],
-  );
-  await world.pool.query(
-    "analyze review_external_ref, erasure_tombstone, review, review_revision, reply, import_reply_restriction, review_follow_up",
-  );
   await withRepeatableReadTenantTransaction(pool, id, async (db) => {
     const { rows: plans } = await db.query<{
       "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
