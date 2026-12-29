@@ -1,24 +1,88 @@
 // Release candidate dry run: every migration applies in order to an empty PostgreSQL 18
 // database, the grant script makes reviews_app a working least-privilege role, and the two hot
 // paths this release changed stay on indexes at store scale under FORCE row level security.
-import { randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { createHash, randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { databaseRoleProblems } from "../../src/runtime/server.ts";
 import { createAttributionService } from "../../src/service/attribution.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { decidedReviewPage } from "../../src/store/decided-reviews.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
-import { reviewsAppPool, TestPool } from "../support/db.ts";
+import { reviewsAppPool, TestPool, withRolledBackTransaction } from "../support/db.ts";
 import { MINUTE, reviewInput, TestClock } from "../support/world.ts";
 
-const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
+const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
 const REVIEWS = 10_000;
 const ENGAGEMENT_DAYS = 40;
 const SESSIONS_PER_DAY = 250;
+
+const R0_MIGRATION = "0069_workflow_rls_and_self_scopers.sql";
+const REDACTION_TRIGGER_FUNCTION = "reviews_tenant_redacted_clear_sync_state()";
+const SELF_SCOPERS = [
+  "read_checkout_cro_bundle(uuid, text, text[])",
+  "read_shopify_checkout_cro_bundle(text, text, text[])",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[], int[])",
+  "fetch_shared_product_reviews(uuid, text, int, int)",
+  "fetch_published_questions(uuid, text, int, int)",
+  "fetch_product_group_rollup(uuid, text)",
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)",
+  REDACTION_TRIGGER_FUNCTION,
+];
+
+async function selfScoperCatalog(pool: pg.Pool) {
+  const { rows } = await pool.query<{
+    signature: string;
+    definition: string;
+    attributes: object;
+    app_execute: boolean;
+    app_owns: boolean;
+  }>(
+    `select f.signature, pg_get_functiondef(p.oid) as definition,
+            jsonb_build_object(
+              'arguments', pg_get_function_arguments(p.oid), 'result', pg_get_function_result(p.oid),
+              'owner', pg_get_userbyid(p.proowner), 'volatility', p.provolatile,
+              'definer', p.prosecdef, 'parallel', p.proparallel, 'strict', p.proisstrict,
+              'config', p.proconfig, 'acl', p.proacl::text
+            ) as attributes,
+            has_function_privilege('reviews_app', p.oid, 'execute') as app_execute,
+            pg_has_role('reviews_app', p.proowner, 'MEMBER') as app_owns
+     from unnest($1::text[]) with ordinality as f(signature, position)
+     join pg_proc p on p.oid = to_regprocedure('public.' || f.signature)
+     order by f.position`,
+    [SELF_SCOPERS],
+  );
+  return rows;
+}
+
+async function expectMigrationStage(
+  pool: pg.Pool,
+  expected: readonly string[] | { code: string },
+  directory?: string,
+) {
+  const stage = migrate(pool, directory);
+  if ("code" in expected) {
+    await expect(stage).rejects.toMatchObject(expected);
+  } else {
+    expect((await stage).applied).toEqual(expected);
+  }
+}
+
+async function workflowPolicy(pool: pg.Pool) {
+  return (
+    await pool.query(`
+    select roles, cmd, qual, with_check from pg_policies
+    where schemaname = 'public' and tablename = 'workflow_runs'
+      and policyname = 'workflow_runs_workspace_isolation'
+  `)
+  ).rows;
+}
 
 interface PlanNode {
   readonly "Node Type": string;
@@ -67,18 +131,34 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
   });
 
-  it("applies every migration from 0001 through 0068, in order, on an empty database", async () => {
-    const { rows } = await pool.query<{ version: number }>(
-      "select current_setting('server_version_num')::int as version",
+  it("applies every migration from 0001 through 0069, in order, on an empty database", async () => {
+    const { rows } = await pool.query<{ is_pg18: boolean }>(
+      "select current_setting('server_version_num')::int between 180000 and 189999 as is_pg18",
     );
-    expect(rows[0]!.version).toBeGreaterThanOrEqual(180_000);
+    expect(rows).toEqual([{ is_pg18: true }]);
 
-    const files = readdirSync(MIGRATIONS_DIR)
-      .filter((file) => file.endsWith(".sql") && file !== "schema.sql")
-      .toSorted();
+    // SHA-256 of the sorted sha256sum manifest for 0001–0068 at the R0 base revision.
+    const historicalManifest = createHash("sha256");
+    const files: string[] = [];
+    for (const file of readdirSync(MIGRATIONS_DIR)
+      .filter((fileName) => fileName.endsWith(".sql"))
+      .toSorted()) {
+      if (file === "schema.sql") continue;
+      files.push(file);
+      if (file < R0_MIGRATION) {
+        const sha256 = createHash("sha256")
+          .update(readFileSync(new URL(file, MIGRATIONS_DIR)))
+          .digest("hex");
+        historicalManifest.update(`${sha256}  ${file}\n`);
+      }
+    }
+    expect(historicalManifest.digest("hex")).toBe(
+      "e1ec53e6b831feebc1f1f0f5271f857edb6bbc780fb655c063c114b809a20a4a",
+    );
     expect(applied).toEqual(files);
+    expect(applied).toHaveLength(70);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
-    for (let n = 1; n <= 68; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
+    for (let n = 1; n <= 69; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
     expect(applied).toContain("0051_collection_command.sql");
     expect(applied).toContain("0056_import_reply_restrictions.sql");
     expect(applied).toContain("0057_checkout_amount_basis.sql");
@@ -91,10 +171,110 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     expect(applied).toContain("0064_order_reward_consumed.sql");
     expect(applied).toContain("0065_review_erased_order_reward.sql");
     expect(applied).toContain("0067_shop_intake_recent.sql");
-    expect(applied.at(-1)).toBe("0068_rls_tenant_helper_and_comments.sql");
+    expect(applied.slice(-2)).toEqual(["0068_rls_tenant_helper_and_comments.sql", R0_MIGRATION]);
     // Running it again finds nothing left to apply.
-    expect((await migrate(pool)).applied).toEqual([]);
+    await expectMigrationStage(pool, []);
   });
+
+  it("rolls back a failed 0069 and upgrades a populated 0068 database with its grants intact", async () => {
+    const upgradeName = `r0_upgrade_${randomBytes(6).toString("hex")}`;
+    const stage = mkdtempSync(join(tmpdir(), "reviews-r0-"));
+    const admin = new pg.Client({ connectionString: adminUrl });
+    const url = new URL(adminUrl);
+    url.pathname = `/${upgradeName}`;
+    const upgrade = new TestPool({ connectionString: url.toString(), max: 1 });
+    let upgradeApp: pg.Pool | undefined;
+    try {
+      await admin.connect();
+      await admin.query(`create database ${upgradeName}`);
+      const historical = readdirSync(MIGRATIONS_DIR)
+        .filter((file) => file.endsWith(".sql") && file < R0_MIGRATION)
+        .toSorted();
+      expect(historical.at(-1)).toBe("0068_rls_tenant_helper_and_comments.sql");
+      cpSync(MIGRATIONS_DIR, stage, {
+        recursive: true,
+        filter: (source) => !source.endsWith(".sql") || basename(source) < R0_MIGRATION,
+      });
+      await expectMigrationStage(upgrade, historical, stage);
+
+      const {
+        rows: [tenant],
+      } = await upgrade.query<{ id: string }>(`
+        insert into tenant (host, shop_key, public_key, created_at)
+        values ('shopify', 'r0-upgrade.myshopify.com', 'pk_upgrade', now())
+        returning id
+      `);
+      await upgrade.query(
+        `insert into workflow_runs (run_id, workspace_id, workflow_name, idempotency_key, status)
+         values (gen_random_uuid(), $1, 'r0-upgrade', 'existing-run', 'queued')`,
+        [tenant!.id],
+      );
+      upgradeApp = await reviewsAppPool(upgrade, 1);
+      const visibleRuns = (guc: "app.workspace_id" | "app.tenant_id") =>
+        withRolledBackTransaction(upgradeApp!, async (client) => {
+          await client.query("select set_config($1, $2, true)", [guc, tenant!.id]);
+          return (await client.query("select idempotency_key from workflow_runs")).rows;
+        });
+      const existingRun = [{ idempotency_key: "existing-run" }];
+      expect(await visibleRuns("app.tenant_id")).toEqual(existingRun);
+      expect(await visibleRuns("app.workspace_id")).toEqual([]);
+      const ledger = async () =>
+        (
+          await upgrade.query<{ name: string; applied_at: string }>(
+            "select name, applied_at::text from schema_migrations order by name",
+          )
+        ).rows;
+      const originalLedger = await ledger();
+      const originalCatalog = await selfScoperCatalog(upgrade);
+      expect(
+        originalCatalog.map(({ signature, app_execute, app_owns }) => ({
+          signature,
+          app_execute,
+          app_owns,
+        })),
+      ).toEqual(
+        SELF_SCOPERS.map((signature) => ({
+          signature,
+          app_execute: signature !== REDACTION_TRIGGER_FUNCTION,
+          app_owns: false,
+        })),
+      );
+      const originalPolicy = await workflowPolicy(upgrade);
+
+      const r0 = readFileSync(new URL(R0_MIGRATION, MIGRATIONS_DIR), "utf8");
+      writeFileSync(join(stage, R0_MIGRATION), r0 + "\nselect 1 / 0;\n");
+      await expectMigrationStage(upgrade, { code: "22012" }, stage);
+      expect(await ledger()).toEqual(originalLedger);
+      expect(await workflowPolicy(upgrade)).toEqual(originalPolicy);
+      expect(await selfScoperCatalog(upgrade)).toEqual(originalCatalog);
+      expect(await visibleRuns("app.workspace_id")).toEqual([]);
+
+      await expectMigrationStage(upgrade, [R0_MIGRATION]);
+      const upgradedLedger = await ledger();
+      expect(upgradedLedger.at(-1)?.name).toBe(R0_MIGRATION);
+      expect(upgradedLedger.slice(0, -1)).toEqual(originalLedger);
+      const upgradedCatalog = await selfScoperCatalog(upgrade);
+      expect(upgradedCatalog.map(({ attributes }) => attributes)).toEqual(
+        originalCatalog.map(({ attributes }) => attributes),
+      );
+      expect(await databaseRoleProblems(upgradeApp, { video: true })).toEqual([]);
+      expect(await visibleRuns("app.tenant_id")).toEqual(existingRun);
+      expect(await visibleRuns("app.workspace_id")).toEqual(existingRun);
+      await expectMigrationStage(upgrade, []);
+      expect(await ledger()).toEqual(upgradedLedger);
+      expect(await workflowPolicy(upgrade)).toEqual(await workflowPolicy(pool));
+      expect(upgradedCatalog).toEqual(await selfScoperCatalog(pool));
+    } finally {
+      await upgradeApp?.end();
+      await upgrade.end();
+      try {
+        await admin.query(`drop database if exists ${upgradeName} with (force)`);
+      } finally {
+        await admin.end();
+        rmSync(stage, { recursive: true, force: true });
+      }
+    }
+  }, 120_000);
 
   it("enables and forces row level security on every public table but the migration log and tenant", async () => {
     const { rows } = await pool.query<{ name: string; enabled: boolean; forced: boolean }>(
@@ -160,10 +340,9 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     }, 300_000);
 
     it("lists decided reviews on indexes, never a sequential scan of decision or review", async () => {
-      const client = await appPool.connect();
       const runs: number[] = [];
-      try {
-        await client.query("select set_config('app.tenant_id', $1, false)", [tenantId]);
+      await withRolledBackTransaction(appPool, async (client) => {
+        await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
         for (let run = 0; run < 5; run++) {
           let executionMs = 0;
           const plans: PlanNode[] = [];
@@ -193,9 +372,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
           expect(seqScans).toEqual([]);
           runs.push(executionMs);
         }
-      } finally {
-        client.release();
-      }
+      });
       expect(median(runs)).toBeLessThan(250);
     });
 

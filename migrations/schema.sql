@@ -224,18 +224,18 @@ CREATE FUNCTION public.assign_checkout_cro_variant(p_tenant_id uuid, p_lock_key 
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
   v_active boolean;
   v_assigned text;
   v_variant text;
   v_written bigint := 0;
   v_quotes_current boolean := false;
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   perform pg_advisory_xact_lock(hashtextextended(p_lock_key, 0));
   perform 1
@@ -289,10 +289,12 @@ begin
       v_variant := p_candidate_variant_key;
     end if;
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
   return query select v_variant, v_written > 0, v_active, v_quotes_current;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -572,14 +574,14 @@ CREATE FUNCTION public.fetch_product_group_rollup(p_tenant_id uuid, p_product_id
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
   v_active boolean;
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   select exists (
     select 1 from public.tenant t
@@ -622,9 +624,11 @@ begin
   from sources s
   left join public.product_rating_summary prs
     on prs.tenant_id = s.tenant_id and prs.product_id = s.product_id;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -634,16 +638,16 @@ CREATE FUNCTION public.fetch_product_page_bundle(p_tenant_id uuid, p_product_id 
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
   v_after_submitted_at timestamptz := coalesce(p_after_submitted_at, 'infinity'::timestamptz);
   v_after_id uuid := coalesce(p_after_id, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);
   v_active boolean;
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   select exists (
     select 1 from public.tenant t
@@ -748,9 +752,11 @@ begin
        where v_active and s.tenant_id = p_tenant_id and s.product_id = p_product_id),
       '{0,0,0,0,0}'::int[]
     );
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -760,16 +766,16 @@ CREATE FUNCTION public.fetch_product_page_bundle(p_tenant_id uuid, p_product_id 
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
   v_after_submitted_at timestamptz := coalesce(p_after_submitted_at, 'infinity'::timestamptz);
   v_after_id uuid := coalesce(p_after_id, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);
   v_active boolean;
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   select exists (
     select 1 from public.tenant t
@@ -876,9 +882,11 @@ begin
        where v_active and s.tenant_id = p_tenant_id and s.product_id = p_product_id),
       '{0,0,0,0,0}'::int[]
     );
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -888,13 +896,13 @@ CREATE FUNCTION public.fetch_published_questions(p_tenant_id uuid, p_product_id 
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   return query
   select q.id, q.product_id, q.body, q.author_display_name, q.state::text, q.submitted_at,
@@ -925,9 +933,11 @@ begin
     )
   order by q.submitted_at desc, q.id
   limit p_limit offset p_offset;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -937,14 +947,14 @@ CREATE FUNCTION public.fetch_shared_product_reviews(p_tenant_id uuid, p_product_
     SET plan_cache_mode TO 'force_generic_plan'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
   v_active boolean;
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   select exists (
     select 1 from public.tenant t
@@ -1005,9 +1015,11 @@ begin
     published_at
   ) on true
   order by item.published_at desc nulls last, item.id desc;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -1092,13 +1104,13 @@ CREATE FUNCTION public.read_checkout_cro_bundle(p_tenant_id uuid, p_cart_token t
     SET plan_cache_mode TO 'force_generic_plan'
     AS $_$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
 begin
-  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+  if p_tenant_id is null or (v_outer_tenant is not null and v_outer_tenant <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', p_tenant_id::text, true);
   end if;
   return query
   select
@@ -1155,9 +1167,11 @@ begin
     and t.uninstalled_at is null
     and t.redact_requested_at is null
     and t.redacted_at is null;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $_$;
 
@@ -1167,17 +1181,18 @@ CREATE FUNCTION public.read_shopify_checkout_cro_bundle(p_shop_domain text, p_ca
     SET plan_cache_mode TO 'force_generic_plan'
     AS $_$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid;
   v_tenant_id uuid := public.resolve_installed_shopify_tenant(p_shop_domain);
 begin
   if v_tenant_id is null then
     return;
   end if;
-  if v_prev_tenant <> '' and v_prev_tenant::uuid <> v_tenant_id then
+  v_outer_tenant := public.archway_tenant_id();
+  if v_outer_tenant is not null and v_outer_tenant <> v_tenant_id then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', v_tenant_id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', v_tenant_id::text, true);
   end if;
   return query
   select
@@ -1235,9 +1250,11 @@ begin
     and t.redact_requested_at is null
     and t.redacted_at is null
     and public.resolve_installed_shopify_tenant(p_shop_domain) = v_tenant_id;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
+exception when others then
+  raise;
 end;
 $_$;
 
@@ -2063,19 +2080,21 @@ CREATE FUNCTION public.reviews_tenant_redacted_clear_sync_state() RETURNS trigge
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
 declare
-  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_outer_tenant uuid := public.archway_tenant_id();
 begin
-  if v_prev_tenant <> '' and v_prev_tenant::uuid <> new.id then
+  if v_outer_tenant is not null and v_outer_tenant <> new.id then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
   end if;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', new.id::text, true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', new.id::text, true);
   end if;
   delete from public.product_rating_sync_state where tenant_id = new.id;
-  if v_prev_tenant = '' then
-    perform set_config('app.tenant_id', '', true);
+  if v_outer_tenant is null then
+    perform set_config('app.workspace_id', '', true);
   end if;
   return null;
+exception when others then
+  raise;
 end;
 $$;
 
@@ -5576,7 +5595,7 @@ CREATE POLICY video_cleanup_tenant_isolation ON public.review_media_video_cleanu
 
 ALTER TABLE public.workflow_runs ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY workflow_runs_workspace_isolation ON public.workflow_runs USING (((workspace_id = NULLIF(current_setting('app.tenant_id'::text, true), ''::text)) OR (current_setting('app.workflow_worker'::text, true) = 'true'::text))) WITH CHECK (((workspace_id = NULLIF(current_setting('app.tenant_id'::text, true), ''::text)) OR (current_setting('app.workflow_worker'::text, true) = 'true'::text)));
+CREATE POLICY workflow_runs_workspace_isolation ON public.workflow_runs USING (((workspace_id = (( SELECT public.archway_tenant_id() AS archway_tenant_id))::text) OR (current_setting('app.workflow_worker'::text, true) = 'true'::text))) WITH CHECK (((workspace_id = (( SELECT public.archway_tenant_id() AS archway_tenant_id))::text) OR (current_setting('app.workflow_worker'::text, true) = 'true'::text)));
 
 ALTER TABLE public.workflow_signals ENABLE ROW LEVEL SECURITY;
 

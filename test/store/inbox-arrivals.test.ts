@@ -17,6 +17,7 @@ const expectedBaseline = new Map([
   ["1", "402ddd3b66b5e27dd889b0a5afa505b0116fe569"],
   ["count", "a68244a4b035ca4f0c3f3591bb019c7ae5df8358"],
   ["sets", "277b583dfc04facd988da9e4c0b65701eeca2bed"],
+  ["r0", "89d899f075f73252432b57a8597e1aff9be860e0"],
 ]).get(mode ?? "");
 const tasks = [
   { name: "first", tenant: 0, offset: 0 },
@@ -98,13 +99,13 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
   "compares scheduled arrivals under bounded tenant and pool admission",
   async () => {
     const baseline = cleanRevision(checkout!);
-    const compareCount = mode !== "1";
+    const baselineStatements = mode === "1" ? 6 : 3;
     assert.equal(baseline, expectedBaseline);
     console.info(
       JSON.stringify({
         arrivals: "config",
         baseline,
-        baselineStatements: compareCount ? 3 : 6,
+        baselineStatements,
         candidate: cleanRevision(process.cwd()),
         node: process.version,
       }),
@@ -145,7 +146,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && !!expectedBaseline)(
         return methods[side](timedDb, tenant, { limit: 25, offset: task.offset });
       });
       const end = now();
-      assert.equal(phases.length, side === "baseline" && !compareCount ? 6 : 3);
+      assert.equal(phases.length, side === "baseline" ? baselineStatements : 3);
       assert.equal(page.total, task.tenant === 0 ? 8500 : 34000);
       assert.equal(page.items.length, 25);
       if (!pages.has(task.name)) pages.set(task.name, page);

@@ -8,6 +8,7 @@ import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
 const checkout = process.env.REVIEWS_INBOX_PROFILE_BASELINE;
+const r0 = process.env.REVIEWS_INBOX_PROFILE_MODE === "r0";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -24,21 +25,46 @@ const emptyWindows: readonly DecidedReviewFilter[] = [
 ];
 
 // The isolated server is local to this test. Sample only its one query process.
-// macOS ps reports cumulative CPU to hundredths of a second and RSS in KiB.
 function backend(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 1);
-  const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", "time=", "-o", "rss="], {
-    encoding: "utf8",
-  }).trim();
-  const match = /^(\d+):(\d+\.\d+)\s+(\d+)$/.exec(output);
+  let time: string | undefined;
+  let rss: string | undefined;
+  if (process.platform === "linux") {
+    const output = execFileSync(
+      "top",
+      ["-b", "-n", "1", "-p", String(pid), "-w", "160", "-e", "k"],
+      { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+    );
+    const lines = output.trimEnd().split("\n");
+    const header = lines.findIndex((line) => /^\s*PID\s/.test(line));
+    assert(header >= 0);
+    const columns = lines[header]!.trim().split(/\s+/);
+    const processRow = lines[header + 1]?.trim().split(/\s+/);
+    assert.equal(processRow?.[0], String(pid));
+    time = processRow?.[columns.indexOf("TIME+")];
+    rss = processRow?.[columns.indexOf("RES")];
+  } else {
+    // macOS ps reports cumulative CPU to hundredths of a second and RSS in KiB.
+    const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", "time=", "-o", "rss="], {
+      encoding: "utf8",
+    });
+    [time, rss] = output.trim().split(/\s+/);
+  }
+  const match = /^(\d+):(\d+\.\d+)$/.exec(time ?? "");
   assert(match);
+  const rssKiB = Number(rss);
+  assert(Number.isSafeInteger(rssKiB) && rssKiB > 0);
   return {
     cpuMs: Math.round((Number(match[1]) * 60 + Number(match[2])) * 1000),
-    rssKiB: Number(match[3]),
+    rssKiB,
   };
 }
 
-it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "darwin")(
+it.runIf(
+  !!checkout &&
+    !process.env.TEST_DATABASE_URL &&
+    (process.platform === "darwin" || (r0 && process.platform === "linux")),
+)(
   "compares PostgreSQL process time on the local inbox fixture",
   async () => {
     assert(checkout);
@@ -46,7 +72,20 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
     const baseline = git(checkout, "rev-parse", "HEAD");
     const sets = baseline === "277b583dfc04facd988da9e4c0b65701eeca2bed";
     const empty = process.env.REVIEWS_INBOX_PROFILE_EMPTY === "1";
-    if (empty) {
+    if (r0) {
+      assert(!empty);
+      assert.equal(baseline, "89d899f075f73252432b57a8597e1aff9be860e0");
+      assert.equal(git(process.cwd(), "status", "--porcelain"), "");
+      console.info(
+        JSON.stringify({
+          profileBaseline: baseline,
+          candidate: git(process.cwd(), "rev-parse", "HEAD"),
+          mode: "r0",
+          platform: process.platform,
+          node: process.version,
+        }),
+      );
+    } else if (empty) {
       assert.equal(baseline, "4b625151a7d4db1bd96c82255f6a20d70e7f6379");
       assert.equal(git(process.cwd(), "status", "--porcelain"), "");
       const candidate = git(process.cwd(), "rev-parse", "HEAD");
@@ -55,6 +94,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
       if (!sets) assert.equal(baseline, "a68244a4b035ca4f0c3f3591bb019c7ae5df8358");
       console.info(JSON.stringify({ profileBaseline: baseline }));
     }
+    const checkStatements = empty || r0;
     const { decidedReviewPage: baselinePage } = await import("@inbox-baseline/profile");
     const methods = { baseline: baselinePage, candidate: decidedReviewPage };
     const world = await createWorld();
@@ -85,7 +125,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
             const page = await methods[side](
               {
                 async query(sql: string, params?: unknown[]) {
-                  if (empty) calls.push([sql, params]);
+                  if (checkStatements) calls.push([sql, params]);
                   const plan = await db.query(
                     "explain (analyze,buffers,format json,timing off) " + sql,
                     params,
@@ -120,7 +160,10 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
           assert.deepEqual(trial.page, control.page);
           const total = filter.search ? 8_000 : (rows * 17) / 20;
           const expected = Math.min(filter.limit, Math.max(0, total - filter.offset));
-          if (empty) {
+          if (r0) {
+            assert.equal(control.calls.length, 3);
+            assert.deepEqual(trial.calls, control.calls);
+          } else if (empty) {
             if (!filter.search && expected === 0) {
               assert.equal(control.calls.length, 2);
               assert.deepEqual(trial.calls, control.calls.slice(0, 1));
@@ -139,7 +182,7 @@ it.runIf(!!checkout && !process.env.TEST_DATABASE_URL && process.platform === "d
               for (let i = 0; i < reads; i++) {
                 const page = await read(side);
                 assert.equal(page.total, total);
-                if (empty) assert.equal(page.items.length, expected);
+                if (checkStatements) assert.equal(page.items.length, expected);
               }
               const elapsedMs = performance.now() - start;
               const { user, system } = process.cpuUsage(cpu);

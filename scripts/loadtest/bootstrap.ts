@@ -20,8 +20,11 @@ import { createRatingSyncService, type RatingSyncService } from "../../src/servi
 import type { SyndicationHttpRequest } from "../../src/service/retail-syndication-delivery.ts";
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
+import { tenantInstall } from "../../src/store/setup-status.ts";
 import type { CleanupStack } from "./cleanup.ts";
+import { WEBHOOK_STORM_FIXTURE } from "./fixtures.ts";
 
 const APP_ROLE = "reviews_app";
 const PUBLIC_PARTNER_IP = "93.184.216.34";
@@ -349,6 +352,17 @@ export function composeLoadtestApp(
   const deps = composeReviewsApp(appPool, config, systemClock, {
     mailProvider: new CaptureMailProvider(),
     billingProvider: createMemoryBillingProvider(),
+    confirmOrderOwnership: async (tenantId, orderId) => {
+      if (orderId !== String(WEBHOOK_STORM_FIXTURE.orderId)) return false;
+      const install = await withTenantTransaction(appPool, tenantId, (db) =>
+        tenantInstall(db, tenantId),
+      );
+      return (
+        install?.connected === true &&
+        install.host === "shopify" &&
+        install.shopDomain?.startsWith(`lt-${WEBHOOK_STORM_FIXTURE.tenantLabel}-`) === true
+      );
+    },
     ratingSync: { drainOutbox },
     outboundWebhookResolveHostIps: async () => [PUBLIC_PARTNER_IP],
     outboundWebhookTransport: async () => {

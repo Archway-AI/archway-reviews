@@ -4,6 +4,8 @@ import type { Environment } from "./bootstrap.ts";
 
 export type PlanName = "starter" | "growth" | "scale" | "cancelled";
 
+export const WEBHOOK_STORM_FIXTURE = { tenantLabel: "race-webhooks", orderId: 770_001 } as const;
+
 export interface FixtureTenant {
   readonly id: string;
   readonly publicKey: string;
