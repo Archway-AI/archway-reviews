@@ -974,7 +974,18 @@ export function SignInScreen(props: {
     return () => window.removeEventListener("pageshow", onPageShow);
   }, [autoRedirecting]);
 
-  if (autoRedirecting || pending) {
+  // Automatic entry needs no action. Keep the previous store and sign-in controls off screen.
+  if (autoRedirecting) {
+    return (
+      <main className="grid min-h-dvh place-items-center bg-ds-background p-5">
+        <p role="status" data-sign-in-redirecting="" className="text-sm text-ds-muted">
+          Opening Reviews…
+        </p>
+      </main>
+    );
+  }
+
+  if (pending) {
     return (
       <AuthScreen title="Opening Archway Console" gate="sign-in">
         <p

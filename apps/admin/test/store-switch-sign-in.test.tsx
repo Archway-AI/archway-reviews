@@ -135,7 +135,8 @@ describe("Console opens Studio for another store than the tab is signed in for",
 
     expect(browser.askedFor()).toBe(STORE_B);
     expect(page.querySelector("[data-view]")).toBeNull();
-    expect(page.textContent).toContain("Opening Archway Console");
+    expect(page.querySelector("[role=status]")?.textContent).toBe("Opening Reviews…");
+    expect(page.querySelector("button, form, [data-auth-screen]")).toBeNull();
     expect((await browser.comeBack(STORE_B)).querySelector("[data-view]")).not.toBeNull();
   });
 
