@@ -24,6 +24,8 @@ import {
   Search,
   Sun,
   Star,
+  Check,
+  Mail,
   Package,
   MessageCircle,
   Reply,
@@ -86,6 +88,7 @@ import { ReviewsFrame } from "./ReviewsFrame.tsx";
 import type { StudioSession } from "./session.ts";
 import {
   type ManualSetupStep,
+  moderationCommandLabel,
   applyConfirmation,
   type ConfirmationState,
   syncConfirmations,
@@ -233,14 +236,14 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
     const actions: Command[] = [
       {
         id: "act:queue",
-        icon: <Star size={16} />,
+        icon: <Check size={16} />,
         label: "Moderate pending reviews",
         group: "Actions",
         run: () => navigate("reviews", { tab: "queue" }),
       },
       {
         id: "act:request",
-        icon: <Star size={16} />,
+        icon: <Mail size={16} />,
         label: "Request reviews",
         group: "Actions",
         run: () => navigate("collect"),
@@ -722,6 +725,9 @@ function StudioFrame(props: {
   const { client, navigate } = useStudio();
   const search = useCallback(
     async (query: string, signal: AbortSignal) => {
+      // Keep the store-wide count out of query matching, especially for numeric searches.
+      const resultLabel = (command: Command) =>
+        command.id === "act:queue" ? moderationCommandLabel(command.label, setup) : command.label;
       const needle = query.trim().toLowerCase();
       const matches = commands.filter((c) =>
         needle ? c.label.toLowerCase().includes(needle) : c.group === "Actions",
@@ -735,7 +741,7 @@ function StudioFrame(props: {
           matches.push(...commands.filter((c) => c.group === "Actions" && !matches.includes(c)));
         return matches.map((c, index) => ({
           id: c.id,
-          label: c.label,
+          label: resultLabel(c),
           group: c.group === "Actions" ? "Do" : c.group,
           icon: c.icon ?? <Search size={16} />,
           detail: c.detail,
@@ -749,13 +755,13 @@ function StudioFrame(props: {
       }
       return matches.map((c) => ({
         id: c.id,
-        label: c.label,
+        label: resultLabel(c),
         group: "Do",
         icon: c.icon,
         onSelect: c.run,
       }));
     },
-    [client, navigate, commands],
+    [client, navigate, commands, setup],
   );
   const View = props.views[location.route];
   const openCommands = useCallback(() => setCommandsOpen(true), []);

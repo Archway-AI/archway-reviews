@@ -1,6 +1,13 @@
 import { safeGetItem, safeLocalStorage, safeSetItem } from "./auth.ts";
 import { isShopifyShopDomain } from "./session.ts";
 import type { SetupStatus } from "../../../../src/service/setup-status.ts";
+import type { SetupResource } from "./runtime.tsx";
+
+export function moderationCommandLabel(label: string, setup: SetupResource): string {
+  if (setup.status !== "ready" || setup.refreshing || setup.stale || setup.refreshError != null)
+    return label;
+  return `${label} (${setup.data.counts.pendingModeration.toLocaleString("en-US")})`;
+}
 
 export const SETUP_STEP_IDS = [
   "connect",
