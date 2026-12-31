@@ -35,6 +35,7 @@ export interface SystemdRunSpec {
   readonly user?: string;
   readonly description?: string;
   readonly extraEnv?: Readonly<Record<string, string>>;
+  readonly envBin?: string;
   readonly nodeBin?: string;
   readonly collect?: boolean;
 }
@@ -76,10 +77,10 @@ export function serviceContract(service: ReviewsBareMetalService): {
 /**
  * Builds `systemd-run` arguments for bare-metal smoke/canary launches.
  *
- * Systemd applies `EnvironmentFile=` and `Environment=` properties in unit order. Emitting every
- * `EnvironmentFile=` BEFORE any `Environment=` override structurally prevents a later
- * `EnvironmentFile=` from clobbering `-p Environment=PORT=...` (which otherwise causes EADDRINUSE
- * against the live service port).
+ * Per `systemd.exec(5)`, systemd always applies `EnvironmentFile=` AFTER `Environment=` regardless
+ * of CLI `-p` order, so `-p Environment=PORT=...` is clobbered by `PORT=` inside the production
+ * env file (producing `EADDRINUSE` on the live port). Emitting overrides via `/usr/bin/env KEY=VAL`
+ * in the command argv after `--` guarantees overrides take effect after `EnvironmentFile=` loads.
  */
 export function buildSystemdRunArgs(spec: SystemdRunSpec): BuiltSystemdRunCommand {
   if (!UNIT_NAME_RE.test(spec.unit)) {
@@ -133,19 +134,25 @@ export function buildSystemdRunArgs(spec: SystemdRunSpec): BuiltSystemdRunComman
   if (spec.workingDirectory) argv.push("-p", `WorkingDirectory=${spec.workingDirectory}`);
   if (spec.user) argv.push("-p", `User=${spec.user}`);
 
-  // All EnvironmentFile= entries MUST precede every Environment= override.
   for (const envFile of spec.envFiles) {
     argv.push("-p", `EnvironmentFile=${envFile}`);
   }
-  for (const [key, value] of envEntries) {
-    argv.push("-p", `Environment=${key}=${value}`);
-  }
 
+  const envBin = spec.envBin ?? "/usr/bin/env";
+  if (!envBin || /[\s\0]/.test(envBin)) {
+    throw new Error(`Invalid env binary path: ${JSON.stringify(envBin)}`);
+  }
   const nodeBin = spec.nodeBin ?? "node";
   if (!nodeBin || /[\s\0]/.test(nodeBin)) {
     throw new Error(`Invalid node binary path: ${JSON.stringify(nodeBin)}`);
   }
-  argv.push("--", nodeBin, contract.entrypoint);
+  argv.push(
+    "--",
+    envBin,
+    ...envEntries.map(([key, value]) => `${key}=${value}`),
+    nodeBin,
+    contract.entrypoint,
+  );
 
   return {
     argv,
@@ -180,7 +187,8 @@ function extractEnvKeys(assignmentText: string): string[] {
 
 /**
  * Validates a tokenized `systemd-run` invocation (starting at `systemd-run` or its first arg).
- * Catches `-p Environment=...` / `-E ...` / `--setenv=...` appearing before `-p EnvironmentFile=...`
+ * Catches combining `-p Environment=...` / `-E ...` / `--setenv=...` with `-p EnvironmentFile=...`
+ * (regardless of flag order, since systemd.exec(5) always loads EnvironmentFile after Environment)
  * as well as duplicate inline overrides for the same environment key.
  */
 export function validateSystemdRunTokens(
@@ -189,10 +197,8 @@ export function validateSystemdRunTokens(
 ): BareMetalViolation[] {
   const violations: BareMetalViolation[] = [];
   const startIndex = tokens[0] === "systemd-run" ? 1 : 0;
-  const properties: Array<
-    | { readonly kind: "env_file"; readonly raw: string }
-    | { readonly kind: "env"; readonly raw: string; readonly keys: readonly string[] }
-  > = [];
+  const envFiles: string[] = [];
+  const envProps: Array<{ readonly raw: string; readonly keys: readonly string[] }> = [];
 
   for (let i = startIndex; i < tokens.length; i += 1) {
     const token = tokens[i]!;
@@ -213,51 +219,49 @@ export function validateSystemdRunTokens(
       const next = tokens[i + 1];
       if (next !== undefined) {
         const raw = unquoteShellToken(next);
-        properties.push({ kind: "env", raw, keys: extractEnvKeys(raw) });
+        envProps.push({ raw, keys: extractEnvKeys(raw) });
         i += 1;
       }
       continue;
     } else if (token.startsWith("--setenv=")) {
       const raw = unquoteShellToken(token.slice("--setenv=".length));
-      properties.push({ kind: "env", raw, keys: extractEnvKeys(raw) });
+      envProps.push({ raw, keys: extractEnvKeys(raw) });
       continue;
     } else if (token.startsWith("-E") && token.length > 2) {
       const raw = unquoteShellToken(token.slice(2));
-      properties.push({ kind: "env", raw, keys: extractEnvKeys(raw) });
+      envProps.push({ raw, keys: extractEnvKeys(raw) });
       continue;
     }
 
     if (propValue === null) continue;
     if (propValue.startsWith("EnvironmentFile=")) {
-      properties.push({ kind: "env_file", raw: propValue });
+      envFiles.push(propValue);
     } else if (propValue.startsWith("Environment=")) {
       const rhs = propValue.slice("Environment=".length);
-      properties.push({ kind: "env", raw: propValue, keys: extractEnvKeys(rhs) });
+      envProps.push({ raw: propValue, keys: extractEnvKeys(rhs) });
     }
   }
 
-  const seenEnvBeforeFile: string[] = [];
   const seenEnvKeys = new Set<string>();
-  for (const prop of properties) {
-    if (prop.kind === "env") {
-      seenEnvBeforeFile.push(prop.raw);
-      for (const key of prop.keys) {
-        if (seenEnvKeys.has(key)) {
-          violations.push({
-            file,
-            detail: `duplicate systemd-run Environment override for ${key} (${prop.raw})`,
-            rule: "Use buildSystemdRunArgs in scripts/bare-metal-verify.ts with unique environment overrides",
-          });
-        }
-        seenEnvKeys.add(key);
+  for (const prop of envProps) {
+    for (const key of prop.keys) {
+      if (seenEnvKeys.has(key)) {
+        violations.push({
+          file,
+          detail: `duplicate systemd-run Environment override for ${key} (${prop.raw})`,
+          rule: "Use buildSystemdRunArgs in scripts/bare-metal-verify.ts with unique environment overrides",
+        });
       }
-    } else if (prop.kind === "env_file" && seenEnvBeforeFile.length > 0) {
-      violations.push({
-        file,
-        detail: `${seenEnvBeforeFile.join(", ")} precedes ${prop.raw}`,
-        rule: "Place -p EnvironmentFile=... BEFORE -p Environment=... (use buildSystemdRunArgs in scripts/bare-metal-verify.ts) so EnvironmentFile does not clobber PORT or smoke overrides",
-      });
+      seenEnvKeys.add(key);
     }
+  }
+
+  if (envFiles.length > 0 && envProps.length > 0) {
+    violations.push({
+      file,
+      detail: `${envProps.map((p) => p.raw).join(", ")} combined with ${envFiles.join(", ")}`,
+      rule: "Override EnvironmentFile variables via `/usr/bin/env KEY=VAL ...` after `--` (use buildSystemdRunArgs in scripts/bare-metal-verify.ts) because systemd.exec(5) always applies EnvironmentFile= after Environment=",
+    });
   }
 
   return violations;
@@ -467,7 +471,7 @@ const BUILD_CONTRACT_CONSUMERS = [
 /**
  * Audits repo scripts, docs, workflows, Dockerfiles, and build-contract consumers for:
  * 1. Wrong `apps/admin/dist/index.html` references (must use `dist/client/index.html` via build-contract).
- * 2. Misordered `systemd-run` commands where `Environment=` precedes `EnvironmentFile=`.
+ * 2. Unsafe `systemd-run` commands combining `-p Environment=` / `-E` with `-p EnvironmentFile=` (which systemd.exec(5) overrides).
  * 3. Build-contract single-source-of-truth wiring across Vite, Studio server, and studio-size.
  */
 export function auditDeployFiles(files: ReadonlyMap<string, string>): BareMetalViolation[] {

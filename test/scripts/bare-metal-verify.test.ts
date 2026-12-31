@@ -34,7 +34,7 @@ function makeTempTree(files: Readonly<Record<string, string>>): string {
 }
 
 describe("bare-metal deploy & Studio build contract", () => {
-  it("always emits EnvironmentFile= before Environment=PORT=... in buildSystemdRunArgs", () => {
+  it("overrides EnvironmentFile variables via /usr/bin/env after -- in buildSystemdRunArgs", () => {
     const built = buildSystemdRunArgs({
       service: "studio",
       unit: "reviews-studio-smoke",
@@ -46,17 +46,22 @@ describe("bare-metal deploy & Studio build contract", () => {
     });
 
     const envFileIdx = built.argv.indexOf("EnvironmentFile=/etc/archway/reviews-studio.env");
-    const portIdx = built.argv.indexOf("Environment=PORT=4499");
-    const nodeEnvIdx = built.argv.indexOf("Environment=NODE_ENV=production");
+    const sepIdx = built.argv.indexOf("--");
+    const envBinIdx = built.argv.indexOf("/usr/bin/env");
+    const portIdx = built.argv.indexOf("PORT=4499");
+    const nodeEnvIdx = built.argv.indexOf("NODE_ENV=production");
     expect(envFileIdx).toBeGreaterThan(-1);
-    expect(portIdx).toBeGreaterThan(envFileIdx);
-    expect(nodeEnvIdx).toBeGreaterThan(envFileIdx);
+    expect(built.argv.some((arg) => arg.startsWith("Environment="))).toBe(false);
+    expect(sepIdx).toBeGreaterThan(envFileIdx);
+    expect(envBinIdx).toBe(sepIdx + 1);
+    expect(portIdx).toBeGreaterThan(envBinIdx);
+    expect(nodeEnvIdx).toBeGreaterThan(envBinIdx);
     expect(built.readyUrl).toBe(`http://127.0.0.1:4499${ADMIN_READY_PATH}`);
     expect(validateSystemdRunTokens(["systemd-run", ...built.argv])).toEqual([]);
   });
 
-  it("rejects the real rollout bug where Environment=PORT=4499 precedes EnvironmentFile=", () => {
-    const misordered = [
+  it("rejects systemd-run combining Environment= with EnvironmentFile= in either flag order", () => {
+    const beforeFile = [
       "systemd-run",
       "--unit=reviews-studio-smoke",
       "-p",
@@ -67,11 +72,31 @@ describe("bare-metal deploy & Studio build contract", () => {
       "node",
       "apps/admin/src/studio/server.ts",
     ];
-    const violations = validateSystemdRunTokens(misordered, "scripts/deploy.sh");
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.detail).toContain("Environment=PORT=4499");
-    expect(violations[0]?.detail).toContain("EnvironmentFile=/etc/archway/reviews-studio.env");
-    expect(violations[0]?.rule).toContain("buildSystemdRunArgs");
+    const violationsBefore = validateSystemdRunTokens(beforeFile, "scripts/deploy.sh");
+    expect(violationsBefore).toHaveLength(1);
+    expect(violationsBefore[0]?.detail).toContain("Environment=PORT=4499");
+    expect(violationsBefore[0]?.detail).toContain(
+      "EnvironmentFile=/etc/archway/reviews-studio.env",
+    );
+    expect(violationsBefore[0]?.rule).toContain("/usr/bin/env");
+
+    // systemd.exec(5) always loads EnvironmentFile= after Environment=, even when EnvironmentFile=
+    // is passed first on the command line (proved live on Ubuntu 24.04 systemd).
+    const afterFile = [
+      "systemd-run",
+      "--unit=reviews-studio-smoke",
+      "-p",
+      "EnvironmentFile=/etc/archway/reviews-studio.env",
+      "-p",
+      "Environment=PORT=4499",
+      "--",
+      "node",
+      "apps/admin/src/studio/server.ts",
+    ];
+    const violationsAfter = validateSystemdRunTokens(afterFile, "scripts/deploy.sh");
+    expect(violationsAfter).toHaveLength(1);
+    expect(violationsAfter[0]?.detail).toContain("Environment=PORT=4499");
+    expect(violationsAfter[0]?.detail).toContain("EnvironmentFile=/etc/archway/reviews-studio.env");
 
     const scriptViolations = validateSystemdRunText(
       "systemd-run -E PORT=4499 \\\n  --property=EnvironmentFile=/etc/archway/reviews.env -- node apps/admin/src/studio/server.ts\n",
