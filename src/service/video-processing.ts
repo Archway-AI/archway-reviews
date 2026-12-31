@@ -898,7 +898,7 @@ export function createVideoProcessingService({
         outcomes.push({ row, remoteDeleted });
       }
 
-      // Tx 2: persist deletion state and queue retries under the parent review lock.
+      // Tx 2: persist deletion state and queue retries under the owning review lock.
       return withTenantTransaction(pool, tenantId, async (db) => {
         let deleted = 0;
         let pending = 0;

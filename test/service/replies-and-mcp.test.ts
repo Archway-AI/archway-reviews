@@ -473,7 +473,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     });
   });
 
-  it("[7.2] locks the parent review so a reply racing an erasure is refused", async () => {
+  it("[7.2] locks the owning review so a reply racing an erasure is refused", async () => {
     const { tenantId, reviewId, replies, replyCount } = await replyWorld("reply-race.example.com");
     const eraser = await w.pool.connect();
     try {

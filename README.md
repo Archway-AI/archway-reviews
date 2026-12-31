@@ -54,7 +54,7 @@ cd archway-reviews
 3. Start PostgreSQL 18, migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4420`).
 
 ```sh
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
 Verify the running service with `curl`:
@@ -83,9 +83,9 @@ After `./scripts/quickstart.sh` and starting PostgreSQL 18 (`docker compose up -
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
-set -a && source .env && set +a
+set -a && . ./.env && set +a
 DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate
-psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/grant-app-role.sql
+docker compose run --rm db-grants   # or: psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/grant-app-role.sql
 pnpm start
 ```
 

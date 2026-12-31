@@ -282,9 +282,9 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
         replyTarget={{ reviewId: "rev-101", reviewExcerpt: "Pages felt sturdy." }}
         productGroups={[
           {
-            groupKey: "storybook-family",
+            groupKey: "stoneware-family",
             scope: "sku_family",
-            title: "Storybook hardcover family",
+            title: "Stoneware dinnerware family",
             productIds: ["p1", "p2", "p3"],
             shareCount: 2,
           },

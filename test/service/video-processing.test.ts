@@ -680,7 +680,7 @@ describe("Postgres video processing", () => {
     },
   );
 
-  it("matches the parent review and refuses image uploads before calling the provider", async () => {
+  it("matches the owning review and refuses image uploads before calling the provider", async () => {
     const image = await mediaFixture({ kind: "image" });
     const videoMedia = await mediaFixture({ tenantId: image.tenantId });
     const { submitUpload, video } = processingFixture("mux");

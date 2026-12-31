@@ -68,7 +68,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
 
     const csv = [
       "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,product_handle,reply,reply_date,picture_urls,curated",
-      '"Amazing","Best storybook ever!",5,2026-12-01 23:55:00 UTC,Alice,alice@example.com,101,hero-book,"Thank you Alice!",2026-12-02,http://169.254.169.254/latest/meta-data/,ok',
+      '"Amazing","Best ceramic mug ever!",5,2026-12-01 23:55:00 UTC,Alice,alice@example.com,101,hero-book,"Thank you Alice!",2026-12-02,http://169.254.169.254/latest/meta-data/,ok',
       '"Rough","Corner bent in transit",2,2026-12-01 10:00:00 UTC,Bob,bob@example.com,101,hero-book,,, ,spam',
       '"Orphan","Unknown product row",4,2026-12-01 10:00:00 UTC,Eve,eve@example.com,999,missing-handle,,, ,ok',
     ].join("\n");
@@ -170,7 +170,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
           productHandle: "hero-book",
           sku: null,
           title: "Amazing",
-          body: "Best storybook ever!",
+          body: "Best ceramic mug ever!",
           rating: 5,
           submittedAt: new Date("2026-12-02T00:05:00.000Z"),
           authorName: "Alice",
@@ -223,7 +223,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
           productHandle: "hero-book",
           sku: null,
           title: "Amazing",
-          body: "Best storybook ever!",
+          body: "Best ceramic mug ever!",
           rating: 5,
           submittedAt: new Date("2026-12-01T23:55:00.000Z"),
           authorName: "Alice",

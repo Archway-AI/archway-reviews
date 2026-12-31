@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:18-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-reviews}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
@@ -16,7 +16,7 @@ services:
       retries: 20
 
   db-role:
-    image: postgres:18
+    image: postgres:18-alpine
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,6 +43,7 @@ services:
     restart: "no"
 
   migrate:
+    image: archway-reviews-api:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -55,7 +56,7 @@ services:
     restart: "no"
 
   db-grants:
-    image: postgres:18
+    image: postgres:18-alpine
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -71,6 +72,7 @@ services:
     restart: "no"
 
   api:
+    image: archway-reviews-api:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -116,6 +118,18 @@ services:
       # loopback API origin alongside OIDC or Shopify session auth to connect live data.
     ports:
       - "127.0.0.1:${STUDIO_PORT:-4420}:4420"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4420/api/ready',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 15
 
 volumes:
   reviews_pgdata:

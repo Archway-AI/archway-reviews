@@ -29,7 +29,7 @@ src/runtime/config.ts. Existing .env files are preserved unless --force is set.
 
 Options:
   --force  Overwrite an existing .env file with fresh secrets.
-  --up     Run `docker compose up -d --build` after ensuring .env exists.
+  --up     Run `docker compose up -d --build --wait` after ensuring .env exists.
 EOF
       exit 0
       ;;
@@ -94,7 +94,7 @@ APP_BASE_URL=http://localhost:3000
 STUDIO_BASE_URL=http://localhost:4420
 REQUIRE_STRICT_DB_ROLE=true
 ALLOW_IN_MEMORY_MEDIA=true
-KEYRING_JSON={"k1":"${KEYRING_MASTER_K1}"}
+KEYRING_JSON='{"k1":"${KEYRING_MASTER_K1}"}'
 KEYRING_PRIMARY_KEY_ID=k1
 ADMIN_HMAC_SECRET=${ADMIN_HMAC_SECRET}
 CHECKOUT_SIGNING_SECRET=${CHECKOUT_SIGNING_SECRET}
@@ -107,14 +107,14 @@ EOF
 fi
 
 if [[ "$RUN_UP" -eq 1 ]]; then
-  exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build
+  exec docker compose -f "${REPO_ROOT}/docker-compose.yml" up -d --build --wait
 fi
 
 cat <<'EOF'
 
 Next steps:
   1. Start PostgreSQL 18, migrations, API (:3000), and Studio (:4420):
-       docker compose up -d --build
+       docker compose up -d --build --wait
   2. Verify health and readiness:
        curl -fsS http://127.0.0.1:3000/healthz
        curl -fsS http://127.0.0.1:3000/readyz

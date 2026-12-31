@@ -51,8 +51,8 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
   it("builds Product JSON-LD with escaped </script> XSS payload and never emits star markup for store reviews", () => {
     const xssBody = 'Great book! </script><script>alert("xss")</script>';
     const doc = buildProductReviewsJsonLd({
-      productName: "Hero Storybook",
-      productUrl: "https://shop.example.com/products/hero-storybook",
+      productName: "Ceramic Carafe",
+      productUrl: "https://shop.example.com/products/ceramic-carafe",
       productId: "prod-1",
       summary: { count: 2, average: 4.5, histogram: { "1": 0, "2": 0, "3": 0, "4": 1, "5": 1 } },
       reviews: [

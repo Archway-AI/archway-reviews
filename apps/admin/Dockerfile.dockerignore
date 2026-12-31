@@ -12,6 +12,7 @@ apps/admin/dist
 coverage
 docs
 examples
+tools/
 **/.DS_Store
 *.log
 *.tsbuildinfo

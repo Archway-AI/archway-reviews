@@ -1,10 +1,12 @@
+# syntax=docker/dockerfile:1.7
 FROM node:24-slim AS dependencies
 WORKDIR /app
-RUN npm install --global --ignore-scripts pnpm@10.34.7
+RUN corepack enable && corepack prepare pnpm@10.34.7 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/admin/package.json apps/admin/package.json
 COPY packages/reviews-widgets/package.json packages/reviews-widgets/package.json
-RUN pnpm install --frozen-lockfile --ignore-scripts --prod --filter .
+RUN --mount=type=cache,id=pnpm-reviews,target=/pnpm/store \
+  pnpm --store-dir=/pnpm/store install --frozen-lockfile --ignore-scripts --prod --filter .
 
 FROM node:24-slim
 WORKDIR /app
