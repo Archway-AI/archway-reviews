@@ -190,6 +190,20 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
     }
   }
 
+  // 6. Both CSV and canonical import pipelines must share src/domain/import-status.ts as the
+  //    single source of truth for vendor moderation/visibility classification.
+  for (const rel of ["src/domain/csv-vendors.ts", "src/domain/canonical-migration.ts"]) {
+    const full = join(repoRoot, rel);
+    const imports = specifiers(readFileSync(full, "utf8"));
+    if (!imports.includes("./import-status.ts")) {
+      violations.push({
+        file: rel,
+        specifier: "./import-status.ts",
+        rule: "import pipelines must classify vendor statuses via src/domain/import-status.ts (never hand-sync status tables)",
+      });
+    }
+  }
+
   return violations;
 }
 

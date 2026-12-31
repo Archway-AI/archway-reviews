@@ -1,4 +1,10 @@
 // Browser-safe mappings shared by Studio file checks and the import service.
+import {
+  explicitCsvImportStatus,
+  isExplicitPendingImportStatus,
+  normalizeCsvImportStatus,
+  type CsvImportSourceStatus,
+} from "./import-status.ts";
 import { isSafeKey } from "./safe-key.ts";
 import { cleanProductName } from "./product-name.ts";
 import { parseCsvTimestamp } from "./strict-iso-timestamp.ts";
@@ -40,7 +46,7 @@ export interface NormalizedImportRow {
   readonly submittedAt: Date;
   readonly authorName: string | null;
   readonly authorEmail: string | null;
-  readonly sourceStatus: "published" | "hidden" | "pending" | "archived" | "rejected";
+  readonly sourceStatus: CsvImportSourceStatus;
   readonly replyBody: string | null;
   readonly replyDate: Date | null;
   readonly replyIsPublic: boolean;
@@ -102,39 +108,20 @@ export function statusValue(
   for (const column of columns) {
     const value = record[column];
     if (!value) continue;
-    const status = normalizeStatus(value);
+    const status = normalizeCsvImportStatus(value);
     if (status === "published") continue;
     if (status !== "pending") return value;
-    if (EXPLICIT_PENDING.test(value)) pending ??= value;
+    if (isExplicitPendingImportStatus(value)) pending ??= value;
     else unknown ??= value;
   }
   return unknown ?? pending ?? columnValue(record, ...columns);
-}
-
-const EXPLICIT_PENDING = /^(?:pending|not-yet|in_review)$/i;
-const HIDDEN_STATUSES = new Set(["hidden", "spam", "flagged", "unpublished", "deleted", "removed"]);
-
-/**
- * Legacy formats retain their original default. The guarded migration formats below
- * require an explicit status and put ambiguous rows on an indefinite hold.
- */
-function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceStatus"] {
-  if (raw === undefined) return "published";
-  const s = raw.trim().toLowerCase();
-  if (["published", "featured", "ok", "approved", "active"].includes(s)) return "published";
-  if (s === "archived") return "archived";
-  if (s === "rejected" || s === "declined") return "rejected";
-  if (HIDDEN_STATUSES.has(s)) return "hidden";
-  return "pending";
 }
 
 /** Only the vendor's status label, before importer holds and legacy defaults. */
 export function explicitImportStatus(
   raw: string | undefined,
 ): NormalizedImportRow["sourceStatus"] | undefined {
-  if (!raw) return undefined;
-  const state = normalizeStatus(raw);
-  return state === "pending" && !EXPLICIT_PENDING.test(raw) ? undefined : state;
+  return explicitCsvImportStatus(raw);
 }
 
 function clampRating(raw: string | undefined): number {
@@ -167,7 +154,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = guarded((r) => {
     submittedAt: parseCsvTimestamp(r.review_date || r.date) ?? new Date(0),
     authorName: r.reviewer_name || r.name || null,
     authorEmail: r.reviewer_email || r.email || null,
-    sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
+    sourceStatus: normalizeCsvImportStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: parseCsvTimestamp(r.reply_date),
     ...replyVisibility("judgeme", r),
@@ -198,7 +185,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = guarded((r) => {
     submittedAt: parseCsvTimestamp(r.datecreated || r.date_created) ?? new Date(0),
     authorName: r.name || null,
     authorEmail: r.email || null,
-    sourceStatus: normalizeStatus(columnValue(r, "status")),
+    sourceStatus: normalizeCsvImportStatus(columnValue(r, "status")),
     replyBody: r.reply || null,
     replyDate: parseCsvTimestamp(r.replydatecreated || r.replydate),
     ...replyVisibility("okendo", r),
@@ -228,7 +215,7 @@ export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
     submittedAt: parseLegacyDate(r.created_at || r.date),
     authorName: r.consumer_name || r.name || null,
     authorEmail: r.consumer_email || r.email || null,
-    sourceStatus: normalizeStatus(columnValue(r, "status")),
+    sourceStatus: normalizeCsvImportStatus(columnValue(r, "status")),
     replyBody: r.reply || r.company_reply || null,
     replyDate: r.reply_date ? parseLegacyDate(r.reply_date) : null,
     replyIsPublic: true,
@@ -417,7 +404,7 @@ function guarded(normalize: CsvRecordNormalizer): CsvRecordNormalizer {
     const hasPublishedFlag = row.source === "import_yotpo" && !!record.published;
     const visibilityUnconfirmed =
       (!status && !hasPublishedFlag) ||
-      (row.sourceStatus === "pending" && !EXPLICIT_PENDING.test(status ?? ""));
+      (row.sourceStatus === "pending" && !isExplicitPendingImportStatus(status));
     const { productConflict, variant, variantConflict } = importMapping(
       row.source,
       record,
@@ -491,7 +478,7 @@ export function toNormalizedRow(
     submittedAt: parseDate(f.submittedAt) ?? new Date(0),
     authorName: f.authorName || null,
     authorEmail: f.authorEmail || null,
-    sourceStatus: normalizeStatus(f.status),
+    sourceStatus: normalizeCsvImportStatus(f.status),
     replyBody: f.replyBody || null,
     replyDate: f.replyDate ? parseDate(f.replyDate) : null,
     replyIsPublic: true,
@@ -536,7 +523,10 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = guarded((r) => {
   if (published) {
     // A pending review can publish at the deadline. A negative or unclear flag cannot.
     if (/^(?:true|t|yes|y|1)$/i.test(published)) status = reviewStatus || "published";
-    else if (!reviewStatus || ["pending", "published"].includes(normalizeStatus(reviewStatus)))
+    else if (
+      !reviewStatus ||
+      ["pending", "published"].includes(normalizeCsvImportStatus(reviewStatus))
+    )
       status = "hidden";
   }
   const row = toNormalizedRow(

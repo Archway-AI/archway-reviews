@@ -6,6 +6,7 @@ import {
   type ReviewContent,
 } from "./content.ts";
 import { okendoProductId } from "./import-key.ts";
+import { resolveCanonicalImportStatus, type CanonicalTargetState } from "./import-status.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
 import { cleanProductName } from "./product-name.ts";
@@ -578,38 +579,6 @@ export interface NormalizedCanonicalReview {
   readonly sourceUpdatedAt: ParsedCanonicalTimestamp | null;
 }
 
-type CanonicalTargetState = "pending" | "published" | "unpublished";
-
-function mapCanonicalReviewStatus(
-  status: string,
-  isDeleted: boolean,
-): { readonly targetState: CanonicalTargetState; readonly heldBackAs: HeldBackAs | null } {
-  const waits = (heldBackAs: HeldBackAs | null) => ({
-    targetState: "pending" as const,
-    heldBackAs,
-  });
-  // A tombstone alone conveys no moderation decision. It cannot clear an existing hold.
-  if (isDeleted && (status === "deleted" || status === "removed"))
-    return { targetState: "unpublished", heldBackAs: null };
-  // A deletion can be reversed. Preserve any restriction for a later reimport.
-  if (isDeleted) return { ...mapCanonicalReviewStatus(status, false), targetState: "unpublished" };
-  if (status === "") return waits("hidden");
-  if (status === "published" || status === "approved" || status === "ok" || status === "active") {
-    return { targetState: "published", heldBackAs: null };
-  }
-  if (status === "rejected" || status === "declined") return waits("rejected");
-  if (status === "archived") return waits("archived");
-  if (
-    status === "unpublished" ||
-    status === "hidden" ||
-    status === "flagged" ||
-    status === "spam"
-  ) {
-    return waits("hidden");
-  }
-  return waits(["pending", "not-yet", "in_review"].includes(status) ? null : "hidden");
-}
-
 /**
  * Normalizes a schema-valid `CanonicalReviewRecord` into Archway Reviews domain fields.
  * Preserves `verified_buyer` and original `source_created_at` timestamps (FTC 16 CFR 465),
@@ -635,8 +604,8 @@ export function parseCanonicalReviewInput(
     });
   }
 
-  const status = record.status?.trim().toLowerCase() ?? "";
-  const isDeleted = record.is_deleted || status === "deleted" || status === "removed";
+  const resolvedStatus = resolveCanonicalImportStatus(record.status, record.is_deleted);
+  const { isDeleted } = resolvedStatus;
 
   const trimmedProductId = okendoProductId(record.product_external_id?.trim() ?? "") || null;
   const subjectKind: "product" | "store" = trimmedProductId !== null ? "product" : "store";
@@ -706,7 +675,8 @@ export function parseCanonicalReviewInput(
     authorEmail: record.reviewer_email?.trim() || null,
     verifiedBuyer: record.verified_buyer === true,
     isDeleted,
-    ...mapCanonicalReviewStatus(status, isDeleted),
+    targetState: resolvedStatus.targetState,
+    heldBackAs: resolvedStatus.heldBackAs,
     content,
     bodySha256,
     sourceCreatedAt,

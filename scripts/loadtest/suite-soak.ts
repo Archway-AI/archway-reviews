@@ -2,7 +2,7 @@ import { availableParallelism, loadavg } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
-import type { Db } from "../../src/store/db.ts";
+import { bindTenantScope, type Db } from "../../src/store/db.ts";
 import { findTopPublishedQuote, readCheckoutCroBundle } from "../../src/store/checkout-cro.ts";
 import { productPageBundle } from "../../src/store/public.ts";
 import { integrityGroupStats, queueRows } from "../../src/store/reads.ts";
@@ -104,7 +104,7 @@ async function explainAsAppRole(
   try {
     await client.query("begin");
     await client.query("set local role reviews_app");
-    await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
+    await bindTenantScope(client, tenantId);
     const plans: PlanSummary[] = [];
     const explaining = {
       async query(text: string, values?: unknown[]) {

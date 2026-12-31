@@ -16,6 +16,13 @@ import {
 } from "@archwayai/ui/persistence";
 import { MAX_CONFIG_RESPONSE_BYTES } from "../../../../src/domain/json-structure.ts";
 import { fetchConsoleFrame } from "@archwayai/console-kit/frame-client";
+import {
+  ADMIN_CLIENT_MANIFEST_REL,
+  ADMIN_CLIENT_OUT_DIR,
+  ADMIN_DEFAULT_PORT,
+  ADMIN_HEALTH_PATH,
+  ADMIN_READY_PATH,
+} from "./build-contract.ts";
 import { extractOidcDisplayName, readJwtDisplayClaims } from "./jwt-claims.ts";
 import { LEGACY_ROUTE_ALIASES, STUDIO_ROUTES } from "./routes.ts";
 import {
@@ -47,7 +54,11 @@ export interface ReviewsStudioHandlerOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-const DEFAULT_CLIENT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../dist/client");
+const DEFAULT_CLIENT_DIR = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../..",
+  ADMIN_CLIENT_OUT_DIR,
+);
 const UPSTREAM_TIMEOUT_MS = 15_000;
 /**
  * Posting a reply may email the buyer first. The slowest mail service takes 46.5 seconds (three tries
@@ -440,7 +451,7 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
 async function loadAssets(clientDir: string): Promise<ClientAssets | null> {
   try {
     const manifest = JSON.parse(
-      await readFile(join(clientDir, ".vite", "manifest.json"), "utf8"),
+      await readFile(join(clientDir, ADMIN_CLIENT_MANIFEST_REL), "utf8"),
     ) as Record<string, { file?: unknown; css?: unknown; imports?: unknown; isEntry?: unknown }>;
     const entry = Object.values(manifest).find((chunk) => chunk.isEntry === true);
     if (!entry || typeof entry.file !== "string") return null;
@@ -815,8 +826,8 @@ export function createReviewsStudioHandler(
     const url = new URL(request.url);
     const { pathname } = url;
 
-    if (pathname === "/api/health") return json(200, { ok: true });
-    if (pathname === "/api/ready") {
+    if (pathname === ADMIN_HEALTH_PATH) return json(200, { ok: true });
+    if (pathname === ADMIN_READY_PATH) {
       const ready = (await clientAssets()) !== null;
       return json(ready ? 200 : 503, {
         ok: ready,
@@ -1014,7 +1025,7 @@ export function startReviewsStudioServer(
   server.headersTimeout = 66_000;
   server.maxRequestsPerSocket = 1000;
   server.maxConnections = 2048;
-  server.listen(options.port ?? Number(env.PORT ?? 4420));
+  server.listen(options.port ?? Number(env.PORT ?? ADMIN_DEFAULT_PORT));
   return server;
 }
 
