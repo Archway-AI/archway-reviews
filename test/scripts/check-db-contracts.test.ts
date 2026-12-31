@@ -163,7 +163,7 @@ ALTER TABLE public.new_feature_log FORCE ROW LEVEL SECURITY;
 CREATE POLICY new_feature_isolation ON public.new_feature_log
   USING (tenant_id = (SELECT public.archway_tenant_id()))
   WITH CHECK (tenant_id = (SELECT public.archway_tenant_id()));
-COMMENT ON TABLE public.new_feature_log IS 'Feature audit ledger scoped by tenant.';
+COMMENT ON TABLE public.new_feature_log IS 'Feature audit ledger scoped by tenant. Legacy app.tenant_id is retired.';
 `;
     expect(
       checkDbContracts(
