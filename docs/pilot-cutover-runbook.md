@@ -1,7 +1,7 @@
 # Pilot cutover runbook
 
 Move one pilot merchant onto Archway Reviews. Start the profile from
-`examples/magic-story-pilot.reviews-profile.json`. Never paste real customer data, credentials or
+`examples/merchant-pilot.reviews-profile.json`. Never paste real customer data, credentials or
 tokens into tickets, chat or this file. Stop at the first failed Verify.
 
 ## 1. Database
@@ -492,7 +492,7 @@ through 0046 was assessed by reading code. A populated upgrade still needs rehea
 
 ## 2. Secrets and service
 
-1. Create Doppler configs `stg` and `prd` from `.env.example`. `DATABASE_URL` is the `reviews_app`
+1. Create staging and production secret-manager configs (`stg` and `prd`) from `.env.example`. `DATABASE_URL` is the `reviews_app`
    role. `MIGRATION_DATABASE_URL` is the owner role. Set `MAIL_PROVIDER` and its credentials now,
    before the first start. Setting it sends nothing: a tenant sends mail only after its
    `requestPolicy.senderAdapter` leaves `capture` (section 5).
@@ -502,7 +502,7 @@ through 0046 was assessed by reading code. A populated upgrade still needs rehea
 3. Rotate a keyring key in two steps: deploy the new key in `KEYRING_JSON` to every instance before
    you change `KEYRING_PRIMARY_KEY_ID`, and keep a retired key in `KEYRING_JSON` while any command,
    cookie or row may still match it.
-4. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
+4. Inject secrets at launch from your secret manager or runtime environment. Never export secrets into a shell
    profile.
 5. Run `pnpm start`. To serve from more than one core on a host, set `HTTP_WORKERS` (2 to 32).
    One primary process then checks the configuration and the database role once and forks that
@@ -633,7 +633,7 @@ Rollback deletes nothing. Do not drop the database or delete imported reviews.
    shows the previous values.
 6. Point Google Merchant Center and the syndication partners back at the previous vendor.
 7. Keep the service stopped. Re-enabling sync allows the worker to drain open rating jobs
-   and overwrite the restored metafields. Leave the database and Doppler configs in place for diagnosis. Record what
+   and overwrite the restored metafields. Leave the database and secret configs in place for diagnosis. Record what
    ran, what was verified, the blocker and the remaining owner actions in the cutover ticket.
 
 ### Email withdrawals before a first order

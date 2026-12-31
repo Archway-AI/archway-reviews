@@ -7,7 +7,7 @@ import { agent, createWorld, lead, type World } from "../support/world.ts";
 
 const pilotFixture = JSON.parse(
   readFileSync(
-    join(import.meta.dirname, "..", "..", "examples", "magic-story-pilot.reviews-profile.json"),
+    join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
     "utf8",
   ),
 ) as Record<string, unknown>;

@@ -120,7 +120,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       displayName: "Buyer One",
       hasMarketingConsent: true,
       isTestOrder: false,
-      items: [{ lineItemId: "li-1", productId: "prod-1", title: "Storybook", imageUrl: null }],
+      items: [{ lineItemId: "li-1", productId: "prod-1", title: "Stoneware Mug", imageUrl: null }],
     });
     await requests.handleFulfillmentDelivered(tenantId, "ord-deliv-1");
     // Repeat delivered webhook is a no-op!
@@ -176,7 +176,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       displayName: "Buyer Three",
       hasMarketingConsent: true,
       isTestOrder: false,
-      items: [{ lineItemId: "li-3", productId: "prod-1", title: "Storybook", imageUrl: null }],
+      items: [{ lineItemId: "li-3", productId: "prod-1", title: "Stoneware Mug", imageUrl: null }],
     });
     await requests.handleOrderFulfilled(tenantId, "ord-fallback-3");
     w.clock.advance(14 * DAY);

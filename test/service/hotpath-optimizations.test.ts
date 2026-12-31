@@ -561,7 +561,7 @@ describe("10x runtime hot-path optimizations", () => {
   it("resolves installed Commerce tenants via resolve_installed_commerce_tenant for a NOBYPASSRLS role while host_install stays hidden", async () => {
     const commerceTenant = await w.core.createTenant({
       host: "commerce",
-      shopKey: "MagicStory-Org",
+      shopKey: "PilotMerchant-Org",
     });
     const uninstalledTenant = await w.core.createTenant({
       host: "commerce",
@@ -572,7 +572,7 @@ describe("10x runtime hot-path optimizations", () => {
     await withTenantTransaction(w.pool, commerceTenant.id, async (db) => {
       await db.query(
         `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
-         values ($1, 'commerce', 'magicstory.example.com', 'installed', $2, $2)`,
+         values ($1, 'commerce', 'pilot-merchant.example.com', 'installed', $2, $2)`,
         [commerceTenant.id, w.clock.now()],
       );
     });
@@ -609,7 +609,7 @@ describe("10x runtime hot-path optimizations", () => {
       // Yet SECURITY DEFINER helper resolves the installed commerce tenant by case-insensitive key OR UUID.
       const byKey = await rlsClient.query<{ tenant_id: string }>(
         "select tenant_id from resolve_installed_commerce_tenant($1, $2)",
-        ["magicstory-org", null],
+        ["pilotmerchant-org", null],
       );
       expect(byKey.rows).toEqual([{ tenant_id: commerceTenant.id }]);
 

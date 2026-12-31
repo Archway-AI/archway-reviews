@@ -45,7 +45,7 @@ const item = (id: string, patch: Partial<Item> = {}): Item => ({
 });
 
 const PRODUCTS: readonly AdminProduct[] = [
-  { productId: "849400000001", name: "Storybook", reviewCount: 1204 },
+  { productId: "849400000001", name: "Stoneware Mug", reviewCount: 1204 },
   { productId: "shopify-849400000002", name: "Sticker sheet", reviewCount: 1 },
   { productId: "849400000003", name: null, reviewCount: 3 },
 ];
@@ -70,7 +70,7 @@ const pause = () => pass(250);
 
 async function open(
   listProducts: ReviewsAdminClient["listProducts"] = async () => PRODUCTS,
-  items: readonly Item[] = [item("Ana", { productName: "Storybook" })],
+  items: readonly Item[] = [item("Ana", { productName: "Stoneware Mug" })],
 ) {
   const view = mount(<DecidedTab />, {
     client: {
@@ -119,12 +119,12 @@ const rowText = (author: string) =>
 describe("the product on a published review", () => {
   it("is named, or numbered without the old shopify- form, or the whole store", async () => {
     await open(undefined, [
-      item("Ana", { productName: "Storybook" }),
+      item("Ana", { productName: "Stoneware Mug" }),
       item("Ben", { productId: "shopify-849400000002", productName: null }),
       item("Cleo", { productId: "849400000003" }),
       item("Dev", { productId: null, subjectKind: "store", productName: null }),
     ]);
-    expect(rowText("Ana")).toContain("Storybook");
+    expect(rowText("Ana")).toContain("Stoneware Mug");
     expect(rowText("Ben")).toContain("Product 849400000002");
     expect(rowText("Ben")).not.toContain("shopify-");
     expect(rowText("Cleo")).toContain("Product 849400000003");
@@ -186,7 +186,7 @@ describe("the product filter", () => {
     await openPicker();
     expect(document.activeElement).toBe(search());
     expect(options().map((option) => option.textContent)).toEqual([
-      "Storybook1,204 reviews",
+      "Stoneware Mug1,204 reviews",
       "Sticker sheet1 review",
       "Product 8494000000033 reviews",
     ]);
@@ -209,14 +209,14 @@ describe("the product filter", () => {
 
   it("tells products of the same name apart by their stored ID", async () => {
     await open(async () => [
-      { productId: "849400000001", name: "Storybook", reviewCount: 5 },
-      { productId: "shopify-849400000001", name: "Storybook", reviewCount: 2 },
+      { productId: "849400000001", name: "Stoneware Mug", reviewCount: 5 },
+      { productId: "shopify-849400000001", name: "Stoneware Mug", reviewCount: 2 },
       { productId: "849400000003", name: "Sticker sheet", reviewCount: 1 },
     ]);
     await openPicker();
     expect(options().map((option) => option.textContent)).toEqual([
-      "Storybook8494000000015 reviews",
-      "Storybookshopify-8494000000012 reviews",
+      "Stoneware Mug8494000000015 reviews",
+      "Stoneware Mugshopify-8494000000012 reviews",
       "Sticker sheet1 review",
     ]);
   });

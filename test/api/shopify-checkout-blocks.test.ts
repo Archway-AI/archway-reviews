@@ -38,7 +38,7 @@ const cart = {
 const base = parseProfile(
   JSON.parse(
     readFileSync(
-      new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+      new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
       "utf8",
     ),
   ),

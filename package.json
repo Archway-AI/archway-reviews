@@ -13,7 +13,7 @@
     "pnpm": ">=10.0.0 <12.0.0"
   },
   "scripts": {
-    "start": "node src/runtime/server.ts",
+    "start": "node --env-file-if-exists=.env src/runtime/server.ts",
     "cli": "node src/cli/reviews-cli-main.ts",
     "migrate": "node scripts/migrate.ts",
     "pilot:smoke": "node scripts/pilot-smoke.ts",

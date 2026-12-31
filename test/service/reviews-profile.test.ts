@@ -15,7 +15,7 @@ const pilotFixturePath = join(
   "..",
   "..",
   "examples",
-  "magic-story-pilot.reviews-profile.json",
+  "merchant-pilot.reviews-profile.json",
 );
 const pilotFixture = JSON.parse(readFileSync(pilotFixturePath, "utf8")) as Record<string, unknown>;
 
@@ -35,7 +35,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
   it("exports, plans, applies, syncs publish_policy & request_policy, and rolls back cleanly", async () => {
     const { id } = await w.core.createTenant({
       host: "commerce",
-      shopKey: "pilot-books.example.com",
+      shopKey: "fieldwork-goods.example.com",
     });
     const before = await w.core.exportProfile(id);
     expect(before.version).toBe(1);

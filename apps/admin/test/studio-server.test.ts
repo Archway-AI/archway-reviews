@@ -847,7 +847,7 @@ describe("FTC 16 CFR 465 rating-blindness and clean-room output", () => {
   });
 
   it("renders every route without forbidden strings", async () => {
-    const forbidden = /Magic Story|Bali Body|@archway-ai\//;
+    const forbidden = /@archway-ai\/|REPLACE_WITH_|CHANGE_ME/;
     for (const route of STUDIO_ROUTE_IDS) {
       const html = renderShell({ views: STUDIO_VIEWS, location: { route } });
       expect(html, route).not.toMatch(forbidden);

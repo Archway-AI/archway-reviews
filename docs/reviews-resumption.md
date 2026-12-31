@@ -1,6 +1,6 @@
 # Reviews resumption and release evidence
 
-**Hold pilot and production.** Work started from `402ddd3b66b5e27dd889b0a5afa505b0116fe569` on 25 December 2026. The 33-file recovery patch applied cleanly in isolation. Its SHA-256 was `b1b1c1723f43a015c488b40da83a97c03fc3f594633c02defd9d2003b7ced5fb`. Both initial TS18046 errors reproduced. The [workspace regression](../test/service/review-workspace.test.ts) now verifies the JSON array and each ID at runtime before checking field names, order and revisions.
+**Historical verification snapshot (December 25, 2026).** Work in this snapshot started from `402ddd3b66b5e27dd889b0a5afa505b0116fe569`. The 33-file recovery patch applied cleanly in isolation. Its SHA-256 was `b1b1c1723f43a015c488b40da83a97c03fc3f594633c02defd9d2003b7ced5fb`. Both initial TS18046 errors reproduced. The [workspace regression](../test/service/review-workspace.test.ts) now verifies the JSON array and each ID at runtime before checking field names, order and revisions.
 
 The follow-up covers [mixed-load inbox results and request reports](inbox-tail-and-request-outcomes.md), [cold import planning](cold-import-followup.md), [recovery, reminder and delivery evidence](collection-evidence.md) and [recurring fit reports](reviews-intelligence-followup.md). The latest checks add [identity and content reconciliation](migration-rehearsal.md#identity-checks-on-26-december-2026), optional prompts and [storefront disclosures](storefront-trust.md). Keep the original measurements for comparison.
 

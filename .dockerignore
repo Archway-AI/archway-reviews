@@ -11,6 +11,7 @@ apps/**
 packages/**
 !packages/reviews-widgets/package.json
 extensions
+tools/
 **/.DS_Store
 *.log
 *.tsbuildinfo

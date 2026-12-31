@@ -41,7 +41,7 @@ const SINGLE_STATEMENT_FUNCTIONS = [
 const PILOT_PROFILE = parseProfile(
   JSON.parse(
     readFileSync(
-      new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+      new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
       "utf8",
     ),
   ),
@@ -463,7 +463,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   async function staticCheckoutShop(
     shopKey: string,
     quoteBody: string | null,
-    quoteHeading = "Verified Parent Review",
+    quoteHeading = "Verified Buyer Review",
   ) {
     const tenantId = (await w.tenant(shopKey)).id;
     await installShopify(tenantId, shopKey);
