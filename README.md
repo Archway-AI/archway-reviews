@@ -6,6 +6,8 @@
 
 Self-hosted product reviews, verified-buyer collection, and Checkout CRO social proof for Shopify Plus and Archway Commerce. Licensed under Apache-2.0.
 
+![Archway Reviews storefront widgets showcase](docs/assets/widgets-showcase.png)
+
 ## Why Archway Reviews
 
 Yotpo, Judge.me, and Okendo lock review history, moderation queues, and checkout social proof behind proprietary SaaS contracts and heavy third-party storefront scripts. Archway Reviews puts the full stack in your own PostgreSQL 18 database and Node 24 runtime.
