@@ -10,6 +10,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
 - Inside Shopify admin or another host it draws no Archway frame. Inside Shopify, "All apps" in the header goes back to the Archway app's first page.
 - The setup list has only steps the merchant can finish. "Schedule review requests" is left out where the deployment has no mail provider.
+- Show “Opening Reviews…” until Studio is ready. If a Console link names only an organization, ask the operator to choose a store in Console before showing any reviews.
 - Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
 - Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
 - Reviews opens a table of decided reviews with optional cards in Filter. Waiting hides ratings. Questions and Samples have menu entries, and settings has a separate menu. Search uses the existing review and product search methods and the latest 50 questions. Results stay in memory.

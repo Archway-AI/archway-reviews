@@ -82,5 +82,6 @@ describe("Wave 15 Studio BFF server helpers", () => {
     });
     expect(html).toContain("<title>Archway Reviews</title>");
     expect(html).not.toContain("Reviews · Connected store");
+    expect(html).toMatch(/<p role="status"[^>]*>Opening Reviews…<\/p>/);
   });
 });

@@ -8,6 +8,7 @@ import {
   browserAuthEnv,
   createStudioAuth,
   readAuthErrorParam,
+  needsStoreChoice,
   storeIdParam,
   type StudioAuth,
   withStoreParam,
@@ -96,7 +97,11 @@ if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
   window.history.replaceState(null, "", nextUrl);
 }
 const signedInStore = auth?.oidc?.resource ? (auth.getStoreId?.() ?? null) : null;
-if (signedInStore && !storeIdParam(window.location.search)) {
+if (
+  signedInStore &&
+  !storeIdParam(window.location.search) &&
+  !needsStoreChoice(window.location.search)
+) {
   const { pathname, search, hash } = window.location;
   window.history.replaceState(null, "", withStoreParam(pathname + search + hash, signedInStore));
 }

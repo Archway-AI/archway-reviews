@@ -430,7 +430,7 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
     '<html lang="en" data-ds-theme="archway" data-ds-surface="app" data-ds-preset="teal" data-ds-mode="light">',
     `<head>${head.join("")}</head>`,
     "<body>",
-    '<div id="root"></div>',
+    '<div id="root"><main class="grid min-h-dvh place-items-center bg-ds-background p-5"><p role="status" class="text-sm text-ds-muted">Opening Reviews…</p></main></div>',
     `<script type="application/json" id="reviews-studio-boot">${bootJson(session)}</script>`,
     "</body>",
     "</html>",

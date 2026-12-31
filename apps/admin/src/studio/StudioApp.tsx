@@ -53,6 +53,7 @@ import {
   addressStoreId,
   extractJwtStoreId,
   isOtherStore,
+  needsStoreChoice,
   planSilentSignIn,
   safeLocalStorage,
   safeGetItem,
@@ -879,7 +880,7 @@ function AuthScreen(props: {
   readonly centered?: boolean;
   readonly title: string;
   readonly children: ReactNode;
-  readonly gate: "sign-in" | "unauthenticated";
+  readonly gate: "sign-in" | "unauthenticated" | "choose-store";
 }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
@@ -1127,6 +1128,23 @@ export function StudioApp(props: StudioAppProps) {
     gate === "studio" && props.auth?.oidc
       ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
       : null;
+  if (
+    gate === "studio" &&
+    props.auth?.oidc?.resource &&
+    typeof window !== "undefined" &&
+    needsStoreChoice(window.location.search)
+  ) {
+    return (
+      <AuthScreen centered title="Choose a store" gate="choose-store">
+        <p className="text-sm text-ds-muted">
+          This link doesn’t specify a store. Choose one in Console to open its reviews.
+        </p>
+        <a className="font-medium underline" href={new URL("/stores", props.auth.oidc.issuer).href}>
+          Choose a store in Console
+        </a>
+      </AuthScreen>
+    );
+  }
   const requestedStoreId = addressStoreId();
   // Until Console has answered for the named store nothing of the other one shows, or a person
   // works in the wrong store.
