@@ -1,6 +1,6 @@
 # Archway Reviews integration evidence
 
-**December 25, 2026 · Hold pilot and production rollout.** The [tested integration](https://github.com/Archway-AI/archway-reviews/commit/942d4c0e83e3bdf5171c4f0d5445d23f7b4b8af7) combines main through 62da3a2, the migration preview at 6b8d744, release candidate #89 through 1226f8a and batching from #96 through 7eea72b. The working branch is `integration/reviews-parity-15a59b6`. Current changes stay isolated from main. The release candidate is under active development. Repeat the checks after subsequent changes.
+**Historical integration snapshot (December 25, 2026).** This record documents an earlier integration run combining main through `62da3a2`, the migration preview at `6b8d744`, release candidate #89 through `1226f8a`, and batching from #96 through `7eea72b`. Repeat the local and PG18 checks against `main` before deploying.
 
 The [resumption report](reviews-resumption.md) records subsequent work starting at `402ddd3`, migrations through 0050, current qualification limits and the expanded register. The measurements below describe their named earlier revisions.
 

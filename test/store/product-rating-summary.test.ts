@@ -41,7 +41,7 @@ const SINGLE_STATEMENT_FUNCTIONS = [
 const PILOT_PROFILE = parseProfile(
   JSON.parse(
     readFileSync(
-      new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+      new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
       "utf8",
     ),
   ),

@@ -249,7 +249,7 @@ it("runs one bounded poll, publishes overdue reviews and upserts daily sessions 
     const deps = composeReviewsApp(w.pool, config, w.clock, { mailProvider });
     const profile = JSON.parse(
       readFileSync(
-        new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+        new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
         "utf8",
       ),
     );

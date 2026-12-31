@@ -4,9 +4,9 @@ Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
-Migration `0068_rls_tenant_helper_and_comments.sql` moved standard UUID tenant policies to `(SELECT public.archway_tenant_id())` so PostgreSQL 18 evaluates scope once per statement as an InitPlan. Migration `0070_retire_legacy_guc_reader.sql` completes Step 6 by replacing the helper in place.
+Migration `0068_rls_tenant_helper_and_comments.sql` moved standard UUID tenant policies to `(SELECT public.archway_tenant_id())` so PostgreSQL 18 evaluates scope once per statement as an InitPlan. Migration `0070_retire_legacy_guc_reader.sql` retired the legacy `app.tenant_id` fallback in place.
 
-### Step 6 tenant scope
+### Canonical tenant scope
 
 `public.archway_tenant_id()` reads only `app.workspace_id`. The legacy `app.tenant_id` setting is retired and ignored, even when it conflicts with the canonical UUID or contains malformed text.
 
@@ -22,7 +22,7 @@ Before rolling back to any writer that depends on legacy fallback, deploy a forw
 
 The transaction wrappers in `src/store/db.ts` and the binders in `src/service/review-core.ts` set only `app.workspace_id` to the Reviews tenant UUID. Each bind uses one round trip with `is_local = true` inside an explicit transaction. Self-scoping SQL routines use the same setting when they need to establish scope and preserve any matching caller scope.
 
-## Identity Boundaries (Astra Wave 3A)
+## Identity boundaries
 
 Reviews intentionally preserves `tenant_id uuid` as its internal Reviews tenant identifier rather than mechanically renaming it to `workspace_id`.
 
@@ -60,7 +60,7 @@ Standard tenant-UUID tables use `(SELECT public.archway_tenant_id())`. The datab
 
 ## Schema Snapshot and Live PG18 Contract Gate
 
-- **Frozen migration history**: Step 6 preserves all 70 numbered migrations through `0069` byte for byte. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
+- **Frozen migration history**: Migrations `0001` through `0069` are frozen byte for byte. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
 - **Canonical schema snapshot**: `migrations/schema.sql` is a deterministic PostgreSQL 18 `pg_dump --schema-only --no-owner --no-privileges --exclude-table=public.schema_migrations` output stripped of volatile PG18 headers (`--` comments, `\restrict`/`\unrestrict`, session timeout `SET` lines, `pg_attver`). `src/store/migrate.ts` ignores `schema.sql`.
 - **Live PG18 contract gate**: `test/store/pg-contract-gate.test.ts` verifies under `reviews_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
   - Canonical-only production writers and two-tenant isolation. Valid and malformed legacy values confer no scope and have no effect on canonical scope.

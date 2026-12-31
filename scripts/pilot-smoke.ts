@@ -1,4 +1,4 @@
-// Magic Story pilot cutover smoke: one end-to-end run, against a real migrated PG18 database, from
+// Merchant pilot cutover smoke: one end-to-end run, against a real migrated PG18 database, from
 // governed profile apply through imports, product-group rollups, signed checkout blocks, lift
 // statistics and syndication feeds. Every review is synthetic (example.com addresses, generated
 // names); this script is the only place the pilot fixture is loaded.
@@ -33,7 +33,7 @@ const PROFILE_PATH = join(
   import.meta.dirname,
   "..",
   "examples",
-  "magic-story-pilot.reviews-profile.json",
+  "merchant-pilot.reviews-profile.json",
 );
 const EXPERIMENT_ID = "exp_checkout_reviews_banner_v1";
 const SLOT = "before_express_checkout";
@@ -192,9 +192,7 @@ function expectedRatings(): number[] {
   ];
 }
 
-export async function runMagicStoryPilotSmoke(
-  options: PilotSmokeOptions,
-): Promise<PilotSmokeReport> {
+export async function runMerchantPilotSmoke(options: PilotSmokeOptions): Promise<PilotSmokeReport> {
   const { pool } = options;
   const clock: Clock = options.clock ?? { now: () => new Date() };
   const started = performance.now();
@@ -559,7 +557,7 @@ if (import.meta.main) {
   }
   const pool = new pg.Pool({ connectionString, max: 4 });
   try {
-    const report = await runMagicStoryPilotSmoke({ pool });
+    const report = await runMerchantPilotSmoke({ pool });
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);

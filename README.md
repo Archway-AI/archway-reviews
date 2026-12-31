@@ -1,10 +1,133 @@
-# archway-reviews
+# Archway Reviews
 
-Product reviews and checkout social proof for Shopify Plus and Archway Commerce.
+[![CI](https://github.com/Archway-AI/archway-reviews/actions/workflows/ci.yml/badge.svg)](https://github.com/Archway-AI/archway-reviews/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![PostgreSQL 18+](https://img.shields.io/badge/PostgreSQL-18%2B-336791.svg)](docs/database.md)
 
-Move a merchant onto the service with `docs/pilot-cutover-runbook.md`.
-CI checks live in `.github/workflows/ci.yml`.
-Archway Console registration lives in `console-app.manifest.json`, and the admin UI exports standalone and host-mounted components from `apps/admin`.
+Self-hosted product reviews, verified-buyer collection, and Checkout CRO social proof for Shopify Plus and Archway Commerce. Licensed under Apache-2.0.
+
+## Why Archway Reviews
+
+Yotpo, Judge.me, and Okendo lock review history, moderation queues, and checkout social proof behind proprietary SaaS contracts and heavy third-party storefront scripts. Archway Reviews puts the full stack in your own PostgreSQL 18 database and Node 24 runtime.
+
+- **Under 25 KB gzipped widgets.** Storefront Shadow-DOM Web Components (`packages/reviews-widgets`) render product reviews, star summaries, Q&A, and XSS-safe Product JSON-LD with zero framework runtime.
+- **Checkout CRO with holdout lift.** Signed `CHECKOUTBLOCKS1` endpoints serve rating banners, trust grids, and product-matched quote cards with sticky variant bucketing and Bayesian lift reporting.
+- **Direct vendor importers.** Built-in CSV and XML parsers migrate history from Judge.me, Yotpo, Okendo, Stamped, Loox, and PowerReviews while holding back previously rejected or hidden rows under FTC 16 CFR 465 rules.
+- **Rating-blind moderation and auditability.** Moderators review pending submissions without star ratings, and every policy revision, erasure tombstone, and config apply is recorded in PostgreSQL.
+- **Forced PostgreSQL 18 RLS.** Every tenant-scoped table enforces `ENABLE + FORCE ROW LEVEL SECURITY` under the least-privilege `reviews_app` role (`NOSUPERUSER NOBYPASSRLS`) via transaction-local `app.workspace_id`.
+- **Governed Config-as-Code and MCP.** Manage profiles (`archway.reviews.config.v1`) with deterministic `plan`, `diff`, and `apply` workflows over HTTP, CLI, or MCP.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Storefront["Storefront and Checkout (<25 KB Shadow-DOM + Shopify UI)"] -->|Public reads and submissions| API["Reviews API (Node 24, :3000)"]
+  Studio["Reviews Studio (React 19 BFF, :4420)"] -->|Admin and Config-as-Code| API
+  Hosts["Shopify Plus and Archway Commerce"] -->|Webhooks and signed checkout render| API
+  API -->|app.workspace_id + FORCE RLS| PG["PostgreSQL 18 (reviews_app role)"]
+  API -->|Background maintenance| Worker["Outbox, Requests, Feeds and Sync"]
+  Worker --> PG
+  Worker -->|Mail, SMS, Media, Feeds| Providers["Resend, SES, Klaviyo, Twilio, R2, XML Feeds"]
+```
+
+## Preview widgets offline
+
+Open [`examples/widgets-showcase.html`](examples/widgets-showcase.html) directly in a browser with no build step, network connection, or server. The page inlines the Shadow-DOM widget bundle and sample data so you can inspect light and dark themes, filters, Q&A, and star summaries immediately.
+
+## 60-second quickstart
+
+Requires Docker with Compose v2 (or Node 24.11+, pnpm 10.x, and PostgreSQL 18 for native runs).
+
+1. Clone the repository.
+
+```sh
+git clone https://github.com/Archway-AI/archway-reviews.git
+cd archway-reviews
+```
+
+2. Generate a local `.env` with strong random secrets (`umask 077`, mode `0600`).
+
+```sh
+./scripts/quickstart.sh
+```
+
+3. Start PostgreSQL 18, migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4420`).
+
+```sh
+docker compose up -d --build
+```
+
+Verify the running service with `curl`:
+
+```sh
+# Liveness and PostgreSQL 18 readiness
+curl -fsS http://127.0.0.1:3000/healthz
+curl -fsS http://127.0.0.1:3000/readyz
+
+# Public Config-as-Code JSON Schema (archway.reviews.config.v1)
+curl -fsS http://127.0.0.1:3000/v1/config/schema.json | head -c 200
+
+# Once you provision a tenant with a public key, submit and read product reviews
+curl -fsS -X POST http://127.0.0.1:3000/v1/<publicKey>/reviews \
+  -H "content-type: application/json" \
+  -d '{"productId":"prod-001","rating":5,"title":"Great fit","body":"Arrived fast and holds up well.","authorDisplayName":"Alex"}'
+
+curl -fsS "http://127.0.0.1:3000/v1/<publicKey>/products/prod-001/reviews"
+```
+
+Open Reviews Studio at `http://localhost:4420` (interactive sample workspace by default).
+
+### Run natively with Node 24
+
+After `./scripts/quickstart.sh` and starting PostgreSQL 18 (`docker compose up -d postgres db-role`):
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+set -a && source .env && set +a
+DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/grant-app-role.sql
+pnpm start
+```
+
+`pnpm start` passes `--env-file-if-exists=.env` to Node 24 so local `.env` configuration loads automatically.
+
+## Workspace layout
+
+- `src/domain`: pure domain core (zero database or HTTP imports)
+- `src/store`: PostgreSQL 18 queries, migrations runner, and `app.workspace_id` RLS binders
+- `src/service`: review lifecycle, moderation, importers, Checkout CRO, requests, feeds, and worker
+- `src/api` and `src/runtime`: HTTP router, auth, rate limiting, and cluster server
+- `apps/admin`: Archway Reviews Studio (standalone and Shopify-embedded UI)
+- `packages/reviews-widgets`: `<25 KB` gzipped Shadow-DOM storefront widgets and SSR renderers
+- `extensions/`: Shopify Theme App, Checkout UI, and Customer Account UI extensions
+- `migrations/`: forward-only PostgreSQL 18 migrations (`0001`..`0070`) and `schema.sql`
+- `examples/`: `merchant-pilot.reviews-profile.json`, `policy.json`, and `widgets-showcase.html`
+
+## Verification and testing
+
+Run static checks and Studio tests without PostgreSQL:
+
+```sh
+pnpm typecheck
+pnpm lint
+pnpm boundaries:check
+pnpm db:contracts:check
+pnpm verify:bare-metal
+pnpm build:admin && pnpm verify:admin-build
+pnpm test:admin
+```
+
+Run the full PostgreSQL 18 integration suite against a disposable PostgreSQL 18 instance:
+
+```sh
+TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres pnpm test
+```
+
+Run the end-to-end pilot smoke harness against a migrated local database:
+
+```sh
+DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm pilot:smoke
+```
 
 ## Load and resilience test
 
@@ -22,6 +145,13 @@ Each run creates and drops its own database and login role (member of `reviews_a
 - A shopper is told apart by a keyed hash of client address and user agent under the current key ID. After a key rotation each shopper can vote and report once more.
 - The all-reviews feed (`GET /v1/:publicKey/reviews`) has no `q` search. Across a whole shop a rare word costs about 240 ms per 30,000 reviews, so search runs on product pages only.
 
-## Design
+## Documentation and design
 
-[DESIGN.md](DESIGN.md) says how Reviews uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
+- [Database architecture and PG18 RLS](docs/database.md)
+- [Pilot cutover runbook](docs/pilot-cutover-runbook.md)
+- [Studio design rules](DESIGN.md)
+- [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.

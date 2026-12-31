@@ -175,17 +175,17 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
     }
   }
 
-  // 5. Clean-room Studio source: never name private client brands.
+  // 5. Clean-room Studio source: never leak internal package scopes or placeholder secrets.
   const adminSrcRoot = join(repoRoot, "apps", "admin", "src");
   for (const file of filesMatching(adminSrcRoot, /\.(tsx?|css)$/)) {
     const shown = relative(repoRoot, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
-    const match = /Magic Story|Bali Body/.exec(text);
+    const match = /@archway-ai\/|REPLACE_WITH_|CHANGE_ME/.exec(text);
     if (match) {
       violations.push({
         file: shown,
         specifier: match[0],
-        rule: "Studio source must stay clean-room without private client names",
+        rule: "Studio source must stay clean-room without internal scopes or secret placeholders",
       });
     }
   }

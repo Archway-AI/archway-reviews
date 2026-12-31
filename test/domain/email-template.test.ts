@@ -239,7 +239,7 @@ describe("emailTemplate in the profile and config v1", () => {
     expect(profileSha256(parsed)).toBe(profileSha256(DEFAULT_REVIEWS_PROFILE));
     const pilot = JSON.parse(
       readFileSync(
-        join(import.meta.dirname, "..", "..", "examples", "magic-story-pilot.reviews-profile.json"),
+        join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
         "utf8",
       ),
     ) as unknown;

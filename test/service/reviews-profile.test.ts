@@ -15,7 +15,7 @@ const pilotFixturePath = join(
   "..",
   "..",
   "examples",
-  "magic-story-pilot.reviews-profile.json",
+  "merchant-pilot.reviews-profile.json",
 );
 const pilotFixture = JSON.parse(readFileSync(pilotFixturePath, "utf8")) as Record<string, unknown>;
 

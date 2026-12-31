@@ -3,5 +3,9 @@ dist
 coverage
 *.tsbuildinfo
 .DS_Store
+.env
+.env.local
+.env.*.local
+!.env.example
 .shopify
 extensions/*/manifest.json

@@ -318,7 +318,7 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
       const baseProfile = parseProfile(
         JSON.parse(
           readFileSync(
-            new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+            new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
             "utf8",
           ),
         ),

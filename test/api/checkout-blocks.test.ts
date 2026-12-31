@@ -8,7 +8,7 @@ import { createWorld, lead, reviewInput, type World } from "../support/world.ts"
 
 const pilotProfile = JSON.parse(
   readFileSync(
-    join(import.meta.dirname, "..", "..", "examples", "magic-story-pilot.reviews-profile.json"),
+    join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
     "utf8",
   ),
 ) as Record<string, unknown>;
