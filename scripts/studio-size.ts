@@ -3,12 +3,15 @@
  * sample data, CSS, fonts and later interactions. This does not measure latency. */
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
+import {
+  ADMIN_CLIENT_MANIFEST_REL,
+  ADMIN_CLIENT_REPO_DIR,
+} from "../apps/admin/src/studio/build-contract.ts";
 
-const client = new URL("../apps/admin/dist/client/", import.meta.url);
-const manifest = JSON.parse(readFileSync(new URL(".vite/manifest.json", client), "utf8")) as Record<
-  string,
-  { file: string; imports?: string[]; isEntry?: boolean }
->;
+const client = new URL(`../${ADMIN_CLIENT_REPO_DIR}/`, import.meta.url);
+const manifest = JSON.parse(
+  readFileSync(new URL(ADMIN_CLIENT_MANIFEST_REL, client), "utf8"),
+) as Record<string, { file: string; imports?: string[]; isEntry?: boolean }>;
 const entry = Object.keys(manifest).find((key) => manifest[key]?.isEntry);
 if (!entry) throw new Error("Build Studio first");
 const sizes = new Map<string, number>();
