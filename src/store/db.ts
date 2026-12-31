@@ -43,6 +43,16 @@ export async function withTransaction<T>(
 }
 
 /**
+ * Binds `app.workspace_id` transaction-locally (`is_local = true`) to the Reviews tenant UUID so
+ * PostgreSQL RLS scopes every statement in the current transaction. Every TypeScript tenant-scope
+ * writer must go through this helper (or `withTenantTransaction` /
+ * `withRepeatableReadTenantTransaction`) rather than issuing raw `set_config` SQL.
+ */
+export async function bindTenantScope(db: Db, tenantId: string): Promise<void> {
+  await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
+}
+
+/**
  * Sets `app.workspace_id` to the Reviews tenant UUID for the transaction so PostgreSQL RLS
  * scopes every statement in `fn`.
  */
@@ -55,7 +65,7 @@ export async function withTenantTransaction<T>(
   return withTransaction(
     pool,
     async (db) => {
-      await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
+      await bindTenantScope(db, tenantId);
       return fn(db);
     },
     beforeCommit,
@@ -75,7 +85,7 @@ export async function withRepeatableReadTenantTransaction<T>(
   let rollbackError: unknown;
   try {
     await db.query("begin isolation level repeatable read, read only");
-    await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
+    await bindTenantScope(db, tenantId);
     const result = await fn(db);
     await db.query("commit");
     return result;
