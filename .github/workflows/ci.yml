@@ -92,7 +92,7 @@ jobs:
       - name: Check types and boundaries alongside lint and the admin build
         shell: bash
         run: |
-          (pnpm typecheck && pnpm boundaries:check && pnpm verify:bare-metal) & types=$!
+          (pnpm typecheck && pnpm boundaries:check && pnpm db:contracts:check && pnpm verify:bare-metal) & types=$!
           (pnpm lint && pnpm build:admin && pnpm verify:admin-build) & admin=$!
           status=0
           wait "$types" || status=1

@@ -27,6 +27,7 @@
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
     "boundaries:check": "node scripts/check-boundaries.ts",
+    "db:contracts:check": "node scripts/check-db-contracts.ts",
     "verify:bare-metal": "node scripts/bare-metal-verify.ts --check-static",
     "verify:admin-build": "node scripts/bare-metal-verify.ts --check-build",
     "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs"
