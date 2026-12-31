@@ -11,7 +11,8 @@ import { CustomerAccountCard } from "../src/studio/views/WidgetsView.tsx";
 
 const SITE = new URL("https://studio.test/");
 const CUSTOM = "https://reviews.acme.example";
-const hasCopyField = (html: string) => html.includes(">API base URL</label>");
+const hasCopyField = (html: string) =>
+  html.includes(">API base URL</label>") || html.includes(">Reviews address</label>");
 
 describe("customer account origins are configured separately", () => {
   it("defaults to the canonical origin", () => {
@@ -133,6 +134,8 @@ describe("Checkout guide fallback", () => {
     expect(html).toContain("data-checkout-origin-warning");
     expect(hasCopyField(html)).toBe(true);
     expect(html).toContain(CANON);
+    expect(html).toContain("allowedOrigins");
+    expect(html).not.toMatch(/<details[^>]*>[\s\S]*allowedOrigins/);
   });
 
   it("shows the canonical origin with no warning when nothing is configured", () => {

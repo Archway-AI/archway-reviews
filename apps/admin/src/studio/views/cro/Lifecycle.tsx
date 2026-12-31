@@ -1,8 +1,10 @@
+import type { ReactNode } from "react";
+import { variantName } from "./model.ts";
 import { Button } from "@archwayai/ui";
-import { useState } from "react";
+
 import type { ProfileExport } from "../../../../../../src/domain/reviews-profile.ts";
 import { useProfilePlanner } from "../profile-edit.tsx";
-import { SelectField } from "./BlockEditor.tsx";
+
 import { croDraftReducer, croProposal, type StatusChange, statusChangeProblem } from "./draft.ts";
 import { CroPlanResult } from "./PlanReview.tsx";
 
@@ -14,12 +16,13 @@ export function LifecycleActions(props: {
   readonly exported: ProfileExport;
   readonly experimentId: string;
   readonly locked: boolean;
+  readonly layout?: (controls: ReactNode, end: ReactNode) => ReactNode;
 }) {
   const { exported, experimentId } = props;
   const live = exported.profile.checkoutCro;
   const experiment = live.experiments.find((e) => e.experimentId === experimentId);
   const planner = useProfilePlanner(exported.version, `lifecycle:${experimentId}`);
-  const [winner, setWinner] = useState(experiment?.variants[0]?.variantKey ?? "");
+
   if (!experiment)
     return (
       <p className="text-sm text-ds-muted">
@@ -39,56 +42,55 @@ export function LifecycleActions(props: {
     ? statusChangeProblem(live, experimentId, { status: "running" })
     : null;
   const canConclude = experiment.status === "running" || experiment.status === "paused";
+  const controls = (
+    <div className="flex min-w-0 flex-wrap items-end gap-2">
+      {canStart ? (
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={busy || startProblem !== null}
+          onClick={() => plan({ status: "running" })}
+        >
+          {experiment.status === "paused" ? "Resume" : "Start"}
+        </Button>
+      ) : null}
+      {experiment.status === "running" ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => plan({ status: "paused" })}
+        >
+          Pause
+        </Button>
+      ) : null}
+    </div>
+  );
+  const candidate = experiment.variants.find((v) => !v.isHoldout) ?? experiment.variants[0];
+  const end =
+    canConclude && candidate ? (
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={busy}
+        onClick={() => plan({ status: "concluded", winnerVariantKey: candidate.variantKey })}
+      >
+        End and keep{" "}
+        {candidate.variantKey === "rating_banner"
+          ? "the banner"
+          : variantName(candidate.variantKey)}
+      </Button>
+    ) : null;
   return (
     <div data-lifecycle="" className="min-w-0 space-y-3">
-      <div className="flex min-w-0 flex-wrap items-end gap-2">
-        {canStart ? (
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={busy || startProblem !== null}
-            onClick={() => plan({ status: "running" })}
-          >
-            {experiment.status === "paused" ? "Resume" : "Start"}
-          </Button>
-        ) : null}
-        {experiment.status === "running" ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={busy}
-            onClick={() => plan({ status: "paused" })}
-          >
-            Pause
-          </Button>
-        ) : null}
-      </div>
-      {canConclude ? (
-        <div className="flex min-w-0 flex-wrap items-end gap-2">
-          <div className="min-w-0 sm:w-64">
-            <SelectField
-              label="Winning variant"
-              value={winner}
-              options={experiment.variants.map((v) => ({
-                value: v.variantKey,
-                label: v.variantKey,
-              }))}
-              onChange={(next) => {
-                setWinner(next);
-                planner.clear();
-              }}
-            />
-          </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={busy}
-            onClick={() => plan({ status: "concluded", winnerVariantKey: winner })}
-          >
-            Conclude and pick winner
-          </Button>
-        </div>
-      ) : null}
+      {props.layout ? (
+        props.layout(controls, end)
+      ) : (
+        <>
+          {controls}
+          {end}
+        </>
+      )}
       {startProblem ? (
         <p role="alert" data-start-blocked="" className="text-sm text-ds-muted">
           {startProblem}
@@ -97,7 +99,14 @@ export function LifecycleActions(props: {
       {props.locked ? (
         <p className="text-xs text-ds-muted">Apply or discard your unsaved changes first.</p>
       ) : null}
-      <CroPlanResult exported={exported} planner={planner} subject="Experiment" />
+      <CroPlanResult
+        exported={exported}
+        planner={planner}
+        subject="Experiment"
+        onWinnerChange={(key) => plan({ status: "concluded", winnerVariantKey: key })}
+        invalid={busy}
+        concludingId={canConclude ? experimentId : undefined}
+      />
     </div>
   );
 }

@@ -69,7 +69,7 @@ function open(
   copyImportPictures: ReviewsAdminClient["copyImportPictures"] = async () => NO_PICTURES,
 ) {
   const runtime = {
-    ...runtimeFor({ runImport, copyImportPictures }),
+    ...runtimeFor({ runImport, copyImportPictures, listImports: async () => [] }),
     location: { route: "catalog", tab: "importers", focus: false, embedded: false },
   } as const;
   const view = mount(<CatalogView />, { runtime });
@@ -102,6 +102,17 @@ const listed = (...imports: Parameters<typeof joinImportParts>[0]) =>
     .map(({ status, title, detail }) => [status, title, detail]);
 
 describe("the import screen", () => {
+  it("keeps the last report alongside the next file without running it", async () => {
+    const run = vi.fn(async () => report());
+    const { root } = open(run);
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    await addFile(root, OKENDO);
+    expect(root.querySelector("[data-import-result]")?.textContent).toContain("Published");
+    expect(root.textContent).toContain("Change file");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("checks Yotpo data on the device before sending anything", async () => {
     const run = vi.fn(async () => report());
     const { root } = open(run);
@@ -135,8 +146,11 @@ describe("the import screen", () => {
     expect(root.textContent).not.toContain("Run import");
 
     await act(async () => pending.resolve(report()));
-    const title = byText(root, "h2", "2 reviews imported from Okendo");
+    const title = byText(root, "h2", "Last import");
     expect(document.activeElement).toBe(title);
+    expect(root.textContent).toContain("Drop a CSV or XML file, or browse");
+    await click(root, "Import history in Activity");
+    expect(runtime.navigate).toHaveBeenCalledWith("activity");
     expect(root.textContent).toContain("All of them are published.");
     await click(root, "See published reviews");
     expect(runtime.navigate).toHaveBeenCalledWith("reviews", { tab: "published" });
@@ -334,7 +348,7 @@ describe("the import screen", () => {
     expect(afterwards.defaultPrevented).toBe(false);
 
     const result = mount(<CatalogView />, { runtime: first.runtime });
-    expect(byText(result.container, "h2", "2 reviews imported from Okendo")).toBeTruthy();
+    expect(byText(result.container, "h2", "Last import")).toBeTruthy();
     result.unmount();
     const fresh = mount(<CatalogView />, { runtime: first.runtime });
     mounted.push(fresh);
@@ -445,6 +459,11 @@ describe("the import screen", () => {
     expect(panel?.textContent).toContain("different Okendo review IDs");
     expect(panel?.textContent).toContain("Check the source file");
     expect(panel?.textContent).toContain("Decide on 1 review");
+    expect(
+      [...panel!.querySelectorAll("button")]
+        .find((b) => b.textContent === "Decide on 1 review")
+        ?.closest("details"),
+    ).toBeNull();
     expect(root.querySelector('[data-import-table="conflicts"]')?.textContent).toContain(
       "Different review IDs from this app point to the same review.",
     );
@@ -475,7 +494,6 @@ describe("the import screen", () => {
     );
     expect(some.title).toBe("2,454 reviews imported from Judge.me");
     expect(some.notes).toEqual([
-      "6 rows repeat a review that is already here, so they were not added again.",
       "182 pictures were not copied. Only a CSV file brings pictures over.",
       "1 row holds no review we could read, so it was left out.",
     ]);
@@ -498,12 +516,14 @@ describe("the import screen", () => {
     const { root, runtime } = open(async () => report({ mediaNotImported: 6 }), copy);
     await addFile(root, OKENDO);
     await click(root, "Run import");
+    expect(copy).not.toHaveBeenCalled();
+    await click(root, "Copy pictures");
     expect(root.querySelector('[role="status"]')?.textContent).toContain(
       "Copying pictures from Okendo1 of 2 rows checked, 3 pictures copiedThe reviews are in.",
     );
     expect(copy.mock.calls.map(([{ from }]) => from)).toEqual([0, 1]);
     await act(async () => rest.resolve({ next: null, added: 1, refused: 1, failed: 1 }));
-    expect(byText(root, "h2", "2 reviews imported from Okendo")).toBeTruthy();
+    expect(byText(root, "h2", "Last import")).toBeTruthy();
     expect(
       [...root.querySelectorAll("[data-import-notes] li")].map((li) => li.textContent),
     ).toEqual([
@@ -516,6 +536,21 @@ describe("the import screen", () => {
     expect(runtime.navigate).toHaveBeenCalledWith("reviews", { tab: "queue" });
   });
 
+  it("reports unsupported copying without invented totals or retry", async () => {
+    const { root } = open(
+      () => Promise.reject(ALREADY_IN),
+      async () => {
+        throw new ReviewsAdminApiError(404, "not_found", "missing");
+      },
+    );
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    await click(root, "Copy pictures");
+    expect(root.textContent).toContain("server needs its next release");
+    expect(root.textContent).not.toMatch(
+      /Copy pictures|Skipped by the provider|Could not be copied/,
+    );
+  });
   it("adds the missing pictures of a file whose reviews are here already", async () => {
     const copy = vi
       .fn<ReviewsAdminClient["copyImportPictures"]>()
@@ -523,6 +558,7 @@ describe("the import screen", () => {
     const { root, runtime } = open(() => Promise.reject(ALREADY_IN), copy);
     await addFile(root, OKENDO);
     await click(root, "Run import");
+    await click(root, "Copy pictures");
     expect(byText(root, "h2", "2 pictures added from Okendo")).toBeTruthy();
     expect(root.textContent).toContain("New pictures are waiting for approval.");
     expect(root.textContent).toContain("This run skipped 2 rows in previously completed parts.");
@@ -537,6 +573,7 @@ describe("the import screen", () => {
       .mockResolvedValueOnce({ ...NO_PICTURES, next: 1, unverifiedRows: 1 })
       .mockResolvedValueOnce({ ...NO_PICTURES, unverifiedRows: 1 });
     await click(root, "Run import");
+    await click(root, "Copy pictures");
     expect(root.textContent).toContain(
       "2 rows reached the requested count or the copy limit. Compare the files before assuming they match.",
     );
@@ -547,6 +584,7 @@ describe("the import screen", () => {
       .mockResolvedValueOnce({ ...NO_PICTURES, next: 1, withheldRows: 1 })
       .mockResolvedValueOnce({ ...NO_PICTURES, withheldRows: 1 });
     await click(root, "Run import");
+    await click(root, "Copy pictures");
     expect(root.textContent).toContain(
       "Pictures from 2 rows were withheld. Check source visibility before copying to a published review.",
     );
@@ -555,6 +593,7 @@ describe("the import screen", () => {
     await addFile(root, OKENDO);
     copy.mockResolvedValueOnce(NO_PICTURES);
     await click(root, "Run import");
+    await click(root, "Copy pictures");
     expect(runtime.notify).toHaveBeenLastCalledWith(
       expect.objectContaining({ title: "This file is already imported" }),
     );
@@ -582,6 +621,7 @@ describe("the import screen", () => {
     const runAgain = async () => {
       await addFile(root, OKENDO);
       await click(root, "Run import");
+      await click(root, "Copy pictures");
       await settle();
     };
 
@@ -654,9 +694,12 @@ describe("the import screen", () => {
         ])[0]!,
       );
     expect(copy("completed")).toMatchObject({
-      title: "2 reviews imported from Okendo",
+      title: "Import from Okendo: 2 reviews",
       status: "Done",
     });
+    expect(
+      copy("completed", report({ total: 8, unmapped: 4, tombstoneSkipped: 2 }).counts).detail,
+    ).toContain("6 rows left out");
     const shared = report({ created: 1, publishedOnImport: 1, merged: 1, conflicts: 1 });
     expect(copy("completed", shared.counts).detail).toContain(
       "1 merged row where different Okendo review IDs",
@@ -695,12 +738,12 @@ describe("the import screen", () => {
     const whole = { ...piece(0), part: null };
 
     expect(listed(piece(4), piece(2), piece(2, "failed"), piece(0))).toEqual([
-      ["Done", "6 reviews imported from Okendo", "All of them are published."],
+      ["Done", "Import from Okendo: 6 reviews", "All of them are published."],
     ]);
     expect(listed(piece(4), piece(2))).toEqual([
       [
         "Done",
-        "4 reviews imported from Okendo",
+        "Import from Okendo: 4 reviews",
         "Rows 3 to 5 of the file. All of them are published.",
       ],
     ]);
@@ -715,7 +758,7 @@ describe("the import screen", () => {
     expect(listed(piece(2, "failed"), piece(0))).toEqual([
       [
         "Not finished",
-        "2 reviews imported from Okendo",
+        "Import from Okendo: 2 reviews",
         "2 of 5 rows are in. Run the same file again to add the rest.",
       ],
     ]);

@@ -18,8 +18,8 @@ export const REVIEW_STATE_LABELS: Readonly<Record<AdminDecidedState, string>> = 
 };
 export const REVIEW_STATE_TONES = {
   published: "ok",
-  unpublished: "warn",
-  rejected: "err",
+  unpublished: "idle",
+  rejected: "idle",
 } as const satisfies Record<AdminDecidedState, BadgeTone>;
 
 /** Review bodies longer than this start collapsed behind "Read full review". */
@@ -78,7 +78,7 @@ export function ReviewCard(props: {
       onClick={interactive ? () => props.onOpen?.(item) : undefined}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex items-center gap-1.5">
+        <div className="inline-flex items-center gap-1.5">
           <RatingStars rating={item.rating} />
           <span
             aria-hidden="true"
@@ -86,7 +86,7 @@ export function ReviewCard(props: {
           >
             {item.rating.toFixed(1)}
           </span>
-        </span>
+        </div>
         <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
           {REVIEW_STATE_LABELS[item.state]}
         </Badge>
@@ -95,9 +95,6 @@ export function ReviewCard(props: {
           <Badge tone="warn">{item.affiliation === "employee" ? "Employee" : "Affiliated"}</Badge>
         ) : null}
         {item.incentiveDisclosed ? <Badge tone="neutral">Incentive disclosed</Badge> : null}
-        <span className="ml-auto text-xs whitespace-nowrap text-ds-muted tabular-nums">
-          {props.formatTime(item.submittedAt)}
-        </span>
       </div>
 
       <div className="min-w-0 space-y-1">
@@ -106,6 +103,40 @@ export function ReviewCard(props: {
             {title}
           </h3>
         ) : null}
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
+          <span className="font-medium text-ds-foreground [overflow-wrap:anywhere]">{author}</span>
+          <span aria-hidden="true">·</span>
+          <span
+            data-review-product=""
+            title={item.productId ?? undefined}
+            className="max-w-full min-w-0 truncate"
+          >
+            {product}
+          </span>
+          <span aria-hidden="true">·</span>{" "}
+          <span className="text-xs whitespace-nowrap text-ds-muted tabular-nums">
+            {props.formatTime(item.submittedAt)}
+          </span>
+          {sourceLabel ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{sourceLabel}</span>
+            </>
+          ) : null}
+          {item.attributes.map((attribute) => (
+            <Badge key={attribute.attributeKey} tone="neutral" className="max-w-full">
+              <span className="truncate">
+                {attribute.attributeLabel}: {attribute.valueText}
+              </span>
+            </Badge>
+          ))}
+          {item.mediaCount > 0 ? (
+            <Badge tone="neutral" className="tabular-nums">
+              {plural(item.mediaCount, "photo or video", "photos or videos")}
+            </Badge>
+          ) : null}
+        </div>
+
         <p
           data-review-body=""
           className="max-w-[72ch] text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]"
@@ -146,36 +177,6 @@ export function ReviewCard(props: {
         </div>
       ) : null}
 
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
-        <span className="font-medium text-ds-foreground [overflow-wrap:anywhere]">{author}</span>
-        <span aria-hidden="true">·</span>
-        <span
-          data-review-product=""
-          title={item.productId ?? undefined}
-          className="max-w-full min-w-0 truncate"
-        >
-          {product}
-        </span>
-        {sourceLabel ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span>{sourceLabel}</span>
-          </>
-        ) : null}
-        {item.attributes.map((attribute) => (
-          <Badge key={attribute.attributeKey} tone="neutral" className="max-w-full">
-            <span className="truncate">
-              {attribute.attributeLabel}: {attribute.valueText}
-            </span>
-          </Badge>
-        ))}
-        {item.mediaCount > 0 ? (
-          <Badge tone="neutral" className="tabular-nums">
-            {plural(item.mediaCount, "photo or video", "photos or videos")}
-          </Badge>
-        ) : null}
-      </div>
-
       {interactive || item.replyCount > 0 ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-ds-line pt-3">
           {interactive ? (
@@ -183,17 +184,6 @@ export function ReviewCard(props: {
               <Button
                 size="sm"
                 variant="secondary"
-                aria-label={`Reply to the review by ${author}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  (props.onReply ?? props.onOpen)?.(item);
-                }}
-              >
-                Reply
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
                 aria-label={`Open the review by ${author}`}
                 onClick={(event) => {
                   event.stopPropagation();
@@ -201,6 +191,17 @@ export function ReviewCard(props: {
                 }}
               >
                 Details
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Reply to the review by ${author}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  (props.onReply ?? props.onOpen)?.(item);
+                }}
+              >
+                Reply
               </Button>
             </>
           ) : null}

@@ -115,7 +115,7 @@ export function reviewCount(n: number, prefix = ""): string {
   return label ? `${label} · ${n}` : prefix + plural(n, "review", "reviews");
 }
 
-/** `flip` is `ar-flip` (mirror) or `ar-turn` (180°), so one path serves both directions. */
+/** `flip` is `ar-flip` (mirror), so one path serves both directions. */
 export function icon(path: string, size = 16, flip = ""): SVGElement {
   return svg(
     "svg",
@@ -134,9 +134,7 @@ export function icon(path: string, size = 16, flip = ""): SVGElement {
 export const ICONS = {
   chevronLeft: "M16 6l-2-2-8 8 8 8 2-2-6-6z",
   close: "M5 7l2-2 5 5 5-5 2 2-5 5 5 5-2 2-5-5-5 5-2-2 5-5z",
-  thumbUp: "M2 9h3v12H2zM6 9l7-8 2 2-1 5h6q3 0 2 3l-4 10H6z",
   play: "M8 5v14l11-7z",
-  check: "M3 13l2-2 4 4L19 5l2 2L9 19z",
 } as const;
 
 /**

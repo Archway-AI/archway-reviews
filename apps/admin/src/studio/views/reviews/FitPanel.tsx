@@ -119,10 +119,7 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
     void client.getFitEvidence(productId, variantId, language).then(finish, () => finish("error"));
   };
   return (
-    <section
-      aria-label="Product fit"
-      className="space-y-2 rounded-ds-md border border-ds-line p-3 text-sm"
-    >
+    <section aria-label="Product fit" className="space-y-2 text-sm">
       <h3 ref={heading} tabIndex={-1} className="font-semibold tracking-[-0.025em]">
         Does this {active?.variantId ? "variant" : "product"} run narrow?
       </h3>
@@ -148,6 +145,36 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
             </select>
           )}
         </Field>
+        {active?.variantId && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 break-all font-mono text-xs">{active.variantId}</span>
+            <Button variant="secondary" size="sm" onClick={() => check()}>
+              All variants
+            </Button>
+          </div>
+        )}
+        {!active?.variantId &&
+          result &&
+          typeof result === "object" &&
+          !!result.recurringVariants?.length && (
+            <Field label="Variant">
+              {(id) => (
+                <select
+                  id={id}
+                  className={inputClass}
+                  value=""
+                  onChange={(event) => check(event.currentTarget.value || undefined)}
+                >
+                  <option value="">All variants</option>
+                  {result.recurringVariants?.map(({ variantId }) => (
+                    <option key={variantId} value={variantId}>
+                      {variantId}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          )}
         <Button
           variant="secondary"
           size="sm"
@@ -161,14 +188,6 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
               : "Check published reviews"}
         </Button>
       </div>
-      {active?.variantId && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="min-w-0 break-all font-mono text-xs">{active.variantId}</span>
-          <Button variant="secondary" size="sm" onClick={() => check()}>
-            All variants
-          </Button>
-        </div>
-      )}
       {result === "error" ? (
         <p role="alert">Fit evidence is unavailable. Use the published reviews.</p>
       ) : result && result !== "loading" ? (
@@ -208,36 +227,6 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
                 ? `To compare periods, each needs at least ${FIT_MIN_REVIEWS} reviews with ${FIT_MIN_MATCHES} or more mentioning width.`
                 : ""}
           </p>
-          {!active.variantId && result.recurringVariants && result.recurringVariants.length > 0 && (
-            <div className="space-y-2">
-              <h4 className="font-semibold tracking-[-0.025em]">
-                Variants with repeated narrow-fit reports
-              </h4>
-              <p className="text-xs text-ds-muted">
-                Each period has at least {FIT_MIN_REVIEWS} reviews and {FIT_MIN_NARROW} narrow-fit
-                reports for each variant shown.
-              </p>
-              <ul className="space-y-2">
-                {result.recurringVariants.map(({ variantId, current, previous }) => (
-                  <li key={variantId} className="space-y-1 border-t border-ds-line pt-2">
-                    <p className="break-all font-mono text-xs">{variantId}</p>
-                    <p>
-                      {current.narrow} of {current.sampled} recent reviews, compared with{" "}
-                      {previous.narrow} of {previous.sampled} before.
-                    </p>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      aria-label={`View variant evidence for ${variantId}`}
-                      onClick={() => check(variantId)}
-                    >
-                      View variant evidence
-                    </Button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           {(
             [
               ["Current", result.current],
@@ -279,6 +268,36 @@ export function FitPanel({ client, productId, onClaim, openReviewId, disabled = 
                 ))}
               </details>
             ) : null,
+          )}{" "}
+          {!active.variantId && result.recurringVariants && result.recurringVariants.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="font-semibold tracking-[-0.025em]">
+                Variants with repeated narrow-fit reports
+              </h4>
+              <p className="text-xs text-ds-muted">
+                Each period has at least {FIT_MIN_REVIEWS} reviews and {FIT_MIN_NARROW} narrow-fit
+                reports for each variant shown.
+              </p>
+              <ul className="space-y-2">
+                {result.recurringVariants.map(({ variantId, current, previous }) => (
+                  <li key={variantId} className="space-y-1 border-t border-ds-line pt-2">
+                    <p className="break-all font-mono text-xs">{variantId}</p>
+                    <p>
+                      {current.narrow} of {current.sampled} recent reviews, compared with{" "}
+                      {previous.narrow} of {previous.sampled} before.
+                    </p>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      aria-label={`View variant evidence for ${variantId}`}
+                      onClick={() => check(variantId)}
+                    >
+                      View variant evidence
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
       ) : null}

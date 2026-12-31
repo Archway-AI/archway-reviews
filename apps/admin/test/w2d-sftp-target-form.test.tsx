@@ -135,17 +135,17 @@ describe("sftp_direct target form", () => {
 
   it("shows the sftp fields and hides the endpoint URL and header name for sftp_direct only", () => {
     const sftp = render(<TargetForm initial={sftpForm} editing={false} onDone={() => {}} />);
-    expect(sftp).toContain("SFTP direct (pinned host key)");
+    expect(sftp).toContain("Secure file transfer");
     for (const label of [
-      "SFTP host",
-      "SFTP username",
-      "Host public key",
+      "Server address",
+      "Username",
+      "Host key",
       "Host key fingerprint",
       "Private key",
     ]) {
       expect(sftp).toContain(label);
     }
-    expect(sftp).not.toContain("Endpoint URL");
+    expect(sftp).not.toContain("Delivery address");
     expect(sftp).not.toContain("Credential header name");
     expect(sftp).toContain("<textarea");
 
@@ -156,8 +156,13 @@ describe("sftp_direct target form", () => {
         onDone={() => {}}
       />,
     );
-    expect(https).toContain("Endpoint URL");
-    expect(https).not.toContain("SFTP host");
+    expect(https).toContain("Delivery address");
+    for (const form of [sftp, https]) {
+      expect(form).toContain("Save partner");
+      expect(form).not.toMatch(/<details[^>]*>.*For developers/s);
+      expect(form).toMatch(/For developers.*(Host key|Credential header name)/s);
+    }
+    expect(https).not.toContain("Server address");
   });
 });
 
@@ -206,6 +211,7 @@ describe("Reach & health tables", () => {
     const html = render(<SyndicationAnalyticsTables analytics={analytics} />);
     expect(html).toContain("Walmart");
     expect(html).toContain("60%");
+    expect(html).toContain("1 failed · 1 dead-lettered");
     expect(html).toContain("(disabled)");
     expect(html).toContain("Never");
     expect(html).toContain("Google Product Reviews");

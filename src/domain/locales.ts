@@ -271,6 +271,7 @@ export interface FormClientStrings {
     /** Language-specific cues, not positional translations. */
     readonly durationTerms: readonly [string, ...string[]];
   };
+  readonly tryAgain: string;
   readonly checkReceipt: string;
   readonly pendingReceipt: string;
   readonly recovered: string;
@@ -328,9 +329,12 @@ export const FORM_ANSWERS_EN: FormAnswerStrings = {
 export interface FormStrings {
   /** `{store}` is the merchant's sender name. */
   readonly pageTitleWithStore: string;
+  readonly shop: string;
+  readonly help: string;
   readonly pageTitle: string;
   readonly logoAlt: string;
   readonly brandFallback: string;
+  readonly previewLabel: string;
   readonly previewBanner: string;
   readonly heading: string;
   readonly lede: string;
@@ -616,15 +620,18 @@ const FORM_ANSWERS_TR: FormAnswerStrings = {
 };
 
 const FORM_EN: FormStrings = {
+  shop: "Shop",
+  help: "Help",
   answers: FORM_ANSWERS_EN,
   pageTitleWithStore: "Review your order from {store}",
   pageTitle: "Review your order",
   logoAlt: "Store logo",
   brandFallback: "Your review",
-  previewBanner: "Preview: submissions are turned off",
+  previewLabel: "Preview only",
+  previewBanner: "This test link cannot send a review.",
   heading: "How was your order?",
   lede: "Share your honest experience to help other shoppers.",
-  chooseItem: "Choose an item to review",
+  chooseItem: "Other items in this order",
   yourItem: "Your item",
   reviewed: "Reviewed",
   ratingLegend: "Your rating",
@@ -660,12 +667,12 @@ const FORM_EN: FormStrings = {
   submit: "Submit review",
   noscript: "Turn on JavaScript to send your review.",
   doneTitle: "Thank you for your review",
-  doneBody: "Your review of {product} was sent.",
+  doneBody: "We received your review of {product}.",
   uploadsLabel: "Photo and video uploads",
-  rewardSent: "Your thank-you reward is sent after your review passes our standard checks.",
+  rewardSent: "If it qualifies for a reward, watch for an email after our standard checks.",
   rewardMediaMissing: "The reward needs a photo or video, and none was added to this review.",
   nextItem: "Review the next item: {title}",
-  allDone: "You have reviewed every item in this order.",
+  allDone: "You reviewed every eligible item.",
   client: {
     submitErrors: {
       "400": "Please check your review: choose a rating and keep each field within its limit.",
@@ -684,7 +691,7 @@ const FORM_EN: FormStrings = {
       "415": "This file type is not supported.",
       "429": "Too many uploads right now. Please wait a minute.",
       "0": "The upload stopped. Check your connection.",
-      other: "This file could not be added.",
+      other: "One attachment could not be added.",
     },
     chooseRating: "Choose a star rating.",
     writeBody: "Write a few words about this item.",
@@ -696,13 +703,14 @@ const FORM_EN: FormStrings = {
       duration: "How long or how often did you use it?",
       durationTerms: ["minute", "hour", "day", "week", "month", "year", "daily"],
     },
+    tryAgain: "Try again",
     checkReceipt: "Check review status",
     pendingReceipt: "We can’t confirm this review yet. Check again later.",
     recovered: "This check does not upload files or confirm their status.",
     waiting: "Waiting…",
     uploading: "Uploading…",
     added: "Added",
-    stillSent: "Your review was still sent.",
+    stillSent: "Your review is saved.",
     removeFile: "Remove {name}",
     photosOnly: "This store accepts photos only.",
     unsupportedType: "{name}: this file type is not supported.",
@@ -730,7 +738,7 @@ const FORM_EN: FormStrings = {
 
 const EMAIL_EN: EmailStrings = {
   subject: "How was your order from {{storeName}}?",
-  reminderSubject: "Quick reminder: share your review with {{storeName}}",
+  reminderSubject: "A quick reminder from {{storeName}}",
   lastReminderSubject: "Last reminder: how was your order from {{storeName}}?",
   heading: "How did we do?",
   intro: "Share your honest feedback on your recent order.",
@@ -747,12 +755,15 @@ const EMAIL_EN: EmailStrings = {
 };
 
 const FORM_ES: FormStrings = {
+  shop: "Tienda",
+  help: "Ayuda",
   answers: FORM_ANSWERS_ES,
   pageTitleWithStore: "Valora tu pedido de {store}",
   pageTitle: "Valora tu pedido",
   logoAlt: "Logotipo de la tienda",
   brandFallback: "Tu opinión",
-  previewBanner: "Vista previa: los envíos están desactivados",
+  previewLabel: "Vista previa:",
+  previewBanner: "los envíos están desactivados",
   heading: "¿Qué tal tu pedido?",
   lede: "Comparte tu experiencia sincera para ayudar a otros compradores.",
   chooseItem: "Elige un artículo para valorar",
@@ -829,6 +840,7 @@ const FORM_ES: FormStrings = {
       duration: "¿Durante cuánto tiempo o con qué frecuencia lo usaste?",
       durationTerms: ["minuto", "hora", "día", "semana", "mes", "año", "diario"],
     },
+    tryAgain: "Volver a intentarlo",
     checkReceipt: "Comprobar el estado de la opinión",
     pendingReceipt: "Aún no podemos confirmar tu opinión. Vuelve a comprobarlo más tarde.",
     recovered: "Esta comprobación no sube archivos ni confirma su estado.",
@@ -880,12 +892,15 @@ const EMAIL_ES: EmailStrings = {
 };
 
 const FORM_FR: FormStrings = {
+  shop: "Boutique",
+  help: "Aide",
   answers: FORM_ANSWERS_FR,
   pageTitleWithStore: "Donnez votre avis sur votre commande chez {store}",
   pageTitle: "Donnez votre avis sur votre commande",
   logoAlt: "Logo de la boutique",
   brandFallback: "Votre avis",
-  previewBanner: "Aperçu : l'envoi des avis est désactivé",
+  previewLabel: "Aperçu :",
+  previewBanner: "l'envoi des avis est désactivé",
   heading: "Comment s'est passée votre commande ?",
   lede: "Partagez votre expérience en toute honnêteté pour aider d'autres clients.",
   chooseItem: "Choisissez un article à évaluer",
@@ -963,6 +978,7 @@ const FORM_FR: FormStrings = {
       duration: "Combien de temps ou à quelle fréquence l’avez-vous utilisé ?",
       durationTerms: ["minute", "heure", "jour", "semaine", "mois", "année", " ans"],
     },
+    tryAgain: "Réessayer",
     checkReceipt: "Vérifier le statut de l’avis",
     pendingReceipt:
       "Nous ne pouvons pas encore confirmer la réception de votre avis. Réessayez plus tard.",
@@ -1016,12 +1032,15 @@ const EMAIL_FR: EmailStrings = {
 };
 
 const FORM_IT: FormStrings = {
+  shop: "Negozio",
+  help: "Aiuto",
   answers: FORM_ANSWERS_IT,
   pageTitleWithStore: "Recensisci il tuo ordine da {store}",
   pageTitle: "Recensisci il tuo ordine",
   logoAlt: "Logo del negozio",
   brandFallback: "La tua recensione",
-  previewBanner: "Anteprima: l'invio è disattivato",
+  previewLabel: "Anteprima:",
+  previewBanner: "l'invio è disattivato",
   heading: "Com'è andato il tuo ordine?",
   lede: "Condividi la tua esperienza sincera per aiutare altri clienti.",
   chooseItem: "Scegli un articolo da recensire",
@@ -1099,6 +1118,7 @@ const FORM_IT: FormStrings = {
       duration: "Per quanto tempo o con quale frequenza lo hai usato?",
       durationTerms: ["minut", " ore", " ora", "giorn", "settiman", "mese", "mesi", "ann"],
     },
+    tryAgain: "Riprova",
     checkReceipt: "Verifica lo stato della recensione",
     pendingReceipt:
       "Non possiamo ancora confermare la ricezione della recensione. Riprova più tardi.",
@@ -1152,12 +1172,15 @@ const EMAIL_IT: EmailStrings = {
 };
 
 const FORM_SV: FormStrings = {
+  shop: "Butik",
+  help: "Hjälp",
   answers: FORM_ANSWERS_SV,
   pageTitleWithStore: "Recensera din beställning från {store}",
   pageTitle: "Recensera din beställning",
   logoAlt: "Butikens logotyp",
   brandFallback: "Din recension",
-  previewBanner: "Förhandsvisning: det går inte att skicka in",
+  previewLabel: "Förhandsvisning:",
+  previewBanner: "det går inte att skicka in",
   heading: "Vad tyckte du om din beställning?",
   lede: "Dela med dig av din ärliga upplevelse och hjälp andra kunder.",
   chooseItem: "Välj en produkt att recensera",
@@ -1236,6 +1259,7 @@ const FORM_SV: FormStrings = {
       duration: "Hur länge eller hur ofta använde du den?",
       durationTerms: ["minut", "timm", "dag", "veck", "månad", "år"],
     },
+    tryAgain: "Försök igen",
     checkReceipt: "Kontrollera omdömets status",
     pendingReceipt: "Vi kan inte bekräfta ditt omdöme än. Kontrollera igen senare.",
     recovered: "Kontrollen laddar inte upp filer och bekräftar inte deras status.",
@@ -1288,12 +1312,15 @@ const EMAIL_SV: EmailStrings = {
 };
 
 const FORM_DA: FormStrings = {
+  shop: "Butik",
+  help: "Hjælp",
   answers: FORM_ANSWERS_DA,
   pageTitleWithStore: "Anmeld din ordre fra {store}",
   pageTitle: "Anmeld din ordre",
   logoAlt: "Butikkens logo",
   brandFallback: "Din anmeldelse",
-  previewBanner: "Forhåndsvisning: indsendelse er slået fra",
+  previewLabel: "Forhåndsvisning:",
+  previewBanner: "indsendelse er slået fra",
   heading: "Hvad syntes du om din ordre?",
   lede: "Del din ærlige oplevelse og hjælp andre kunder.",
   chooseItem: "Vælg en vare, du vil anmelde",
@@ -1371,6 +1398,7 @@ const FORM_DA: FormStrings = {
       duration: "Hvor længe eller hvor ofte brugte du det?",
       durationTerms: ["minut", "time", "dag", "uge", "måned", "år"],
     },
+    tryAgain: "Prøv igen",
     checkReceipt: "Tjek anmeldelsens status",
     pendingReceipt: "Vi kan endnu ikke bekræfte din anmeldelse. Tjek igen senere.",
     recovered: "Dette tjek uploader ikke filer og bekræfter ikke deres status.",
@@ -1422,12 +1450,15 @@ const EMAIL_DA: EmailStrings = {
 };
 
 const FORM_NO: FormStrings = {
+  shop: "Butikk",
+  help: "Hjelp",
   answers: FORM_ANSWERS_NO,
   pageTitleWithStore: "Vurder bestillingen din fra {store}",
   pageTitle: "Vurder bestillingen din",
   logoAlt: "Butikkens logo",
   brandFallback: "Din omtale",
-  previewBanner: "Forhåndsvisning: innsending er slått av",
+  previewLabel: "Forhåndsvisning:",
+  previewBanner: "innsending er slått av",
   heading: "Hva syntes du om bestillingen?",
   lede: "Del din ærlige erfaring og hjelp andre kunder.",
   chooseItem: "Velg en vare du vil vurdere",
@@ -1504,6 +1535,7 @@ const FORM_NO: FormStrings = {
       duration: "Hvor lenge eller hvor ofte brukte du det?",
       durationTerms: ["minutt", "time", "dag", "uke", "måned", "år"],
     },
+    tryAgain: "Prøv igjen",
     checkReceipt: "Sjekk status for omtalen",
     pendingReceipt: "Vi kan ikke bekrefte omtalen ennå. Sjekk igjen senere.",
     recovered: "Denne sjekken laster ikke opp filer eller bekrefter statusen deres.",
@@ -1556,12 +1588,15 @@ const EMAIL_NO: EmailStrings = {
 };
 
 const FORM_JA: FormStrings = {
+  shop: "ショップ",
+  help: "ヘルプ",
   answers: FORM_ANSWERS_JA,
   pageTitleWithStore: "{store}でのご注文をレビュー",
   pageTitle: "ご注文のレビュー",
   logoAlt: "ストアのロゴ",
   brandFallback: "お客様レビュー",
-  previewBanner: "プレビュー：投稿は無効になっています",
+  previewLabel: "プレビュー：",
+  previewBanner: "投稿は無効になっています",
   heading: "ご注文の商品はいかがでしたか？",
   lede: "ほかのお客様の参考になるよう、率直なご感想をお聞かせください。",
   chooseItem: "レビューする商品を選んでください",
@@ -1630,6 +1665,7 @@ const FORM_JA: FormStrings = {
       duration: "どのくらいの期間、またはどのくらいの頻度で使いましたか？",
       durationTerms: ["分間", "時間", "日", "週", "か月", "ヶ月", "年", "毎"],
     },
+    tryAgain: "もう一度試す",
     checkReceipt: "レビューの送信状況を確認",
     pendingReceipt: "レビューの受信をまだ確認できません。後でもう一度ご確認ください。",
     recovered: "この確認では、ファイルのアップロードや送信状況の確認は行いません。",
@@ -1675,12 +1711,15 @@ const EMAIL_JA: EmailStrings = {
 };
 
 const FORM_KO: FormStrings = {
+  shop: "스토어",
+  help: "도움말",
   answers: FORM_ANSWERS_KO,
   pageTitleWithStore: "{store} 주문 상품 리뷰",
   pageTitle: "주문 상품 리뷰",
   logoAlt: "스토어 로고",
   brandFallback: "리뷰 작성",
-  previewBanner: "미리보기: 리뷰 제출이 꺼져 있어요",
+  previewLabel: "미리보기:",
+  previewBanner: "리뷰 제출이 꺼져 있어요",
   heading: "주문하신 상품은 어떠셨나요?",
   lede: "다른 고객분들께 도움이 되도록 솔직한 경험을 들려주세요.",
   chooseItem: "리뷰할 상품을 선택해 주세요",
@@ -1749,6 +1788,7 @@ const FORM_KO: FormStrings = {
       duration: "얼마나 오래 또는 얼마나 자주 사용했나요?",
       durationTerms: ["분간", "시간", "일간", "매일", "하루", "주일", "개월", "년"],
     },
+    tryAgain: "다시 시도",
     checkReceipt: "리뷰 접수 상태 확인",
     pendingReceipt: "아직 리뷰 접수 여부를 확인할 수 없어요. 나중에 다시 확인해 주세요.",
     recovered: "이 확인 절차에서는 파일을 업로드하거나 파일 상태를 확인하지 않아요.",
@@ -1794,12 +1834,15 @@ const EMAIL_KO: EmailStrings = {
 };
 
 const FORM_ZH: FormStrings = {
+  shop: "商店",
+  help: "帮助",
   answers: FORM_ANSWERS_ZH,
   pageTitleWithStore: "评价您在{store}的订单",
   pageTitle: "评价您的订单",
   logoAlt: "店铺标志",
   brandFallback: "您的评价",
-  previewBanner: "预览模式：提交功能已关闭",
+  previewLabel: "预览模式：",
+  previewBanner: "提交功能已关闭",
   heading: "这次购物体验如何？",
   lede: "分享您的真实体验，为其他顾客提供参考。",
   chooseItem: "选择要评价的商品",
@@ -1868,6 +1911,7 @@ const FORM_ZH: FormStrings = {
       duration: "您使用了多长时间，或多久使用一次？",
       durationTerms: ["分钟", "小时", "天", "日", "周", "星期", "月", "年", "每天"],
     },
+    tryAgain: "重试",
     checkReceipt: "查看评价状态",
     pendingReceipt: "暂时无法确认是否已收到评价。请稍后再查看。",
     recovered: "此操作不会上传文件，也不会确认文件的上传状态。",
@@ -1912,12 +1956,15 @@ const EMAIL_ZH: EmailStrings = {
 };
 
 const FORM_DE: FormStrings = {
+  shop: "Shop",
+  help: "Hilfe",
   answers: FORM_ANSWERS_DE,
   pageTitleWithStore: "Bewerten Sie Ihre Bestellung bei {store}",
   pageTitle: "Bewerten Sie Ihre Bestellung",
   logoAlt: "Shop-Logo",
   brandFallback: "Ihre Bewertung",
-  previewBanner: "Vorschau: Das Absenden ist deaktiviert",
+  previewLabel: "Vorschau:",
+  previewBanner: "Das Absenden ist deaktiviert",
   heading: "Wie war Ihre Bestellung?",
   lede: "Teilen Sie Ihre ehrliche Erfahrung und helfen Sie so anderen beim Einkauf.",
   chooseItem: "Wählen Sie einen Artikel zum Bewerten",
@@ -1998,6 +2045,7 @@ const FORM_DE: FormStrings = {
       duration: "Wie lange oder wie oft haben Sie es verwendet?",
       durationTerms: ["minute", "stunde", "tag", "woche", "monat", "jahr", "täglich"],
     },
+    tryAgain: "Erneut versuchen",
     checkReceipt: "Status der Bewertung prüfen",
     pendingReceipt:
       "Wir können den Eingang der Bewertung noch nicht bestätigen. Prüfen Sie den Status später erneut.",
@@ -2051,12 +2099,15 @@ const EMAIL_DE: EmailStrings = {
 };
 
 const FORM_NL: FormStrings = {
+  shop: "Winkel",
+  help: "Hulp",
   answers: FORM_ANSWERS_NL,
   pageTitleWithStore: "Beoordeel je bestelling bij {store}",
   pageTitle: "Beoordeel je bestelling",
   logoAlt: "Logo van de winkel",
   brandFallback: "Jouw review",
-  previewBanner: "Voorbeeld: versturen is uitgeschakeld",
+  previewLabel: "Voorbeeld:",
+  previewBanner: "versturen is uitgeschakeld",
   heading: "Hoe was je bestelling?",
   lede: "Deel je eerlijke ervaring en help andere klanten.",
   chooseItem: "Kies een artikel om te beoordelen",
@@ -2134,6 +2185,7 @@ const FORM_NL: FormStrings = {
       duration: "Hoe lang of hoe vaak heb je het gebruikt?",
       durationTerms: ["minu", "uur", "uren", "dag", "week", "weken", "maand", "jaar"],
     },
+    tryAgain: "Opnieuw proberen",
     checkReceipt: "Reviewstatus controleren",
     pendingReceipt:
       "We kunnen de ontvangst van je review nog niet bevestigen. Controleer het later opnieuw.",
@@ -2187,12 +2239,15 @@ const EMAIL_NL: EmailStrings = {
 };
 
 const FORM_PT: FormStrings = {
+  shop: "Loja",
+  help: "Ajuda",
   answers: FORM_ANSWERS_PT,
   pageTitleWithStore: "Avalie seu pedido em {store}",
   pageTitle: "Avalie seu pedido",
   logoAlt: "Logo da loja",
   brandFallback: "Sua avaliação",
-  previewBanner: "Pré-visualização: o envio está desativado",
+  previewLabel: "Pré-visualização:",
+  previewBanner: "o envio está desativado",
   heading: "Como foi seu pedido?",
   lede: "Compartilhe sua opinião honesta e ajude outros clientes.",
   chooseItem: "Escolha um produto para avaliar",
@@ -2269,6 +2324,7 @@ const FORM_PT: FormStrings = {
       duration: "Por quanto tempo ou com que frequência você o usou?",
       durationTerms: ["minuto", "hora", "dia", "semana", "mês", "meses", "ano"],
     },
+    tryAgain: "Tentar novamente",
     checkReceipt: "Verificar o status da avaliação",
     pendingReceipt:
       "Ainda não podemos confirmar o recebimento da avaliação. Verifique novamente mais tarde.",
@@ -2321,12 +2377,15 @@ const EMAIL_PT: EmailStrings = {
 };
 
 const FORM_AR: FormStrings = {
+  shop: "المتجر",
+  help: "مساعدة",
   answers: FORM_ANSWERS_AR,
   pageTitleWithStore: "قيّم طلبك من {store}",
   pageTitle: "قيّم طلبك",
   logoAlt: "شعار المتجر",
   brandFallback: "مراجعتك",
-  previewBanner: "معاينة: إرسال المراجعات متوقف",
+  previewLabel: "معاينة:",
+  previewBanner: "إرسال المراجعات متوقف",
   heading: "كيف كان طلبك؟",
   lede: "شارك تجربتك الصادقة لمساعدة المتسوقين الآخرين.",
   chooseItem: "اختر منتجًا لتقييمه",
@@ -2429,6 +2488,7 @@ const FORM_AR: FormStrings = {
         "سنوات",
       ],
     },
+    tryAgain: "حاول مرة أخرى",
     checkReceipt: "التحقق من حالة المراجعة",
     pendingReceipt: "لم نتمكن بعد من تأكيد استلام مراجعتك. تحقق مرة أخرى لاحقًا.",
     recovered: "لا يؤدي هذا التحقق إلى رفع ملفات أو تأكيد حالتها.",
@@ -2487,12 +2547,15 @@ const EMAIL_AR: EmailStrings = {
 };
 
 const FORM_HE: FormStrings = {
+  shop: "חנות",
+  help: "עזרה",
   answers: FORM_ANSWERS_HE,
   pageTitleWithStore: "חוות דעת על ההזמנה שלכם מ-{store}",
   pageTitle: "חוות דעת על ההזמנה שלכם",
   logoAlt: "לוגו החנות",
   brandFallback: "חוות הדעת שלכם",
-  previewBanner: "תצוגה מקדימה: השליחה מושבתת",
+  previewLabel: "תצוגה מקדימה:",
+  previewBanner: "השליחה מושבתת",
   heading: "איך הייתה ההזמנה שלכם?",
   lede: "שתפו בכנות את החוויה שלכם ועזרו לקונים אחרים.",
   chooseItem: "בחרו מוצר לכתיבת חוות דעת",
@@ -2573,6 +2636,7 @@ const FORM_HE: FormStrings = {
       duration: "למשך כמה זמן או באיזו תדירות השתמשתם בו?",
       durationTerms: ["דקה", "דקות", "שעה", "שעות", "יום", "ימים", "שבוע", "חודש", "שנה", "שנים"],
     },
+    tryAgain: "נסו שוב",
     checkReceipt: "בדיקת מצב הביקורת",
     pendingReceipt: "עדיין לא ניתן לאשר את קבלת הביקורת. בדקו שוב מאוחר יותר.",
     recovered: "הבדיקה אינה מעלה קבצים או מאשרת את מצבם.",
@@ -2626,12 +2690,15 @@ const EMAIL_HE: EmailStrings = {
 };
 
 const FORM_FI: FormStrings = {
+  shop: "Kauppa",
+  help: "Ohje",
   answers: FORM_ANSWERS_FI,
   pageTitleWithStore: "Arvioi tilauksesi kaupasta {store}",
   pageTitle: "Arvioi tilauksesi",
   logoAlt: "Kaupan logo",
   brandFallback: "Arviosi",
-  previewBanner: "Esikatselu: lähettäminen ei ole käytössä",
+  previewLabel: "Esikatselu:",
+  previewBanner: "lähettäminen ei ole käytössä",
   heading: "Mitä pidit tilauksestasi?",
   lede: "Kerro rehellinen kokemuksesi ja auta muita ostajia.",
   chooseItem: "Valitse arvioitava tuote",
@@ -2708,6 +2775,7 @@ const FORM_FI: FormStrings = {
       duration: "Kuinka pitkään tai kuinka usein käytit sitä?",
       durationTerms: ["minuut", "tunti", "tuntia", "päiv", "viik", "kuukau", "vuot"],
     },
+    tryAgain: "Yritä uudelleen",
     checkReceipt: "Tarkista arvostelun tila",
     pendingReceipt:
       "Emme voi vielä vahvistaa arvostelun vastaanottoa. Tarkista myöhemmin uudelleen.",
@@ -2761,12 +2829,15 @@ const EMAIL_FI: EmailStrings = {
 };
 
 const FORM_PL: FormStrings = {
+  shop: "Sklep",
+  help: "Pomoc",
   answers: FORM_ANSWERS_PL,
   pageTitleWithStore: "Oceń zamówienie ze sklepu {store}",
   pageTitle: "Oceń zamówienie",
   logoAlt: "Logo sklepu",
   brandFallback: "Twoja opinia",
-  previewBanner: "Podgląd: wysyłanie opinii jest wyłączone",
+  previewLabel: "Podgląd:",
+  previewBanner: "wysyłanie opinii jest wyłączone",
   heading: "Jak oceniasz zamówienie?",
   lede: "Podziel się szczerą opinią i pomóż innym kupującym.",
   chooseItem: "Wybierz produkt do oceny",
@@ -2862,6 +2933,7 @@ const FORM_PL: FormStrings = {
         "lata",
       ],
     },
+    tryAgain: "Spróbuj ponownie",
     checkReceipt: "Sprawdź status opinii",
     pendingReceipt: "Nie możemy jeszcze potwierdzić odbioru opinii. Sprawdź ponownie później.",
     recovered: "To sprawdzenie nie przesyła plików ani nie potwierdza ich stanu.",
@@ -2917,12 +2989,15 @@ const EMAIL_PL: EmailStrings = {
 };
 
 const FORM_TR: FormStrings = {
+  shop: "Mağaza",
+  help: "Yardım",
   answers: FORM_ANSWERS_TR,
   pageTitleWithStore: "{store} siparişinizi değerlendirin",
   pageTitle: "Siparişinizi değerlendirin",
   logoAlt: "Mağaza logosu",
   brandFallback: "Değerlendirmeniz",
-  previewBanner: "Önizleme: gönderim kapalı",
+  previewLabel: "Önizleme:",
+  previewBanner: "gönderim kapalı",
   heading: "Siparişiniz nasıldı?",
   lede: "Diğer alışveriş yapanlara yardımcı olmak için dürüst deneyiminizi paylaşın.",
   chooseItem: "Değerlendirmek için bir ürün seçin",
@@ -3001,6 +3076,7 @@ const FORM_TR: FormStrings = {
       duration: "Ne kadar süreyle veya ne sıklıkta kullandınız?",
       durationTerms: ["dakika", "saat", "gün", "hafta", " ay", "yıl"],
     },
+    tryAgain: "Tekrar dene",
     checkReceipt: "Yorumun durumunu kontrol et",
     pendingReceipt: "Yorumun alındığını henüz doğrulayamıyoruz. Daha sonra tekrar kontrol edin.",
     recovered: "Bu kontrol dosya yüklemez veya dosyaların durumunu doğrulamaz.",

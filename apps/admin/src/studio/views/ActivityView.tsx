@@ -1,4 +1,18 @@
-import { Badge, Button } from "@archwayai/ui";
+import { TOPIC_LABELS } from "./webhook-topics.ts";
+import { useCatalogProducts, catalogName } from "./catalog/products.ts";
+import { partnerLabel } from "./catalog/channels.ts";
+import { ReviewsAdminApiError } from "../../client.ts";
+import { TriangleAlert } from "lucide-react";
+import { IMPORT_VENDORS } from "./importing/vendors.ts";
+import {
+  Badge,
+  Button,
+  DataTable,
+  FilterChips,
+  ListControls,
+  SelectField,
+  SidePanel,
+} from "@archwayai/ui";
 import { BellRing, FileText, Send, Webhook, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import type { ImportHistoryEntry } from "../../../../../src/service/importers.ts";
@@ -56,9 +70,9 @@ export const ACTIVITY_FILTERS: readonly { readonly id: ActivityFilter; readonly 
   [
     { id: "all", label: "All" },
     { id: "import", label: "Imports" },
-    { id: "alert", label: "Moderation alerts" },
-    { id: "webhook", label: "Webhook deliveries" },
-    { id: "syndication", label: "Syndication deliveries" },
+    { id: "alert", label: "Review reminders" },
+    { id: "webhook", label: "Events sent" },
+    { id: "syndication", label: "Shared review deliveries" },
   ];
 
 const EMPTY_COPY: Readonly<Record<ActivityFilter, string>> = {
@@ -124,11 +138,6 @@ export function filterActivityEntries(
   return filter === "all" ? [...entries] : entries.filter((entry) => entry.kind === filter);
 }
 
-function topicLabel(topic: string): string {
-  const text = topic.replace(/[._]+/g, " ").trim();
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
 interface EntryCopy {
   readonly icon: LucideIcon;
   readonly title: string;
@@ -136,18 +145,6 @@ interface EntryCopy {
   readonly status: string;
   readonly detail?: string;
 }
-
-const IMPORT_VENDORS: Readonly<Record<ImportHistoryEntry["source"], string>> = {
-  import_judgeme: "Judge.me",
-  import_okendo: "Okendo",
-  import_trustpilot: "Trustpilot",
-  import_powerreviews: "PowerReviews",
-  import_yotpo: "Yotpo",
-  import_loox: "Loox",
-  import_junip: "Junip",
-  import_klaviyo: "Klaviyo",
-  import_reviewsio: "REVIEWS.io",
-};
 
 function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
   const vendor = IMPORT_VENDORS[batch.source];
@@ -173,7 +170,10 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
   const { created, merged, total } = batch.counts;
   const entry = {
     icon: FileText,
-    title: created > 0 ? title : `${title} from ${vendor}`,
+    title:
+      created > 0
+        ? `Import from ${vendor}: ${created.toLocaleString("en-US")} ${created === 1 ? "review" : "reviews"}`
+        : `${title} from ${vendor}`,
   };
   if (batch.part && rowsIn < batch.part.of)
     return {
@@ -202,7 +202,9 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
       tone: "warn",
       status: "Nothing imported",
     };
-  return { ...entry, detail: `${rows}${summary}`, tone: "ok", status: "Done" };
+  const skipped = batch.counts.unmapped + batch.counts.tombstoneSkipped;
+  const leftOut = skipped ? ` ${skipped} ${skipped === 1 ? "row" : "rows"} left out.` : "";
+  return { ...entry, detail: `${rows}${summary}${leftOut}`, tone: "ok", status: "Done" };
 }
 
 export function describeActivityEntry(entry: ActivityEntry): EntryCopy {
@@ -224,27 +226,30 @@ export function describeActivityEntry(entry: ActivityEntry): EntryCopy {
   }
   if (entry.kind === "webhook") {
     const { status, topic } = entry.delivery;
+    const event = TOPIC_LABELS[topic] ?? topic.replace(/[._]+/g, " ");
     if (status === "delivered")
       return {
         icon: Webhook,
-        title: `Webhook delivered for ${topicLabel(topic)}`,
+        title: `${event}, sent to your address`,
         tone: "ok",
         status: "Delivered",
       };
     if (status === "dead_letter")
       return {
         icon: Webhook,
-        title: `Webhook failed for ${topicLabel(topic)}`,
+        title: `${event}, could not reach your address`,
         tone: "err",
         status: "Failed",
       };
     return {
       icon: Webhook,
-      title: `Webhook queued for ${topicLabel(topic)}`,
+      title: `${event}, queued for your address`,
       tone: "neutral",
       status: "Queued",
     };
   }
+  if (entry.delivery.status === "failed")
+    return { icon: Send, title: "Retail delivery failed", tone: "warn", status: "Will try again" };
   const badge = syndicationStatusBadge(entry.delivery.status);
   const title =
     entry.delivery.status === "delivered"
@@ -259,14 +264,14 @@ function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
   const { entry } = props;
   if (entry.kind === "import")
     return (
-      <TechnicalDetails>
+      <>
         <p className="text-xs text-ds-muted">Batch ID</p>
         <Mono>{entry.batch.batchId}</Mono>
-      </TechnicalDetails>
+      </>
     );
   if (entry.kind === "alert")
     return (
-      <TechnicalDetails>
+      <>
         <p className="text-xs text-ds-muted">Alert ID</p>
         <Mono>{entry.alert.id}</Mono>
         <p className="text-xs text-ds-muted">Review ID</p>
@@ -277,11 +282,11 @@ function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
             <Mono>{entry.alert.productId}</Mono>
           </>
         ) : null}
-      </TechnicalDetails>
+      </>
     );
   if (entry.kind === "webhook")
     return (
-      <TechnicalDetails>
+      <>
         <p className="text-xs text-ds-muted">Delivery ID</p>
         <Mono>{entry.delivery.id}</Mono>
         <p className="text-xs text-ds-muted">Event ID</p>
@@ -292,11 +297,10 @@ function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
             ? ` · Last response: ${entry.delivery.lastStatusCode}`
             : ""}
         </p>
-        {entry.delivery.lastError ? <Mono>{entry.delivery.lastError}</Mono> : null}
-      </TechnicalDetails>
+      </>
     );
   return (
-    <TechnicalDetails>
+    <>
       <p className="text-xs text-ds-muted">Delivery ID</p>
       <Mono>{entry.delivery.id}</Mono>
       <p className="text-xs text-ds-muted">Batch key</p>
@@ -307,31 +311,7 @@ function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
         Attempts: {entry.delivery.attempts}
         {entry.delivery.lastHttpStatus ? ` · Last response: ${entry.delivery.lastHttpStatus}` : ""}
       </p>
-      {entry.delivery.lastError ? <Mono>{entry.delivery.lastError}</Mono> : null}
-    </TechnicalDetails>
-  );
-}
-
-export function ActivityEntryRow(props: { readonly entry: ActivityEntry }) {
-  const formatTime = useStoreTime();
-  const copy = describeActivityEntry(props.entry);
-  const Icon = copy.icon;
-  return (
-    <li
-      className="flex min-w-0 gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3"
-      data-activity-kind={props.entry.kind}
-    >
-      <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-muted" />
-      <div className="min-w-0 flex-1 space-y-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{copy.title}</p>
-          <Badge tone={copy.tone}>{copy.status}</Badge>
-        </div>
-        {copy.detail ? <p className="text-sm text-ds-muted">{copy.detail}</p> : null}
-        <p className="text-xs text-ds-muted">{formatTime(props.entry.at)}</p>
-        <EntryTechnicalDetails entry={props.entry} />
-      </div>
-    </li>
+    </>
   );
 }
 
@@ -345,47 +325,94 @@ export interface ActivitySourceError {
 
 const SOURCE_LABELS: Readonly<Record<ActivityKind, string>> = {
   import: "Imports",
-  alert: "Moderation alerts",
-  webhook: "Webhook deliveries",
-  syndication: "Syndication deliveries",
+  alert: "Review reminders",
+  webhook: "Events sent",
+  syndication: "Shared review deliveries",
 };
 
 export function ActivityLog(props: {
+  readonly subject?: (entry: ActivityEntry) => string | undefined;
   readonly entries: readonly ActivityEntry[];
   readonly filter: ActivityFilter;
+  readonly inspect?: (id: string) => void;
   readonly onFilter: (filter: ActivityFilter) => void;
   readonly errors?: readonly ActivitySourceError[];
   readonly loading?: boolean;
 }) {
   const errors = props.errors ?? [];
-  const visible = filterActivityEntries(props.entries, props.filter);
+  const [opened, setOpened] = useState<string | null>(null);
+  const [limit, setLimit] = useState(6);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const formatTime = useStoreTime(true);
+  const statuses = [...new Set(props.entries.map((entry) => describeActivityEntry(entry).status))];
+  const visible = filterActivityEntries(props.entries, props.filter).filter((entry) => {
+    const copy = describeActivityEntry(entry);
+    return (
+      (!status || copy.status === status) &&
+      [copy.title, props.subject?.(entry), copy.detail, copy.status, SOURCE_LABELS[entry.kind]]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.trim().toLowerCase())
+    );
+  });
+  const selected = visible.find((entry) => entry.kind + ":" + entry.id === opened);
   const blocked = errors.some((error) => props.filter === "all" || error.kind === props.filter);
   return (
     <div className="min-w-0 space-y-4">
-      <div role="group" aria-label="Filter activity" className="flex min-w-0 flex-wrap gap-2">
-        {ACTIVITY_FILTERS.map((option) => (
-          <Button
-            key={option.id}
-            size="sm"
-            variant={props.filter === option.id ? "primary" : "secondary"}
-            aria-pressed={props.filter === option.id}
-            data-filter={option.id}
-            onClick={() => props.onFilter(option.id)}
-          >
-            {option.label}
-          </Button>
-        ))}
-      </div>
+      <ListControls
+        label="Search loaded activity"
+        placeholder="Search activity"
+        query={query}
+        onSearch={setQuery}
+        filters={
+          <label className="grid gap-2">
+            Status
+            <SelectField
+              value={status || "all"}
+              onValueChange={(v) => setStatus(v === "all" ? "" : v)}
+              options={[
+                { value: "all", label: "All statuses" },
+                ...[...new Set([...statuses, ...(status ? [status] : [])])].map((value) => ({
+                  value,
+                  label: value,
+                })),
+              ]}
+            />
+          </label>
+        }
+      >
+        <FilterChips<ActivityFilter>
+          label="Filter activity"
+          options={ACTIVITY_FILTERS.map(({ id, label }) => ({ value: id, label }))}
+          value={props.filter}
+          onValueChange={props.onFilter}
+        />
+      </ListControls>
+      {status || query ? (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            setStatus("");
+            setQuery("");
+          }}
+        >
+          Clear filters{status ? " · " + status : ""}
+        </Button>
+      ) : null}
       {errors.map((error) => (
         <div
           key={error.kind}
           role="alert"
-          className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+          className="min-w-0 flex items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
         >
-          <p className="font-medium">
-            Couldn't load {error.label ?? SOURCE_LABELS[error.kind].toLowerCase()}.
+          <p>
+            <TriangleAlert className="inline size-4 text-ds-danger" />{" "}
+            <strong>{error.label ?? SOURCE_LABELS[error.kind]} could not load.</strong>{" "}
+            {visible.length ? "Other activity is still shown. " : null}
+            {error.copy.title}. {error.copy.description}
           </p>
-          <p className="text-ds-muted">{error.copy.description}</p>
           {error.onRetry ? (
             <Button className="mt-2" size="sm" variant="secondary" onClick={error.onRetry}>
               Try again
@@ -394,18 +421,133 @@ export function ActivityLog(props: {
         </div>
       ))}
       {props.loading ? (
-        <p role="status" className="text-sm text-ds-muted">
-          Loading activity…
-        </p>
+        <DataTable label="activity…" state="loading" columns={[]} rows={[]} rowId={() => ""} />
       ) : null}
       {visible.length > 0 ? (
-        <ul className="space-y-2">
-          {visible.map((entry) => (
-            <ActivityEntryRow key={`${entry.kind}:${entry.id}`} entry={entry} />
-          ))}
-        </ul>
+        <>
+          <DataTable
+            label={
+              (visible.length === 1 ? "Event" : "Events") +
+              (errors.length ? " from available sources" : "")
+            }
+            rows={visible.slice(0, limit)}
+            total={visible.length}
+            onShowMore={() => setLimit(limit + 25)}
+            rowId={(entry) => entry.kind + ":" + entry.id}
+            columns={[
+              {
+                id: "time",
+                label: "When",
+                phone: "secondary",
+                width: "9rem",
+                cell: (entry) => <span className="whitespace-nowrap">{formatTime(entry.at)}</span>,
+              },
+              {
+                id: "event",
+                label: "What happened",
+                phone: "primary",
+                cell: (entry) => {
+                  const subject = props.subject?.(entry);
+                  const { title, detail } = describeActivityEntry(entry);
+                  return (
+                    <div className="whitespace-normal [overflow-wrap:anywhere]">
+                      <span className="font-medium">{title}</span>
+                      <p className="text-[0.8125rem] leading-[1.125rem] font-normal text-ds-muted">
+                        {[subject, detail].filter(Boolean).join(" · ")}
+                        {entry.kind === "webhook" || entry.kind === "syndication" ? (
+                          <>
+                            {subject ? " · " : ""}
+                            {entry.delivery.attempts}{" "}
+                            {entry.delivery.attempts === 1 ? "attempt" : "attempts"}
+                            {entry.delivery.lastError ? (
+                              <span className="text-ds-danger"> · {entry.delivery.lastError}</span>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </p>
+                    </div>
+                  );
+                },
+              },
+              {
+                id: "status",
+                label: "Status",
+                phone: "state",
+                width: "22%",
+                cell: (entry) => {
+                  const copy = describeActivityEntry(entry);
+                  return (
+                    <span data-activity-kind={entry.kind}>
+                      <Badge tone={copy.tone}>{copy.status}</Badge>
+                    </span>
+                  );
+                },
+              },
+              {
+                id: "open",
+                phone: "extra",
+                width: "6rem",
+                label: "",
+                cell: (entry) =>
+                  entry.kind === "alert" && props.inspect ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => props.inspect?.(entry.alert.reviewId)}
+                    >
+                      Open
+                    </Button>
+                  ) : entry.kind === "import" ||
+                    (entry.kind === "syndication" &&
+                      (entry.delivery.status === "failed" ||
+                        entry.delivery.status === "dead_letter")) ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setOpened(entry.kind + ":" + entry.id)}
+                    >
+                      Open
+                    </Button>
+                  ) : null,
+              },
+            ]}
+          />
+          {selected ? (
+            <SidePanel
+              title={describeActivityEntry(selected).title}
+              subtitle={formatTime(selected.at)}
+              onClose={() => setOpened(null)}
+            >
+              <div className="grid gap-2 text-sm">
+                <p>{props.subject?.(selected)}</p>
+                <Badge tone={describeActivityEntry(selected).tone}>
+                  {describeActivityEntry(selected).status}
+                </Badge>
+                {selected.kind === "syndication" && selected.delivery.lastError ? (
+                  <p className="text-ds-danger">{selected.delivery.lastError}</p>
+                ) : null}
+                {describeActivityEntry(selected).detail}
+                <EntryTechnicalDetails entry={selected} />
+              </div>
+            </SidePanel>
+          ) : null}
+          <TechnicalDetails label="For developers">
+            {visible.slice(0, limit).map((entry) => (
+              <div className="grid gap-1 py-2" key={entry.kind + ":" + entry.id}>
+                <p>
+                  {formatTime(entry.at)} · {describeActivityEntry(entry).title}
+                </p>
+                <EntryTechnicalDetails entry={entry} />
+              </div>
+            ))}
+          </TechnicalDetails>
+        </>
       ) : props.loading || blocked ? null : (
-        <Empty title={activityEmptyCopy(props.filter)} />
+        <Empty
+          title={
+            query || status ? "No matches in loaded activity" : activityEmptyCopy(props.filter)
+          }
+        />
       )}
     </div>
   );
@@ -426,10 +568,38 @@ export function activeAlertState(
   return "ready";
 }
 
+const activityFailure = (error: unknown, reload: () => void) => ({
+  copy: describeError(error),
+  ...(error instanceof ReviewsAdminApiError &&
+  (error.status === 403 || error.code === "actor_not_allowed")
+    ? {}
+    : { onRetry: reload }),
+});
+
 export function ActivityView() {
-  const { client } = useStudio();
+  const { client, navigate } = useStudio();
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const alerts = useModerationAlerts(false);
+  const products = useCatalogProducts();
+  const targets = useResource("listSyndicationTargets", () => client.listSyndicationTargets());
+  const subject = (entry: ActivityEntry) => {
+    if (entry.kind === "alert")
+      return entry.alert.productId
+        ? (catalogName(products, entry.alert.productId) ?? "Not known")
+        : "Whole store";
+    if (entry.kind === "syndication") {
+      const target =
+        targets.status === "ready"
+          ? targets.data.find((t) => t.id === entry.delivery.targetId)
+          : undefined;
+      return [
+        target ? partnerLabel(target.partner) : "Not known",
+        entry.delivery.reviewCount === 1 ? "1 review" : entry.delivery.reviewCount + " reviews",
+      ].join(", ");
+    }
+    if (entry.kind === "webhook") return undefined;
+    return entry.batch.counts ? entry.batch.counts.total + " rows" : undefined;
+  };
   const imports = useResource(ACTIVITY_RESOURCE_KEYS.imports, () => client.listImports());
   const webhooks = useResource(ACTIVITY_RESOURCE_KEYS.webhooks, () =>
     client.listWebhookDeliveries(),
@@ -447,23 +617,21 @@ export function ActivityView() {
   );
   const errors: ActivitySourceError[] = [];
   if (alerts.status === "error")
-    errors.push({ kind: "alert", copy: describeError(alerts.error), onRetry: alerts.reload });
+    errors.push({ kind: "alert", ...activityFailure(alerts.error, alerts.reload) });
   else if (alerts.status === "ready" && alerts.refreshError !== null)
     errors.push({
       kind: "alert",
-      label: "the status of moderation alerts",
-      copy: describeError(alerts.refreshError),
-      onRetry: alerts.reload,
+      label: "The status of moderation alerts",
+      ...activityFailure(alerts.refreshError, alerts.reload),
     });
   if (imports.status === "error")
-    errors.push({ kind: "import", copy: describeError(imports.error), onRetry: imports.reload });
+    errors.push({ kind: "import", ...activityFailure(imports.error, imports.reload) });
   if (webhooks.status === "error")
-    errors.push({ kind: "webhook", copy: describeError(webhooks.error), onRetry: webhooks.reload });
+    errors.push({ kind: "webhook", ...activityFailure(webhooks.error, webhooks.reload) });
   if (syndication.status === "error")
     errors.push({
       kind: "syndication",
-      copy: describeError(syndication.error),
-      onRetry: syndication.reload,
+      ...activityFailure(syndication.error, syndication.reload),
     });
   const loading = [alerts, imports, webhooks, syndication].some(
     (source) => source.status === "loading",
@@ -471,11 +639,12 @@ export function ActivityView() {
 
   return (
     <Page wide>
-      <PageHeader
-        title="Activity log"
-        description="Recent imports, moderation alerts, webhooks, and syndication deliveries."
-      />
+      <PageHeader title="Activity log" />
       <ActivityLog
+        subject={subject}
+        inspect={(id) =>
+          navigate("reviews", { tab: "queue", target: { kind: "review", id, query: "" } })
+        }
         entries={entries}
         filter={filter}
         onFilter={setFilter}

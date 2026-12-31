@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { EvidenceForm } from "../src/studio/views/reviews/EvidenceDialog.tsx";
+import { chooseOption } from "./dom-harness.tsx";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -81,11 +83,16 @@ async function open(
   });
   unmount = view.unmount;
   await pass();
+  click(byText(document.body, "button", "Filter"));
+  await pass();
   return view;
 }
 
 const trigger = () => document.querySelector<HTMLButtonElement>('button[aria-label^="Product:"]')!;
-const picker = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const picker = () =>
+  document.querySelector<HTMLElement>(
+    '[role="dialog"]:not(.aui-side-panel), .aui-side-panel:has([data-review-drawer])',
+  );
 const search = () => document.querySelector<HTMLInputElement>('input[role="combobox"]')!;
 const options = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')];
 const highlighted = () =>
@@ -107,7 +114,7 @@ async function press(key: string) {
 }
 
 const rowText = (author: string) =>
-  byText(document.body, "[data-decided-row]", new RegExp(author)).textContent;
+  byText(document.body, "tr[data-row-id]", new RegExp(author)).textContent;
 
 describe("the product on a published review", () => {
   it("is named, or numbered without the old shopify- form, or the whole store", async () => {
@@ -146,7 +153,7 @@ describe("the product on a published review", () => {
     const view = mount(<DecidedTab />, { client: createSampleReviewsAdminClient() });
     unmount = view.unmount;
     await pass();
-    click(byText(document.body, "button", /^(Open|Reply|Details)$/));
+    click(document.querySelector<HTMLElement>('[data-slot="table-open"]')!);
     await pass();
     expect(picker()?.textContent).toContain("Pour-over kettle");
     expect(picker()?.textContent).not.toContain("sku-pour-over-kettle");
@@ -164,11 +171,11 @@ describe("the date on a published review", () => {
     });
     unmount = view.unmount;
     await pass();
-    expect(rowText("Ana")).toContain("May 4, 2023");
-    click(byText(document.body, "button", /^(Open|Reply)$/));
+    expect(rowText("Ana")).toContain("4\u00a0May\u00a02023");
+    click(document.querySelector<HTMLElement>('[data-slot="table-open"]')!);
     await pass();
-    expect(picker()?.textContent).toContain("May 4, 2023");
-    expect(picker()?.textContent).not.toContain("Dec 2, 2026");
+    expect(picker()?.textContent).toContain("4\u00a0May\u00a02023");
+    expect(picker()?.textContent).not.toContain("2\u00a0Dec");
   });
 });
 
@@ -357,4 +364,37 @@ describe("the product filter with an API that has no product search", () => {
     await press("Enter");
     expect(listed.at(-1)?.productId).toBe("849400000077");
   });
+});
+
+it("shows the rule and clause outside developer details", () => {
+  const view = mount(
+    <EvidenceForm
+      open
+      title="Reject"
+      description=""
+      submitLabel="Reject"
+      reviewTitle={null}
+      reviewBody="Sample"
+      flags={[]}
+      pending={false}
+      onOpenChange={vi.fn()}
+      onSubmit={vi.fn()}
+    />,
+  );
+  unmount = view.unmount;
+  chooseOption(view.container.querySelector<HTMLElement>('[role="combobox"]')!, "Fake review");
+  const rule = [...view.container.querySelectorAll("p")].find((p) =>
+    p.textContent.includes("Rule on fake review: 16 CFR"),
+  );
+  expect(rule?.textContent).toMatch(/465/);
+  expect(rule?.closest("details")).toBeNull();
+});
+
+it("keeps long review titles in two lines with their full accessible text", async () => {
+  const title = "Å長".repeat(120);
+  const view = await open(undefined, [item("Ana", { title })]);
+  const row = view.container.querySelector<HTMLElement>("[data-decided-row]")!;
+  expect(row.title).toBe(title);
+  expect(row.closest("button")?.getAttribute("aria-label") ?? row.textContent).toContain(title);
+  expect(row.querySelector(".line-clamp-2")?.textContent).toBe(title);
 });

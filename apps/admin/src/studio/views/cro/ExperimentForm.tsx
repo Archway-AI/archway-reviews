@@ -1,4 +1,4 @@
-import { Button } from "@archwayai/ui";
+import { Button, Disclosure } from "@archwayai/ui";
 import { useState } from "react";
 import { CHECKOUT_BLOCK_SLOTS } from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
@@ -11,7 +11,7 @@ import { SectionCard } from "../../ui.tsx";
 import { NumberField, SelectField, TextField } from "./BlockEditor.tsx";
 import { stableJson } from "./draft.ts";
 import { describeBlock, HOLDOUT_BLOCKS, nextId, slotLabel } from "./model.ts";
-import { experimentErrors, hasFieldErrors, weightTotal } from "./validate.ts";
+import { experimentErrors, hasFieldErrors } from "./validate.ts";
 
 const SLOT_OPTIONS = CHECKOUT_BLOCK_SLOTS.map((slot) => ({ value: slot, label: slotLabel(slot) }));
 
@@ -66,26 +66,18 @@ function VariantFields(props: {
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
         <p className="text-sm font-medium text-ds-foreground">Variant {n}</p>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Remove variant ${n}`}
-          disabled={!props.canRemove}
-          onClick={props.onRemove}
-        >
-          Remove
-        </Button>
       </div>
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">
         <TextField
-          label={`Variant ${n} key`}
+          label="Variant key"
           mono
           value={variant.variantKey}
           error={errors[`variants.${index}.variantKey`]}
           onChange={(variantKey) => onChange({ ...variant, variantKey })}
         />
         <NumberField
-          label={`Variant ${n} weight`}
+          label="Share of shoppers"
+          unit="%"
           hint="Share of shoppers, in percent."
           value={variant.weight}
           error={errors[`variants.${index}.weight`]}
@@ -93,13 +85,22 @@ function VariantFields(props: {
         />
       </div>
       <SelectField
-        label={`Variant ${n} shows`}
+        label="Shows"
         hint="Pick a block from the Blocks tab. The variant keeps its own copy."
         value={source}
         options={options}
         error={errors[`variants.${index}.blocks`]}
         onChange={(next) => onChange(withSource(variant, next, blocks))}
       />
+      <Button
+        size="sm"
+        variant="ghost"
+        aria-label={`Remove variant ${n}`}
+        disabled={!props.canRemove}
+        onClick={props.onRemove}
+      >
+        Remove variant
+      </Button>
     </li>
   );
 }
@@ -115,7 +116,7 @@ export function ExperimentForm(props: {
 }) {
   const [experiment, setExperiment] = useState(props.initial);
   const errors = experimentErrors(experiment, props.takenIds);
-  const total = weightTotal(experiment);
+
   const setVariants = (variants: readonly CheckoutCroVariantConfig[]) =>
     setExperiment({ ...experiment, variants });
   const keys = experiment.variants.map((v) => v.variantKey);
@@ -125,23 +126,13 @@ export function ExperimentForm(props: {
         title={props.isNew ? "New experiment" : "Edit experiment"}
         description="Split shoppers between variants and compare orders."
       >
-        <TextField
-          label="Experiment name"
-          value={experiment.name}
-          error={errors.name}
-          onChange={(name) => setExperiment({ ...experiment, name })}
-        />
         <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-          {props.isNew ? (
-            <TextField
-              label="Experiment ID"
-              hint="Used in reports. It cannot change later."
-              mono
-              value={experiment.experimentId}
-              error={errors.experimentId}
-              onChange={(experimentId) => setExperiment({ ...experiment, experimentId })}
-            />
-          ) : null}
+          <TextField
+            label="Experiment name"
+            value={experiment.name}
+            error={errors.name}
+            onChange={(name) => setExperiment({ ...experiment, name })}
+          />
           <SelectField
             label="Where it shows"
             value={experiment.slot}
@@ -149,7 +140,7 @@ export function ExperimentForm(props: {
             onChange={(slot: CheckoutBlockSlot) => setExperiment({ ...experiment, slot })}
           />
         </div>
-        <ol className="min-w-0 space-y-3">
+        <ol className="min-w-0 grid gap-3 sm:grid-cols-2">
           {experiment.variants.map((variant, index) => (
             <VariantFields
               key={index}
@@ -165,14 +156,29 @@ export function ExperimentForm(props: {
             />
           ))}
         </ol>
-        <p
-          data-weight-total=""
-          role={errors.variants ? "alert" : undefined}
-          className={`text-sm tabular-nums ${errors.variants ? "text-ds-danger" : "text-ds-muted"}`}
-        >
-          {errors.variants ?? `Weights add up to ${total}.`}
+        {errors.variants ? (
+          <p role="alert" data-weight-total="" className="text-sm text-ds-danger">
+            {errors.variants}
+          </p>
+        ) : null}
+        <p className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+          Shares must be above zero and add up to 100%. Use up to six variants. Only one can show
+          nothing.
         </p>
-        <div className="flex min-w-0 flex-wrap gap-2">
+        {errors.form ? (
+          <p role="alert" className="text-xs text-ds-danger">
+            {errors.form}
+          </p>
+        ) : null}
+        <div className="flex min-w-0 flex-wrap gap-2 border-t border-ds-line pt-4">
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={hasFieldErrors(errors)}
+            onClick={() => props.onSave(experiment)}
+          >
+            Save to changes
+          </Button>
           <Button
             size="sm"
             variant="secondary"
@@ -204,27 +210,28 @@ export function ExperimentForm(props: {
               ])
             }
           >
-            Add holdout variant
-          </Button>
-        </div>
-        {errors.form ? (
-          <p role="alert" className="text-xs text-ds-danger">
-            {errors.form}
-          </p>
-        ) : null}
-        <div className="flex min-w-0 flex-wrap gap-2 border-t border-ds-line pt-4">
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={hasFieldErrors(errors)}
-            onClick={() => props.onSave(experiment)}
-          >
-            {props.isNew ? "Add to changes" : "Save to changes"}
+            Add a variant that shows nothing
           </Button>
           <Button size="sm" variant="ghost" onClick={props.onCancel}>
             Cancel
           </Button>
         </div>
+        <Disclosure summary="For developers" openOnError>
+          {props.isNew ? (
+            <TextField
+              label="Experiment ID"
+              hint="Used in reports. It cannot change later."
+              mono
+              value={experiment.experimentId}
+              error={errors.experimentId}
+              onChange={(experimentId) => setExperiment({ ...experiment, experimentId })}
+            />
+          ) : (
+            <p>
+              Experiment ID · <code>{experiment.experimentId}</code>
+            </p>
+          )}
+        </Disclosure>
       </SectionCard>
     </div>
   );

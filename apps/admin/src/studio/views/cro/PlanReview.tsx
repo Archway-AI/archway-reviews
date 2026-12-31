@@ -1,4 +1,15 @@
-import { Badge, Button } from "@archwayai/ui";
+import { TriangleAlert } from "lucide-react";
+import { PageActions } from "@archwayai/ui/frame";
+import { slotLabel, variantName } from "./model.ts";
+import {
+  SelectField,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from "@archwayai/ui";
 import { isCheckoutCroConfig } from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
   CheckoutCroConfig,
@@ -6,7 +17,7 @@ import type {
 } from "../../../../../../src/domain/reviews-profile.ts";
 import { ReviewsAdminApiError } from "../../../client.ts";
 import { useAction, useStudio } from "../../runtime.tsx";
-import { ApplyApproval, Mono, SectionCard, TechnicalDetails } from "../../ui.tsx";
+import { Field, useDialogFocus, ApplyApproval, Mono, TechnicalDetails } from "../../ui.tsx";
 import {
   ConflictNotice,
   isConflict,
@@ -62,8 +73,10 @@ export function CroPlanResult(props: {
   readonly planner: Planner;
   readonly subject: string;
   readonly invalid?: boolean;
+  readonly onWinnerChange?: (key: string) => void;
+  readonly concludingId?: string | undefined;
 }) {
-  const { client, invalidate } = useStudio();
+  const { client, invalidate, session } = useStudio();
   const { exported, planner } = props;
   const applyAction = useAction(
     (entry: PlannedProfile) =>
@@ -79,7 +92,34 @@ export function CroPlanResult(props: {
   const stale = plan !== null && planIsStale(plan, exported);
   const conflict = stale || isConflict(planner.error) || isConflict(applyAction.error);
   const issues = planIssues(planner.error);
-  return (
+  const focus = useDialogFocus();
+  const selected = plan?.desired.checkoutCro.experiments.find(
+    (e) => e.experimentId === props.concludingId,
+  );
+  const winner = selected?.status === "concluded" ? selected.winnerVariantKey : null;
+  const holdout = selected?.variants.find((v) => v.variantKey === winner)?.isHoldout;
+  const action = holdout
+    ? "End with no block"
+    : winner === "rating_banner"
+      ? "End and keep the banner"
+      : winner
+        ? "End and keep the " + variantName(winner).toLowerCase()
+        : "End experiment";
+  const details = plan ? (
+    <TechnicalDetails label="For developers">
+      {winner ? (
+        <>
+          <CroChangeList before={exported.profile.checkoutCro} after={plan.desired.checkoutCro} />
+          <pre className="overflow-auto">{JSON.stringify(selected, null, 2)}</pre>
+        </>
+      ) : null}
+      <p>
+        Plan hash: <Mono>{plan.planHash}</Mono>
+      </p>
+      <p>Based on version {plan.baseVersion}</p>
+    </TechnicalDetails>
+  ) : null;
+  const content = (
     <div className="min-w-0 space-y-3">
       {conflict ? <ConflictNotice onRefresh={invalidate} /> : null}
       {issues.length > 0 ? (
@@ -102,31 +142,101 @@ export function CroPlanResult(props: {
       ) : null}
       {plan && planned ? (
         <>
-          <CroChangeList before={exported.profile.checkoutCro} after={plan.desired.checkoutCro} />
+          {winner && selected ? (
+            <dl className="grid grid-cols-2 gap-2 text-[0.8125rem] leading-[1.125rem] [&_dt]:text-ds-muted">
+              <div className="col-span-2">
+                <Field label="Winning variant">
+                  {(id) => (
+                    <SelectField
+                      id={id}
+                      value={winner}
+                      disabled={planner.planning || applyAction.pending || stale}
+                      options={selected.variants.map((v) => ({
+                        value: v.variantKey,
+                        label: variantName(v.variantKey),
+                      }))}
+                      onValueChange={(key) => props.onWinnerChange?.(key)}
+                    />
+                  )}
+                </Field>
+              </div>
+              <dt>Before</dt>
+              <dd>
+                {selected.variants
+                  .toSorted((a, b) => Number(!!a.isHoldout) - Number(!!b.isHoldout))
+                  .map((v) => (v.isHoldout ? "nothing" : variantName(v.variantKey)))
+                  .join(" or ")}
+              </dd>
+              <dt>After</dt>
+              <dd>{holdout ? "No block" : variantName(winner)} for everyone</dd>
+            </dl>
+          ) : (
+            <CroChangeList before={exported.profile.checkoutCro} after={plan.desired.checkoutCro} />
+          )}
           <ApplyApproval
+            {...(winner
+              ? {
+                  approveLabel: action,
+                  details,
+                  cancel: (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={applyAction.pending || planner.planning}
+                      onClick={planner.clear}
+                    >
+                      Cancel
+                    </Button>
+                  ),
+                }
+              : {})}
             summary={
               <p>
-                Apply the {props.subject.toLowerCase()} changes above to this store. They go live
-                right away.
+                {session.mode === "sample"
+                  ? `Apply the ${props.subject.toLowerCase()} changes to the sample store.`
+                  : `Apply the ${props.subject.toLowerCase()} changes above to this store. They go live right away.`}
               </p>
             }
             pending={applyAction.pending}
-            disabled={props.invalid === true || stale || plan.changes.length === 0}
+            disabled={
+              props.invalid === true || !!planner.error || stale || plan.changes.length === 0
+            }
             onApprove={() => {
-              if (planner.isCurrent(planned)) void applyAction.run(planned);
+              if (!planner.planning && !planner.error && planner.isCurrent(planned))
+                void applyAction.run(planned);
             }}
           />
-          <TechnicalDetails>
-            <p>
-              Plan hash: <Mono>{plan.planHash}</Mono>
-            </p>
-            <p>
-              Based on version <span className="tabular-nums">{plan.baseVersion}</span>
-            </p>
-          </TechnicalDetails>
+          {winner ? null : details}
         </>
       ) : null}
     </div>
+  );
+  if (selected?.status !== "concluded") return content;
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !applyAction.pending && !planner.planning) planner.clear();
+      }}
+    >
+      <DialogContent {...focus} className="max-h-[90dvh] w-[calc(100%-1.5rem)] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{action}?</DialogTitle>
+          <DialogDescription>
+            {holdout
+              ? "No block will be shown."
+              : "The winning block will stay " +
+                (selected.slot === "thank_you_after_details"
+                  ? "on the thank-you page, after order details"
+                  : selected.slot === "order_status_after_details"
+                    ? "on the order status page, after order details"
+                    : slotLabel(selected.slot).toLowerCase()) +
+                "."}
+          </DialogDescription>
+        </DialogHeader>
+        {content}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -141,37 +251,37 @@ export function DraftReview(props: {
   const planner = useProfilePlanner(exported.version, stableJson(draft));
   if (sameConfig(draft, live)) return null;
   const invalid = !isCheckoutCroConfig(draft);
-  const count = describeCroChanges(live, draft).length;
+
   return (
     <div data-cro-draft="">
-      <SectionCard
-        title="Unsaved changes"
-        description="Review your changes, then apply them to your checkout."
-        badge={<Badge tone="warn">{count === 1 ? "1 change" : `${count} changes`}</Badge>}
-      >
-        {planner.planned ? null : <CroChangeList before={live} after={draft} />}
-        <div className="flex min-w-0 flex-wrap gap-2">
-          {planner.planned ? null : (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={invalid || planner.planning}
-              onClick={() => void planner.plan(croProposal(exported, draft))}
-            >
-              {planner.planning ? "Checking…" : "Review changes"}
-            </Button>
-          )}
-          <Button variant="ghost" size="sm" onClick={props.onDiscard}>
-            Discard changes
+      <details className="rounded-ds-md bg-ds-subtle p-3 text-sm">
+        <summary className="cursor-pointer list-none text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+          <TriangleAlert aria-hidden className="mr-2 inline size-4 text-ds-warning" />
+          <span className="text-sm font-medium text-ds-foreground">Unsaved changes.</span> Review
+          them, then apply them to your checkout.
+        </summary>
+        <CroChangeList before={live} after={draft} />
+      </details>
+      <PageActions>
+        <Button variant="secondary" size="sm" onClick={props.onDiscard}>
+          Discard
+        </Button>
+
+        {planner.planned ? null : (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={invalid || planner.planning}
+            onClick={() => void planner.plan(croProposal(exported, draft))}
+          >
+            {planner.planning ? "Checking…" : "Review changes"}
           </Button>
-        </div>
-        {invalid ? (
-          <p className="text-xs text-ds-muted">
-            Fix the highlighted fields to review your changes.
-          </p>
-        ) : null}
-        <CroPlanResult exported={exported} planner={planner} subject="Checkout" invalid={invalid} />
-      </SectionCard>
+        )}
+      </PageActions>
+      {invalid ? (
+        <p className="text-xs text-ds-muted">Fix the highlighted fields to review your changes.</p>
+      ) : null}
+      <CroPlanResult exported={exported} planner={planner} subject="Checkout" invalid={invalid} />
     </div>
   );
 }

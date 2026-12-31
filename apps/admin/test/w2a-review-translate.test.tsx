@@ -25,9 +25,22 @@ afterEach(() => {
 
 async function open(translateReview: ReviewsAdminClient["translateReview"]) {
   const item = await publishedItem();
-  const view = mount(<TranslateReview item={item} />, {
-    client: { ...sample, translateReview },
-  });
+  const view = mount(
+    <div>
+      <p tabIndex={-1} data-original-review="">
+        {item.body}
+      </p>
+      <TranslateReview
+        item={item}
+        onShowOriginal={() =>
+          document.querySelector<HTMLElement>("[data-original-review]")!.focus()
+        }
+      />
+    </div>,
+    {
+      client: { ...sample, translateReview },
+    },
+  );
   mounted.push(view);
   const translate = () => {
     click(byText(view.container, "button", /^Translate$/));
@@ -60,7 +73,7 @@ describe("review drawer translate control", () => {
   it("sends the chosen language and shows the translation under a machine-translated label", async () => {
     const translateReview = vi.fn(async () => translated);
     const { container, item, translate } = await open(translateReview);
-    selectValue(container.querySelector("select")!, "en");
+    selectValue(container.querySelector<HTMLSelectElement>("select")!, "en");
     await translate();
     expect(translateReview).toHaveBeenCalledWith(item.id, "en");
     const box = container.querySelector("[data-translation]");
@@ -68,6 +81,24 @@ describe("review drawer translate control", () => {
     expect(box?.textContent).toContain("Pours well and looks good.");
     expect(box?.textContent).toContain("Great kettle");
     expect(box?.textContent).toContain("The original review stays above.");
+    expect(
+      [...container.querySelectorAll("button")].map((button) => button.textContent),
+    ).not.toContain("Translate");
+    click(byText(container, "button", "Show original"));
+    expect(container.querySelector("[data-translation]")).toBeNull();
+    expect(byText(container, "button", "Translate")).toBeTruthy();
+    expect(document.activeElement).toBe(container.querySelector("[data-original-review]"));
+  });
+
+  it("clears an old translation when the target changes", async () => {
+    const { container, translate } = await open(async () => translated);
+    const language = container.querySelector<HTMLSelectElement>("select")!;
+    selectValue(language, "en");
+    await translate();
+    expect(container.querySelector("[data-translation]")).not.toBeNull();
+    selectValue(language, "fr");
+    expect(container.querySelector("[data-translation]")).toBeNull();
+    expect(byText(container, "button", "Translate")).toBeTruthy();
   });
 
   it("says so when the review is already in the chosen language", async () => {
@@ -114,18 +145,21 @@ describe("review drawer translate control", () => {
     expect(
       [...container.querySelectorAll("button")].some((b) => b.textContent === "Translate"),
     ).toBe(false);
-    expect(container.querySelector("select")).toBeNull();
+    expect(container.querySelector<HTMLSelectElement>("select")).toBeNull();
   });
 
-  it("clears an earlier translation when a later request fails", async () => {
+  it("keeps the previous translation hidden when the new language request fails", async () => {
     const translateReview = vi
       .fn<ReviewsAdminClient["translateReview"]>()
       .mockResolvedValueOnce(translated)
       .mockRejectedValueOnce(apiError(502, "ai_unavailable"));
-    const { container, translate } = await open(translateReview);
+    const { container, item, translate } = await open(translateReview);
     await translate();
     expect(container.querySelector("[data-translation]")).not.toBeNull();
+    selectValue(container.querySelector<HTMLSelectElement>("select")!, "fr");
+    expect(container.querySelector("[data-translation]")).toBeNull();
     await translate();
+    expect(translateReview).toHaveBeenLastCalledWith(item.id, "fr");
     expect(container.querySelector("[data-translation]")).toBeNull();
     expect(container.textContent).toContain("Nothing was saved.");
   });

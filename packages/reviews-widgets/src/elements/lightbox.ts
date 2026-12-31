@@ -1,12 +1,12 @@
-// <archway-media-lightbox>: a modal for one review photo or video beside its review. Esc closes,
+// <archway-media-lightbox>: a modal for one review photo or video with its attribution. Esc closes,
 // ArrowLeft and ArrowRight step through the items, Tab stays inside the dialog, and focus returns
 // to the element that opened it. Video plays MP4 directly, or HLS where the browser supports it
 // natively (Safari, iOS); other browsers fall back to the MP4 source.
 
-import { CARD_CSS, LIGHTBOX_CSS } from "./styles.ts";
+import { LIGHTBOX_CSS } from "./styles.ts";
 import { ArchwayElement, define } from "./base.ts";
-import { authorName, disclosureBadges, profileLine } from "./card.ts";
-import { activeIn, append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
+import { authorName, disclosureBadges } from "./card.ts";
+import { activeIn, h, safeUrl, wrapTab } from "./dom.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
 export const LIGHTBOX_TAG = "archway-media-lightbox";
@@ -38,16 +38,16 @@ function themeOf(node: Node | null): string | null {
 interface View {
   readonly media: HTMLElement;
   readonly info: HTMLElement;
-  readonly count: HTMLElement | null;
+  readonly count: HTMLElement;
   readonly prev: HTMLElement | null;
   readonly next: HTMLElement | null;
 }
 
 export class ArchwayMediaLightbox extends ArchwayElement {
-  protected readonly css = CARD_CSS + LIGHTBOX_CSS;
+  protected readonly css = LIGHTBOX_CSS;
   #items: readonly MediaItem[] = [];
   #index = 0;
-  #options: LightboxOptions = {};
+  #showVerified = false;
   #opener: HTMLElement | null = null;
   #view: View | null = null;
   readonly #onKey = (event: KeyboardEvent) => this.#handleKey(event);
@@ -68,7 +68,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     if (theme) this.setAttribute("theme", theme);
     else this.removeAttribute("theme");
     this.#items = items;
-    this.#options = options;
+    this.#showVerified = !!options.showVerified;
     this.#index = Math.min(items.length - 1, Math.max(0, index));
     this.ownerDocument.addEventListener("keydown", this.#onKey);
     this.#build();
@@ -97,7 +97,8 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     this.#index = (this.#index + step + this.#items.length) % this.#items.length;
     this.#show();
     // The new item can replace a focused disclosure, link or video. Keep surviving controls focused.
-    if (!activeIn(this.root)) (step < 0 ? view.prev : view.next)?.focus();
+    const active = activeIn(this.root);
+    if (!active || active.hasAttribute("disabled")) view.next?.focus();
   }
 
   disconnectedCallback(): void {
@@ -117,20 +118,19 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       this.go(key === "ArrowLeft" ? -1 : 1);
     } else if (key === "Tab") {
       const focusable = this.root.querySelectorAll<HTMLElement>(
-        "button, summary, a[href], video[controls], [tabindex]:not([tabindex='-1'])",
+        "button:not(:disabled),a[href],video[controls]",
       );
       wrapTab(event, [...focusable], this.root.activeElement);
     }
   }
 
-  #stage(item: MediaItem): HTMLElement {
-    const { media, review } = item;
+  #stage({ media }: MediaItem, label: string): HTMLElement {
     if (media.kind === "image") {
       const src = safeUrl(media.url, "image");
       return src
         ? h("img", {
             src,
-            alt: `Photo from ${authorName(review)}'s review`,
+            alt: label,
             part: "lightbox-media",
           })
         : h("p", { class: "ar-empty" }, "This photo is not available.");
@@ -143,36 +143,33 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       preload: "metadata",
       poster: media.posterUrl,
       part: "lightbox-media",
-      "aria-label": `Video from ${authorName(review)}'s review`,
+      "aria-label": label,
     });
-    const nativeHls = hls !== null && video.canPlayType("application/vnd.apple.mpegurl") !== "";
-    if (nativeHls) video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
+    const type = "application/vnd.apple.mpegurl";
+    if (hls && (!mp4 || video.canPlayType(type))) video.append(h("source", { src: hls, type }));
     if (mp4 && mp4 !== hls) video.append(h("source", { src: mp4, type: "video/mp4" }));
-    if (!nativeHls && !mp4 && hls)
-      video.append(h("source", { src: hls, type: "application/vnd.apple.mpegurl" }));
     return video;
   }
 
   /** Builds the dialog once per open. `show` then fills the parts that change per item. */
   #build(): void {
     const many = this.#items.length > 1;
-    const nav = (cls: string, label: string, flip: string, step: number) =>
+    const nav = (cls: string, label: string, step: number) =>
       h(
         "button",
         {
           type: "button",
-          class: `ar-icon-btn ar-lb-nav ${cls}`,
-          "aria-label": label,
+          class: `ar-btn ${cls}`,
           onClick: () => this.go(step),
         },
-        icon(ICONS.chevronLeft, 22, flip),
+        label,
       );
     const media = h("div", { class: "ar-lb-c" });
     const info = h("div", { class: "ar-lb-c" });
-    const prev = many ? nav("ar-lb-prev", "Previous", "", -1) : null;
-    const next = many ? nav("ar-lb-next", "Next", "ar-flip", 1) : null;
+    const prev = many ? nav("ar-lb-prev", "Previous", -1) : null;
+    const next = many ? nav("ar-lb-next", "Next", 1) : null;
     // One live region for the whole open dialog, so a changed count is announced.
-    const count = many ? h("span", { class: "ar-lb-count ar-num", "aria-live": "polite" }) : null;
+    const count = h("span", { dir: "auto", class: "ar-muted ar-lb-count", "aria-live": "polite" });
     this.#view = { media, info, count, prev, next };
     this.mount(
       h(
@@ -192,22 +189,23 @@ export class ArchwayMediaLightbox extends ArchwayElement {
             "aria-modal": "true",
             "aria-label": "Review media",
           },
-          h("div", { class: "ar-lb-stage" }, media, prev, next),
+          info,
+          count,
+          media,
           h(
             "div",
-            { class: "ar-lb-side", part: "lightbox-review" },
+            { class: "ar-lb-foot" },
+            prev,
+            next,
             h(
               "button",
               {
                 type: "button",
-                class: "ar-icon-btn ar-lb-close",
-                "aria-label": "Close",
+                class: "ar-btn ar-btn-primary ar-lb-close",
                 onClick: () => this.close(),
               },
-              icon(ICONS.close, 20),
+              "Close",
             ),
-            count,
-            info,
           ),
         ),
       ),
@@ -220,35 +218,19 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     if (!item || !view) return;
     const { review } = item;
     const productUrl = safeUrl(review.productUrl, "link");
-    if (view.count) view.count.textContent = `${this.#index + 1} / ${this.#items.length}`;
-    view.media.replaceChildren(this.#stage(item));
-    view.info.replaceChildren();
-    append(view.info, [
+    view.prev?.toggleAttribute("disabled", this.#index === 0);
+    const label = `${item.media.kind === "image" ? "Photo" : "Video"} from ${authorName(review)}`;
+    view.count.textContent = `${label} · ${this.#index + 1} of ${this.#items.length}`;
+    view.media.replaceChildren(this.#stage(item, label + "'s review"));
+    const title = review.productTitle;
+    view.info.replaceChildren(
       h(
-        "div",
-        { class: "ar-lb-head" },
-        stars(review.rating, { shape: this.#options.shape ?? "star" }),
-        h("strong", null, authorName(review)),
+        "strong",
+        { dir: "auto" },
+        title && productUrl ? h("a", { href: productUrl, part: "lightbox-product" }, title) : title,
       ),
-      disclosureBadges(review, this.#options.showVerified !== false),
-      profileLine(review),
-      review.title ? h("h3", { class: "ar-lb-title", dir: "auto" }, review.title) : null,
-      h("p", { class: "ar-lb-body", dir: "auto" }, review.body),
-      h(
-        "time",
-        { class: "ar-muted", datetime: review.submittedAt },
-        formatDate(review.submittedAt, this.#options.locale),
-      ),
-      review.productTitle
-        ? h(
-            "p",
-            { class: "ar-lb-product" },
-            productUrl
-              ? h("a", { href: productUrl, part: "lightbox-product" }, review.productTitle)
-              : review.productTitle,
-          )
-        : null,
-    ]);
+      disclosureBadges(review, this.#showVerified, true),
+    );
   }
 }
 

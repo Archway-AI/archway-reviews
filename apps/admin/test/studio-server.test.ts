@@ -671,9 +671,10 @@ describe("Studio shell", () => {
     expect(html).not.toContain("Northwind Ceramics");
   });
 
-  it("shows the Finish setup cue with progress until all six steps are done", () => {
+  it("keeps setup in settings regardless of progress", () => {
     const html = renderShell({ status });
-    expect(html).toMatch(/Finish setup \(\d\/6\)/);
+    expect(html).toContain("Reviews settings");
+    expect(html).not.toContain("Finish setup");
     // The menu says how many reviews wait beside Reviews.
     const entry = /<a[^>]*href="\/reviews"[^>]*>(.*?)<\/a>/.exec(html)?.[1];
     expect(entry?.replace(/<[^>]+>/g, "")).toBe(`Reviews${status.counts.pendingModeration}`);
@@ -689,7 +690,7 @@ describe("Studio shell", () => {
     });
     try {
       expect(renderShell({ status: completeStatus(status) })).not.toContain("Finish setup");
-      expect(renderShell({ status })).toContain("Finish setup");
+      expect(renderShell({ status })).toContain("Reviews settings");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -701,7 +702,7 @@ describe("Studio shell", () => {
       status,
       location: { route: "reviews", embedded: true },
     });
-    expect(embedded).not.toContain("aui-frame");
+    expect(embedded).not.toContain('class="aui-frame"');
     expect(embedded).toContain('data-embedded-nav=""');
     expect(embedded).toContain('href="/reviews?embedded=1"');
     expect(embedded).not.toContain("<ui-nav-menu>");
@@ -713,10 +714,11 @@ describe("Studio shell", () => {
       }),
       status,
     });
-    expect(shopify).not.toContain("aui-frame");
+    expect(shopify).not.toContain('class="aui-frame"');
     expect(shopify).toContain("<ui-nav-menu>");
     expect(shopify).toContain('<a href="/" rel="home">Overview</a>');
-    expect(shopify).not.toContain("data-embedded-nav");
+    expect(shopify).toContain("data-embedded-nav");
+    expect(shopify.split("data-embedded-nav")[1]?.split("</nav>")[0]).toContain("Settings");
     // Reviews as its own Shopify app: "/" is Reviews itself, so there is nothing to go back to.
     expect(shopify).not.toContain("All apps");
     expect(embedded).not.toContain("All apps");
@@ -782,8 +784,12 @@ describe("Studio shell", () => {
   });
 
   it("offers a way back in focus mode", () => {
-    const widgets = renderShell({ status, location: { route: "widgets", focus: true } });
-    expect(widgets).toContain("Back to Widgets");
+    const widgets = renderShell({
+      status,
+      views: STUDIO_VIEWS,
+      location: { route: "widgets", focus: true },
+    });
+    expect(widgets).toContain("Exit focus mode");
     const settings = renderShell({
       status,
       location: { route: "settings", tab: "config", focus: true },

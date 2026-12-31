@@ -200,3 +200,12 @@ export function shouldCollapseOverviewSetup(input: {
 }): boolean {
   return input.publishedReviews > 0 || input.shadowMode;
 }
+
+export function resolveOperatorEmail(token: string | null, frame: ConsoleFrameState) {
+  const record = asRecord(frame);
+  return (
+    nonEmptyDisplay(readJwtDisplayClaims(token)["email"]) ??
+    nonEmptyDisplay(asRecord(record.user ?? record.operator)["email"]) ??
+    undefined
+  );
+}

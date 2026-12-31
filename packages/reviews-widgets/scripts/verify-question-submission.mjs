@@ -123,7 +123,8 @@ export async function verifyQuestionForms(out, shops) {
               window.questions.push(event.detail),
             );
           });
-          await review.locator("#ar-tab-reviews").press("ArrowRight");
+          await review.locator(".ar-hub[role=region] > .ar-box").waitFor();
+          await review.locator("#ar-panel-qa[role=region]").waitFor();
           const toggle = review.getByRole("button", { name: "Ask a question", exact: true });
           await toggle.waitFor();
           assert.equal(forms, 0);
@@ -181,7 +182,10 @@ export async function verifyQuestionForms(out, shops) {
           await accepted;
           if (width === 390) await page.locator("#after").focus();
           approve.resolve();
-          await review.getByRole("status").filter({ hasText: "Thanks!" }).waitFor();
+          await review
+            .getByRole("status")
+            .filter({ hasText: "Question received. The store checks it before it can appear." })
+            .waitFor();
           assert(await focused(width === 390 ? page.locator("#after") : toggle));
           const { submissionId } = attempts[0];
           assert.match(submissionId, /^[a-f0-9-]{36}$/);

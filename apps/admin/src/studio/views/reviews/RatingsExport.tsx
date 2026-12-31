@@ -17,12 +17,12 @@ export function RatingsExport({
   total: number;
 }) {
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [messages, setMessages] = useState({ ratings: "", rows: "" });
   const epoch = useRef(0);
   const key = JSON.stringify(options);
   useEffect(() => {
     setBusy(false);
-    setMessage("");
+    setMessages({ ratings: "", rows: "" });
     return () => {
       epoch.current++;
     };
@@ -31,7 +31,8 @@ export function RatingsExport({
     if (busy) return;
     const token = ++epoch.current;
     setBusy(true);
-    setMessage("");
+    const setMessage = (text: string) => setMessages((current) => ({ ...current, [format]: text }));
+    setMessage("Preparing file…");
     try {
       const { limit, offset, ...filters } = options;
       void limit;
@@ -75,34 +76,46 @@ export function RatingsExport({
     }
   };
   return (
-    <div className="grid gap-2 text-xs text-ds-muted sm:grid-cols-[auto_1fr] sm:items-center [&>button]:justify-self-start">
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void download("ratings")}>
-        Export ratings
-      </Button>
-      <span>
-        Star counts for all matches, by product and store.
-        {options.state !== "published" ? " Choose Published to compare live ratings." : ""}
-      </span>
+    <div className="my-3 grid gap-3 text-[13px] leading-[18px] text-ds-muted sm:grid-cols-2">
+      <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
+        <h3 className="text-sm font-medium text-ds-foreground">Ratings</h3>
+        <p>
+          Star counts for all matches, by product and store.
+          {options.state !== "published" ? " Choose Published to compare live ratings." : ""}
+        </p>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy}
+          onClick={() => void download("ratings")}
+        >
+          Export ratings
+        </Button>
+        <p role="status">{messages.ratings}</p>
+      </section>
       {typeof client.exportReviewRows === "function" && (
-        <>
+        <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
+          <h3 className="text-sm font-medium text-ds-foreground">Review index</h3>
+          <p>
+            Review IDs, products, dates, states, revisions and stars. Excludes buyer details and
+            text.
+          </p>
+          <p>
+            {total > REVIEW_EXPORT_LIMIT ? "Narrow the filters to " : "Export up to "}
+            {REVIEW_EXPORT_LIMIT.toLocaleString("en-US")}
+            {total > REVIEW_EXPORT_LIMIT ? " reviews or fewer." : " matching reviews."}
+          </p>
           <Button
             size="sm"
-            variant="ghost"
+            variant="secondary"
             disabled={busy || total > REVIEW_EXPORT_LIMIT}
             onClick={() => void download("rows")}
           >
             Export review index
           </Button>
-          <span>
-            {total > REVIEW_EXPORT_LIMIT
-              ? "Narrow the filters to 5,000 reviews or fewer."
-              : "Review IDs, products, dates, states, revisions and stars. Excludes buyer details and text."}
-          </span>
-        </>
+          <p role="status">{messages.rows}</p>
+        </section>
       )}
-      <span className="sm:col-span-2" role="status">
-        {busy ? "Preparing file…" : message}
-      </span>
     </div>
   );
 }

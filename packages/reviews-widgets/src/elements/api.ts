@@ -74,13 +74,6 @@ export interface SubmitReviewResult {
   readonly uploadToken: string | null;
 }
 
-/** Upload limits the form enforces before sending. The API enforces its own. */
-export const MEDIA_LIMITS = {
-  maxFiles: 5,
-  maxImageBytes: 10_000_000,
-  maxVideoBytes: 100_000_000,
-} as const;
-
 /** Abuse report reasons, exactly as the API accepts them. */
 export const REPORT_REASONS = [
   ["spam", "Spam or advertising"],

@@ -1,4 +1,5 @@
-import { Button, Switch } from "@archwayai/ui";
+import { SelectField as Choice } from "@archwayai/ui";
+import { Button, Checkbox, Switch } from "@archwayai/ui";
 import { useId } from "react";
 import { BUILTIN_TRUST_ICONS } from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
@@ -31,6 +32,7 @@ export function TextField(props: {
       {(id) =>
         props.multiline ? (
           <textarea
+            aria-invalid={!!props.error}
             id={id}
             rows={3}
             className={className}
@@ -39,6 +41,7 @@ export function TextField(props: {
           />
         ) : (
           <input
+            aria-invalid={!!props.error}
             id={id}
             className={className}
             value={props.value}
@@ -51,6 +54,7 @@ export function TextField(props: {
 }
 
 export function NumberField(props: {
+  readonly unit?: string;
   readonly label: string;
   readonly value: number;
   readonly onChange: (value: number) => void;
@@ -64,17 +68,20 @@ export function NumberField(props: {
       {...(props.hint ? { hint: props.hint } : {})}
     >
       {(id) => (
-        <input
-          id={id}
-          type="number"
-          inputMode="numeric"
-          className={`${inputClass} tabular-nums sm:max-w-32`}
-          value={Number.isFinite(props.value) ? props.value : ""}
-          onChange={(event) => {
-            const raw = event.currentTarget.value;
-            props.onChange(raw === "" ? Number.NaN : Number(raw));
-          }}
-        />
+        <span className="flex items-center gap-2">
+          <input
+            id={id}
+            type="number"
+            inputMode="numeric"
+            className={`${inputClass} tabular-nums sm:max-w-32`}
+            value={Number.isFinite(props.value) ? props.value : ""}
+            onChange={(event) => {
+              const raw = event.currentTarget.value;
+              props.onChange(raw === "" ? Number.NaN : Number(raw));
+            }}
+          />
+          {props.unit}
+        </span>
       )}
     </Field>
   );
@@ -95,18 +102,12 @@ export function SelectField<T extends string>(props: {
       {...(props.hint ? { hint: props.hint } : {})}
     >
       {(id) => (
-        <select
+        <Choice
           id={id}
-          className={inputClass}
           value={props.value}
-          onChange={(event) => props.onChange(event.currentTarget.value as T)}
-        >
-          {props.options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+          options={props.options}
+          onValueChange={(v) => props.onChange(v as T)}
+        />
       )}
     </Field>
   );
@@ -149,7 +150,7 @@ function ColorField(props: {
           />
           <input
             id={id}
-            className={`${inputClass} font-mono text-xs sm:max-w-32`}
+            className={`${inputClass} sm:max-w-32`}
             value={props.value}
             onChange={(event) => props.onChange(event.currentTarget.value as `#${string}`)}
           />
@@ -168,15 +169,15 @@ function RatingBannerFields(props: {
   return (
     <>
       <TextField
-        label="Banner text"
+        label="Text"
         hint="Use {count} for the number of reviews and {score} for the rating."
         value={block.labelTemplate}
         error={errors.labelTemplate}
         onChange={(labelTemplate) => onChange({ ...block, labelTemplate })}
       />
-      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+      <div className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(145px,100%),1fr))] gap-3">
         <SelectField
-          label="Star style"
+          label="Stars"
           value={block.starStyle}
           options={[
             { value: "stars", label: "Stars" },
@@ -185,10 +186,10 @@ function RatingBannerFields(props: {
           onChange={(starStyle) => onChange({ ...block, starStyle })}
         />
         <SelectField
-          label="Review count"
+          label="Count"
           value={block.countFormat}
           options={[
-            { value: "exact", label: "Exact, like 1,234" },
+            { value: "exact", label: "Exact" },
             { value: "rounded_floor_plus", label: "Rounded down, like 1,200+" },
           ]}
           onChange={(countFormat) => onChange({ ...block, countFormat })}
@@ -200,25 +201,26 @@ function RatingBannerFields(props: {
           onChange={(starColor) => onChange({ ...block, starColor })}
         />
         <ColorField
-          label="Background color"
+          label="Background"
           value={block.backgroundColor}
           error={errors.backgroundColor}
           onChange={(backgroundColor) => onChange({ ...block, backgroundColor })}
         />
       </div>
       <NumberField
-        label="Fewest reviews to show the banner"
-        hint="The banner stays hidden until the store has this many reviews."
+        label="Fewest reviews to show it"
+        hint="Hidden until you have this many."
         value={block.minReviewsToShow}
         error={errors.minReviewsToShow}
         onChange={(minReviewsToShow) => onChange({ ...block, minReviewsToShow })}
       />
-      <ToggleField
-        label="Verified buyers only"
-        description="Count only reviews from customers who bought."
-        checked={block.verifiedOnly === true}
-        onChange={(verifiedOnly) => onChange({ ...block, verifiedOnly })}
-      />
+      <label className="flex items-center gap-2 text-sm">
+        <Checkbox
+          checked={block.verifiedOnly === true}
+          onCheckedChange={(value) => onChange({ ...block, verifiedOnly: value === true })}
+        />
+        Count verified buyers only
+      </label>
     </>
   );
 }
@@ -256,7 +258,7 @@ function TrustItemFields(props: {
       className="min-w-0 space-y-3 rounded-ds-sm border border-ds-line bg-ds-card p-3"
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
-        <p className="text-sm font-medium text-ds-foreground">Item {n}</p>
+        <p className="text-[15px] font-semibold text-ds-foreground">Item {n}</p>
         <Button
           size="sm"
           variant="ghost"
@@ -264,11 +266,11 @@ function TrustItemFields(props: {
           disabled={!props.canRemove}
           onClick={props.onRemove}
         >
-          Remove
+          Remove item
         </Button>
       </div>
       <SelectField
-        label={`Item ${n} icon`}
+        label="Icon"
         value={custom ? "custom" : (item.icon as string)}
         options={ICON_OPTIONS}
         onChange={(icon) =>
@@ -282,16 +284,16 @@ function TrustItemFields(props: {
         }
       />
       {custom ? (
-        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <div className="grid min-w-0 gap-3">
           <TextField
-            label={`Item ${n} image address`}
+            label="Image address"
             mono
             value={custom.url}
             error={errors[`items.${index}.iconUrl`]}
             onChange={(url) => onChange({ ...item, icon: { ...custom, url } })}
           />
           <TextField
-            label={`Item ${n} image description`}
+            label="Image description"
             value={custom.alt}
             error={errors[`items.${index}.iconAlt`]}
             onChange={(alt) => onChange({ ...item, icon: { ...custom, alt } })}
@@ -299,13 +301,13 @@ function TrustItemFields(props: {
         </div>
       ) : null}
       <TextField
-        label={`Item ${n} title`}
+        label="Title"
         value={item.title}
         error={errors[`items.${index}.title`]}
         onChange={(title) => onChange({ ...item, title })}
       />
       <TextField
-        label={`Item ${n} subtitle`}
+        label="Subtitle"
         value={item.subtitle}
         error={errors[`items.${index}.subtitle`]}
         onChange={(subtitle) => onChange({ ...item, subtitle })}
@@ -331,6 +333,16 @@ function TrustGridFields(props: {
           { value: "1", label: "One column" },
         ]}
         onChange={(columns) => onChange({ ...block, columns: columns === "1" ? 1 : 2 })}
+      />
+      <TextField
+        label="Heading (optional)"
+        hint="Optional. Leave empty for no heading."
+        value={block.heading ?? ""}
+        error={errors.heading}
+        onChange={(heading) => {
+          const { heading: _old, ...rest } = block;
+          onChange(heading === "" ? rest : { ...rest, heading });
+        }}
       />
       <ol className="min-w-0 space-y-3">
         {block.items.map((item, index) => (
@@ -380,7 +392,7 @@ function QuoteCardFields(props: {
           onChange(heading === "" ? rest : { ...rest, heading });
         }}
       />
-      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-4">
         <SelectField
           label="Which review to quote"
           value={block.matchMode}
@@ -407,12 +419,18 @@ function QuoteCardFields(props: {
         error={errors.maxBodyChars}
         onChange={(maxBodyChars) => onChange({ ...block, maxBodyChars })}
       />
-      <ToggleField
-        label="Verified buyers only"
-        description="Quote only reviews from customers who bought."
-        checked={block.verifiedOnly}
-        onChange={(verifiedOnly) => onChange({ ...block, verifiedOnly })}
-      />
+      <label className="flex items-start gap-2 text-sm">
+        <Checkbox
+          checked={block.verifiedOnly}
+          onCheckedChange={(checked) => onChange({ ...block, verifiedOnly: checked === true })}
+        />
+        <span>
+          Verified buyers only
+          <span className="block text-[13px] text-ds-muted">
+            Quote only reviews from customers who bought.
+          </span>
+        </span>
+      </label>
     </>
   );
 }
@@ -461,7 +479,10 @@ export function BlockFields(props: {
 }) {
   const { block, errors, onChange } = props;
   return (
-    <div data-block-editor={block.type} className="min-w-0 space-y-4">
+    <div
+      data-block-editor={block.type}
+      className="min-w-0 space-y-4 pb-5 [scroll-margin-bottom:5rem] [&_button]:scroll-mb-24"
+    >
       {block.type === "rating_banner" ? (
         <RatingBannerFields block={block} errors={errors} onChange={onChange} />
       ) : block.type === "trust_grid" ? (

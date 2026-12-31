@@ -90,7 +90,7 @@ it("escalates and clears a pending review without a decision or a public reply",
   click(byText(card(), "button", "Escalate"));
   await settle();
   expect(publishSelected().disabled).toBe(true);
-  for (const label of ["Publish", "Reject…", "Escalate"])
+  for (const label of ["Publish", "Reject", "Escalate"])
     expect(byText<HTMLButtonElement>(card(), "button", label).disabled).toBe(true);
   await act(async () => delay.resolve());
   expect(publishSelected().disabled).toBe(false);
@@ -239,8 +239,11 @@ async function openVerifiedQueue() {
     ),
   );
   await settle();
-  click(byText(container, "button", "Unassigned escalations"));
+  click(byText(container, "button", "Filter"));
+  click(byText(document.body, "button", "Unassigned escalations"));
   await settle();
+  click(byText(document.body, "button", "Cards"));
+  click(byText(document.body, "button", "Done"));
   const card = () => container.querySelector<HTMLElement>(`[data-review-card="${sampleId}"]`);
   click(byText(card()!, "button", "Reply"));
   await settle();
@@ -343,7 +346,7 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
   const write = client.saveReviewFollowUp;
   const saves = vi.spyOn(client, "saveReviewFollowUp");
   const send = vi.spyOn(client, "postReply");
-  const reply = textareaByLabel(drawer, "Your reply");
+  const reply = textareaByLabel(drawer, "Reply");
   setValue(reply, "Unsent draft");
   for (const action of ["Assign to me", "Hand off to team"]) {
     const pending = deferred<void>();
@@ -366,7 +369,7 @@ it("keeps a verified drawer, draft and filters through claim and handoff until t
     expect(drawer.isConnected).toBe(true);
     expect(document.activeElement).toBe(action === "Assign to me" ? save : reply);
     expect(save.hasAttribute("aria-disabled")).toBe(false);
-    expect(textareaByLabel(drawer, "Your reply").value).toBe("Unsent draft");
+    expect(textareaByLabel(drawer, "Reply").value).toBe("Unsent draft");
     expect(setup).toHaveBeenCalledOnce();
     expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
     expect(Boolean(card())).toBe(action === "Hand off to team");
@@ -604,7 +607,7 @@ it("checks again for a colleague’s handoff when the empty queue is reopened", 
     expect(list).toHaveBeenCalledExactlyOnceWith(queueOptions);
   };
   await open();
-  expect(view.container.querySelector("[data-review-card]")).toBeNull();
+  expect(view.container.querySelector("[data-decided-row]")).toBeNull();
   await client.saveReviewFollowUp(sampleId, {
     version: 0,
     tags: [],
@@ -620,7 +623,7 @@ it("checks again for a colleague’s handoff when the empty queue is reopened", 
     note: "",
   });
   await open();
-  expect(view.container.querySelector("[data-review-card]")?.getAttribute("data-review-card")).toBe(
+  expect(view.container.querySelector("[data-decided-row]")?.getAttribute("data-decided-row")).toBe(
     sampleId,
   );
 });
@@ -700,4 +703,22 @@ it("keeps private team content and saved selections closed for a mismatched stor
   expect(view.container.textContent).not.toContain("Open team follow-up");
   expect(view.container.textContent).not.toContain("Unassigned escalations");
   expect(view.container.textContent).not.toContain("Preview update");
+});
+
+it("offers saved view recovery above the closed filters", async () => {
+  const client = createSampleReviewsAdminClient();
+  const load = vi.spyOn(client, "getReviewViews").mockRejectedValueOnce(new Error("offline"));
+  const runtime = runtimeFor(client);
+  const view = mount(<ReviewsView />, {
+    runtime: { ...runtime, location: { ...runtime.location, tab: "published" } },
+  });
+  mounted.push(view);
+  await settle();
+  const reload = byText(view.container, "button", "Reload views");
+  expect(reload.closest('[role="alert"]')?.textContent).toContain("Could not load saved views");
+  expect(reload.closest("details, .hidden")).toBeNull();
+  click(reload);
+  await settle();
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(view.container.textContent).not.toContain("Could not load saved views");
 });

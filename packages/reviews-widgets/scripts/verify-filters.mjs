@@ -127,7 +127,9 @@ try {
       true,
     );
     assert.equal(
-      await page.locator(".ar-hub[role=region]").evaluate((el) => getComputedStyle(el).direction),
+      await page
+        .locator("#ar-panel-reviews[role=region]")
+        .evaluate((el) => getComputedStyle(el).direction),
       locale === "ar" ? "rtl" : "ltr",
     );
     await variants.focus();
@@ -208,7 +210,7 @@ try {
     assert.equal(api.calls.filter((c) => c.path.endsWith("/reviews")).length, listRequests);
     await page.locator("[data-k=all]").press("Enter");
     await page.locator("#review-review-0").waitFor();
-    await variants.press("Tab");
+    await variants.press("Shift+Tab");
     assert.equal(await order.evaluate((el) => el.matches(":focus")), true);
     await order.selectOption({ label: words.sort_highest_rating });
     await page.locator(".ar-card[data-rating='5']:first-child").waitFor();

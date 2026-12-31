@@ -91,6 +91,7 @@ function fieldProblems(block: CheckoutCroBlockSpec): Record<string, string> {
       ]);
     case "trust_grid":
       return collect([
+        ["heading", block.heading === undefined ? null : textProblem(block.heading, 1, 80)],
         ["items", block.items.length >= 2 && block.items.length <= 6 ? null : "Add 2 to 6 items."],
         ...block.items.flatMap((item, i) => [
           [`items.${i}.title`, textProblem(item.title, 1, 60)] as const,

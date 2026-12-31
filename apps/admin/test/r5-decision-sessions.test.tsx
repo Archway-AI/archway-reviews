@@ -30,10 +30,11 @@ type Decided = Awaited<ReturnType<ReviewsAdminClient["decideReview"]>>;
 
 const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]');
 
-const drawer = () => document.body.querySelector<HTMLElement>("[data-review-drawer]");
+const drawer = () =>
+  document.body.querySelector<HTMLElement>(".aui-side-panel:has([data-review-drawer])");
 const nested = () =>
   [...document.body.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
-    (element) => !element.hasAttribute("data-review-drawer"),
+    (element) => !element.classList.contains("aui-side-panel"),
   ) ?? null;
 
 function pressEscape() {
@@ -69,21 +70,23 @@ describe("P2-14 a delayed decision closes only its own drawer session", () => {
     click(view.container.querySelector(`[data-decided-row="${a.id}"]`) as HTMLElement);
     await settle();
     click(byText(dialog() as HTMLElement, "button", "Revert"));
-    click(byText(dialog() as HTMLElement, "button", "Yes, revert"));
+    click(byText(nested() as HTMLElement, "button", "Yes, revert"));
     expect(decideReview).toHaveBeenCalledOnce();
+    click(byText(nested() as HTMLElement, "button", "Cancel"));
+    await settle();
     pressEscape();
     await settle();
     expect(dialog()).toBeNull();
 
     click(view.container.querySelector(`[data-decided-row="${b.id}"]`) as HTMLElement);
     await settle();
-    setValue(textareaByLabel(document.body, "Your reply"), "Thanks for writing in.");
+    setValue(textareaByLabel(drawer()!, "Reply"), "Thanks for writing in.");
 
     gate.resolve({} as Decided);
     await settle();
 
     expect(dialog()?.textContent).toContain(b.title);
-    expect(textareaByLabel(document.body, "Your reply").value).toBe("Thanks for writing in.");
+    expect(textareaByLabel(drawer()!, "Reply").value).toBe("Thanks for writing in.");
     expect(errors.mock.calls.flat().join(" ")).not.toContain("children with the same key");
   });
 });
@@ -108,7 +111,7 @@ describe("P2-14 a delayed rejection closes only its own evidence session", () =>
       setValue(open.querySelector("textarea") as HTMLTextAreaElement, note);
     };
 
-    click(byText(card(a.review.id), "button", "Reject…"));
+    click(byText(card(a.review.id), "button", "Reject"));
     fillNote("The same text was posted on several other products.");
     click(byText(dialog() as HTMLElement, "button", "Reject review"));
     expect(decideReview).toHaveBeenCalledOnce();
@@ -116,9 +119,9 @@ describe("P2-14 a delayed rejection closes only its own evidence session", () =>
     await settle();
     expect(dialog()).toBeNull();
 
-    click(byText(card(b.review.id), "button", "Reject…"));
+    click(byText(card(b.review.id), "button", "Reject"));
     fillNote("This one reads like a paid placement from a reseller.");
-    const rejectButton = (id: string) => byText(card(id), "button", "Reject…") as HTMLButtonElement;
+    const rejectButton = (id: string) => byText(card(id), "button", "Reject") as HTMLButtonElement;
     expect(rejectButton(a.review.id).disabled).toBe(true);
     expect(rejectButton(b.review.id).disabled).toBe(false);
 
@@ -142,7 +145,7 @@ describe("R5-8 the moderator note matches the server cap", () => {
     mounted.push(view);
     await settle();
     const card = view.container.querySelector<HTMLElement>(`[data-queue-item="${a.review.id}"]`);
-    click(byText(card as HTMLElement, "button", "Reject…"));
+    click(byText(card as HTMLElement, "button", "Reject"));
     const open = dialog() as HTMLElement;
     selectValue(open.querySelector("select") as HTMLSelectElement, "fake");
     selectValue(open.querySelectorAll("select")[1] as HTMLSelectElement, "note");
@@ -173,7 +176,7 @@ describe("P2-10 a canceled nested decision never closes the drawer's replacement
       setValue(open.querySelector("textarea") as HTMLTextAreaElement, note);
     };
     const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", /Change reason|Saving…/);
+      byText<HTMLButtonElement>(nested() as HTMLElement, "button", /Save reason|Saving…/);
 
     click(view.container.querySelector(`[data-decided-row="${a.id}"]`) as HTMLElement);
     await settle();
@@ -187,7 +190,7 @@ describe("P2-10 a canceled nested decision never closes the drawer's replacement
 
     click(byText(drawer() as HTMLElement, "button", "Change reason"));
     fillNote("This one reads like a paid placement from a reseller.");
-    expect(submit().textContent).toBe("Change reason");
+    expect(submit().textContent).toBe("Save reason");
 
     gate.resolve({} as Decided);
     await settle();
@@ -234,14 +237,14 @@ describe("R7 P2-09 a drawer refresh never silently retargets a nested decision",
     [
       "Hide",
       "published",
-      "Hide review",
+      "Hide",
       (item) => ({ ...item, revisionN: item.revisionN + 1 }),
       (item) => ({ action: "unpublish", revision: item.revisionN }),
     ],
     [
       "Change reason",
       "rejected",
-      "Change reason",
+      "Save reason",
       (item) => ({ ...item, decision: { ...item.decision, id: `${item.decision.id}-next` } }),
       (item) => ({ action: "change_reason", decisionId: item.decision.id }),
     ],
@@ -320,14 +323,14 @@ describe("R7 P2-10 Revert never inherits a nested decision's pending state", () 
     await settle();
     click(byText(drawer() as HTMLElement, "button", "Change reason"));
     fillNestedNote(NOTE);
-    click(byText(nested() as HTMLElement, "button", "Change reason"));
+    click(byText(nested() as HTMLElement, "button", "Save reason"));
     expect(decideReview).toHaveBeenCalledOnce();
     click(byText(nested() as HTMLElement, "button", "Cancel"));
     await settle();
     expect(nested()).toBeNull();
 
     click(byText(drawer() as HTMLElement, "button", "Revert"));
-    const confirm = byText<HTMLButtonElement>(drawer() as HTMLElement, "button", "Yes, revert");
+    const confirm = byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Yes, revert");
     expect(confirm.disabled).toBe(false);
     click(confirm);
     expect(decideReview).toHaveBeenCalledTimes(2);
@@ -369,7 +372,7 @@ describe("R8 P2-02 Revert confirms only the decision it was opened for", () => {
     });
     await settle();
     const confirm = () =>
-      byText<HTMLButtonElement>(drawer() as HTMLElement, "button", "Yes, revert");
+      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Yes, revert");
 
     openDrawer(view, a.id);
     await settle();
@@ -378,12 +381,12 @@ describe("R8 P2-02 Revert confirms only the decision it was opened for", () => {
     view.refresh();
     await settle();
 
-    expect(drawer()?.textContent).toContain(CHANGED);
+    expect(nested()?.textContent).toContain(CHANGED);
     expect(confirm().disabled).toBe(true);
     click(confirm());
     expect(decideReview).not.toHaveBeenCalled();
 
-    click(byText(drawer() as HTMLElement, "button", "Refresh target"));
+    click(byText(nested() as HTMLElement, "button", "Refresh target"));
     expect(confirm().disabled).toBe(false);
     click(confirm());
     expect(decideReview).toHaveBeenCalledWith(a.id, {
@@ -408,7 +411,7 @@ describe("R8 P2-03 a cleared screening flag counts as target drift", () => {
     });
     await settle();
     const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Change reason");
+      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Save reason");
 
     openDrawer(view, item.id);
     await settle();
@@ -440,8 +443,7 @@ describe("R8 P2-05 Refresh never adopts a target the open action no longer appli
       decideReview,
     });
     await settle();
-    const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Hide review");
+    const submit = () => byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Hide");
 
     openDrawer(view, original.id);
     await settle();
@@ -485,7 +487,7 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
     });
     await settle();
     const submit = () =>
-      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Change reason");
+      byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Save reason");
 
     openDrawer(view, a.id);
     await settle();
@@ -506,6 +508,31 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
     expect(nested()).toBeNull();
     expect(drawer()).toBeNull();
     expect(decideReview).not.toHaveBeenCalled();
+  });
+
+  it("explains disabled Hide and offers Retry with History still closed", async () => {
+    const { page, item } = await decidedSample("published");
+    let items = [item];
+    const view = mountRefreshable(<DecidedTab />, {
+      ...sample,
+      listDecidedReviews: async () => ({ ...page, items }),
+      getDecidedReview: async () => {
+        throw new Error("offline");
+      },
+    });
+    await settle();
+    openDrawer(view, item.id);
+    await settle();
+    items = [];
+    view.refresh();
+    await settle();
+
+    const panel = drawer()!;
+    expect(byText<HTMLButtonElement>(panel, "button", "Hide").disabled).toBe(true);
+    expect(byText(panel, "summary", "History and details").closest("details")?.open).toBe(false);
+    const notice = byText(panel, "p", "We couldn't check this review's latest status.");
+    expect(notice.closest("details:not([open])")).toBeNull();
+    expect(byText(panel, "button", "Try again").closest("details:not([open])")).toBeNull();
   });
 
   it("adopts the reloaded review when it moved to another page, with Retry after a failed check", async () => {
@@ -537,7 +564,7 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
     expect(drawer()?.textContent).toContain("We couldn't check this review's latest status.");
     expect(revert().disabled).toBe(true);
 
-    click(byText(drawer() as HTMLElement, "button", "Retry"));
+    click(byText(drawer() as HTMLElement, "button", "Try again"));
     await settle();
     expect(getDecidedReview).toHaveBeenCalledTimes(2);
     expect(drawer()?.textContent).toContain(CHECKING);
@@ -549,7 +576,7 @@ describe("R8 P2-04 a review that leaves the decided page is rechecked before any
     expect(drawer()?.textContent).not.toContain(CHECKING);
     expect(revert().disabled).toBe(false);
     click(revert());
-    click(byText(drawer() as HTMLElement, "button", "Yes, revert"));
+    click(byText(nested() as HTMLElement, "button", "Yes, revert"));
     expect(decideReview).toHaveBeenCalledWith(a.id, {
       decision: { action: "revert", decisionId: a.decision.id },
       commandId: expect.any(String),
@@ -588,39 +615,54 @@ describe("AI reply approval needs the current review", () => {
       openDrawer(view, item.id);
       await settle();
       const button = (name: string) => byText<HTMLButtonElement>(drawer()!, "button", name);
-      click(button("Draft with AI"));
+      click(button("Draft reply"));
       await settle();
       const check = () =>
         byText(drawer()!, "label", /I checked this reply/).querySelector<HTMLButtonElement>(
           '[role="checkbox"]',
         )!;
       click(check());
-      expect(button("Send reply").disabled).toBe(false);
-      const draft = textareaByLabel(drawer()!, "Your reply").value;
+      expect(button("Post reply").disabled).toBe(false);
+      expect(button("Post reply").dataset.variant).toBe("primary");
+      expect(button("Issue reward").dataset.variant).toBe("secondary");
+      expect(button("Save attributes").dataset.variant).toBe("secondary");
+      const draft = textareaByLabel(drawer()!, "Reply").value;
       view.refresh();
       await settle();
       const blocked = () => {
-        expect(button("Draft with AI").disabled).toBe(true);
+        expect(button("Draft reply").disabled).toBe(true);
         expect(check().disabled).toBe(true);
-        expect(button("Send reply").disabled).toBe(true);
-        click(button("Send reply"));
-        click(button("Draft with AI"));
+        expect(button("Post reply").disabled).toBe(true);
+        click(button("Post reply"));
+        click(button("Draft reply"));
         expect(draftAiReply).toHaveBeenCalledOnce();
         expect(postReply).not.toHaveBeenCalled();
       };
+      const reward = () => button("Issue reward");
       blocked();
+      expect(reward().disabled).toBe(true);
+      expect(reward().previousElementSibling?.textContent).toContain("Checking");
       (read === "list" ? list : single).reject(new Error("offline"));
       await settle();
       blocked();
-      if (read === "list") view.refresh();
-      else click(button("Retry"));
+      expect(reward().disabled).toBe(true);
+      expect(reward().previousElementSibling?.querySelector('[role="status"]')?.textContent).toBe(
+        read === "list"
+          ? "Rewards are paused because the review list could not be refreshed."
+          : "Rewards are paused because this review’s latest status could not be checked.",
+      );
+      const retry = button(read === "list" ? "Refresh review list" : "Recheck review");
+      expect(reward().previousElementSibling?.contains(retry)).toBe(true);
+      click(retry);
       await settle();
-      expect(button("Draft with AI").disabled).toBe(false);
-      expect(textareaByLabel(drawer()!, "Your reply").value).toBe(draft);
+      expect(document.activeElement?.textContent).toBe("Thank-you reward");
+      expect(button("Draft reply").disabled).toBe(false);
+      expect(reward().disabled).toBe(false);
+      expect(textareaByLabel(drawer()!, "Reply").value).toBe(draft);
       expect(check().getAttribute("aria-checked")).toBe("false");
-      expect(button("Send reply").disabled).toBe(true);
+      expect(button("Post reply").disabled).toBe(true);
       click(check());
-      expect(button("Send reply").disabled).toBe(false);
+      expect(button("Post reply").disabled).toBe(false);
     },
   );
 });
@@ -649,7 +691,7 @@ async function openUnlistedDraft(getDecidedReview: ReviewsAdminClient["getDecide
 const draftNote = () =>
   ((nested() as HTMLElement).querySelector("textarea") as HTMLTextAreaElement).value;
 const submitChange = () =>
-  byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Change reason");
+  byText<HTMLButtonElement>(nested() as HTMLElement, "button", "Save reason");
 
 describe("R9 P2-01 only a genuine review_undecided 409 closes a drawer under recheck", () => {
   it("keeps the open draft with Retry after a transient 409", async () => {
@@ -667,7 +709,7 @@ describe("R9 P2-01 only a genuine review_undecided 409 closes a drawer under rec
     click(submitChange());
     expect(decideReview).not.toHaveBeenCalled();
 
-    click(byText(document.body, "button", "Retry"));
+    click(byText(document.body, "button", "Try again"));
     await settle();
     expect(getDecidedReview).toHaveBeenCalledTimes(2);
     expect(nested()).toBeNull();
@@ -693,7 +735,7 @@ describe("R9 P2-02 a recheck never adopts another review's detail", () => {
     expect(submitChange().disabled).toBe(true);
     click(submitChange());
     expect(decideReview).not.toHaveBeenCalled();
-    expect(byText(document.body, "button", "Retry")).toBeTruthy();
+    expect(byText(document.body, "button", "Try again")).toBeTruthy();
   });
 });
 
@@ -776,4 +818,110 @@ describe("R11 P2-02 a refreshed list matches the open review UUID in any case", 
     expect(draftNote()).toBe(NOTE);
     expect(submitChange().disabled).toBe(false);
   });
+});
+
+it("blocks a stale decision until Retry reads that review and clears outdated evidence", async () => {
+  const { page, item } = await decidedSample("published");
+  const getDecidedReview = vi.fn(sample.getDecidedReview);
+  const view = mountRefreshable(<DecidedTab />, {
+    ...sample,
+    listDecidedReviews: async () => ({ ...page, items: [item], total: 1 }),
+    getDecidedReview,
+    decideReview: async () => {
+      throw new ReviewsAdminApiError(409, "stale_revision", "Changed");
+    },
+  });
+  await settle();
+  openDrawer(view, item.id);
+  await settle();
+  click(byText(drawer()!, "button", "Hide"));
+  fillNestedNote(NOTE);
+  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide");
+  click(save);
+  await settle();
+  expect(save.textContent).toBe("Hide review");
+  expect(save.disabled).toBe(true);
+  click(byText(nested()!, "button", "Try again"));
+  await settle();
+  expect(getDecidedReview).toHaveBeenCalledWith(item.id);
+  expect(nested()?.textContent).not.toContain(NOTE);
+  expect(nested()?.querySelector("textarea")?.value ?? "").toBe("");
+  expect(byText<HTMLButtonElement>(nested()!, "button", "Hide").disabled).toBe(true);
+});
+
+it("shows the configured amount and media requirement before issuing a reward", async () => {
+  const program = await sample.getIncentiveProgram();
+  const issueIncentive = vi.fn();
+  const view = mount(<DecidedTab />, {
+    client: {
+      ...sample,
+      issueIncentive,
+      getIncentiveProgram: async () => ({
+        ...program,
+        enabled: true,
+        rewardType: "percentage_off",
+        rewardValue: 12,
+        requireMedia: true,
+      }),
+    },
+  });
+  mounted.push(view);
+  await settle();
+  click(view.container.querySelector("[data-decided-row]") as HTMLElement);
+  await settle();
+  expect(drawer()?.textContent).toContain("12% off");
+  expect(drawer()?.textContent).toContain("Requires a photo or video");
+  expect(issueIncentive).not.toHaveBeenCalled();
+});
+it("keeps a refused hide visible on the review and disables another attempt", async () => {
+  const { page, item } = await decidedSample("published");
+  const getDecidedReview = vi.fn(sample.getDecidedReview);
+  const view = mountRefreshable(<DecidedTab />, {
+    ...sample,
+    listDecidedReviews: async () => ({ ...page, items: [item], total: 1 }),
+    getDecidedReview,
+    decideReview: async () => {
+      throw new ReviewsAdminApiError(403, "forbidden", "Changed");
+    },
+  });
+  await settle();
+  openDrawer(view, item.id);
+  await settle();
+  const draft = drawer()!.querySelector("textarea")!;
+  expect(draft).toBeTruthy();
+  click(byText(drawer()!, "button", "Hide"));
+  fillNestedNote(NOTE);
+  const save = byText<HTMLButtonElement>(nested()!, "button", "Hide");
+  click(save);
+  await settle();
+  expect(nested()).toBeFalsy();
+  expect(drawer()?.querySelector("textarea")).toBe(draft);
+  expect(drawer()?.textContent).toContain("You do not have permission to hide this review");
+  expect(byText<HTMLButtonElement>(drawer()!, "button", "Hide").disabled).toBe(true);
+});
+
+it.each([true, false])("locks a confirmed reward (issued earlier = %s)", async (alreadyIssued) => {
+  const { page, item } = await decidedSample("published");
+  const [issuance] = await sample.listIncentiveIssuances();
+  if (!issuance) throw new Error("Missing sample reward");
+  const issueIncentive = vi.fn<ReviewsAdminClient["issueIncentive"]>().mockResolvedValue({
+    issued: true,
+    alreadyIssued,
+    issuance: { ...issuance, reviewId: item.id, couponCode: "THANKS" },
+  });
+  const view = mountRefreshable(<DecidedTab />, {
+    ...sample,
+    listDecidedReviews: async () => ({ ...page, items: [item], total: 1 }),
+    issueIncentive,
+  });
+  await settle();
+  openDrawer(view, item.id);
+  await settle();
+  const issue = () => byText<HTMLButtonElement>(drawer()!, "button", "Issue reward");
+  click(issue());
+  await settle();
+  expect(drawer()?.textContent).toContain("THANKS");
+  expect(issue().disabled).toBe(true);
+  expect(drawer()?.textContent).toContain("This review already earned a code.");
+  expect(issueIncentive).toHaveBeenCalledOnce();
 });

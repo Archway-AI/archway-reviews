@@ -92,7 +92,8 @@ import {
 import {
   BILLING_INTERVALS,
   PLAN_TIERS,
-  SUBSCRIPTION_STATUSES,
+  isSubscriptionStatus,
+  type SubscriptionStatus,
   SYNDICATION_CHANNELS,
 } from "../../../src/domain/billing.ts";
 import {
@@ -279,6 +280,7 @@ export interface ProfileApplyResult {
 }
 
 export interface AdminQaQuestion {
+  readonly productName?: string | null;
   readonly id: string;
   readonly productId: string;
   readonly authorDisplayName: string | null;
@@ -552,7 +554,7 @@ export interface AdminFlowActionRun {
 export interface AdminBillingSubscription {
   readonly planTier: "free" | "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
-  readonly status: "trial" | "pending" | "active" | "past_due" | "cancelled" | "frozen";
+  readonly status: SubscriptionStatus | "unknown";
   readonly externalSubscriptionId: string | null;
   readonly monthlyOrderLimit: number | null;
   readonly currentPeriodEnd: Date | null;
@@ -1267,7 +1269,13 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           deadlineDays: isCount,
         }),
       counts: (counts) =>
-        hasFields(counts, Object.fromEntries(SETUP_COUNT_FIELDS.map((key) => [key, isCount]))),
+        hasFields(counts, {
+          ...Object.fromEntries(SETUP_COUNT_FIELDS.map((key) => [key, isCount])),
+          rejectedReviews: optional(isCount),
+          hiddenReviews: optional(isCount),
+          publishedQuestions: optional(isCount),
+          hiddenQuestions: optional(isCount),
+        }),
       shopifyExtensions: (extensions) =>
         hasFields(
           extensions,
@@ -1830,21 +1838,23 @@ const isFlowActionRun = shape<AdminFlowActionRun>({
   result: isRecord,
   createdAt: isDate,
 });
-const isSubscription = shape<AdminBillingSubscription>({
-  planTier: oneOf(...PLAN_TIERS),
-  billingInterval: oneOf(...BILLING_INTERVALS),
-  status: oneOf(...SUBSCRIPTION_STATUSES),
-  externalSubscriptionId: isNullableString,
-  monthlyOrderLimit: nullable(isCount),
-  currentPeriodEnd: nullable(isDate),
-  updatedAt: nullable(isDate),
-});
+const subscriptionShape = (status: Shape) =>
+  shape<AdminBillingSubscription>({
+    planTier: oneOf(...PLAN_TIERS),
+    billingInterval: oneOf(...BILLING_INTERVALS),
+    status,
+    externalSubscriptionId: isNullableString,
+    monthlyOrderLimit: nullable(isCount),
+    currentPeriodEnd: nullable(isDate),
+    updatedAt: nullable(isDate),
+  });
 type Entitlements = AdminBillingSnapshot["entitlements"];
+const isStatusName: Shape = (value) => isString(value) && value.trim() !== "";
 const isBillingSnapshot = shape<AdminBillingSnapshot>({
-  subscription: isSubscription,
+  subscription: subscriptionShape(isStatusName),
   entitlements: shape<Entitlements>({
     planTier: oneOf(...PLAN_TIERS),
-    status: oneOf(...SUBSCRIPTION_STATUSES),
+    status: isStatusName,
     active: isBoolean,
     inGracePeriod: isBoolean,
     monthlyOrderLimit: nullable(isCount),
@@ -2333,6 +2343,7 @@ const isListedAnswer = shape<AdminQaListedAnswer>({
   createdAt: isDate,
 });
 const isQuestion = shape<AdminQaQuestion>({
+  productName: optional(isNullableString),
   id: isId,
   productId: isId,
   authorDisplayName: isNullableString,
@@ -2611,6 +2622,24 @@ function query(
   return params.size ? `?${params}` : "";
 }
 
+const decidedQuery = (options: AdminDecidedReviewListOptions) => ({
+  source: options.source,
+  from: options.from,
+  through: options.through,
+  media: options.media,
+  buyer: options.buyer,
+  tag: options.tag,
+  assignment: options.assignment,
+  escalation: options.escalation,
+  products: options.products,
+  state: options.state,
+  productId: options.productId,
+  rating: options.rating,
+  subject: options.subject,
+  replied: options.replied,
+  search: options.search,
+});
+
 export function createReviewsAdminClient(config: ReviewsAdminClientConfig): ReviewsAdminClient {
   const base = parseApiBaseUrl(config.baseUrl);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -2700,23 +2729,6 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     );
   }
 
-  const decidedQuery = (options: AdminDecidedReviewListOptions) => ({
-    source: options.source,
-    from: options.from,
-    through: options.through,
-    media: options.media,
-    buyer: options.buyer,
-    tag: options.tag,
-    assignment: options.assignment,
-    escalation: options.escalation,
-    products: options.products,
-    state: options.state,
-    productId: options.productId,
-    rating: options.rating,
-    subject: options.subject,
-    replied: options.replied,
-    search: options.search,
-  });
   return {
     async getModerationQueue() {
       const res = await call<
@@ -3445,14 +3457,30 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       );
       return res.runs;
     },
-    getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription", isBillingSnapshot),
+    async getBillingSubscription() {
+      const { subscription, entitlements } = await call<AdminBillingSnapshot>(
+        "GET",
+        "/v1/admin/billing/subscription",
+        isBillingSnapshot,
+      );
+      return {
+        subscription: {
+          ...subscription,
+          status: isSubscriptionStatus(subscription.status) ? subscription.status : "unknown",
+        },
+        entitlements: {
+          ...entitlements,
+          status: isSubscriptionStatus(entitlements.status) ? entitlements.status : "unknown",
+        },
+      };
+    },
     createBillingSubscription: (input) =>
       call(
         "POST",
         "/v1/admin/billing/subscribe",
         shape<Result<"createBillingSubscription">>({
           confirmationUrl: isId,
-          subscription: isSubscription,
+          subscription: subscriptionShape(isSubscriptionStatus),
         }),
         input,
       ),

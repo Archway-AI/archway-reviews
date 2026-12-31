@@ -182,9 +182,9 @@ describe("<archway-star-badge>", () => {
     const first = one(badges[0]!, "[part=badge]");
     expect(first.getAttribute("aria-label")).toBe("4.5 out of 5 stars, 2 reviews");
     expect(root(badges[0]!).textContent).toContain("4.5");
-    expect(root(badges[0]!).textContent).toContain("(2 reviews)");
+    expect(root(badges[0]!).textContent).toContain("· 2 reviews");
     expect(root(badges[1]!).textContent).toContain("4.2");
-    expect(root(badges[1]!).textContent).toContain("(7 reviews)");
+    expect(root(badges[1]!).textContent).toContain("· 7 reviews");
     expect(root(badges[2]!).textContent).toContain("No reviews yet");
   });
 
@@ -197,10 +197,10 @@ describe("<archway-star-badge>", () => {
       "4.9 out of 5 stars, 142 reviews",
     );
     expect(root(badge).textContent).toContain("4.9");
-    expect(root(badge).textContent).toContain("(142 reviews)");
+    expect(root(badge).textContent).toContain("· 142 reviews");
     badge.setAttribute("count", "143");
     await settle();
-    expect(root(badge).textContent).toContain("(143 reviews)");
+    expect(root(badge).textContent).toContain("· 143 reviews");
     expect(mock.calls).toHaveLength(0);
   });
 
@@ -476,11 +476,9 @@ describe("<archway-ugc-gallery>", () => {
     expect(lightbox().currentIndex).toBe(2);
     expect(lightbox().shadowRoot?.textContent).toContain("Reviewer 2");
     expect(lightbox().shadowRoot?.textContent).toContain("Incentivized Review");
-    expect(lightbox().shadowRoot?.querySelector("summary")?.textContent).toContain(
-      "Incentivized Review",
-    );
-    expect(lightbox().shadowRoot?.querySelector("details")?.textContent).toContain(
-      "A reward was offered",
+    expect(lightbox().shadowRoot?.querySelector("details")).toBeNull();
+    expect(lightbox().shadowRoot?.querySelector(".ar-lb-count")?.textContent).toContain(
+      "Reviewer 2 · 3 of",
     );
   });
 
@@ -633,7 +631,7 @@ describe("<archway-floating-tab>", () => {
     expect(one(left, "[part=tab]").getAttribute("data-side")).toBe("left");
     expect(one(right, "[part=tab]").textContent).toMatch(/^★ 4\.\d Reviews$/);
     expect(one(left, "[part=tab]").textContent).toMatch(/Love$/);
-    expect(mock.calls[0]?.search.get("limit")).toBe("10");
+    expect(mock.calls[0]?.search.get("limit")).toBe("2");
     expect(root(right).querySelector("[role=dialog]")).toBeNull();
   });
 
@@ -645,17 +643,12 @@ describe("<archway-floating-tab>", () => {
     const dialog = one(el, "[role=dialog]");
     expect(dialog.getAttribute("aria-modal")).toBe("true");
     expect(el.isOpen).toBe(true);
-    // M6: the drawer head shows the summary and histogram from the response.
-    expect(one(el, "[part=summary]").textContent).toContain("Based on 12 reviews");
-    expect(all(el, "[part=histogram] li").map((r) => r.textContent)).toEqual([
-      "5 stars4",
-      "4 stars4",
-      "3 stars4",
-      "2 stars0",
-      "1 star0",
-    ]);
-    expect(all(el, "[part=list] .ar-card")).toHaveLength(10);
-    expect(all(el, "[part=list] [part=vote-up]").length).toBe(10);
+    expect(all(el, "[part=list] [part=report]")).toHaveLength(2);
+    expect(one(el, "[part=summary]").textContent).toContain("12 reviews");
+    expect(one(el, "h2").textContent).toBe("Store reviews");
+    expect(root(el).querySelector("[part=histogram]")).toBeNull();
+    expect(all(el, "[part=list] .ar-card")).toHaveLength(2);
+    expect(all(el, "[part=list] [part=vote-up]").length).toBe(2);
     expect(active(el)?.getAttribute("part")).toBe("close");
 
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
@@ -694,7 +687,7 @@ describe("<archway-floating-tab>", () => {
 
     more.click();
     await settle();
-    expect(mock.calls.at(-1)?.search.get("cursor")).toBe("10");
+    expect(mock.calls.at(-1)?.search.get("cursor")).toBe("2");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(12);
     expect(one(el, "[part=list] .ar-card")).toBe(firstCard);
     expect(more.hidden).toBe(true);
@@ -779,7 +772,7 @@ describe("<archway-all-reviews>", () => {
     expect(first?.search.has("withMedia")).toBe(false);
     expect(first?.search.has("q")).toBe(false);
     // FTC: a neutral default heading, never a claim like "Happy customers".
-    expect(one(el, "h2").textContent).toBe("Customer reviews");
+    expect(one(el, "h2").textContent).toBe("All reviews");
     expect(root(el).textContent).not.toContain("Happy customers");
     // M6: the head shows the feed's own summary and histogram.
     expect(one(el, "[part=summary]").textContent).toContain("Based on 12 reviews");
@@ -793,12 +786,26 @@ describe("<archway-all-reviews>", () => {
       "2 stars3",
       "1 star3",
     ]);
-    expect(one<HTMLSelectElement>(el, "select").value).toBe("most_recent");
+    expect(one<HTMLSelectElement>(el, "[part=sort]").value).toBe("most_recent");
     expect(all(el, "select option").map((o) => o.textContent)).toContain("Most helpful");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(5);
     expect(root(el).textContent).toContain("Blue Hat");
     expect(all(el, "[part=list] [part=vote-up]")).toHaveLength(5);
     expect(all(el, "[part=list] [part=report]")).toHaveLength(5);
+  });
+
+  it("requests the chosen rating and clears it without carrying a cursor", async () => {
+    const mock = setup(pageReviews());
+    const el = mountEl(ALL_REVIEWS_TAG);
+    await settle();
+    const rating = one<HTMLSelectElement>(el, "[part=rating]");
+    for (const value of ["2", ""]) {
+      rating.value = value;
+      rating.dispatchEvent(new Event("change"));
+      await settle();
+      expect(mock.calls.at(-1)?.search.get("rating")).toBe(value || null);
+      expect(mock.calls.at(-1)?.search.has("cursor")).toBe(false);
+    }
   });
 
   it("appends the next page on Show more and keeps earlier cards", async () => {
@@ -832,7 +839,7 @@ describe("<archway-all-reviews>", () => {
     expect(mock.calls.at(-1)?.search.get("scope")).toBe("all");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(3);
 
-    const select = one<HTMLSelectElement>(el, "select");
+    const select = one<HTMLSelectElement>(el, "[part=sort]");
     select.value = "lowest_rating";
     select.dispatchEvent(new Event("change"));
     await settle();
@@ -855,7 +862,7 @@ describe("<archway-all-reviews>", () => {
     const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });
     await settle();
     one<HTMLButtonElement>(el, "[part=chip]").click();
-    const select = one<HTMLSelectElement>(el, "select");
+    const select = one<HTMLSelectElement>(el, "[part=sort]");
     select.value = "lowest_rating";
     select.dispatchEvent(new Event("change"));
     await settle(150);

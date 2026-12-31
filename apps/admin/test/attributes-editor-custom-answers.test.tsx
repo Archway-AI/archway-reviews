@@ -57,7 +57,7 @@ describe("AttributesEditor with custom question answers", () => {
     });
     mounted.push(view);
     const inputs = () => [...view.container.querySelectorAll("input")];
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
     expect(view.container.querySelector('[role="alert"]')).toBeNull();
     expect(inputs().map((input) => input.value)).toEqual([

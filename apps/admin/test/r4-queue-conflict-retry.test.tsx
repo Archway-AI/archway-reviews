@@ -41,7 +41,7 @@ async function openRejectConflict(getModerationItem: ReviewsAdminClient["getMode
   await settle();
   const card = view.container.querySelector(`[data-queue-item="${item.review.id}"]`);
   if (!card) throw new Error("queue item missing");
-  click(byText(card as HTMLElement, "button", "Reject…"));
+  click(byText(card as HTMLElement, "button", "Reject"));
   const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
   if (!dialog) throw new Error("evidence dialog did not open");
   selectValue(dialog.querySelector("select") as HTMLSelectElement, "fake");
@@ -59,7 +59,7 @@ const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]')
 const dialogOpen = () => document.body.textContent?.includes("Reject this review") ?? false;
 const banner = (container: HTMLElement) => container.querySelector("[data-pin-error]");
 const conflictAlert = () => dialog()?.querySelector<HTMLElement>("[data-conflict-error]") ?? null;
-const retryInDialog = () => byText(conflictAlert() as HTMLElement, "button", "Retry");
+const retryInDialog = () => byText(conflictAlert() as HTMLElement, "button", "Try again");
 
 describe("P2-5 Conflict Retry reconciles a review that was never pinned", () => {
   it("offers Retry inside the open dialog, not behind it", async () => {
@@ -135,7 +135,7 @@ describe("P2-5 Conflict Retry reconciles a review that was never pinned", () => 
     click(byText(dialog() as HTMLElement, "button", "Cancel"));
     await settle();
     expect(dialogOpen()).toBe(false);
-    click(byText(banner(view.container) as HTMLElement, "button", "Retry"));
+    click(byText(banner(view.container) as HTMLElement, "button", "Try again"));
     await settle();
     expect(getModerationItem).toHaveBeenCalledTimes(2);
   });

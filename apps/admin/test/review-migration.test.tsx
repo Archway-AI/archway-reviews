@@ -238,18 +238,19 @@ describe("Local CSV preview", () => {
   });
 });
 
+const openReviewViews = (client: ReturnType<typeof createSampleReviewsAdminClient>) => {
+  const runtime = runtimeFor(client);
+  const view = mount(<ReviewsView />, {
+    runtime: { ...runtime, location: { ...runtime.location, tab: "published" } },
+  });
+  mounted.push(view);
+  return view.container;
+};
+
 describe("Review views", () => {
-  const open = (client: ReturnType<typeof createSampleReviewsAdminClient>) => {
-    const runtime = runtimeFor(client);
-    const view = mount(<ReviewsView />, {
-      runtime: { ...runtime, location: { ...runtime.location, tab: "published" } },
-    });
-    mounted.push(view);
-    return view.container;
-  };
   it("moves either way without changing pinned filters, team access or the default", async () => {
     const sample = createSampleReviewsAdminClient();
-    const root = open(sample);
+    const root = openReviewViews(sample);
     await settle();
     const button = (name: string) => byText(root, "button", name);
     for (const name of ["Morning", "Evening"]) {
@@ -318,7 +319,7 @@ describe("Review views", () => {
   it("restores filters and layout across navigation for the current store", async () => {
     const sample = createSampleReviewsAdminClient();
     const list = vi.spyOn(sample, "listDecidedReviews");
-    const root = open(sample);
+    const root = openReviewViews(sample);
     await settle();
     const button = (name: string) => byText(root, "button", name);
     click(button("Published without a reply"));
@@ -329,7 +330,9 @@ describe("Review views", () => {
       offset: 0,
       limit: 25,
     });
-    click(button("Compact table"));
+    click(button("Filter"));
+    click(byText(document.body, "button", "Compact table"));
+    click(byText(document.body, "button", "Done"));
     setValue(root.querySelector('input[placeholder^="Search reviews"]')!, "unsubmitted");
     click(button("Save view"));
     expect(root.textContent).toContain("Search text is excluded");
@@ -341,10 +344,10 @@ describe("Review views", () => {
     setValue(root.querySelector('input[autocomplete="off"][maxlength="48"]')!, " morning ");
     expect(root.textContent).toContain("unique name");
     mounted.pop()!.unmount();
-    const other = open(createSampleReviewsAdminClient());
+    const other = openReviewViews(createSampleReviewsAdminClient());
     await settle();
     expect(other.textContent).not.toContain("Morning");
-    const back = open(sample);
+    const back = openReviewViews(sample);
     await settle();
     click(byText(back, "button", "Morning"));
     await settle();
@@ -354,9 +357,11 @@ describe("Review views", () => {
       offset: 0,
       limit: 25,
     });
-    expect(back.querySelector('[data-view-toggle="table"]')?.getAttribute("aria-pressed")).toBe(
+    click(byText(back, "button", "Filter"));
+    expect(document.querySelector('[data-view-toggle="table"]')?.getAttribute("aria-pressed")).toBe(
       "true",
     );
+    click(byText(document.body, "button", "Done"));
     click(back.querySelector('[aria-label="Remove view Morning"]')!);
     await settle();
     expect(back.textContent).not.toContain("Morning");
@@ -600,3 +605,29 @@ it.each([
     });
   },
 );
+
+it("keeps a conflicted view name visible and blocks a second save until reload", async () => {
+  const client = createSampleReviewsAdminClient();
+  const write = vi.spyOn(client, "setReviewViews").mockRejectedValue(new Error("conflict"));
+  const view = mount(
+    <SavedViews
+      client={client}
+      layout="table"
+      draft=""
+      initial={INITIAL_DECIDED_FILTERS}
+      filters={INITIAL_DECIDED_FILTERS}
+      apply={() => {}}
+    />,
+  );
+  mounted.push(view);
+  await settle();
+  const root = view.container;
+  click(byText(root, "button", "Save view"));
+  setValue(root.querySelector("input[maxlength]")!, "Unanswered mugs");
+  click(byText(root, "button", "Save changes"));
+  await settle();
+  expect(root.querySelector<HTMLInputElement>("input[maxlength]")?.value).toBe("Unanswered mugs");
+  expect(byText<HTMLButtonElement>(root, "button", "Save changes").disabled).toBe(true);
+  expect(root.querySelector("form [role=alert]")?.textContent).toContain("Reload views");
+  expect(write).toHaveBeenCalledOnce();
+});

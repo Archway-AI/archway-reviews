@@ -10,20 +10,26 @@ const tabs = (route: keyof typeof STUDIO_ROUTES) => STUDIO_ROUTES[route].tabs.ma
 
 describe("Studio information architecture (wave 2)", () => {
   it("groups the tabs as the merchant navigates them", () => {
-    expect(tabs("reviews")).toEqual(["All reviews", "Needs review", "Q&A"]);
-    expect(tabs("widgets")).toEqual(["Display", "Theme Builder", "Install"]);
+    expect(tabs("reviews")).toEqual(["All reviews", "Waiting", "Questions"]);
+    expect(tabs("widgets")).toEqual(["Widgets", "Look", "Add to your store"]);
     expect(tabs("collect")).toEqual([
       "Schedule",
-      "Email template",
-      "SMS",
-      "Coupons",
+      "Email",
+      "Text messages",
+      "Thank-you codes",
       "QR codes",
-      "Custom questions",
+      "Questions for buyers",
     ]);
-    expect(tabs("catalog")).toEqual(["Import", "Product groups", "Feeds", "Sampling"]);
-    expect(tabs("settings")).toEqual(["Setup", "Moderation", "Integrations", "Billing", "Config"]);
-    expect(STUDIO_ROUTES.catalog.label).toBe("Catalog & feeds");
-    expect(STUDIO_ROUTES.activity.label).toBe("Activity log");
+    expect(tabs("catalog")).toEqual(["Import", "Product groups", "Feeds", "Samples"]);
+    expect(tabs("settings")).toEqual([
+      "Setup",
+      "Review rules",
+      "Services",
+      "Billing",
+      "Import and export",
+    ]);
+    expect(STUDIO_ROUTES.catalog.label).toBe("Catalog and feeds");
+    expect(STUDIO_ROUTES.activity.label).toBe("Activity");
   });
 
   it("opens the new tabs from links and keeps old links working", () => {
@@ -85,7 +91,7 @@ describe("SMS tab", () => {
     expect(root.textContent).toContain("never ask for or reward a particular rating");
     setValue(labelled<HTMLTextAreaElement>(root, "Message"), "Tell us how it went");
     await settle();
-    expect(root.textContent).toContain("must include {{link}}");
+    expect(root.textContent).toContain("Add the review link using {{link}}.");
     setValue(labelled<HTMLInputElement>(root, "Sender number"), "555-1234");
     await settle();
     expect(root.textContent).toContain("E.164");

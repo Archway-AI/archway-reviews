@@ -78,7 +78,7 @@ describe("P1 #3 delivery target edits", () => {
         <TargetForm initial={disabledEdit} editing onDone={() => undefined} />
       </StudioProvider>,
     );
-    expect(html).toMatch(/<input[^>]*type="checkbox"(?![^>]*checked)[^>]*>/);
+    expect(html).toMatch(/<button[^>]*role="checkbox"[^>]*aria-checked="false"[^>]*>/);
     expect(html).toContain("Leave blank to keep the saved endpoint");
     expect(html).not.toMatch(/<input[^>]*value="[^"]*redacted/);
   });

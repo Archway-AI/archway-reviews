@@ -74,19 +74,22 @@ describe("W0d editing a posted reply", () => {
       replies[index] = { ...(replies[index] as Reply), body: input.body };
       return { id: replyId, reviewId, body: input.body } as AdminReply;
     });
-    const { item, view, row } = await mountReplies({ listReviewReplies, editReply });
+    const { item, row } = await mountReplies({ listReviewReplies, editReply });
 
     click(byText(row("reply-site"), "button", "Edit"));
-    const field = textareaByLabel(view.container, "Edit reply");
+    const field = textareaByLabel(
+      document.querySelector<HTMLElement>("[data-reply-editor]")!,
+      "Reply",
+    );
     expect(field.value).toBe("Thanks for the review.");
     setValue(field, "Thanks so much for the kind review.");
-    click(byText(row("reply-site"), "button", "Save"));
+    click(byText(document.body, "button", "Save edit"));
     await settle();
 
     expect(editReply).toHaveBeenCalledWith(item.id, "reply-site", {
       body: "Thanks so much for the kind review.",
     });
-    expect(row("reply-site").querySelector("[data-reply-editor]")).toBeNull();
+    expect(document.querySelector('[role="dialog"] [data-reply-editor]')).toBeNull();
     expect(row("reply-site").textContent).toContain("Thanks so much for the kind review.");
   });
 
@@ -95,16 +98,19 @@ describe("W0d editing a posted reply", () => {
     const editReply = vi.fn(async () => {
       throw lintRefusal();
     });
-    const { view, row } = await mountReplies({ listReviewReplies, editReply });
+    const { row } = await mountReplies({ listReviewReplies, editReply });
 
     click(byText(row("reply-site"), "button", "Edit"));
-    setValue(textareaByLabel(view.container, "Edit reply"), "We will sort this out with you.");
-    click(byText(row("reply-site"), "button", "Save"));
+    setValue(
+      textareaByLabel(document.querySelector<HTMLElement>("[data-reply-editor]")!, "Reply"),
+      "We will sort this out with you.",
+    );
+    click(byText(document.body, "button", "Save edit"));
     await settle();
 
-    const alert = row("reply-site").querySelector('[role="alert"]') as HTMLElement;
+    const alert = document.querySelector('[role="dialog"] [role="alert"]') as HTMLElement;
     expect(alert.textContent).toBe(LINT_COPY.legal_threat);
-    expect(row("reply-site").querySelector("[data-reply-editor]")).not.toBeNull();
+    expect(document.querySelector('[role="dialog"] [data-reply-editor]')).not.toBeNull();
   });
 
   it("offers no edit on an emailed reply", async () => {

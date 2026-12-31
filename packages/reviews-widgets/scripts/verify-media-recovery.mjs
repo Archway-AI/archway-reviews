@@ -91,8 +91,15 @@ try {
     await page.getByRole("status").filter({ hasText: words.no_matches }).waitFor();
     assert.equal(await media.getAttribute("aria-pressed"), "true");
     assert.equal(await page.getByText(words.no_reviews, { exact: true }).count(), 0);
-    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
     assert.ok(await order.evaluate((el) => el.matches(":focus")));
+    await page.keyboard.press("Shift+Tab");
+    const rating = page.getByRole("combobox", { name: words.rating_breakdown, exact: true });
+    assert.ok(await rating.evaluate((el) => el.matches(":focus-visible")));
+    await page.keyboard.press("Tab");
+    assert.ok(await order.evaluate((el) => el.matches(":focus-visible")));
+    await page.keyboard.press("Tab");
+    assert.ok(await media.evaluate((el) => el.matches(":focus-visible")));
     await page.keyboard.press("Tab");
     assert.ok(await clearButton.evaluate((el) => el.matches(":focus-visible")));
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);

@@ -150,6 +150,24 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
     expect(hidden).not.toContain("$15.00");
   });
 
+  it("pairs the 30-day request counts and leaves unknown figures blank", () => {
+    const render = (recent: { sent: number; reviewed: number } | null) =>
+      renderToStaticMarkup(
+        <RequestHealthCard
+          recent={recent}
+          byState={{ sent: 61, submitted: 31, not_requested: 42 }}
+          byExitReason={{}}
+        />,
+      );
+    const html = render({ sent: 78, reviewed: 17 });
+    expect(html).toContain("Sent, 30 days");
+    expect(html).toContain(">78<");
+    expect(html).toContain(">17<");
+    expect(html).toContain("21.8%");
+    expect(render(null)).toContain("—");
+    expect(render({ sent: 0, reviewed: 0 })).not.toContain("NaN");
+  });
+
   it("renders Request Health Card, Checkout CRO Lift Dashboard, Importer Panel, Profile Diff Panel, and full Shell", () => {
     const healthHtml = renderToStaticMarkup(
       <RequestHealthCard
@@ -157,9 +175,11 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
         byExitReason={{ no_consent: 5, suppressed: 2, recent_request: 2 }}
       />,
     );
-    expect(healthHtml).toContain("Requests so far");
+    expect(healthHtml.match(/<details>/g)).toHaveLength(1);
+    expect(healthHtml).toContain("Request details</summary>");
     expect(healthHtml).toContain("Led to a review");
-    expect(healthHtml).toContain("No consent: 5");
+    expect(healthHtml).toContain("Most common reason · No consent");
+    expect(healthHtml).toContain("No consent</dt><dd>5</dd>");
     expect(healthHtml).not.toMatch(/[a-z]_[a-z]/);
     expect(healthHtml).toContain("42");
 
@@ -206,7 +226,8 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
         }}
       />,
     );
-    expect(croHtml).toContain("Checkout CRO Lift");
+    expect(croHtml).toContain("Orders per 100 sessions");
+    expect(croHtml).toContain("Rating plus trust grid");
     expect(croHtml).toContain("rating_plus_trust_grid");
     expect(croHtml).toContain("+20.0%");
     expect(croHtml).toContain("Significant");
@@ -1137,7 +1158,7 @@ describe("Unbroken text stays inside its card", () => {
     );
     expect(html).toMatch(
       new RegExp(
-        `<p data-slot="card-description" class="[^"]*\\[overflow-wrap:anywhere\\][^"]*">[^<]*${key}`,
+        `<p data-slot="card-description" class="[^"]*\\[overflow-wrap:anywhere\\][^"]*">[^<]*${"V" + key.slice(1)}`,
       ),
     );
     expect(html).toContain(
@@ -1176,12 +1197,9 @@ describe("Unbroken text stays inside its card", () => {
         byExitReason={{ NOT_REQUESTED: 2 }}
       />,
     );
-    expect(html).toContain(
-      `<div class="min-w-0 rounded-ds-md border border-ds-line p-3 ${WRAP}"><div class="text-xs opacity-70">WAITING_FOR_TRIGGER</div>`,
-    );
-    expect(html).toMatch(
-      new RegExp(`class="[^"]*min-w-0 max-w-full \\[overflow-wrap:anywhere\\]"[^>]*>NOT_REQUESTED`),
-    );
+    expect(html).toMatch(/overflow-wrap:anywhere.*<dt [^>]*>WAITING_FOR_TRIGGER<\/dt>/);
+    expect(html).toContain(`data-slot="metric-strip"`);
+    expect(html).toMatch(/overflow-wrap:anywhere.*<dt [^>]*>NOT_REQUESTED<\/dt>/);
   });
 
   it("gives every panel card min-w-0 and overflow-wrap:anywhere", () => {

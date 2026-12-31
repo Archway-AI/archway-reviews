@@ -165,9 +165,7 @@ describe("beginSignIn with blocked storage", () => {
   });
 
   it("uses the exact actionable copy", () => {
-    expect(STORAGE_BLOCKED_COPY).toBe(
-      "Browser storage is blocked. Allow site storage or open in a regular window to sign in.",
-    );
+    expect(STORAGE_BLOCKED_COPY).toBe("Allow browser storage for Reviews and try again.");
   });
 });
 

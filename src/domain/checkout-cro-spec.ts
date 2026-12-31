@@ -120,6 +120,7 @@ const BLOCK_FIELDS: Readonly<
   },
   trust_grid: {
     type: oneOf("trust_grid"),
+    heading: optional(plainText(1, 80)),
     columns: oneOf(1, 2),
     items: (value) =>
       Array.isArray(value) && value.length >= 2 && value.length <= 6 && value.every(isTrustItem),

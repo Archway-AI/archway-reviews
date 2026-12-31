@@ -275,14 +275,15 @@ interface ConfigIssueAnswer {
   readonly message?: string;
 }
 
+// Once more without dots and quotes: some keys are only found after a space.
+const isClean = (text: unknown): text is string =>
+  typeof text === "string" &&
+  scanValueForRawSecrets([text, text.replace(/[."]/g, " ")]).length === 0;
+
 /** What `validate` says about the same input, without any text that looks like a secret. */
 function answerIssues(error: ReviewError): ConfigIssueAnswer[] {
   const issues =
     isPlainObject(error.detail) && Array.isArray(error.detail.issues) ? error.detail.issues : [];
-  // Once more without dots and quotes: some keys are only found after a space.
-  const isClean = (text: unknown): text is string =>
-    typeof text === "string" &&
-    scanValueForRawSecrets([text, text.replace(/[."]/g, " ")]).length === 0;
   return issues.flatMap((issue: unknown) => {
     if (!isPlainObject(issue) || typeof issue.code !== "string") return [];
     const { path, code, message } = issue;

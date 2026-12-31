@@ -167,7 +167,7 @@ describe("admin review request email preview and test send", () => {
     });
     expect(res.status).toBe(200);
     const draft = (await res.json()) as { subject: string; html: string };
-    expect(draft.subject).toBe("Quick reminder: share your review with Your store");
+    expect(draft.subject).toBe("A quick reminder from Your store");
     expect(draft.html).toContain("Draft heading");
     expect(draft.html).toContain("Rate it");
     expect(draft.html).toContain("Cedar &lt;Box&gt;");

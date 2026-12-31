@@ -537,7 +537,10 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     await app.requests.handleFulfillmentDelivered(tenantId, "ord-e2e");
     clock.advance(7 * DAY);
     await app.requests.processDueJobs("w");
-    const token = /\/v1\/collect\/([^"]+)"/.exec(capture.payloads[0]!.html)?.[1];
+    // The order CTA follows any product-specific links.
+    const token = [...capture.payloads[0]!.html.matchAll(/\/v1\/collect\/([^"?]+)[?"]/g)].at(
+      -1,
+    )?.[1];
     expect(token).toBeTruthy();
     return { app, capture, coupons, tenantId, token: token! };
   }

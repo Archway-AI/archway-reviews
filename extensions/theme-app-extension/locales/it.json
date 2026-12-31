@@ -70,7 +70,7 @@
       "qa_unanswered": "Ancora nessuna risposta.",
       "qa_load_error": "Impossibile caricare il modulo per le domande. Riprova.",
       "qa_body": "La tua domanda (obbligatoria)",
-      "qa_public_hint": "La tua domanda potrebbe essere pubblicata. Non includere dati personali.",
+      "qa_public_hint": "Fino a 1.000 caratteri. La tua domanda potrebbe essere pubblicata. Non includere dati personali.",
       "qa_name": "Nome (facoltativo)",
       "qa_name_hint": "Lascia vuoto questo campo se non vuoi che gli altri clienti vedano il tuo nome.",
       "qa_email": "Indirizzo email (facoltativo)",

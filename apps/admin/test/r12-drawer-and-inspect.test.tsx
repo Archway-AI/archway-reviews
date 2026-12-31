@@ -97,7 +97,7 @@ describe("R12 P2-08 drawer editors sync on pristine refresh and guard stale or u
     const view = show(<AttributesEditor item={item} />, {
       client: { ...sample, setReviewAttributes },
     });
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
     expect(saveButton().disabled).toBe(true);
 
@@ -289,11 +289,13 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     expect(openDrawer().querySelector("[data-attributes-unavailable]")).not.toBeNull();
     expect(openDrawer().querySelector("[data-affiliation-unavailable]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
     expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save connection").disabled).toBe(
       true,
     );
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add detail").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add attribute").disabled).toBe(true);
     expect(setReviewAttributes).not.toHaveBeenCalled();
     expect(setReviewAffiliation).not.toHaveBeenCalled();
   });
@@ -313,9 +315,9 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       },
     });
     const inputs = () => [...view.container.querySelectorAll("input")];
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
-    click(byText(view.container, "button", "Add detail"));
+    click(byText(view.container, "button", "Add attribute"));
     setValue(inputs()[3] as HTMLInputElement, "color");
     setValue(inputs()[4] as HTMLInputElement, "Color");
     setValue(inputs()[5] as HTMLInputElement, "Clay");
@@ -457,8 +459,10 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).not.toBeNull();
     expect(openDrawer().querySelector("[data-affiliation-refreshing]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add detail").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add attribute").disabled).toBe(true);
 
     refreshingPage.resolve({
       items: [
@@ -513,7 +517,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       client: { ...sample, setReviewAttributes },
     });
     const inputs = () => [...view.container.querySelectorAll("input")];
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
     setValue(inputs()[2] as HTMLInputElement, "Large");
     click(saveButton());
@@ -563,9 +567,9 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       },
     });
     const inputs = () => [...view.container.querySelectorAll("input")];
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
-    click(byText(view.container, "button", "Add detail"));
+    click(byText(view.container, "button", "Add attribute"));
     setValue(inputs()[3] as HTMLInputElement, "color");
     setValue(inputs()[4] as HTMLInputElement, "Color");
     setValue(inputs()[5] as HTMLInputElement, "Clay");
@@ -620,7 +624,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       client: { ...sample, setReviewAttributes },
     });
     const inputs = () => [...view.container.querySelectorAll("input")];
-    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save details");
+    const saveButton = () => byText<HTMLButtonElement>(view.container, "button", "Save attributes");
 
     setValue(inputs()[2] as HTMLInputElement, "Large");
     click(saveButton());
@@ -645,13 +649,15 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
 
     const initial = await baseDecidedItem();
     const view = show(<AttributesEditor item={initial} />, { client: sample });
-    click(byText(view.container, "button", "Add detail"));
+    click(byText(view.container, "button", "Add attribute"));
     const inputs = [...view.container.querySelectorAll("input")];
     setValue(inputs[0] as HTMLInputElement, "fit");
     setValue(inputs[1] as HTMLInputElement, "Fit");
     setValue(inputs[2] as HTMLInputElement, "x".repeat(81));
     expect(view.container.textContent).toContain("at most 80 characters");
-    expect(byText<HTMLButtonElement>(view.container, "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(view.container, "button", "Save attributes").disabled).toBe(
+      true,
+    );
   });
 
   it("R15 P2-01 keeps drawer metadata editing locked across close and reopen until in-flight write and refresh settle", async () => {
@@ -713,7 +719,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     const drawerInputs = () => [...openDrawer().querySelectorAll("input")];
     setValue(drawerInputs()[2] as HTMLInputElement, "Large");
-    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save details"));
+    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes"));
     await settle();
     expect(setReviewAttributes).toHaveBeenCalledTimes(1);
 
@@ -728,14 +734,18 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).not.toBeNull();
     expect((drawerInputs()[2] as HTMLInputElement).disabled).toBe(true);
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add detail").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Add attribute").disabled).toBe(true);
 
     // Resolve the save, leaving the post-save list refresh still pending: editing stays locked.
     saveGate.resolve([{ attributeKey: "size", attributeLabel: "Size", valueText: "Large" }]);
     await settle();
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
 
     // Once the post-save list refresh lands with Large, editing unlocks with the fresh value.
     refreshGate.resolve({
@@ -784,7 +794,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     );
     const attrInputs = () => [...attrView.container.querySelectorAll("input")];
     setValue(attrInputs()[2] as HTMLInputElement, "Large");
-    click(byText<HTMLButtonElement>(attrView.container, "button", "Save details"));
+    click(byText<HTMLButtonElement>(attrView.container, "button", "Save attributes"));
     await settle();
     expect(attrInputs()[2]?.value).toBe("Large");
 
@@ -848,7 +858,8 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       client: { ...sample, setReviewAttributes: vi.fn(() => attrGate.promise) },
     });
     const attrInputs = () => [...attrView.container.querySelectorAll("input")];
-    const attrSave = () => byText<HTMLButtonElement>(attrView.container, "button", "Save details");
+    const attrSave = () =>
+      byText<HTMLButtonElement>(attrView.container, "button", "Save attributes");
 
     setValue(attrInputs()[2] as HTMLInputElement, "Large");
     click(attrSave());
@@ -912,13 +923,15 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
 
     const initial = await baseDecidedItem();
     const view = show(<AttributesEditor item={initial} />, { client: sample });
-    click(byText(view.container, "button", "Add detail"));
+    click(byText(view.container, "button", "Add attribute"));
     const inputs = [...view.container.querySelectorAll("input")];
     setValue(inputs[0] as HTMLInputElement, "fit");
     setValue(inputs[1] as HTMLInputElement, "Fit");
     setValue(inputs[2] as HTMLInputElement, "\tMedium");
     expect(view.container.textContent).toContain("unsupported characters");
-    expect(byText<HTMLButtonElement>(view.container, "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(view.container, "button", "Save attributes").disabled).toBe(
+      true,
+    );
   });
 
   it("R16 P2-01 keeps metadata write lock across route unmount and remount until write and post-write refresh finish", async () => {
@@ -980,7 +993,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     const drawerInputs = () => [...openDrawer().querySelectorAll("input")];
     setValue(drawerInputs()[2] as HTMLInputElement, "Large");
-    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save details"));
+    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes"));
     await settle();
     expect(setReviewAttributes).toHaveBeenCalledTimes(1);
 
@@ -998,7 +1011,9 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     click(view.container.querySelector(`[data-decided-row="${initial.id}"]`) as HTMLElement);
     await settle();
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
 
     // Resolve write -> still locked while post-write refresh is pending.
     saveGate.resolve([{ attributeKey: "size", attributeLabel: "Size", valueText: "Large" }]);
@@ -1088,7 +1103,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     const drawerInputs = () => [...openDrawer().querySelectorAll("input")];
     setValue(drawerInputs()[2] as HTMLInputElement, "Large");
-    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save details"));
+    click(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes"));
     await settle();
 
     // Server committed Large, then the network response was lost.
@@ -1098,7 +1113,9 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     // Editing stays locked while the forced recovery refresh runs.
     expect(listDecidedReviews).toHaveBeenCalledTimes(2);
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
 
     // Recovery refresh returns Large; stale draft cannot overwrite it without reloading latest.
     recoveryRefresh.resolve({
@@ -1122,6 +1139,8 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     await settle();
     expect(openDrawer().querySelector("[data-attributes-refreshing]")).toBeNull();
     expect(openDrawer().querySelector("[data-attributes-stale]")).not.toBeNull();
-    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save details").disabled).toBe(true);
+    expect(byText<HTMLButtonElement>(openDrawer(), "button", "Save attributes").disabled).toBe(
+      true,
+    );
   });
 });

@@ -1,5 +1,5 @@
-import { SelectField } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { MetricStrip } from "@archwayai/ui";
+import { useState } from "react";
 import {
   type AnalyticsRange,
   isAnalyticsRange,
@@ -8,12 +8,11 @@ import {
 import { ReviewsAdminApiError } from "../../client.ts";
 import { useResource, useStudio } from "../runtime.tsx";
 import {
+  ToolbarSelect,
   Empty,
-  Kpi,
   Page,
   PageHeader,
   ResourceView,
-  SampleModeBanner,
   SectionCard,
   useShellDisplay,
 } from "../ui.tsx";
@@ -55,11 +54,12 @@ function RequestDownload({
       .join("\r\n") + "\r\n";
   return (
     <a
-      className="rounded-ds-sm text-sm font-medium underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
+      aria-label={`Download request ${anchor} CSV`}
+      className="inline-flex min-h-8 items-center rounded-ds-sm border border-ds-line px-3 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
       href={`data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`}
       download={`request-${anchor}-${data.range}.csv`}
     >
-      Download request {anchor}
+      Download CSV
     </a>
   );
 }
@@ -94,8 +94,9 @@ function RequestTable({
       }
     >
       <BarTable
-        names="Event"
-        countLabel="Orders"
+        names="Step"
+        barLabel="Orders"
+        countLabel="Count"
         values="Share"
         rows={rows.map((row) => ({ ...row, value: percent(row.count, total) }))}
       />
@@ -135,7 +136,7 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
         <thead className="text-xs text-ds-muted max-sm:sr-only">
           <tr>
             <th scope="col" className="pb-2 text-left font-medium">
-              Product ID
+              Product
             </th>
             <th scope="col" className="w-20 pb-2 font-medium sm:w-32">
               Submitted
@@ -155,7 +156,9 @@ function RequestProducts({ data }: { data: ReviewAnalytics }) {
                 scope="row"
                 className="col-span-2 py-2 text-left font-normal [overflow-wrap:anywhere]"
               >
-                {productId}
+                {data.topProducts
+                  .find((product) => product.productId === productId)
+                  ?.productName?.trim() || productId}
               </th>
               <td className="pb-2 sm:pt-2 [overflow-wrap:anywhere]">
                 <span aria-hidden="true" className="block text-xs text-ds-muted sm:hidden">
@@ -237,105 +240,112 @@ export function AnalyticsCards(props: {
   const noneSent = `No requests sent${range === "all" ? " yet" : inPeriod}`;
   return (
     <>
-      <div className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
-        <Kpi
-          label="Reviews received"
-          value={received.count}
-          caption={changeText(range, received.count, received.previous)}
-        />
-        <Kpi
-          label="Average rating"
-          value={published.average === null ? null : stars(published.average)}
-          caption={averageText(data)}
-          unavailableLabel={`Nothing published${inPeriod}`}
-        />
-        <Kpi
-          label="Requests sent"
-          value={requests.sent}
-          caption={
-            requests.sent === 0
-              ? noneSent
-              : shadowMode
-                ? REQUESTS_HELD_BACK
-                : changeText(range, requests.sent, requests.previousSent)
-          }
-        />
-        <Kpi
-          label="Requests followed by a review"
-          value={requests.sent === 0 ? null : percent(requests.reviewed, requests.sent)}
-          caption={`${requests.reviewed.toLocaleString("en-US")} of ${requests.sent.toLocaleString("en-US")}`}
-          unavailableLabel={noneSent}
-        />
+      <MetricStrip
+        label="Store reviews for the selected period"
+        items={[
+          {
+            label: "Reviews received",
+            value: received.count.toLocaleString("en-US"),
+            caption: changeText(range, received.count, received.previous),
+          },
+          {
+            label: "Average rating",
+            value:
+              published.average === null
+                ? `Nothing published${inPeriod}`
+                : stars(published.average),
+            caption: range === "all" ? "Published only" : "Published only · " + averageText(data),
+          },
+          {
+            label: "Requests sent",
+            value: requests.sent.toLocaleString("en-US"),
+            caption:
+              requests.sent === 0
+                ? noneSent
+                : shadowMode
+                  ? REQUESTS_HELD_BACK
+                  : changeText(range, requests.sent, requests.previousSent),
+          },
+          {
+            label: "Requests that led to a review",
+            value: requests.reviewed.toLocaleString("en-US"),
+            caption: requests.sent === 0 ? noneSent : percent(requests.reviewed, requests.sent),
+          },
+        ]}
+      />
+      <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        {received.count === 0 ? (
+          <Empty
+            title={`No reviews${inPeriod}`}
+            description={
+              data.overall.count > 0 && range !== "all"
+                ? "Choose a longer period to see older reviews."
+                : "Import your old reviews or send your first requests."
+            }
+          />
+        ) : (
+          <SectionCard
+            title="Reviews received"
+            description="By the day they were written, with those that wait. Dates in UTC."
+          >
+            <ColumnChart label="Reviews received" columns={timelineColumns(data)} />
+            {data.undated > 0 ? (
+              <p className="text-xs text-ds-muted">
+                {data.undated.toLocaleString("en-US")}{" "}
+                {data.undated === 1 ? "review has" : "reviews have"} no date and{" "}
+                {data.undated === 1 ? "is" : "are"} not in this chart.
+              </p>
+            ) : null}
+          </SectionCard>
+        )}
+        {published.count > 0 ? (
+          <>
+            <SectionCard title="Ratings" description="Published reviews only.">
+              <BarTable
+                compact
+                names="Stars"
+                values="Share"
+                rows={[5, 4, 3, 2, 1].map((n) => ({
+                  name: n === 1 ? "1 star ★" : `${n} stars ★`,
+                  count: published.stars[n - 1]!,
+                  value: percent(published.stars[n - 1]!, published.count),
+                }))}
+              />
+            </SectionCard>
+            {data.topProducts.length > 0 ? (
+              <SectionCard title="Most reviewed products" description="Published reviews only.">
+                <BarTable
+                  names="Product"
+                  values="Average"
+                  rows={data.topProducts.map((row) => ({
+                    name: productLabel(row.productId, row.productName),
+                    count: row.count,
+                    value: stars(row.average),
+                  }))}
+                />
+              </SectionCard>
+            ) : null}
+            <div className="min-w-0">
+              <SectionCard
+                title="Where they come from"
+                description={`${percent(published.verified, published.count)} of the published reviews are from verified buyers.`}
+              >
+                <BarTable
+                  compact
+                  names="Source"
+                  values="Average"
+                  rows={data.sources.map((row) => ({
+                    name: SOURCE_LABELS[row.source] ?? row.source,
+                    count: row.count,
+                    value: stars(row.average),
+                  }))}
+                />
+              </SectionCard>
+            </div>
+          </>
+        ) : null}
       </div>
       <RequestOutcomes data={data} />
-      {received.count === 0 ? (
-        <Empty
-          title={`No reviews${inPeriod}`}
-          description={
-            data.overall.count > 0 && range !== "all"
-              ? "Choose a longer period to see older reviews."
-              : "Import your old reviews or send your first requests."
-          }
-        />
-      ) : (
-        <SectionCard
-          title="Reviews received"
-          description="By the day a customer wrote them, in UTC. Includes reviews that wait for a decision."
-        >
-          <ColumnChart label="Reviews received" columns={timelineColumns(data)} />
-          {data.undated > 0 ? (
-            <p className="text-xs text-ds-muted">
-              {data.undated.toLocaleString("en-US")}{" "}
-              {data.undated === 1 ? "review has" : "reviews have"} no date and{" "}
-              {data.undated === 1 ? "is" : "are"} not in this chart.
-            </p>
-          ) : null}
-        </SectionCard>
-      )}
-      {published.count > 0 ? (
-        <div className="grid min-w-0 gap-6 lg:grid-cols-2">
-          <SectionCard title="Ratings" description="Published reviews only.">
-            <BarTable
-              names="Stars"
-              values="Share"
-              rows={[5, 4, 3, 2, 1].map((n) => ({
-                name: n === 1 ? "1 star" : `${n} stars`,
-                count: published.stars[n - 1]!,
-                value: percent(published.stars[n - 1]!, published.count),
-              }))}
-            />
-          </SectionCard>
-          {data.topProducts.length > 0 ? (
-            <SectionCard title="Most reviewed products" description="Published reviews only.">
-              <BarTable
-                names="Product"
-                values="Average"
-                rows={data.topProducts.map((row) => ({
-                  name: productLabel(row.productId, row.productName),
-                  count: row.count,
-                  value: stars(row.average),
-                }))}
-              />
-            </SectionCard>
-          ) : null}
-          <div className="min-w-0 lg:col-span-2">
-            <SectionCard
-              title="Where they come from"
-              description={`${percent(published.verified, published.count)} of the published reviews are from verified buyers.`}
-            >
-              <BarTable
-                names="Source"
-                values="Average"
-                rows={data.sources.map((row) => ({
-                  name: SOURCE_LABELS[row.source] ?? row.source,
-                  count: row.count,
-                  value: stars(row.average),
-                }))}
-              />
-            </SectionCard>
-          </div>
-        </div>
-      ) : null}
     </>
   );
 }
@@ -343,7 +353,7 @@ export function AnalyticsCards(props: {
 export function AnalyticsView() {
   const { client } = useStudio();
   const { shadowMode } = useShellDisplay();
-  const period = useId();
+
   const [range, setRange] = useState<AnalyticsRange>("30d");
   const resource = useResource(analyticsKey(range), () => client.getAnalytics(range));
   const needsNewerServer =
@@ -353,39 +363,98 @@ export function AnalyticsView() {
   return (
     <Page wide>
       <PageHeader
-        title="Analytics"
-        description="Track reviews, published ratings and activity after a request."
+        title="Reports"
+        description="How many reviews you get, what people think and which requests work."
         actions={
           <div className="flex items-center gap-2">
-            <label htmlFor={period} className="whitespace-nowrap text-sm text-ds-muted">
-              Period
-            </label>
-            <SelectField
-              id={period}
+            <ToolbarSelect
+              label="Period"
               value={range}
               onValueChange={(value) => {
                 if (isAnalyticsRange(value)) setRange(value);
               }}
               options={RANGE_OPTIONS}
-              triggerClassName="w-44"
+              className="w-44"
             />
           </div>
         }
       />
-      <SampleModeBanner />
+
       {needsNewerServer ? (
         <Empty
           title="Analytics is not available yet"
           description="The Reviews server needs its next release first."
         />
       ) : (
-        <ResourceView resource={resource} label="your analytics">
-          {(data) => (
-            <div className="min-w-0 space-y-6">
-              <AnalyticsCards data={data} shadowMode={shadowMode} />
+        <>
+          <ResourceView
+            resource={resource}
+            label="your analytics"
+            failureTitle="Reports did not load."
+          >
+            {(data) => <AnalyticsCards data={data} shadowMode={shadowMode} />}
+          </ResourceView>
+          {resource.status === "error" ? (
+            <MetricStrip
+              label="Store reviews for the selected period"
+              items={[
+                "Reviews received",
+                "Average rating",
+                "Requests sent",
+                "Requests that led to a review",
+              ].map((label) => ({
+                label,
+                value: "—",
+                ...(label === "Average rating" ? { caption: "Published only" } : {}),
+              }))}
+            />
+          ) : null}
+          {resource.status === "error" ? (
+            <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+              {[
+                "Reviews received",
+                "Ratings",
+                "Most reviewed products",
+                "Where they come from",
+              ].map((title) => (
+                <SectionCard
+                  key={title}
+                  title={title}
+                  actions={
+                    title === "Most reviewed products" ? (
+                      <div className="flex gap-6 text-xs text-ds-dim">
+                        <span>Reviews</span>
+                        <span>Average</span>
+                      </div>
+                    ) : undefined
+                  }
+                  description={
+                    title === "Ratings"
+                      ? "Published reviews"
+                      : title === "Reviews received"
+                        ? "By the day they were written, with those that wait"
+                        : undefined
+                  }
+                >
+                  {title === "Where they come from" ? (
+                    <dl className="divide-y divide-ds-line text-[13px] leading-[18px] text-ds-muted">
+                      {["Requests", "Product page", "QR codes"].map((source) => (
+                        <div key={source} className="flex justify-between py-2">
+                          <dt>{source}</dt>
+                          <dd>—</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  ) : title === "Most reviewed products" ? null : (
+                    <p className="text-[13px] leading-[18px] text-ds-muted">
+                      {title === "Reviews received" ? "Chart unavailable" : "Ratings unavailable"}
+                    </p>
+                  )}
+                </SectionCard>
+              ))}
             </div>
-          )}
-        </ResourceView>
+          ) : null}
+        </>
       )}
     </Page>
   );

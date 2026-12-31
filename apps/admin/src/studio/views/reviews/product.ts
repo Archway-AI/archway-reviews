@@ -7,14 +7,14 @@ const GID = /^gid:\/\/[^/]+\/([^/]+)\/([^/?#]+)/;
 export const plainProductId = (id: string): string =>
   /^(?:shopify-|gid:\/\/shopify\/Product\/)(\d{1,20})$/.exec(id)?.[1] ?? id;
 
-/** A short product label: the stored name, "Whole store", "Product 123" for a GID or numeric ID, or the ID as stored. */
+/** A short product label: the stored name, "Whole store", "Product 123" for a GID or numeric ID, or a neutral fallback. */
 export function productLabel(id: string | null, name?: string | null): string {
   if (id === null) return "Whole store";
   if (name?.trim()) return name.trim();
   const gid = GID.exec(id);
   if (gid) return `${gid[1]} ${gid[2]}`;
   const plain = plainProductId(id);
-  return /^\d{1,20}$/.test(plain) ? `Product ${plain}` : id;
+  return /^\d{1,20}$/.test(plain) ? `Product ${plain}` : "Unnamed product";
 }
 
 /** Some review apps fill the title with the star count, which the stars beside it already say. */

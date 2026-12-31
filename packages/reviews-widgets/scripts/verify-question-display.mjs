@@ -97,7 +97,8 @@ async function verify(page, host, locale, strings, width, theme) {
     window.events = [];
     el.addEventListener("archway:question-submitted", (e) => window.events.push(e.detail));
   });
-  await widget.locator("#ar-tab-reviews").press("ArrowRight");
+  await widget.locator(".ar-hub[role=region] > .ar-box").waitFor();
+  await widget.locator("#ar-panel-qa[role=region]").waitFor();
   const panel = widget.locator("#ar-panel-qa");
   const first = panel.locator("#question-unnamed");
   await first.waitFor();
@@ -128,8 +129,8 @@ async function verify(page, host, locale, strings, width, theme) {
     await first
       .locator(".ar-ans")
       .first()
-      .evaluate((el) => getComputedStyle(el).borderInlineStartWidth),
-    "3px",
+      .evaluate((el) => getComputedStyle(el).paddingInlineStart),
+    "16px",
   );
   assert.deepEqual(await named.locator("p").allTextContents(), [
     strings.qa_asked.replace("{name}", () => name),

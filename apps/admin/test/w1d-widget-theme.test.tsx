@@ -6,7 +6,15 @@ import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { sampleStudioSession } from "../src/studio/session.ts";
 import { WidgetsView } from "../src/studio/views/WidgetsView.tsx";
 import { widgetThemePlanChanges } from "../src/studio/views/widget-theme-labels.ts";
-import { byText, click, mount, runtimeFor, settle, setValue } from "./dom-harness.tsx";
+import {
+  byText,
+  chooseOption,
+  click,
+  mount,
+  runtimeFor,
+  settle,
+  setValue,
+} from "./dom-harness.tsx";
 
 const mounted: (() => void)[] = [];
 afterEach(() => {
@@ -90,7 +98,7 @@ describe("Widgets theme customizer", () => {
     expect(input(root, "Accent color").value).toBe("#0F766E");
     expect(cssVar(root, "--ar-accent")).toBe("#0F766E");
 
-    click(button(root, "Trustpilot"));
+    chooseOption(control(root, "Star style") as HTMLButtonElement, "Trustpilot");
     expect(preview(root).dataset.starStyle).toBe("trustpilot");
     const second = preview(root).querySelectorAll("[data-preview-review] [data-preview-stars]")[1];
     expect(second?.getAttribute("data-preview-stars")).toBe("trustpilot");
@@ -103,7 +111,7 @@ describe("Widgets theme customizer", () => {
     );
     setValue(input(root, "Corner radius"), "16");
     expect(cssVar(root, "--ar-radius")).toBe("16px");
-    click(button(root, "Dark"));
+    chooseOption(control(root, "Color scheme") as HTMLButtonElement, "Dark");
     expect(cssVar(root, "--ar-bg")).toBe("#0F172A");
   });
 
@@ -111,12 +119,12 @@ describe("Widgets theme customizer", () => {
     const root = await openWidgets();
     click(control(root, "Rating histogram"));
     expect(root.querySelector("[data-preview-histogram]")).toBeNull();
-    click(control(root, "Product Q&A"));
+    click(control(root, "Questions and answers"));
     expect(root.querySelector("[data-preview-qa]")).toBeNull();
     expect(root.querySelector("[data-preview-media-strip]")).toBeNull();
-    click(control(root, "Media strip"));
+    click(control(root, "Photos and video"));
     expect(root.querySelector("[data-preview-media-strip]")).not.toBeNull();
-    click(control(root, "Floating reviews tab"));
+    click(control(root, "Reviews tab at the page edge"));
     expect(
       root.querySelector("[data-preview-floating-tab]")?.getAttribute("data-preview-floating-tab"),
     ).toBe("right");
@@ -129,7 +137,7 @@ describe("Widgets theme customizer", () => {
   it("switches between desktop, mobile and side by side", async () => {
     const root = await openWidgets();
     expect(frames(root)).toEqual(["desktop"]);
-    click(button(root, "Mobile"));
+    click(button(root, "Phone"));
     expect(frames(root)).toEqual(["mobile"]);
     click(button(root, "Side by side"));
     expect(frames(root)).toEqual(["desktop", "mobile"]);
@@ -146,7 +154,7 @@ describe("Widgets theme customizer", () => {
     }));
     const root = await openWidgets();
     expect(cssVar(root, "--ar-bg")).toBe("#FFFFFF");
-    click(button(root, "Auto"));
+    chooseOption(control(root, "Color scheme") as HTMLButtonElement, "Follow the store");
     expect(preview(root).dataset.colorScheme).toBe("auto");
     expect(cssVar(root, "--ar-bg")).toBe("#0F172A");
     expect(cssVar(root, "--ar-accent")).toBe(DEFAULT_WIDGET_THEME.accentColor);
@@ -164,10 +172,10 @@ describe("Widgets theme customizer", () => {
   it("resets the theme to the defaults", async () => {
     const root = await openWidgets();
     setValue(input(root, "Accent color"), "#0F766E");
-    click(button(root, "Serif"));
-    click(button(root, "Reset to defaults"));
+    chooseOption(control(root, "Font") as HTMLButtonElement, "Serif");
+    click(button(root, "Use defaults"));
     expect(input(root, "Accent color").value).toBe(DEFAULT_WIDGET_THEME.accentColor);
-    expect(button(root, "Store font").getAttribute("aria-pressed")).toBe("true");
+    expect(control(root, "Font").textContent).toContain("Same as your store");
     expect(cssVar(root, "--ar-font")).toBe("inherit");
   });
 
@@ -176,22 +184,22 @@ describe("Widgets theme customizer", () => {
     const root = await openWidgets(client);
     expect(button(root, "Review changes").disabled).toBe(true);
     setValue(input(root, "Accent color"), "#0F766E");
-    click(button(root, "Trustpilot"));
+    chooseOption(control(root, "Star style") as HTMLButtonElement, "Trustpilot");
     click(control(root, "Rating histogram"));
     click(button(root, "Review changes"));
     await settle();
 
-    const rows = [...root.querySelectorAll("[data-plan-changes] li")].map((row) =>
-      row.textContent?.replace(/\s+/g, " ").trim(),
+    const rows = [...document.body.querySelectorAll("[data-plan-changes] tbody tr")].map((row) =>
+      [...row.querySelectorAll("td")].map((cell) => cell.textContent).join("|"),
     );
-    // Label and "before to after" sit in two paragraphs, so their text runs together.
+
     expect(rows).toEqual([
-      "Widget accent color#111827 to #0F766E",
-      "Star styleClassic to Trustpilot",
-      "Rating histogramOn to Off",
+      "Widget accent color|#111827|#0F766E",
+      "Star style|Filled|Trustpilot",
+      "Rating histogram|On|Off",
     ]);
 
-    click(button(root, "Approve and apply"));
+    click(button(document.body, "Approve and apply"));
     await settle();
     const after = await client.exportProfile();
     expect(after.profile.widgets.theme).toEqual({

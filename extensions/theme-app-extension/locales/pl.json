@@ -76,7 +76,7 @@
       "qa_unanswered": "Nie ma jeszcze odpowiedzi.",
       "qa_load_error": "Nie udało się wczytać formularza pytania. Spróbuj ponownie.",
       "qa_body": "Twoje pytanie (wymagane)",
-      "qa_public_hint": "Pytanie może być widoczne publicznie. Nie podawaj danych osobowych.",
+      "qa_public_hint": "Do 1 000 znaków. Pytanie może być widoczne publicznie. Nie podawaj danych osobowych.",
       "qa_name": "Imię (opcjonalne)",
       "qa_name_hint": "Pozostaw to pole puste, jeśli nie chcesz pokazywać imienia innym kupującym.",
       "qa_email": "Adres e-mail (opcjonalny)",

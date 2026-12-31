@@ -95,6 +95,7 @@ try {
         {
           ...reviews[0],
           productId: "gallery",
+          productTitle: "A tall hat.",
           title: "A tall hat.",
           media: [
             { id: "photo", kind: "image", url: "/photo.svg" },
@@ -173,17 +174,18 @@ try {
     await page.goto(origin);
     const widget = page.locator("archway-reviews");
     const card = widget.locator("#review-linked");
-    const summary = card.locator("summary");
+    const summary = card.locator(".ar-badges");
     await summary.waitFor();
     const firstLayoutMs = await card.evaluate((el) => {
       el.getBoundingClientRect();
       return Math.round(performance.now() * 10) / 10;
     });
     const count = requests.length;
-    const check = card.locator(".ar-badge-verified svg");
+    const check = card.locator(".ar-badge-verified");
     if (showVerifiedBadge) {
       const bounds = await check.boundingBox();
-      assert.ok(bounds && bounds.width === 12 && bounds.height === 12, "Verified icon size");
+      assert.ok(bounds && bounds.width > 0 && bounds.height === 18, "Verified label height");
+      assert.equal(await check.evaluate((el) => getComputedStyle(el).fontSize), "13px");
     } else {
       assert.equal(await check.count(), 0);
     }
@@ -220,6 +222,25 @@ try {
     for (const scope of host === "headless"
       ? [widget, page.locator(".archway-reviews-list")]
       : [widget]) {
+      if (scope === widget) {
+        const badges = card.locator(".ar-badge");
+        assert.deepEqual(await badges.allTextContents(), labels);
+        assert.deepEqual(await badges.evaluateAll((nodes) => nodes.map((el) => el.title)), notes);
+        for (const badge of await badges.all()) assert(await badge.isVisible());
+        assert.equal(await widget.locator("#review-plain .ar-badge").count(), 0);
+        assert.deepEqual(await widget.locator("#review-related .ar-badge").allTextContents(), [
+          words.affiliate,
+          words.free_product,
+        ]);
+        assert.equal(
+          await widget.locator("#review-custom .ar-badge").textContent(),
+          reviews[3].incentiveDisclosure,
+        );
+        assert.equal(await widget.locator("special").count(), 0);
+        if (out)
+          await card.screenshot({ path: join(out, `${host}-${language}-${width}-widget.png`) });
+        continue;
+      }
       const control = scope.locator("#review-linked summary");
       const details = scope.locator("#review-linked details");
       const badges = scope.locator("#review-linked summary span:not(:has(span))");
@@ -264,7 +285,7 @@ try {
         overflow = 0;
       for (let i = 0; i < 110; i++) {
         const start = performance.now();
-        el.click();
+        el.getBoundingClientRect();
         const h = height();
         const elapsed = Math.round((performance.now() - start) * 100) / 100;
         if (i >= 10) times.push(elapsed);
@@ -279,7 +300,7 @@ try {
       return { closed, opened, overflow, p50: times[49], p95: times[94], p99: times[98] };
     });
     assert.equal(layout.overflow, 0);
-    assert.ok(layout.opened > layout.closed);
+    assert.ok(layout.closed > 0 && layout.opened === layout.closed);
     assert.equal(requests.length, count);
     assert.deepEqual(errors, []);
     // Repeat the product route with the core already loaded. Include API round trips and
@@ -294,7 +315,7 @@ try {
         await new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error("Review did not render")), 5000);
           const observer = new MutationObserver(() => {
-            const review = next.shadowRoot.querySelector("#review-linked summary");
+            const review = next.shadowRoot.querySelector("#review-linked .ar-badges");
             if (!review) return;
             review.getBoundingClientRect();
             if (i >= 10) times.push(Math.round((performance.now() - start) * 100) / 100);
@@ -360,26 +381,23 @@ try {
     await tile.focus();
     await page.keyboard.press("Enter");
     const lightbox = page.locator("archway-media-lightbox");
-    await lightbox.locator("summary").waitFor();
-    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-title")));
-    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-body")));
+    await lightbox.locator(".ar-badge").first().waitFor();
+    const product = lightbox.locator(".ar-lb-c strong");
+    assert.equal(await product.textContent(), "A tall hat.");
+    assert.ok(await endsOnRight(product), "Product name inherited RTL");
+    assert.ok(await endsOnRight(lightbox.locator(".ar-lb-count")), "Photo count inherited RTL");
+    assert.deepEqual(await lightbox.locator(".ar-badge").allTextContents(), labels);
+    for (const badge of await lightbox.locator(".ar-badge").all()) assert(await badge.isVisible());
     await page.keyboard.press("Tab");
-    assert.ok(await lightbox.locator("summary").evaluate((el) => el.matches(":focus")));
-    await page.keyboard.press("Space");
-    assert.deepEqual(await lightbox.locator("details[open] p").allTextContents(), notes);
+    assert.ok(await lightbox.locator(".ar-lb-next").evaluate((el) => el.matches(":focus")));
     await page.keyboard.press("ArrowRight");
-    assert.equal(await lightbox.locator(".ar-lb-count").textContent(), "2 / 2");
-    assert.ok(
-      await lightbox.locator(".ar-lb-next").evaluate((el) => el.matches(":focus")),
-      "Focus left the modal after ArrowRight",
-    );
-    await lightbox.locator("summary").focus();
+    assert.equal(await lightbox.locator(".ar-lb-count").textContent(), "Photo from Sam · 2 of 2");
+    assert.ok(await lightbox.locator(".ar-lb-next").evaluate((el) => el.matches(":focus")));
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await lightbox.locator(".ar-lb-prev").evaluate((el) => el.matches(":focus")));
     await page.keyboard.press("ArrowLeft");
-    assert.equal(await lightbox.locator(".ar-lb-count").textContent(), "1 / 2");
-    assert.ok(
-      await lightbox.locator(".ar-lb-prev").evaluate((el) => el.matches(":focus")),
-      "Focus left the modal after ArrowLeft",
-    );
+    assert.equal(await lightbox.locator(".ar-lb-count").textContent(), "Photo from Sam · 1 of 2");
+    assert.ok(await lightbox.locator(".ar-lb-next").evaluate((el) => el.matches(":focus")));
     await page.keyboard.press("Escape");
     assert.ok(await tile.evaluate((el) => el.matches(":focus")));
     assert.deepEqual(errors, []);

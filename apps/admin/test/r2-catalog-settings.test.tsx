@@ -91,8 +91,8 @@ describe("P2 #9 config results bind to the document that produced them", () => {
       },
     } as unknown as AdminConfigApplyReceipt;
     const html = render(<DryRunResult receipt={receipt} />);
-    expect(html).toContain("Dry run complete. Nothing was changed.");
-    expect(html).toContain("Change: widget settings");
+    expect(html).toContain("Check without applying complete. Nothing was changed.");
+    expect(html).toContain("widget settings</td><td>—</td><td>Change");
     expect(html).not.toContain("request settings");
     expect(html).toContain("hash-dry");
   });

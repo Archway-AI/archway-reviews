@@ -176,6 +176,42 @@ describe("W0d bulk moderation: selection", () => {
     expect(dialog()).toBeNull();
     expect(view.container.querySelector("[data-bulk-outcome]")).toBeNull();
   });
+  it("counts only matching reviews in the final rejection action", async () => {
+    const items = (await queueOf(5)).map((item, index) =>
+      index === 0
+        ? item
+        : { ...item, review: { ...item.review, pending: { ...item.review.pending, flags: [] } } },
+    );
+    const { allBox, barButton } = await mountQueue(items, {});
+    click(allBox());
+    click(barButton(/Reject selected/)!);
+    const open = dialog()!;
+    selectValue(open.querySelector("select")!, "spam_or_advertising");
+    expect(open.querySelector('button[type="submit"]')?.textContent).toBe("Reject 1 review");
+    expect(open.textContent).toContain("4 stay in the queue.");
+  });
+
+  it("blocks rejection without matching evidence, including form submission", async () => {
+    const bulkDecide = vi.fn();
+    const { allBox, barButton } = await mountQueue(await queueOf(1), { bulkDecide });
+    click(allBox());
+    click(barButton(/Reject selected/)!);
+    const open = dialog()!;
+    const reason = open.querySelector("select")!;
+    selectValue(reason, "personal_info");
+    const submit = open.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(submit.disabled).toBe(true);
+    expect(submit.textContent).toBe("Nothing to reject");
+    expect(open.textContent).toContain("This review has no matching flag. It stays in Waiting.");
+    open.querySelector("form")!.requestSubmit();
+    await settle();
+    expect(bulkDecide).not.toHaveBeenCalled();
+    selectValue(reason, "spam_or_advertising");
+    expect(open.textContent).toContain("This review has a matching flag.");
+    expect(submit.disabled).toBe(false);
+    expect(submit.textContent).toBe("Reject 1 review");
+  });
+
   it("forgets the rejection draft and selection when the review leaves and returns", async () => {
     const items = await queueOf(1);
     const { view, allBox, barButton } = await mountQueue(items, {});
@@ -204,6 +240,11 @@ describe("W0d bulk moderation: selection", () => {
     click(rowBox("rev-bulk-2"));
     expect(barButton(/Publish selected/)?.textContent).toBe("Publish selected (1)");
     expect(barButton(/Reject selected/)?.textContent).toBe("Reject selected (1)");
+    const bar = allBox().closest("[data-bulk-bar]")!;
+    expect(bar.textContent).toContain("Up to 50 reviews at a time.");
+    expect(bar.textContent).toContain(
+      "Reject selected reviews only when a check found proof for the selected reason.",
+    );
     expect(allBox().getAttribute("aria-checked")).toBe("mixed");
 
     click(allBox());
@@ -623,7 +664,8 @@ describe("W0d bulk moderation: submit", () => {
     click(barButton(/Reject selected/) as HTMLButtonElement);
     const open = dialog()!;
     selectValue(open.querySelector("select")!, "personal_info");
-    click(byText(open, "button", "Reject 2 reviews"));
+    expect(open.textContent).toContain("1 stays in the queue.");
+    click(byText(open, "button", "Reject 1 review"));
     await settle();
     const rejection = (await store.getDecidedReview("rev-q-102")).decision;
     Object.assign(view.runtime, { revision: 1 });
@@ -631,7 +673,8 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
     expect(view.container.querySelector('[data-queue-item="rev-q-102"]')).toBeNull();
     const notice = view.container.querySelector("[data-bulk-outcome]")!;
-    expect(notice.textContent).toContain("1 rejected, 1 not applied");
+    expect(notice.textContent).toContain("1 rejected, 1 could not be decided");
+    expect(notice.textContent).toContain("Skipped");
     const undo = byText(notice, "button", "Undo rejection");
     click(undo);
     expect(dialog()?.textContent).toContain("Marcus T.");
@@ -763,7 +806,7 @@ describe("W0d bulk moderation: submit", () => {
     click(allBox());
     click(barButton(/Reject selected/) as HTMLButtonElement);
     const open = dialog()!;
-    selectValue(open.querySelector("select")!, "personal_info");
+    selectValue(open.querySelector("select")!, "spam_or_advertising");
     click(byText(open, "button", "Reject 1 review"));
     await settle();
     expect(view.container.textContent).toContain("1 rejected");
@@ -857,7 +900,7 @@ describe("W0d bulk moderation: submit", () => {
       expect(failure.textContent).toContain("Anonymous");
       expect(failure.textContent).toContain(review.id);
     }
-    expect(notice.textContent).not.toContain("not applied");
+    expect(notice.textContent).not.toContain("could not be decided");
     click(rowBox("rev-bulk-1"));
     click(byText(notice, "button", "Retry rejecting (1)"));
     const first: AdminBulkDecideInput = bulkDecide.mock.calls[0]![0];
@@ -923,7 +966,7 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
 
     const notice = view.container.querySelector("[data-bulk-outcome]") as HTMLElement;
-    expect(notice.textContent).toContain("2 published, 1 not applied");
+    expect(notice.textContent).toContain("2 published, 1 could not be decided");
     const failure = notice.querySelector('[data-bulk-failed="rev-bulk-2"]') as HTMLElement;
     expect(failure.textContent).toBe(
       "Buyer 2 · revision 1 · rev-bulk-2: The review changed after it was read.",
@@ -952,6 +995,9 @@ describe("W0d bulk moderation: submit", () => {
       "Abusive or obscene language",
     );
     expect(open.textContent).toContain("Each review must have a screening flag");
+    expect(open.textContent).toContain("Reject selected reviews?");
+    selectValue(select, "personal_info");
+    expect(open.querySelectorAll("tbody tr")).toHaveLength(2);
 
     selectValue(select, "spam_or_advertising");
     click(byText(open, "button", "Reject 2 reviews"));

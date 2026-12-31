@@ -122,6 +122,7 @@ export interface TrustGridItemSpec {
 
 export interface TrustGridBlockSpec {
   readonly type: "trust_grid";
+  readonly heading?: string;
   readonly columns: 1 | 2;
   readonly items: readonly TrustGridItemSpec[];
 }
@@ -966,7 +967,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       };
     }
     case "trust_grid": {
-      rejectUnknownKeys(raw, ["type", "columns", "items"], `${prefix}.`, issues);
+      rejectUnknownKeys(raw, ["type", "heading", "columns", "items"], `${prefix}.`, issues);
       if (raw.columns !== 1 && raw.columns !== 2) {
         issues.push(`${prefix}.columns must be 1 or 2`);
       }
@@ -1004,6 +1005,9 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       return {
         type: "trust_grid",
         columns: raw.columns === 1 ? 1 : 2,
+        ...(raw.heading === undefined
+          ? {}
+          : { heading: checkPlainText(raw.heading, 1, 80, `${prefix}.heading`, issues) }),
         items,
       };
     }

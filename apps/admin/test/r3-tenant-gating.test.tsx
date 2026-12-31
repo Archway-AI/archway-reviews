@@ -140,7 +140,7 @@ describe("P1 #1 mutations wait for a verified store", () => {
 
   it("disables queue Publish, Reject and media decisions when no handlers are wired", () => {
     const html = renderToStaticMarkup(<BlindQueueList items={[queueItem(1, true)]} />);
-    for (const label of ["Publish", "Reject…", "Reject media"])
+    for (const label of ["Publish", "Reject", "Reject media"])
       expect(html).toMatch(new RegExp(`<button[^>]*disabled=""[^>]*>${label}<`));
   });
 });

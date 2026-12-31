@@ -24,7 +24,12 @@ export type ImportJob =
       readonly picturesAdded?: number;
     })
   | (ImportFile & { readonly status: "stopped"; readonly rowsDone: number })
-  | (ImportFile & { readonly status: "finished"; readonly report: ImportOutcome });
+  | (ImportFile & {
+      readonly status: "finished";
+      readonly completedAt?: string;
+      readonly pictureSource?: string;
+      readonly report: ImportOutcome;
+    });
 
 interface ImportJobStore {
   readonly get: () => ImportJob;

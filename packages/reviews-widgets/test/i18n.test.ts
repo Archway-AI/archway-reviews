@@ -171,8 +171,8 @@ async function hub(attrs: Record<string, string> = {}): Promise<ShadowRoot> {
   return el.shadowRoot!;
 }
 
-const tabs = (root: ShadowRoot) =>
-  Array.from(root.querySelectorAll("[role=tab]"), (tab) => tab.textContent?.trim());
+const panelLabels = (root: ShadowRoot) =>
+  Array.from(root.querySelectorAll("[id^=ar-panel-]"), (panel) => panel.getAttribute("aria-label"));
 
 beforeEach(() => {
   define(FLOATING_TAB_TAG, ArchwayFloatingTab);
@@ -260,7 +260,7 @@ describe("translated storefront chrome", () => {
         expect(root.querySelector('[role="region"]')?.getAttribute("aria-label")).toBe(
           FR.customer_reviews,
         );
-      const sort = root.querySelector<HTMLSelectElement>("select")!;
+      const sort = root.querySelector<HTMLSelectElement>("[part=sort]")!;
       expect(sort.getAttribute("aria-label")).toBe(FR.sort_reviews);
       expect(Array.from(sort.options, (o) => [o.value, o.textContent])).toEqual([
         ["most_recent", FR.sort_most_recent],
@@ -349,7 +349,7 @@ describe("translated storefront chrome", () => {
     const root = element.shadowRoot!;
     const title = () => root.querySelector("[part=review-title]")?.textContent;
     await until(() => title() === "Title new");
-    const sort = root.querySelector<HTMLSelectElement>("select")!;
+    const sort = root.querySelector<HTMLSelectElement>("[part=sort]")!;
     sort.value = "lowest_rating";
     sort.dispatchEvent(new Event("change"));
     await until(() => title() === "Title low");
@@ -383,8 +383,10 @@ describe("translated storefront chrome", () => {
     expect(section.lang).toBe("ar-EG");
     expect(section.dir).toBe("rtl");
     expect(section.querySelector("h2")?.textContent).toBe("آراء المشترين");
-    expect(section.querySelector("select")?.getAttribute("aria-label")).toBe("ترتيب التقييمات");
-    expect(section.querySelector("option")?.textContent).toBe("الأحدث");
+    expect(section.querySelector("[part=sort]")?.getAttribute("aria-label")).toBe(
+      "ترتيب التقييمات",
+    );
+    expect(section.querySelector("[part=sort] option")?.textContent).toBe("الأحدث");
     expect(section.querySelector("[value=with_media]")?.textContent).toBe("Photos & videos first");
   });
 
@@ -435,16 +437,14 @@ describe("translated storefront chrome", () => {
       review("no", { verifiedBuyer: false }),
     ]);
     const root = await hub();
-    const details = (id: string) => root.querySelector(`#review-${id} details`);
-    const summary = (id: string) => details(id)?.querySelector("summary")?.textContent;
+    const details = (id: string) => root.querySelector(`#review-${id} [part=badges]:not(:empty)`);
+    const summary = (id: string) => details(id)?.textContent;
     expect(summary("yes")).toContain(FR.verified_buyer);
     expect(summary("yes")).toContain(FR.employee);
     expect(summary("yes")).toContain(FR.free_product);
-    expect(Array.from(details("yes")!.querySelectorAll("p"), (p) => p.textContent)).toEqual([
-      FR.note_verified,
-      FR.note_insider,
-      FR.note_incentive,
-    ]);
+    expect(
+      Array.from(details("yes")!.querySelectorAll("[title]"), (p) => p.getAttribute("title")),
+    ).toEqual([FR.note_verified, FR.note_insider, FR.note_incentive]);
     expect(summary("sample")).toContain(FR.affiliate);
     expect(summary("sample")).toContain(FR.sample);
     expect(details("sample")?.textContent).not.toContain(FR.note_verified);
@@ -482,7 +482,7 @@ describe("translated storefront chrome", () => {
     dictionary(JSON.stringify(FR));
     setup([review("r1"), review("r2", { verifiedBuyer: false })]);
     const root = await hub({ locale: "fr", "show-qa": "true" });
-    expect(tabs(root)).toEqual(["Avis (2)", "Questions et réponses (0)"]);
+    expect(panelLabels(root)).toEqual(["Avis (2)", "Questions et réponses (0)"]);
     expect(root.querySelector("[part=write-review]")?.textContent).toBe("Rédiger un avis");
     const search = root.querySelector<HTMLInputElement>("input[type=search]")!;
     expect(search.placeholder).toBe("Rechercher dans les avis");
@@ -508,7 +508,7 @@ describe("translated storefront chrome", () => {
     dictionary(JSON.stringify(ES));
     setup([review("r1")]);
     const root = await hub({ locale: "es" });
-    expect(tabs(root)[0]).toBe("Reseñas (1)");
+    expect(panelLabels(root)[0]).toBe("Reseñas (1)");
     expect(root.querySelector("[part=write-review]")?.textContent).toBe("Escribir una reseña");
     expect(root.textContent).toContain("Verified Buyer");
   });
@@ -517,7 +517,7 @@ describe("translated storefront chrome", () => {
     dictionary(JSON.stringify(AR));
     setup([review("r1")]);
     const root = await hub({ locale: "ar", "show-qa": "true" });
-    expect(tabs(root)).toEqual(["التقييمات (1)", "الأسئلة والأجوبة (0)"]);
+    expect(panelLabels(root)).toEqual(["التقييمات (1)", "الأسئلة والأجوبة (0)"]);
     expect(root.querySelector("[part=write-review]")?.textContent).toBe("اكتب تقييمًا");
     expect(root.querySelector(".ar-hub[role=region]")?.getAttribute("dir")).toBe("rtl");
   });
@@ -525,12 +525,12 @@ describe("translated storefront chrome", () => {
   it("falls back to English when the dictionary is missing or malformed", async () => {
     setup([review("r1")]);
     let root = await hub();
-    expect(tabs(root)[0]).toBe("Reviews (1)");
+    expect(panelLabels(root)[0]).toBe("Reviews (1)");
     document.body.replaceChildren();
 
     dictionary("{oops");
     root = await hub();
-    expect(tabs(root)[0]).toBe("Reviews (1)");
+    expect(panelLabels(root)[0]).toBe("Reviews (1)");
     expect(root.querySelector("[part=write-review]")?.textContent).toBe("Write a review");
   });
 
@@ -539,7 +539,7 @@ describe("translated storefront chrome", () => {
     setup([review("r1")]);
     const root = await hub();
     expect(root.querySelector("img[onerror]")).toBeNull();
-    expect(tabs(root)[0]).toBe("<img src=x onerror=alert(1)> (1)");
+    expect(panelLabels(root)[0]).toBe("<img src=x onerror=alert(1)> (1)");
   });
 
   it("translates the empty star badge", async () => {

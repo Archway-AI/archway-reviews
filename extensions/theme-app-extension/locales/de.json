@@ -70,7 +70,7 @@
       "qa_unanswered": "Noch keine Antworten.",
       "qa_load_error": "Das Frageformular konnte nicht geladen werden. Versuche es erneut.",
       "qa_body": "Deine Frage (Pflichtfeld)",
-      "qa_public_hint": "Deine Frage kann öffentlich angezeigt werden. Lass persönliche Daten weg.",
+      "qa_public_hint": "Bis zu 1.000 Zeichen. Deine Frage kann öffentlich angezeigt werden. Lass persönliche Daten weg.",
       "qa_name": "Dein Name (optional)",
       "qa_name_hint": "Lass dieses Feld leer, wenn andere Kunden deinen Namen nicht sehen sollen.",
       "qa_email": "E-Mail-Adresse (optional)",

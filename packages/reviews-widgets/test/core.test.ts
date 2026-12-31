@@ -679,15 +679,15 @@ describe("review card", () => {
       },
     });
     const up = card.querySelector<HTMLButtonElement>("[part=vote-up]");
-    expect(up?.textContent).toBe("3");
-    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("2");
+    expect(up?.textContent).toBe("Yes 3");
+    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("No 2");
     up?.click();
-    expect(up?.textContent).toBe("4");
+    expect(up?.textContent).toBe("Yes 4");
     up?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(votes).toEqual(["yes"]);
     expect(up?.textContent).toContain("10");
-    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("4");
+    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("No 4");
     expect(up?.getAttribute("aria-pressed")).toBe("true");
     expect(card.querySelector<HTMLButtonElement>("[part=vote-down]")?.disabled).toBe(false);
     expect(
@@ -730,6 +730,10 @@ describe("<archway-media-lightbox>", () => {
     const root = box.shadowRoot!;
     expect(root.querySelector("[role=dialog]")?.getAttribute("aria-modal")).toBe("true");
     expect(root.textContent).toContain("Affiliated");
+    expect(root.querySelector("details:not([open])")?.textContent ?? "").not.toContain(
+      "Affiliated",
+    );
+    expect(root.querySelector<HTMLButtonElement>(".ar-lb-prev")?.disabled).toBe(true);
     expect(root.querySelector("img")?.getAttribute("src")).toBe("https://cdn.example/1.jpg");
 
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
@@ -768,11 +772,16 @@ describe("<archway-media-lightbox>", () => {
     expect(document.activeElement).toBe(plain);
   });
 
-  it("keeps focus in the gallery when a new photo replaces a focused disclosure", async () => {
-    const review = await parsedReview({ media: photos(2), insiderLabel: "Affiliated" });
+  it("keeps focus in the gallery when a new photo replaces a focused product link", async () => {
+    const review = await parsedReview({
+      media: photos(2),
+      productTitle: "Cup",
+      productUrl: "https://store.example/cup",
+      insiderLabel: "Affiliated",
+    });
     const box = openLightbox(mediaItems([review]), 0);
     const root = box.shadowRoot!;
-    const summary = root.querySelector("summary")!;
+    const summary = root.querySelector("a")!;
     summary.focus();
     expect(root.activeElement).toBe(summary);
     press(summary, "ArrowRight");
@@ -816,17 +825,17 @@ describe("<archway-media-lightbox>", () => {
     const box = openLightbox(mediaItems([review]), 0);
     const root = box.shadowRoot!;
     const counter = root.querySelector("[aria-live]")!;
-    expect(counter.textContent).toBe("1 / 3");
+    expect(counter.textContent).toBe("Photo from Sam · 1 of 3");
     const next = root.querySelector<HTMLButtonElement>(".ar-lb-next")!;
     next.focus();
     next.click();
     expect(root.querySelectorAll("[aria-live]")).toHaveLength(1);
     expect(root.querySelector("[aria-live]")).toBe(counter);
-    expect(counter.textContent).toBe("2 / 3");
+    expect(counter.textContent).toBe("Photo from Sam · 2 of 3");
     expect(root.querySelector("img")?.getAttribute("src")).toBe("https://cdn.example/2.jpg");
     expect(root.activeElement).toBe(next);
     root.querySelector<HTMLButtonElement>(".ar-lb-prev")!.click();
-    expect(counter.textContent).toBe("1 / 3");
+    expect(counter.textContent).toBe("Photo from Sam · 1 of 3");
     expect(root.querySelector(".ar-lb-next")).toBe(next);
   });
 });

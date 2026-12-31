@@ -1,11 +1,11 @@
 // <archway-floating-tab>: a side-docked tab ("★ 4.9 Reviews") that opens a slide-over drawer with
-// the summary, the rating histogram and compact review cards. Esc, the close button and the
+// the summary and compact review cards. Esc, the close button and the
 // overlay close it, Tab stays inside, and focus returns to the tab.
 
 import { CARD_CSS, FLOATING_TAB_CSS, SUMMARY_CSS } from "./styles.ts";
 import { ArchwayElement, starShape } from "./base.ts";
 import { moreButton, reviewCard } from "./card.ts";
-import { h, icon, ICONS, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
+import { h, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { appendNew, cardActions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
 import type { ReviewsApi } from "./api.ts";
@@ -70,7 +70,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
   #fetchPage(api: ReviewsApi, cursor: string | null): Promise<ReviewPage> {
     return loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
       query: DEFAULT_QUERY,
-      limit: PAGE,
+      limit: cursor === null ? 2 : PAGE,
       cursor,
     });
   }
@@ -134,10 +134,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
       shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.#reviews, page.config, shape, {
-        vote: true,
-        locale: this.widgetLocale,
-      }),
+      actions: cardActions(() => this.#reviews, api),
     });
   }
 
@@ -172,7 +169,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
   #drawer(api: ReviewsApi, side: string, label: string) {
     const page = this.#page;
     this.#more = moreButton(
-      t("show_more", "Show more reviews"),
+      t("show_more", "Show more"),
       this.#cursor === null,
       () => void this.#loadMore(),
     );
@@ -207,23 +204,23 @@ export class ArchwayFloatingTab extends ArchwayElement {
         h(
           "div",
           { class: "ar-dhead" },
-          h("h2", null, label),
+          h("h2", null, label === "Reviews" ? "Store reviews" : label),
           h(
             "button",
             {
               type: "button",
-              class: "ar-icon-btn ar-close",
+              class: "ar-btn ar-close",
               part: "close",
               "aria-label": "Close",
               onClick: () => this.close(),
             },
-            icon(ICONS.close, 20),
+            "Close",
           ),
         ),
         h(
           "div",
           { class: "ar-dbody" },
-          page ? ratingHead(page.summary, starShape(this)) : null,
+          page ? ratingHead(page.summary, starShape(this), false) : null,
           this.#list,
           h("div", { class: "ar-more" }, this.#more),
         ),

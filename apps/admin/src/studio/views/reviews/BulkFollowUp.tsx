@@ -127,7 +127,8 @@ function Selection({ options, page }: Props) {
         <fieldset className="mt-3 min-w-0 space-y-3" disabled={busy}>
           <p>
             All {total.toLocaleString()} matches across pages are included by default. Changing
-            filters resets the selection. This does not publish reviews or contact shoppers.
+            filters resets the selection. Table checkboxes only open reviews and do not limit this
+            update. This does not publish reviews or contact shoppers.
           </p>
           <div className="grid max-w-lg gap-3 sm:grid-cols-2">
             <Field label="Team update">
@@ -218,14 +219,19 @@ function Selection({ options, page }: Props) {
             )}
             {plan && plan.matched === total && (
               <>
-                <span role="status">
+                <span role="status" className="basis-full text-[13px] text-ds-muted">
                   {plan.changes} to change · {total - exclude.length - plan.changes} already match ·{" "}
                   {exclude.length} excluded
                 </span>
                 {plan.changes > 0 && (
-                  <Button size="sm" onClick={() => void run(plan.selection)}>
-                    Apply to {plan.changes} {plan.changes === 1 ? "review" : "reviews"}
-                  </Button>
+                  <>
+                    <p className="basis-full text-[13px] text-ds-muted">
+                      This does not publish reviews or contact shoppers.
+                    </p>
+                    <Button size="sm" onClick={() => void run(plan.selection)}>
+                      Apply to {plan.changes} {plan.changes === 1 ? "review" : "reviews"}
+                    </Button>
+                  </>
                 )}
               </>
             )}

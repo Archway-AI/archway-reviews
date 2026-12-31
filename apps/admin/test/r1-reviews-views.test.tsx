@@ -242,13 +242,13 @@ describe("P2 #7 decided pagination cap", () => {
 
   it("disables Next and shows the hint when the next page would pass the cap", () => {
     const html = bar(DECIDED_MAX_OFFSET, 20_000);
-    expect(html).toMatch(/disabled=""[^>]*>Next/);
+    expect(html).toMatch(/disabled=""[^>]*>Show more/);
     expect(html).toContain("Narrow your filters to browse beyond the first 10,000 results");
   });
 
   it("keeps Next enabled below the cap and shows no hint", () => {
     const html = bar(0, 20_000);
-    expect(html).not.toMatch(/disabled=""[^>]*>Next/);
+    expect(html).not.toMatch(/disabled=""[^>]*>Show more/);
     expect(html).not.toContain("Narrow your filters");
   });
 });

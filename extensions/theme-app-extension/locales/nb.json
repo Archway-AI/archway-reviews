@@ -70,7 +70,7 @@
       "qa_unanswered": "Ingen svar ennå.",
       "qa_load_error": "Kunne ikke laste inn skjemaet for spørsmål. Prøv igjen.",
       "qa_body": "Spørsmålet ditt (obligatorisk)",
-      "qa_public_hint": "Spørsmålet ditt kan bli synlig for alle. Ikke ta med personopplysninger.",
+      "qa_public_hint": "Opptil 1 000 tegn. Spørsmålet ditt kan bli synlig for alle. Ikke ta med personopplysninger.",
       "qa_name": "Navn (valgfritt)",
       "qa_name_hint": "La feltet stå tomt hvis du vil skjule navnet ditt for andre kunder.",
       "qa_email": "E-postadresse (valgfritt)",

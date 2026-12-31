@@ -1,3 +1,20 @@
+import { TriangleAlert } from "lucide-react";
+import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
+import { deadlineAt } from "../../../../../../src/domain/deadline.ts";
+import { catalogName, useCatalogProducts } from "../catalog/products.ts";
+import { initialsOf } from "../../session.ts";
+function flagReason(flag: FlagView) {
+  const span = flag.span ?? "";
+  if (flag.check === "personal_info") {
+    if (span.includes("@")) return "Has an email address";
+    if (span.replace(/\D/g, "").length >= 7) return "Has a phone number";
+  }
+  if (flag.check === "spam_links" && /https?:|www\.|\.\w+/i.test(span)) return "Has a link";
+  return FLAG_CHECK_LABELS[flag.check];
+}
+import { ReviewAccessGate } from "./ReviewAccessGate.tsx";
+import { ReviewFilters } from "./ReviewFilters.tsx";
+import { ListControls, Switch } from "@archwayai/ui";
 import {
   Badge,
   Button,
@@ -5,6 +22,7 @@ import {
   Dialog,
   DialogContent,
   DialogHeader,
+  DialogFooter,
   DialogTitle,
   DialogDescription,
   EmptyState,
@@ -33,7 +51,7 @@ import {
   useTenant,
 } from "../../runtime.tsx";
 import { formatCount } from "../../shell-chrome.ts";
-import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
+import { ResourceView, useStoreTime } from "../../ui.tsx";
 import {
   BulkBar,
   type BulkIntent,
@@ -96,10 +114,7 @@ export interface MediaPreview {
   readonly kind: "image" | "video";
 }
 
-export const QUEUE_EMPTY_COPY = "All caught up. New reviews appear here without star ratings.";
-export const MEDIA_ONLY_COPY =
-  "Review text is already published. Approve or reject the pending media above.";
-
+export const QUEUE_EMPTY_COPY = "No reviews waiting";
 /** The review text is live and the item waits only for a decision on its media. */
 export function awaitsOnlyMedia(item: ModerationItem): boolean {
   return item.published !== null && item.review.pending.n === item.published.n;
@@ -107,12 +122,19 @@ export function awaitsOnlyMedia(item: ModerationItem): boolean {
 
 /** Presentational and strictly rating-blind: `ModerationItem` has no rating, so none can render. */
 export function BlindQueueList(props: {
+  readonly productName?: (id: string | null) => string;
+  readonly deadlineDays?: number | undefined;
+  readonly inspect?: (id: string) => void;
+  readonly alerts?: readonly AdminModerationAlert[];
+  readonly filtered?: boolean;
+  readonly formatDate?: (at: Date) => string;
+  readonly onEscalate?:
+    ((item: ModerationItem, version: number, escalated: boolean) => void) | undefined;
   readonly items: readonly ModerationItem[];
   readonly highlightId?: string | null;
   readonly busyIds?: ReadonlySet<string>;
+  readonly previewFailures?: ReadonlySet<string>;
   readonly previews?: Readonly<Record<string, MediaPreview>>;
-  readonly onEscalate?:
-    ((item: ModerationItem, version: number, escalated: boolean) => void) | undefined;
   readonly onPublish?: ((item: ModerationItem) => void) | undefined;
   readonly onReject?: ((item: ModerationItem) => void) | undefined;
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
@@ -121,232 +143,408 @@ export function BlindQueueList(props: {
   /** Canonical ids of the rows picked for a bulk decision. Rows get a checkbox only with `onToggleSelected`. */
   readonly selected?: ReadonlySet<string>;
   readonly onToggleSelected?: ((item: ModerationItem) => void) | undefined;
-  /** Offered on the empty state so an empty queue is never a dead end. */
-  readonly onViewAll?: () => void;
 }) {
+  const [inspecting, setInspecting] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
   if (props.items.length === 0)
     return (
       <EmptyState
         className="min-w-0"
-        title={QUEUE_EMPTY_COPY}
-        {...(props.onViewAll
-          ? { primaryLabel: "View all reviews", onPrimary: props.onViewAll }
-          : {})}
+        title={props.filtered ? "No matching reviews" : QUEUE_EMPTY_COPY}
+        description={
+          props.filtered
+            ? "Try a different search or filter."
+            : "New reviews that need a decision will appear here."
+        }
       />
     );
+  const primaryEdit = props.selected?.size
+    ? undefined
+    : props.items.find((item) => item.published && !awaitsOnlyMedia(item));
   return (
-    <ul className="min-w-0 space-y-4">
+    <ul className="min-w-0 space-y-1 sm:space-y-4">
       {props.items.map((item) => {
         const { review, published } = item;
         const { pending } = review;
+        const author = review.authorDisplayName ?? "Anonymous";
         const reviewKey = canonicalId(review.id);
         const highlighted = props.highlightId != null && sameId(props.highlightId, review.id);
         const mediaOnly = awaitsOnlyMedia(item);
+        const alert = props.alerts?.find(
+          (a) => a.active && sameId(a.reviewId, review.id) && a.revisionN === pending.n,
+        );
+        const publication =
+          alert?.deadlineAt ??
+          (props.deadlineDays ? deadlineAt(pending.submittedAt, props.deadlineDays) : null);
         return (
           <li
             key={reviewKey}
             id={`queue-item-${reviewKey}`}
             data-queue-item={reviewKey}
             data-highlighted={highlighted ? "true" : undefined}
-            className={`min-w-0 space-y-3 rounded-ds-md border bg-ds-card p-4 ${highlighted ? "border-ds-accent ring-2 ring-ds-accent" : "border-ds-line"}`}
+            className={`min-w-0 space-y-1 border-b py-2 sm:space-y-3 sm:rounded-ds-md sm:border sm:p-4 ${props.selected?.has(reviewKey) ? "bg-(--ds-selected)" : "bg-ds-card"} ${highlighted ? "border-ds-accent ring-2 ring-ds-accent" : "border-ds-line"}`}
           >
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <span className="flex min-w-0 items-center gap-2 font-medium text-ds-foreground [overflow-wrap:anywhere]">
-                {props.onToggleSelected && !mediaOnly ? (
-                  <Checkbox
-                    checked={props.selected?.has(reviewKey) === true}
-                    disabled={props.busyIds?.has(reviewKey) === true}
-                    onCheckedChange={() => props.onToggleSelected?.(item)}
-                    aria-label={`Select review by ${review.authorDisplayName ?? "Anonymous"}`}
-                  />
-                ) : null}
-                {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
-              </span>
-              <ScreeningStatus review={review} />
-            </div>
-            {item.escalation?.escalated ? (
-              <p className="text-sm text-ds-muted">
-                <Badge tone="warn">Escalated</Badge>{" "}
-                {review.heldBackAs
-                  ? "This review stays on hold."
-                  : "The moderation deadline stays the same."}
-              </p>
+            {!highlighted ? (
+              <button
+                type="button"
+                aria-expanded={expanded === reviewKey}
+                data-expand-review=""
+                onClick={() => setExpanded(expanded === reviewKey ? null : reviewKey)}
+                className="flex w-full justify-between gap-2 text-left text-sm sm:hidden"
+              >
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {author}
+                  <span className="block text-xs text-ds-muted">
+                    {pending.title || pending.body}
+                  </span>
+                </span>
+                <span className="flex max-w-1/2 flex-col items-end text-right text-xs text-ds-muted">
+                  {props.alerts?.some(
+                    (a) => a.active && a.kind === "decision_sla" && sameId(a.reviewId, review.id),
+                  ) ? (
+                    <Badge tone="err" data-alert-kind="decision_sla">
+                      Decision overdue
+                    </Badge>
+                  ) : null}
+                  {props.alerts
+                    ?.filter(
+                      (a) => a.active && a.kind !== "decision_sla" && sameId(a.reviewId, review.id),
+                    )
+                    .map((a) => (
+                      <Badge key={a.id} data-alert-kind={a.kind} tone="warn">
+                        {ALERT_KIND_LABELS[a.kind]}
+                      </Badge>
+                    ))}
+                  {pending.flags.map((flag) => (
+                    <Badge key={flag.id} tone={flag.status === "cleared" ? "idle" : "warn"}>
+                      {flagReason(flag)}
+                      {flag.status === "cleared" ? " · Cleared" : ""}
+                    </Badge>
+                  ))}
+                  {review.heldBackAs ? (
+                    <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
+                  ) : published ? (
+                    <Badge tone="warn">{mediaOnly ? "Media waiting" : "Edit waiting"}</Badge>
+                  ) : !pending.flags.length && !alert ? (
+                    <Badge tone="warn">Waiting</Badge>
+                  ) : null}
+                  {!mediaOnly && !review.heldBackAs && publication && props.formatDate ? (
+                    <span className="block">Publishes {props.formatDate(publication)}</span>
+                  ) : null}
+                </span>
+              </button>
             ) : null}
-            {review.heldBackAs ? (
-              <p className="text-sm text-ds-muted">
-                {published
-                  ? "This edit stays off your store until someone publishes it."
-                  : "This review stays off your store until someone publishes it."}
-              </p>
-            ) : null}
-
-            {published && mediaOnly ? (
-              <ReviewText
-                label={`Published (revision ${published.n})`}
-                title={published.title}
-                body={published.body}
-              />
-            ) : published ? (
-              <div data-compare="" className="grid min-w-0 gap-3 sm:grid-cols-2">
-                <ReviewText
-                  label={`Currently published (revision ${published.n})`}
-                  title={published.title}
-                  body={published.body}
-                />
-                <ReviewText
-                  label="Pending edit"
-                  title={pending.title}
-                  body={pending.body}
-                  emphasis
-                />
+            <div
+              className={
+                highlighted || expanded === reviewKey ? "space-y-3" : "hidden space-y-3 sm:block"
+              }
+            >
+              {published ? (
+                <div
+                  className={`${highlighted ? "flex" : "hidden sm:flex"} justify-between gap-2 border-b border-ds-line pb-3 text-sm font-medium`}
+                >
+                  <span className="min-w-0 [overflow-wrap:anywhere]">
+                    {pending.title || "Review"}
+                  </span>
+                  <Badge tone="warn">{mediaOnly ? "Media waiting" : "Edit waiting"}</Badge>
+                </div>
+              ) : null}
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-2 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                  {props.onToggleSelected && !mediaOnly ? (
+                    <Checkbox
+                      checked={props.selected?.has(reviewKey) === true}
+                      disabled={props.busyIds?.has(reviewKey) === true}
+                      onCheckedChange={() => props.onToggleSelected?.(item)}
+                      aria-label={`Select review by ${review.authorDisplayName ?? "Anonymous"}`}
+                    />
+                  ) : null}
+                  <span
+                    aria-hidden="true"
+                    className="grid size-8 shrink-0 place-items-center rounded-full bg-ds-subtle text-[0.6875rem] font-semibold text-ds-muted"
+                  >
+                    {initialsOf(author)}
+                  </span>
+                  {published ? (
+                    <span className="text-[0.8125rem] leading-[1.125rem] font-normal text-ds-muted">
+                      {author} ·{" "}
+                      {props.productName?.(review.productId) ??
+                        (review.productId ? "Product" : "Whole store")}{" "}
+                      · {props.formatDate?.(pending.submittedAt) ?? "Not known"}
+                    </span>
+                  ) : (
+                    <span className="text-sm">
+                      {author}
+                      <span className="block text-[0.8125rem] leading-[1.125rem] font-normal text-ds-muted">
+                        {props.productName?.(review.productId) ??
+                          (review.productId ? "Product" : "Whole store")}
+                      </span>
+                    </span>
+                  )}
+                </span>
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-3 text-[0.8125rem] text-ds-muted">
+                  {alert && props.inspect ? (
+                    <Button size="sm" variant="ghost" onClick={() => props.inspect?.(review.id)}>
+                      Inspect review
+                    </Button>
+                  ) : null}
+                  {props.alerts?.some(
+                    (a) => a.active && a.kind === "decision_sla" && sameId(a.reviewId, review.id),
+                  ) ? (
+                    <Badge tone="err">Overdue</Badge>
+                  ) : null}
+                  {props.alerts
+                    ?.filter(
+                      (a) => a.active && a.kind !== "decision_sla" && sameId(a.reviewId, review.id),
+                    )
+                    .map((a) => (
+                      <Badge key={a.id} data-alert-kind={a.kind} tone="warn">
+                        {ALERT_KIND_LABELS[a.kind]}
+                      </Badge>
+                    ))}
+                  {review.heldBackAs ? (
+                    <Badge tone="neutral">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
+                  ) : null}
+                  {pending.flags.map((flag) => (
+                    <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
+                      {flagReason(flag)} · {FLAG_STATUS_LABELS[flag.status]}
+                    </Badge>
+                  ))}
+                  <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+                    {SCREENING_LABELS[pending.screening]}
+                  </Badge>
+                  {!mediaOnly && !review.heldBackAs && publication && props.formatDate ? (
+                    <time dateTime={publication.toISOString()}>
+                      Publishes {props.formatDate(publication)}
+                    </time>
+                  ) : null}
+                  {!published && props.formatDate?.(pending.submittedAt)}
+                </div>
               </div>
-            ) : (
-              <ReviewText title={pending.title} body={pending.body} />
-            )}
+              {item.escalation?.escalated ? (
+                <p className="text-sm text-ds-muted">
+                  <Badge tone="warn">Escalated</Badge>{" "}
+                  {review.heldBackAs
+                    ? "This review stays on hold."
+                    : "The moderation deadline stays the same."}
+                </p>
+              ) : null}
+              {review.heldBackAs ? (
+                <p className="text-sm text-ds-muted">
+                  {published
+                    ? "This edit stays off your store until someone publishes it."
+                    : "This review stays off your store until someone publishes it."}
+                </p>
+              ) : null}
 
-            <ScreeningFlags pending={pending} />
+              {published && mediaOnly ? null : published ? (
+                <>
+                  <div data-compare="" className="grid min-w-0 gap-3 sm:grid-cols-2">
+                    <ReviewText
+                      label="Currently published"
+                      title={published.title === pending.title ? null : published.title}
+                      body={published.body}
+                    />
+                    <ReviewText
+                      label="Pending edit"
+                      title={published.title === pending.title ? null : pending.title}
+                      body={pending.body}
+                      emphasis
+                    />
+                  </div>
+                  <p className="text-[0.8125rem] leading-[1.125rem] text-ds-muted">
+                    The original stays on the store until this edit is approved.
+                  </p>
+                </>
+              ) : (
+                <ReviewText title={pending.title} body={pending.body} />
+              )}
 
-            {(review.media ?? []).length > 0 ? (
-              <div className="flex min-w-0 flex-wrap items-start gap-2">
-                {(review.media ?? []).map((media, index) => {
-                  const preview = props.previews?.[media.id];
-                  return (
-                    <div
-                      key={media.id}
-                      data-media-id={media.id}
-                      className="min-w-0 max-w-full space-y-2 rounded-ds-sm border border-ds-line p-2"
-                    >
-                      {preview?.kind === "image" ? (
-                        <img
-                          src={preview.url}
-                          alt={`Attachment ${index + 1}`}
-                          className="max-h-48 max-w-full rounded-ds-sm object-contain"
-                        />
-                      ) : null}
-                      {preview?.kind === "video" ? (
-                        <video
-                          src={preview.url}
-                          controls
-                          playsInline
-                          aria-label={`Attachment ${index + 1}`}
-                          className="max-h-48 max-w-full rounded-ds-sm"
-                        />
-                      ) : null}
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <Badge tone={media.status === "rejected" ? "warn" : "neutral"}>
-                          Attachment {index + 1} · {media.kind === "image" ? "photo" : "video"}
-                          {media.status === "rejected" ? " · rejected" : ""}
-                        </Badge>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={!props.onPreviewMedia}
-                          onClick={() => props.onPreviewMedia?.(review.id, media)}
-                        >
-                          Preview media
-                        </Button>
-                        {media.status === "pending" && review.state === "published" ? (
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            disabled={!props.onMediaDecision}
-                            onClick={() => props.onMediaDecision?.(review.id, media.id, "restore")}
+              {(review.media ?? []).length > 0 ? (
+                <div className="grid min-w-0 gap-2">
+                  {(review.media ?? []).map((media, index) => {
+                    const preview = props.previews?.[media.id];
+                    const failed = props.previewFailures?.has(media.id);
+                    const canPublish = media.status === "pending" && review.state === "published";
+                    const canRestore = media.status === "rejected";
+                    const name = (media.kind === "image" ? "Photo " : "Video ") + (index + 1);
+                    const inspect = () => {
+                      setInspecting(media.id);
+                      if (!preview) props.onPreviewMedia?.(review.id, media);
+                    };
+                    const retry = (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!props.onPreviewMedia}
+                        onClick={inspect}
+                      >
+                        Try again
+                      </Button>
+                    );
+                    const restoreButton = (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!props.onMediaDecision}
+                        onClick={() => {
+                          setInspecting(null);
+                          props.onMediaDecision?.(review.id, media.id, "restore");
+                        }}
+                      >
+                        {canRestore ? "Restore media" : "Publish media"}
+                      </Button>
+                    );
+                    const rejectButton = (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!props.onMediaDecision}
+                        onClick={() => {
+                          setInspecting(null);
+                          props.onMediaDecision?.(review.id, media.id, "reject");
+                        }}
+                      >
+                        Reject media
+                      </Button>
+                    );
+                    return (
+                      <div
+                        key={media.id}
+                        data-media-id={media.id}
+                        className="min-w-0 flex flex-wrap items-center justify-between gap-2 border-b border-ds-line py-2"
+                      >
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+                          <span
+                            aria-hidden
+                            className="grid size-8 place-items-center rounded-ds-sm bg-ds-subtle"
                           >
-                            Approve media
-                          </Button>
-                        ) : null}
-                        {media.status === "rejected" ? (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={!props.onMediaDecision}
-                            onClick={() => props.onMediaDecision?.(review.id, media.id, "restore")}
+                            {media.kind === "image" ? "IMG" : "VID"}
+                          </span>
+                          <button
+                            type="button"
+                            className="text-left hover:underline"
+                            aria-label={"Preview media · " + name}
+                            onClick={inspect}
                           >
-                            Restore media
-                          </Button>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={!props.onMediaDecision}
-                            onClick={() => props.onMediaDecision?.(review.id, media.id, "reject")}
-                          >
-                            Reject media
-                          </Button>
-                        )}
+                            {name}
+                          </button>
+                          {inspecting === media.id ? (
+                            <Dialog
+                              open
+                              onOpenChange={(open) => {
+                                if (!open) setInspecting(null);
+                              }}
+                            >
+                              <DialogContent>
+                                <DialogHeader>
+                                  <DialogTitle>{name}</DialogTitle>
+                                  <DialogDescription>
+                                    {failed
+                                      ? "Preview unavailable"
+                                      : media.status === "rejected"
+                                        ? "Rejected"
+                                        : media.status === "published"
+                                          ? "Published"
+                                          : "Pending"}
+                                  </DialogDescription>
+                                </DialogHeader>
+                                {preview?.kind === "image" ? (
+                                  <img
+                                    src={preview.url}
+                                    alt={`Attachment ${index + 1}`}
+                                    className="max-h-48 max-w-full rounded-ds-sm object-contain"
+                                  />
+                                ) : null}
+                                {preview?.kind === "video" ? (
+                                  <video
+                                    src={preview.url}
+                                    controls
+                                    playsInline
+                                    aria-label={`Attachment ${index + 1}`}
+                                    className="max-h-48 max-w-full rounded-ds-sm"
+                                  />
+                                ) : null}
+
+                                {!preview && !failed && props.onPreviewMedia ? (
+                                  <p role="status">Loading preview…</p>
+                                ) : null}
+                                <DialogFooter>
+                                  {failed ? retry : null}
+                                  {canRestore || canPublish ? restoreButton : null}
+                                  {!canRestore ? rejectButton : null}
+                                </DialogFooter>
+                              </DialogContent>
+                            </Dialog>
+                          ) : null}
+                        </div>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          {failed ? (
+                            <Badge tone="err">Preview unavailable</Badge>
+                          ) : (
+                            <Badge
+                              tone={
+                                media.status === "pending"
+                                  ? "warn"
+                                  : media.status === "published"
+                                    ? "ok"
+                                    : "idle"
+                              }
+                            >
+                              {media.status === "pending"
+                                ? "Pending"
+                                : media.status === "published"
+                                  ? "Published"
+                                  : "Rejected"}
+                            </Badge>
+                          )}
+                          {failed ? retry : canPublish || canRestore ? restoreButton : rejectButton}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
+                    );
+                  })}
+                </div>
+              ) : null}
 
-            {mediaOnly ? (
-              <p className="pt-1 text-sm text-ds-muted" data-media-only="">
-                {MEDIA_ONLY_COPY}
-              </p>
-            ) : (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={!props.onPublish || props.busyIds?.has(reviewKey) === true}
-                  onClick={() => props.onPublish?.(item)}
-                >
-                  Publish
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!props.onReject || props.busyIds?.has(reviewKey) === true}
-                  onClick={() => props.onReject?.(item)}
-                >
-                  Reject…
-                </Button>
-                {item.escalation && (
+              {mediaOnly ? null : (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    variant={item === primaryEdit ? "primary" : "secondary"}
+                    disabled={!props.onPublish || props.busyIds?.has(reviewKey) === true}
+                    onClick={() => props.onPublish?.(item)}
+                  >
+                    {published ? "Publish edit" : "Publish"}
+                  </Button>
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={!props.onEscalate || props.busyIds?.has(reviewKey) === true}
-                    onClick={() => {
-                      const team = item.escalation;
-                      if (team) props.onEscalate?.(item, team.version, !team.escalated);
-                    }}
+                    disabled={!props.onReject || props.busyIds?.has(reviewKey) === true}
+                    onClick={() => props.onReject?.(item)}
                   >
-                    {item.escalation.escalated ? "Clear escalation" : "Escalate"}
+                    {published ? "Reject edit" : "Reject"}
                   </Button>
-                )}
-              </div>
-            )}
+                  {item.escalation && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!props.onEscalate || props.busyIds?.has(reviewKey) === true}
+                      onClick={() => {
+                        const team = item.escalation;
+                        if (team) props.onEscalate?.(item, team.version, !team.escalated);
+                      }}
+                    >
+                      {item.escalation.escalated ? "Clear escalation" : "Escalate"}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
           </li>
         );
       })}
     </ul>
   );
-}
-
-function ScreeningStatus({ review }: { review: ModerationItem["review"] }) {
-  const { pending } = review;
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {review.heldBackAs ? <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge> : null}
-      <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
-        {SCREENING_LABELS[pending.screening]}
-      </Badge>
-    </div>
-  );
-}
-
-function ScreeningFlags({ pending }: { pending: ModerationItem["review"]["pending"] }) {
-  return pending.flags.length > 0 ? (
-    <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
-      {pending.flags.map((flag) => (
-        <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
-          {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
-        </Badge>
-      ))}
-    </div>
-  ) : null;
 }
 
 function ReviewText(props: {
@@ -356,10 +554,8 @@ function ReviewText(props: {
   readonly emphasis?: boolean;
 }) {
   return (
-    <div
-      className={`min-w-0 space-y-1 rounded-ds-sm p-3 ${props.emphasis ? "bg-ds-accent-soft" : "bg-ds-subtle"}`}
-    >
-      {props.label ? <p className="text-xs font-medium text-ds-muted">{props.label}</p> : null}
+    <div className={`min-w-0 space-y-1 ${props.emphasis ? "border-l border-ds-line pl-3" : ""}`}>
+      {props.label ? <p className="text-sm font-medium text-ds-foreground">{props.label}</p> : null}
       {props.title ? (
         <h4 className="max-w-[70ch] text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
           {props.title}
@@ -371,7 +567,6 @@ function ReviewText(props: {
     </div>
   );
 }
-
 /**
  * Owns the object URLs behind media previews. A URL is only created while the registry is open and
  * the media is still wanted, and every URL is revoked when its media leaves the queue or the
@@ -695,118 +890,38 @@ interface PendingDecision {
   readonly evidenceSession: number | null;
 }
 
-function QueueAlertsCard(props: {
-  readonly alerts: readonly AdminModerationAlert[];
-  readonly activeOnly: boolean;
-  readonly onToggleActiveOnly: (activeOnly: boolean) => void;
-  readonly onSelectReview: (reviewId: string) => void;
-}) {
-  const formatTime = useStoreTime();
-  return (
-    <SectionCard
-      title="Moderation alerts"
-      description="Reviews past your decision target or still flagged after 3 or 10 days. Star ratings stay hidden."
-      badge={
-        props.alerts.length > 0 ? (
-          <Badge tone="warn">
-            {formatCount(props.alerts.length)} {props.alerts.length === 1 ? "alert" : "alerts"}
-          </Badge>
-        ) : null
-      }
-      actions={
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Alert history filter">
-          {[
-            { value: true, label: "Active only" },
-            { value: false, label: "All history" },
-          ].map((option) => (
-            <Button
-              key={option.label}
-              size="sm"
-              variant={props.activeOnly === option.value ? "primary" : "secondary"}
-              aria-pressed={props.activeOnly === option.value}
-              onClick={() => props.onToggleActiveOnly(option.value)}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-      }
-    >
-      {props.alerts.length === 0 ? (
-        <p className="text-sm text-ds-muted">
-          {props.activeOnly
-            ? "No overdue or flagged reviews right now."
-            : "No moderation alerts recorded yet."}
-        </p>
-      ) : (
-        <ul className="min-w-0 divide-y divide-ds-line">
-          {props.alerts.map((alert) => (
-            <li
-              key={alert.id}
-              data-alert-kind={alert.kind}
-              className="min-w-0 space-y-2 py-3 first:pt-0 last:pb-0 text-sm"
-            >
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                  <Badge tone="warn">{ALERT_KIND_LABELS[alert.kind]}</Badge>
-                  {alert.flagChecks.map((check) => (
-                    <Badge key={check} tone="neutral" data-flag-check={check}>
-                      {FLAG_CHECK_LABELS[check] ?? check}
-                    </Badge>
-                  ))}
-                </div>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => props.onSelectReview(alert.reviewId)}
-                >
-                  Inspect review
-                </Button>
-              </div>
-              <p className="text-xs text-ds-muted tabular-nums">
-                Target {alert.decisionSlaHours} hours, auto-publishes at {alert.deadlineDays} days.
-                Due {formatTime(alert.dueAt)}.
-              </p>
-              <TechnicalDetails>
-                <p className="text-xs text-ds-muted">
-                  Review <Mono>{alert.reviewId}</Mono>, revision {alert.revisionN}
-                </p>
-                {alert.productId ? (
-                  <p className="text-xs text-ds-muted">
-                    Product <Mono>{alert.productId}</Mono>
-                  </p>
-                ) : null}
-                <p className="text-xs text-ds-muted tabular-nums">
-                  Triggered {formatTime(alert.triggeredAt)}, deadline {formatTime(alert.deadlineAt)}
-                </p>
-              </TechnicalDetails>
-            </li>
-          ))}
-        </ul>
-      )}
-    </SectionCard>
-  );
-}
-
 /** The API sends at most this many, those that fall due first. */
 const QUEUE_LIMIT = 200;
 
-export function QueueTab() {
+type QueueProps = {
+  header?: React.ReactNode;
+  onFilter?: (state: import("./DecidedTab.tsx").DecidedFilters["state"]) => void;
+};
+export function QueueTab(props: QueueProps = {}) {
   const tenant = useTenant();
   const { setup } = useStudio();
   const tenantId = moderationScope(tenant);
   // Preserve a receipt through same-store setup revalidation without reading under the old binding.
   const owner = tenantId === null && setup.status === "ready" ? setup.data.tenantId : tenantId;
-  return <StoreQueue key={owner === undefined ? "sample" : `live:${owner}`} tenantId={tenantId} />;
+  return (
+    <StoreQueue
+      {...props}
+      key={owner === undefined ? "sample" : `live:${owner}`}
+      tenantId={tenantId}
+    />
+  );
 }
 
-function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
+function StoreQueue({
+  tenantId,
+  header,
+  onFilter,
+}: QueueProps & { tenantId: string | null | undefined }) {
   const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(tenantId), async () =>
     tenantId === null ? [] : client.getModerationQueue(),
   );
-  const [activeOnly, setActiveOnly] = useState(true);
-  const alerts = useModerationAlerts(activeOnly);
+  const alerts = useModerationAlerts(true);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [pinnedReviewId, setPinnedReviewId] = useState<string | null>(null);
   const [fetchedPin, setFetchedPin] = useState<ModerationItem | null>(null);
@@ -1045,7 +1160,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
 
   const [selection, setSelection] = useState<ReadonlyMap<string, number>>(new Map());
   const [capped, setCapped] = useState(false);
-  const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
+  const [bulkReason, setBulkReason] = useState<RejectionReason | "" | null>(null);
   const [bulkOutcome, setBulkOutcome] = useState<(BulkOutcome & { receivedAfter: number }) | null>(
     null,
   );
@@ -1075,7 +1190,46 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
       setBulkOutcome({ ...bulkOutcome, succeeded });
     }
   }, [bulkOutcome, queueData, queue.refreshing, queue.stale, queue.settledFetchId]);
-  const shown = queueData === null ? [] : withPinned(queueData, pinned);
+  const formatDate = useStoreTime();
+  const products = useCatalogProducts();
+  const productName = (id: string | null) =>
+    id ? catalogName(products, id)?.trim() || "Product" : "Whole store";
+  const [previewFailures, setPreviewFailures] = useState<ReadonlySet<string>>(new Set());
+  const { location } = useStudio();
+  const [query, setQuery] = useState("");
+  const [flagged, setFlagged] = useState(false);
+  const inspected = useRef<typeof location.target>(undefined);
+  useEffect(() => {
+    const target = location.target;
+    if (queueData && target?.kind === "review" && inspected.current !== target) {
+      inspected.current = target;
+      setOverdueOnly(false);
+      inspect(target.id);
+    }
+  }, [location.target, queueData]);
+  const loadedReviews = queueData === null ? [] : withPinned(queueData, pinned);
+  const [overdueOnly, setOverdueOnly] = useState(false);
+  const overdue = new Set(
+    (alerts.status === "ready" ? alerts.data : [])
+      .filter((a) => a.active && a.kind === "decision_sla")
+      .map((a) => canonicalId(a.reviewId)),
+  );
+  const overdueNames = loadedReviews
+    .filter(({ review }) => overdue.has(canonicalId(review.id)))
+    .map(({ review }) => review.authorDisplayName ?? "Anonymous");
+  const filtering = overdueOnly && overdue.size > 0;
+  useEffect(() => {
+    if (alerts.status === "ready" && !overdue.size) setOverdueOnly(false);
+  }, [alerts.status, overdue.size]);
+  const shown = loadedReviews.filter(
+    ({ review }) =>
+      (!filtering || overdue.has(canonicalId(review.id))) &&
+      (!flagged || review.pending.screening === "flagged") &&
+      [review.pending.title, review.pending.body, review.authorDisplayName].some((v) =>
+        v?.toLowerCase().includes(query.trim().toLowerCase()),
+      ),
+  );
+
   const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
   const selectedItems = decidable.filter(
     ({ review }) => selection.get(canonicalId(review.id)) === review.pending.n,
@@ -1085,7 +1239,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
     if (queueData === null || selected.size === selection.size) return;
     setSelection(new Map([...selection].filter(([id]) => selected.has(id))));
     setCapped(false);
-    setBulkRejectOpen(false);
+    setBulkReason(null);
   }, [queueData, selected, selection]);
   const select = (items: readonly ModerationItem[]) => {
     setSelection(
@@ -1133,6 +1287,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
         : selectedItems.map((item) => ({
             reviewId: item.review.id,
             expectedRevision: item.review.pending.n,
+            title: item.review.pending.title || item.review.pending.body,
             label: reviewLabel(item),
           }));
       return submitBulk(client, intent, targets, previous);
@@ -1142,7 +1297,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
         setBulkOutcome({ ...outcome, receivedAfter: queue.currentFetchId() });
         setSelection((current) => new Map([...current].filter(([id]) => !decided.has(id))));
         setCapped(false);
-        setBulkRejectOpen(false);
+        setBulkReason(null);
         setPinnedReviewId((current) =>
           current && decided.has(canonicalId(current)) ? null : current,
         );
@@ -1167,24 +1322,132 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
     rejecting !== null &&
     pending.some((decision) => decision.evidenceSession === rejecting.session);
 
+  if (
+    queue.status === "error" &&
+    queue.error instanceof ReviewsAdminApiError &&
+    queue.error.status === 403 &&
+    queue.error.code !== "store_selection_required"
+  )
+    return <ReviewAccessGate reload={queue.reload} />;
   if (tenantId === null) return <p role="status">Waiting for store verification.</p>;
   return (
     <>
-      <SectionCard
-        title="Needs review"
-        description={
-          hasMore
-            ? `FTC compliant · Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(loadedCount)}. The rest follow as you decide.`
-            : "FTC compliant · Star ratings stay hidden until you publish or reject a review."
-        }
-        badge={
-          waiting > 0 ? (
-            <Badge tone="accent" className="tabular-nums">
-              {`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}
-            </Badge>
-          ) : null
-        }
-      >
+      {header}
+      <div className="min-w-0">
+        <ListControls
+          label="Search loaded reviews"
+          placeholder="Search reviews, titles or authors"
+          query={query}
+          onSearch={(q) => {
+            setQuery(q);
+            selectAll(false);
+          }}
+          filters={
+            <label className="flex items-center justify-between">
+              Only reviews with a concern
+              <Switch
+                checked={flagged}
+                onCheckedChange={(v) => {
+                  setFlagged(v);
+                  selectAll(false);
+                }}
+              />
+            </label>
+          }
+        >
+          <ReviewFilters
+            value="queue"
+            onChange={(state) => (onFilter ? onFilter(state) : setTab("published"))}
+          />
+        </ListControls>
+      </div>
+      <p className="text-[13px] leading-[18px] text-ds-dim">
+        <span className="hidden sm:inline">Star ratings stay hidden until you decide.</span>
+        <span className="sm:hidden">Stars stay hidden in Waiting to keep decisions fair.</span>
+        {queueData !== null ? (
+          <span className={hasMore ? "" : "sr-only"}>
+            {" "}
+            {formatCount(waiting)}
+            {cut && counted === null ? "+" : ""} waiting
+          </span>
+        ) : null}
+        {hasMore
+          ? " · These are the first " +
+            formatCount(loadedCount) +
+            ". The rest follow as you decide."
+          : null}
+      </p>
+      {overdue.size ? (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-ds-md border border-ds-line p-3 text-sm"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <TriangleAlert aria-hidden className="size-4 text-ds-warning" />
+            <span className="font-medium">
+              {overdue.size === 1
+                ? "1 decision is overdue"
+                : overdue.size + " decisions are overdue"}
+            </span>
+            {overdueNames.map((name, i) => (
+              <span
+                key={i}
+                className="text-[13px] leading-[18px] text-ds-muted [overflow-wrap:anywhere]"
+              >
+                {name}’s deadline passed.
+              </span>
+            ))}
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setQuery("");
+              setFlagged(false);
+              selectAll(false);
+              setOverdueOnly(!filtering);
+            }}
+          >
+            {filtering ? "Show all" : "Show overdue"}
+          </Button>
+        </div>
+      ) : null}
+      <ResourceView resource={alerts} label="moderation alerts">
+        {(all) => {
+          const rows = all.filter(
+            (a) =>
+              !loadedReviews.some((item) => sameId(item.review.id, a.reviewId)) &&
+              (!filtering || a.kind === "decision_sla"),
+          );
+          return rows.length ? (
+            <div className="grid">
+              {rows.map((a) => (
+                <span
+                  key={a.id}
+                  data-alert-kind={a.kind}
+                  className="inline-flex items-center gap-1 text-xs text-ds-muted"
+                >
+                  {ALERT_KIND_LABELS[a.kind]} · {productName(a.productId)} · Due{" "}
+                  {formatDate(a.dueAt)} · Publication deadline {formatDate(a.deadlineAt)}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setQuery("");
+                      setFlagged(false);
+                      setOverdueOnly(false);
+                      inspect(a.reviewId);
+                    }}
+                  >
+                    Inspect review
+                  </Button>
+                </span>
+              ))}
+            </div>
+          ) : null;
+        }}
+      </ResourceView>
+      <div>
         {pinError || (conflictError && !conflictInDialog) ? (
           <div
             role="alert"
@@ -1199,13 +1462,14 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
               variant="secondary"
               onClick={() => (conflict ? reconcile(conflict) : setPinReload((n) => n + 1))}
             >
-              Retry
+              Try again
             </Button>
           </div>
         ) : null}
         {bulkOutcome ? (
           <BulkOutcomeNotice
             key={bulkOutcome.commandId}
+            selected={selected}
             outcome={bulkOutcome}
             retry={retry}
             offPage={offPage}
@@ -1238,6 +1502,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
                   },
               )
             }
+            onRefresh={queue.reload}
             onDismiss={() => setBulkOutcome(null)}
           />
         ) : null}
@@ -1263,6 +1528,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
             <>
               {decidable.length > 0 ? (
                 <BulkBar
+                  key={selectedItems.length ? "selected" : "empty"}
                   selected={selectedItems.length}
                   onPage={decidable.length}
                   capped={capped}
@@ -1270,17 +1536,25 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
                   disabled={bulkBlocked || retry.length > 0}
                   onSelectAll={selectAll}
                   onPublish={() => void bulk.run({ action: "publish" })}
-                  onReject={() => setBulkRejectOpen(true)}
+                  onReject={setBulkReason}
                   onClear={() => selectAll(false)}
                 />
               ) : null}
               <BlindQueueList
+                filtered={Boolean(query.trim()) || flagged || filtering}
+                alerts={alerts.status === "ready" ? alerts.data : []}
+                formatDate={formatDate}
+                productName={productName}
+                deadlineDays={
+                  setup.status === "ready" ? setup.data.publishPolicy.deadlineDays : undefined
+                }
+                previewFailures={previewFailures}
+                inspect={inspect}
                 items={shown}
                 highlightId={highlightId}
                 busyIds={busyIds}
                 selected={selected}
                 onToggleSelected={toggleSelected}
-                onViewAll={() => setTab("published")}
                 previews={previews}
                 onEscalate={
                   escalation.disabled
@@ -1293,8 +1567,16 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
                   const signal = fetches.begin(media.id);
                   void preview.run(reviewId, media.id, signal).then((result) => {
                     fetches.finish(media.id, signal);
-                    if (result === undefined || signal.aborted) return;
-                    if (!show(media.id, result.bytes, result.contentType))
+                    if (signal.aborted) return;
+                    const ok =
+                      result !== undefined && show(media.id, result.bytes, result.contentType);
+                    setPreviewFailures((prev) => {
+                      const next = new Set(prev);
+                      if (ok) next.delete(media.id);
+                      else next.add(media.id);
+                      return next;
+                    });
+                    if (!ok && result !== undefined)
                       notify({ tone: "warn", title: "This file type can't be previewed" });
                   });
                 }}
@@ -1308,18 +1590,7 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
             </>
           )}
         </ResourceView>
-      </SectionCard>
-
-      <ResourceView resource={alerts} label="moderation alerts">
-        {(rows) => (
-          <QueueAlertsCard
-            alerts={rows}
-            activeOnly={activeOnly}
-            onToggleActiveOnly={setActiveOnly}
-            onSelectReview={inspect}
-          />
-        )}
-      </ResourceView>
+      </div>
 
       <EvidenceDialog
         open={rejecting !== null}
@@ -1327,7 +1598,16 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
           if (!open) setRejecting(null);
         }}
         title="Reject this review"
-        description="Pick the reason and show the evidence."
+        description={
+          rejecting?.item.published
+            ? "Say what breaks your rules, and show where. The edit stays hidden, the original stays published and the buyer is not emailed."
+            : "Say what breaks your rules, and show where. The review stays hidden and the buyer is not emailed."
+        }
+        quoteDescription={
+          rejecting?.item.published
+            ? "Choose a reason and show what supports it. Ratings are hidden in Waiting. The edit stays hidden, the original stays published and the buyer is not emailed."
+            : "Choose a reason and show what supports it. Ratings are hidden in Waiting. The review stays hidden and the buyer is not emailed."
+        }
         submitLabel="Reject review"
         reviewTitle={rejecting?.item.review.pending.title ?? null}
         reviewBody={rejecting?.item.review.pending.body ?? ""}
@@ -1344,9 +1624,12 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
         }}
       />
 
-      {bulkRejectOpen && selectedItems.length > 0 ? (
+      {bulkReason !== null && selectedItems.length > 0 ? (
         <BulkRejectDialog
-          onOpenChange={setBulkRejectOpen}
+          initialReason={bulkReason}
+          onOpenChange={(open) => {
+            if (!open) setBulkReason(null);
+          }}
           items={selectedItems}
           pending={bulk.pending}
           disabled={bulkBlocked || retry.length > 0}
@@ -1355,4 +1638,27 @@ function StoreQueue({ tenantId }: { tenantId: string | null | undefined }) {
       ) : null}
     </>
   );
+}
+function ScreeningStatus({ review }: { review: ModerationItem["review"] }) {
+  const { pending } = review;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {review.heldBackAs ? <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge> : null}
+      <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+        {SCREENING_LABELS[pending.screening]}
+      </Badge>
+    </div>
+  );
+}
+
+function ScreeningFlags({ pending }: { pending: ModerationItem["review"]["pending"] }) {
+  return pending.flags.length > 0 ? (
+    <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
+      {pending.flags.map((flag) => (
+        <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
+          {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
+        </Badge>
+      ))}
+    </div>
+  ) : null;
 }

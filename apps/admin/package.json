@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@archwayai/console-kit": "0.1.1",
-    "@archwayai/ui": "^0.14.0",
+    "@archwayai/ui": "0.15.0",
     "@fontsource-variable/geist-mono": "^5.2.5",
     "@fontsource-variable/instrument-sans": "^5.2.5",
     "lucide-react": "0.577.0",

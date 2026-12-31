@@ -3668,6 +3668,7 @@ export function getReviewsConfigJsonSchema() {
             required: ["type", "columns", "items"],
             properties: {
               type: { const: "trust_grid" },
+              heading: { type: "string", minLength: 1, maxLength: 80 },
               columns: { type: "integer", enum: [1, 2] },
               items: {
                 type: "array",
