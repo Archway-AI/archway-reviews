@@ -867,7 +867,7 @@ describe("outbound webhooks and billing", () => {
           ])
         ).rows;
       for (const tenantId of [id, "", other]) {
-        await db.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
+        await db.query("select set_config('app.workspace_id',$1,true)", [tenantId]);
         for (const table of tables) {
           const expected =
             tenantId === id
@@ -879,7 +879,7 @@ describe("outbound webhooks and billing", () => {
         }
       }
       // Writing another tenant's rows is refused by WITH CHECK.
-      await db.query("select set_config('app.tenant_id',$1,true)", [other]);
+      await db.query("select set_config('app.workspace_id',$1,true)", [other]);
       await db.query("savepoint s1");
       await expect(
         db.query(

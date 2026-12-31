@@ -429,7 +429,7 @@ describe("W1-B helpfulness votes and abuse reports", () => {
       const client = await app.connect();
       try {
         await client.query("begin");
-        await client.query("select set_config('app.tenant_id', $1, true)", [b.id]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [b.id]);
         const { rows: seen } = await client.query(
           "select count(*)::int as n from review_helpfulness_vote where review_id = $1",
           [reviewId],
@@ -444,7 +444,7 @@ describe("W1-B helpfulness votes and abuse reports", () => {
         ).rejects.toThrow(/row-level security/);
         await client.query("rollback");
         await client.query("begin");
-        await client.query("select set_config('app.tenant_id', $1, true)", [a.id]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [a.id]);
         await expect(
           client.query("update review_abuse_report set reason = 'fake' where review_id = $1", [
             reviewId,

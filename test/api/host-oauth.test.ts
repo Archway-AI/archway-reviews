@@ -368,7 +368,7 @@ describe("standalone host OAuth", () => {
       expect(query.mock.calls.map(([sql]) => sql)).toEqual(
         expect.arrayContaining([
           "begin",
-          expect.stringContaining("set_config('app.tenant_id'"),
+          expect.stringContaining("set_config('app.workspace_id'"),
           "commit",
         ]),
       );

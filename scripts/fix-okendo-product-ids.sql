@@ -3,12 +3,12 @@
 -- `reviews.apply` is `on`. Run it as the database owner on a direct (not pooled) connection:
 --
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
---     -c "set app.tenant_id = '<tenant id>'" \
---     -c "set reviews.apply = 'on'" \
+--     -c "set app.workspace_id = '<tenant id>'" \
+--     -c "set reviews.apply = 'off'" \
 --     -f scripts/fix-okendo-product-ids.sql
 --
--- Leave out the second `-c` for the dry run. Without `app.tenant_id`, or with one that no store has,
--- it stops with an error.
+-- Check the dry-run counts before changing `reviews.apply` to `on` and running it again.
+-- A missing `app.workspace_id` or an unknown store stops the script with an error.
 --
 -- It leads to writes in the shop. The waiting rating jobs of these products fail today, because
 -- Shopify does not know the prefixed ID. With the plain number the next job run sends their ratings
@@ -22,12 +22,12 @@ begin;
 -- No import writes this store's reviews while it runs.
 -- The imports lock on the ID in small letters, so it is read as an ID here too.
 select pg_advisory_xact_lock(
-  hashtextextended(current_setting('app.tenant_id')::uuid::text || ':import', 0));
+  hashtextextended(current_setting('app.workspace_id')::uuid::text || ':import', 0));
 
 do $$
 begin
-  if not exists (select 1 from tenant where id = current_setting('app.tenant_id')::uuid) then
-    raise exception 'No store has the ID in app.tenant_id.';
+  if not exists (select 1 from tenant where id = current_setting('app.workspace_id')::uuid) then
+    raise exception 'No store has the ID in app.workspace_id.';
   end if;
 end;
 $$;
@@ -36,13 +36,13 @@ $$;
 -- read from this list so that the order of the statements below does not matter.
 select set_config('reviews.prefixed_ids', coalesce(string_agg(distinct product_id, ','), ''), true)
 from review
-where tenant_id = current_setting('app.tenant_id')::uuid
+where tenant_id = current_setting('app.workspace_id')::uuid
   and source = 'import_okendo'
   and product_id ~ '^shopify-[0-9]{1,20}$';
 
 with fix as (
   select
-    current_setting('app.tenant_id')::uuid as tenant,
+    current_setting('app.workspace_id')::uuid as tenant,
     string_to_array(current_setting('reviews.prefixed_ids'), ',') as ids
 )
 select 'review' as "table", count(*) as rows
@@ -93,13 +93,13 @@ where t.target_tenant_id = fix.tenant and t.target_product_id = any(fix.ids);
 -- a product stored under both forms ends up with the sum. `updated_at` stays as it is: the canonical
 -- import reads it to decide whether a record is newer than the stored review.
 update review set product_id = substr(product_id, 9)
-where tenant_id = current_setting('app.tenant_id')::uuid
+where tenant_id = current_setting('app.workspace_id')::uuid
   and source = 'import_okendo'
   and product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and current_setting('reviews.apply', true) = 'on';
 
 delete from product_rating_summary
-where tenant_id = current_setting('app.tenant_id')::uuid
+where tenant_id = current_setting('app.workspace_id')::uuid
   and product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and published_count = 0
   and current_setting('reviews.apply', true) = 'on';
@@ -116,7 +116,7 @@ update outbox o set
            order by k.n)
          from jsonb_array_elements_text(o.payload -> 'surrogateKeys') with ordinality as k(key, n)
        )) else '{}'::jsonb end
-where o.tenant_id = current_setting('app.tenant_id')::uuid
+where o.tenant_id = current_setting('app.workspace_id')::uuid
   and o.done_at is null
   and o.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and exists (select 1 from review r
@@ -124,7 +124,7 @@ where o.tenant_id = current_setting('app.tenant_id')::uuid
   and current_setting('reviews.apply', true) = 'on';
 
 update product_question set product_id = substr(product_id, 9)
-where tenant_id = current_setting('app.tenant_id')::uuid
+where tenant_id = current_setting('app.workspace_id')::uuid
   and product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and current_setting('reviews.apply', true) = 'on';
 
@@ -132,7 +132,7 @@ where tenant_id = current_setting('app.tenant_id')::uuid
 -- that these reviews no longer have, or moved away from reviews that keep it, would survive that. So
 -- it moves only where the plain number has none and no review of another source stays behind.
 delete from product_ai_summary s
-where s.tenant_id = current_setting('app.tenant_id')::uuid
+where s.tenant_id = current_setting('app.workspace_id')::uuid
   and s.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and (
     exists (
@@ -143,13 +143,13 @@ where s.tenant_id = current_setting('app.tenant_id')::uuid
   and current_setting('reviews.apply', true) = 'on';
 
 update product_ai_summary s set product_id = substr(s.product_id, 9)
-where s.tenant_id = current_setting('app.tenant_id')::uuid
+where s.tenant_id = current_setting('app.workspace_id')::uuid
   and s.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and current_setting('reviews.apply', true) = 'on';
 
 -- A group that already holds the plain number keeps that member.
 delete from product_review_group_member m
-where m.tenant_id = current_setting('app.tenant_id')::uuid
+where m.tenant_id = current_setting('app.workspace_id')::uuid
   and m.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and exists (
     select 1 from product_review_group_member n
@@ -158,7 +158,7 @@ where m.tenant_id = current_setting('app.tenant_id')::uuid
   and current_setting('reviews.apply', true) = 'on';
 
 update product_review_group_member set product_id = substr(product_id, 9)
-where tenant_id = current_setting('app.tenant_id')::uuid
+where tenant_id = current_setting('app.workspace_id')::uuid
   and product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and current_setting('reviews.apply', true) = 'on';
 

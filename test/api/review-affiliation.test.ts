@@ -498,7 +498,7 @@ describe("POST /v1/admin/reviews/:reviewId/affiliation", () => {
         const { rows } = await client.query("select current_user::text as role");
         expect(rows).toEqual([{ role: "reviews_app" }]);
         await client.query("begin");
-        await client.query("select set_config('app.tenant_id', $1, true)", [tenant.id]);
+        await client.query("select set_config('app.workspace_id', $1, true)", [tenant.id]);
         for (const [statement, code] of [
           ["update review_affiliation_change set reason = 'rewritten'", "55000"],
           ["update review_affiliation_change set reason = '[erased]'", "55000"],

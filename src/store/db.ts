@@ -43,9 +43,8 @@ export async function withTransaction<T>(
 }
 
 /**
- * Runs `fn` in a transaction with both canonical `app.workspace_id` and legacy `app.tenant_id`
- * set transaction-locally so PostgreSQL `FORCE ROW LEVEL SECURITY` policies scope every statement
- * to `tenantId` during zero-downtime rolling upgrades.
+ * Sets `app.workspace_id` to the Reviews tenant UUID for the transaction so PostgreSQL RLS
+ * scopes every statement in `fn`.
  */
 export async function withTenantTransaction<T>(
   pool: pg.Pool,
@@ -56,10 +55,7 @@ export async function withTenantTransaction<T>(
   return withTransaction(
     pool,
     async (db) => {
-      await db.query(
-        "select set_config('app.tenant_id', $1, true), set_config('app.workspace_id', $1, true)",
-        [tenantId],
-      );
+      await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       return fn(db);
     },
     beforeCommit,
@@ -79,10 +75,7 @@ export async function withRepeatableReadTenantTransaction<T>(
   let rollbackError: unknown;
   try {
     await db.query("begin isolation level repeatable read, read only");
-    await db.query(
-      "select set_config('app.tenant_id', $1, true), set_config('app.workspace_id', $1, true)",
-      [tenantId],
-    );
+    await db.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
     const result = await fn(db);
     await db.query("commit");
     return result;

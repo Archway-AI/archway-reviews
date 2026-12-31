@@ -14,7 +14,7 @@ import {
   type DecidedReviewPage,
 } from "../../src/store/decided-reviews.ts";
 import { seedDecidedReviews, seedTable } from "../support/decided-reviews-fixture.ts";
-import { reviewsAppPool } from "../support/db.ts";
+import { reviewsAppPool, withRolledBackTransaction } from "../support/db.ts";
 import { createWorld, lead, type World } from "../support/world.ts";
 
 const REVIEWS = 10_000;
@@ -313,11 +313,10 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
   });
 
   async function explainPage(filter: DecidedReviewFilter, store = tenantId): Promise<Explained[]> {
-    const explained: Explained[] = [];
-    const client = await appPool.connect();
-    try {
-      await client.query("set statement_timeout = '600s'");
-      await client.query("select set_config('app.tenant_id', $1, false)", [store]);
+    return withRolledBackTransaction(appPool, async (client) => {
+      const explained: Explained[] = [];
+      await client.query("set local statement_timeout = '600s'");
+      await client.query("select set_config('app.workspace_id', $1, true)", [store]);
       const listed = await decidedReviewPage(
         {
           async query(text: string, values?: unknown[]) {
@@ -334,10 +333,8 @@ describe(`decided review list over ${REVIEWS} reviews`, () => {
       );
       // Under FORCE RLS a missing tenant setting would read nothing and still plan cleanly.
       expect(listed.total).toBe((await decidedReviewPage(w.pool, store, filter)).total);
-    } finally {
-      client.release();
-    }
-    return explained;
+      return explained;
+    });
   }
 
   const page = { limit: 25, offset: 0 } as const;

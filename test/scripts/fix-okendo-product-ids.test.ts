@@ -38,13 +38,12 @@ function row(productId: string, extra: Partial<NormalizedImportRow> = {}): Norma
   };
 }
 
-async function run(pool: pg.Pool, tenantId: string, apply: boolean) {
+async function run(pool: pg.Pool, tenantId: string | null, apply: boolean) {
   const client = await pool.connect();
   try {
-    await client.query(
-      "select set_config('app.tenant_id', $1, false), set_config('reviews.apply', $2, false)",
-      [tenantId, apply ? "on" : ""],
-    );
+    if (tenantId !== null)
+      await client.query("select set_config('app.workspace_id', $1, false)", [tenantId]);
+    if (apply) await client.query("set reviews.apply = 'on'");
     const results = (await client.query(SCRIPT)) as unknown as pg.QueryResult<{
       table: string;
       rows: string;
@@ -269,7 +268,7 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
   });
 
   it("refuses to run without a store, or for a store that does not exist", async () => {
-    await expect(w.pool.query(SCRIPT)).rejects.toThrow(/app\.tenant_id|uuid/);
+    await expect(run(w.pool, null, false)).rejects.toThrow(/app\.workspace_id|uuid/);
     await expect(run(w.pool, randomUUID(), false)).rejects.toThrow("No store has the ID");
   });
 });

@@ -301,7 +301,7 @@ describe("review incentives", () => {
       await db.query(`grant select, update on ${tables.join(",")} to ${role}`);
       await db.query(`set local role ${role}`);
       for (const tenant of ["", other.id, id]) {
-        await db.query("select set_config('app.tenant_id',$1,true)", [tenant]);
+        await db.query("select set_config('app.workspace_id',$1,true)", [tenant]);
         for (const table of tables) {
           expect((await db.query(`select tenant_id from ${table}`)).rows).toEqual(
             tenant === id ? [{ tenant_id: id }] : [],

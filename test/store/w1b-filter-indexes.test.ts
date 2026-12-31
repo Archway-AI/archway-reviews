@@ -66,7 +66,7 @@ describe("W1-B filtered read indexes over PostgreSQL (migration 0038)", () => {
     const client = await app.connect();
     try {
       await client.query("begin");
-      await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       const { rows } = await client.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
         `explain (analyze, format json) ${statement.text}`,
         statement.values,

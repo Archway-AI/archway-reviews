@@ -195,7 +195,7 @@ function recordingHost(onMutation: (mutation: HostMutation) => void | Promise<vo
 
 async function scopeOf(db: Pick<pg.PoolClient, "query">) {
   const { rows } = await db.query<{ tenant: string }>(
-    "select coalesce(current_setting('app.tenant_id', true), '') as tenant",
+    "select coalesce(current_setting('app.workspace_id', true), '') as tenant",
   );
   return rows[0]?.tenant;
 }
@@ -598,13 +598,13 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const client = await app.connect();
     try {
       await client.query("begin");
-      await client.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
+      await client.query("select set_config('app.workspace_id',$1,true)", [tenantId]);
       await client.query("update review set published_rating=3 where tenant_id=$1 and id=$2", [
         tenantId,
         review,
       ]);
       expect((await client.query(check)).rows).toEqual([{ published: "1", mismatches: "1" }]);
-      await client.query("select set_config('app.tenant_id',$1,true)", [other]);
+      await client.query("select set_config('app.workspace_id',$1,true)", [other]);
       expect((await client.query(check)).rows).toEqual([{ published: "0", mismatches: "0" }]);
     } finally {
       await client.query("rollback");
@@ -905,7 +905,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       await client.query("begin");
       await client.query("set local role reviews_app");
       await client.query("set local enable_seqscan = off");
-      await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       const plan = await client.query<{ "QUERY PLAN": string }>(
         "explain select histogram from product_rating_summary where tenant_id = $1 and product_id = $2",
         [tenantId, "planned"],
@@ -1008,7 +1008,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         });
         expect(await oneGroups.sharedReviews(tenant.id, "shared-name")).toHaveLength(1);
         const retained = await one.query<{ tenant: string | null }>(
-          "select current_setting('app.tenant_id', true) as tenant",
+          "select current_setting('app.workspace_id', true) as tenant",
         );
         expect(retained.rows[0]?.tenant ?? "").toBe("");
         expect((await one.query("select 1 from review")).rows).toEqual([]);
@@ -1027,7 +1027,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       }),
     ).resolves.toMatchObject({ blocks: expect.any(Array) });
     const retained = await app.query<{ tenant: string | null }>(
-      "select current_setting('app.tenant_id', true) as tenant",
+      "select current_setting('app.workspace_id', true) as tenant",
     );
     expect(retained.rows[0]?.tenant ?? "").toBe("");
   });
@@ -2862,7 +2862,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       const client = await sessions.connect();
       const { rows } = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
       await client.query("begin");
-      await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
       return { client, pid: rows[0]?.pid ?? 0 };
     };
     const publishIn = (client: pg.PoolClient, productIds: readonly string[]) =>

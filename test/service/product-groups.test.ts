@@ -447,7 +447,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     try {
       await client.query("begin");
       await client.query("set local enable_seqscan = off");
-      await client.query("select set_config('app.tenant_id', $1, true)", [target]);
+      await client.query("select set_config('app.workspace_id', $1, true)", [target]);
       const reads = async () => {
         const { rows } = await client.query<{
           relname: string;
@@ -734,7 +734,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         await client.query("begin");
         try {
           await client.query(`set local role ${role}`);
-          await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+          await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
           return await fn();
         } finally {
           await client.query("rollback");

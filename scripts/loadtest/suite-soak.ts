@@ -104,7 +104,7 @@ async function explainAsAppRole(
   try {
     await client.query("begin");
     await client.query("set local role reviews_app");
-    await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    await client.query("select set_config('app.workspace_id', $1, true)", [tenantId]);
     const plans: PlanSummary[] = [];
     const explaining = {
       async query(text: string, values?: unknown[]) {
@@ -120,6 +120,11 @@ async function explainAsAppRole(
     for (let attempt = 0; attempt < EXPLAIN_EXECUTIONS; attempt++) await run(explaining);
     const scansAfter = await guardedSeqScans(client);
     await client.query("rollback");
+    const { rows } = await client.query<{ clear: boolean }>(`
+      select nullif(current_setting('app.workspace_id', true), '') is null
+         and nullif(current_setting('app.tenant_id', true), '') is null as clear
+    `);
+    if (!rows[0]?.clear) throw new Error(`Tenant scope leaked after EXPLAIN for ${name}`);
     const cold = plans[0];
     const warm = plans.at(-1);
     if (!cold || !warm) throw new Error(`No plan captured for ${name}`);

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import pg from "pg";
+import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   signCloudflareStreamWebhook,
@@ -13,8 +12,9 @@ import {
   createVideoProcessingService,
   type VideoProcessorAdapter,
 } from "../../src/service/video-processing.ts";
-import { withTenantTransaction, withTransaction } from "../../src/store/db.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { listOutbox } from "../../src/store/outbox.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, type World } from "../support/world.ts";
 
 const productId = "product-with-video";
@@ -73,42 +73,7 @@ describe("Postgres video processing", () => {
 
   beforeAll(async () => {
     w = await createWorld();
-    const migration = await readFile(
-      new URL("../../migrations/0019_video_processing.sql", import.meta.url),
-      "utf8",
-    );
-    await withTransaction(w.pool, async (db) => {
-      await db.query(`
-        do $$
-        begin
-          if not exists (select 1 from pg_roles where rolname = 'reviews_app') then
-            create role reviews_app nologin nosuperuser nocreatedb nocreaterole nobypassrls;
-          end if;
-        exception when duplicate_object or unique_violation then null;
-        end $$;
-
-        drop function public.resolve_video_asset_tenant(text, text);
-        drop table public.review_media_video_asset;
-        drop function public.queue_deleted_video_reference();
-        drop table public.review_media_video_cleanup;
-        drop index public.review_media_video_asset_parent;
-      `);
-      await db.query(migration);
-      await db.query(`
-        grant usage on schema public to reviews_app;
-        grant select, update on public.review, public.review_media, public.tenant to reviews_app;
-        grant select on public.product_review_group_member, public.product_review_group_share
-          to reviews_app;
-        grant execute on function public.shared_readable_products() to reviews_app;
-        grant select, insert on public.outbox to reviews_app;
-        grant usage on sequence public.outbox_id_seq to reviews_app;
-      `);
-    });
-    app = new pg.Pool({
-      connectionString: w.pool.options.connectionString,
-      options: "-c role=reviews_app",
-      max: 2,
-    });
+    app = await reviewsAppPool(w.pool);
   });
 
   afterAll(async () => {

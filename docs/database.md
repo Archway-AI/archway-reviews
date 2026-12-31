@@ -1,6 +1,6 @@
 # Archway Reviews Database Architecture (PostgreSQL 18)
 
-Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0068+`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0069`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
@@ -8,21 +8,21 @@ Migration `0068_rls_tenant_helper_and_comments.sql` defines `public.archway_tena
 
 ### Strict Dual-GUC Truth Table
 
-During the rolling-upgrade transition from legacy `app.tenant_id` to canonical `app.workspace_id`, `public.archway_tenant_id()` enforces a fail-closed, conflict-rejecting truth table (no silent `COALESCE` preference):
+Through Step 5 (R5), `public.archway_tenant_id()` accepts canonical and legacy scopes and rejects conflicting or malformed settings. Step 6 (R6) retires the legacy reader.
 
-| `app.workspace_id`      | `app.tenant_id`           | Result                                                                              |
-| ----------------------- | ------------------------- | ----------------------------------------------------------------------------------- |
-| Missing / empty         | Missing / empty           | `NULL` (fail-closed: `SELECT` sees 0 rows, `INSERT`/`UPDATE` rejected with `42501`) |
-| Valid UUID `A`          | Missing / empty           | Returns `A`                                                                         |
-| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                                         |
-| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                                         |
-| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                                    |
-| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                                      |
-| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                                      |
+| `app.workspace_id`      | `app.tenant_id`           | Result                                                                  |
+| ----------------------- | ------------------------- | ----------------------------------------------------------------------- |
+| Missing / empty         | Missing / empty           | `NULL`. Scoped rows are invisible and tenant inserts fail with `42501`. |
+| Valid UUID `A`          | Missing / empty           | Returns `A`                                                             |
+| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                             |
+| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                             |
+| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                        |
+| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                          |
+| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                          |
 
-### Runtime Dual-Write Scoping
+### Step 5 runtime scoping
 
-All runtime transaction scopers (`withTenantTransaction` and `withRepeatableReadTenantTransaction` in `src/store/db.ts`, plus tenant-setup scopes in `src/service/review-core.ts`) dual-write both `app.workspace_id` and `app.tenant_id` identically in a single round-trip with `is_local = true` inside explicit transactions, ensuring transaction-pool safety across PgBouncer and Neon.
+The transaction wrappers in `src/store/db.ts` and the binders in `src/service/review-core.ts` set only `app.workspace_id` to the Reviews tenant UUID. Each bind uses one round trip with `is_local = true` inside an explicit transaction. Self-scoping SQL routines use the same setting when they need to establish scope and preserve any matching caller scope.
 
 ## Identity Boundaries (Astra Wave 3A)
 
@@ -48,10 +48,10 @@ Collapsing `tenant_id` into `workspace_id` is structurally invalid because the t
 
 ## Preserved Specialized Authorization Policies
 
-Standard tenant-UUID tables use `(SELECT public.archway_tenant_id())`. The following specialized authorization boundaries from migrations `0009`, `0017`, `0023`, and `0025`/`0032` are intentionally preserved intact and must not be flattened into the generic UUID helper:
+Standard tenant-UUID tables use `(SELECT public.archway_tenant_id())`. The database also enforces specialized authorization policies.
 
-1. **Workflow engine worker opt-in (`0009_rls_and_token_lookup_hardening.sql`)**:
-   - `public.workflow_runs` (`workflow_runs_workspace_isolation`): isolates by text `workspace_id = NULLIF(current_setting('app.tenant_id', true), '')` OR explicit worker opt-in `current_setting('app.workflow_worker', true) = 'true'`.
+1. **Workflow engine worker opt-in (`0009`, `0069`)**
+   - `public.workflow_runs` (`workflow_runs_workspace_isolation`): isolates by text `workspace_id = (SELECT public.archway_tenant_id())::text` OR explicit worker opt-in `current_setting('app.workflow_worker', true) = 'true'`.
    - `public.workflow_steps` (`workflow_steps_parent_isolation`) and `public.workflow_signals` (`workflow_signals_parent_isolation`): delegate authorization via `EXISTS (SELECT 1 FROM workflow_runs r WHERE r.run_id = ...)`.
 2. **Encrypted host token custody (`0017_token_custody.sql`)**:
    - `public.host_token_custody` (`host_token_custody_grant_isolation`): isolates by `tenant_key || '|' || app = NULLIF(current_setting('app.token_custody_grant', true), '')`, set transaction-locally in `src/store/token-custody.ts`.
@@ -62,11 +62,11 @@ Standard tenant-UUID tables use `(SELECT public.archway_tenant_id())`. The follo
 
 ## Schema Snapshot and Live PG18 Contract Gate
 
-- **Frozen migration history**: Historical migrations `0001..0067` are never edited. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
+- **Frozen migration history**: Step 5 freezes all 70 numbered migrations through `0069` and the schema snapshot. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
 - **Canonical schema snapshot**: `migrations/schema.sql` is a deterministic PostgreSQL 18 `pg_dump --schema-only --no-owner --no-privileges --exclude-table=public.schema_migrations` output stripped of volatile PG18 headers (`--` comments, `\restrict`/`\unrestrict`, session timeout `SET` lines, `pg_attver`). `src/store/migrate.ts` ignores `schema.sql`.
 - **Live PG18 contract gate**: `test/store/pg-contract-gate.test.ts` verifies under `reviews_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
-  - Two-tenant isolation across dual-write, `app.workspace_id`-only, and `app.tenant_id`-only scopes.
-  - Fail-closed behavior when both GUCs are unset (`0` rows / `42501`).
+  - Canonical-only production writers and two-tenant isolation with canonical-only, legacy-only, and matching dual settings.
+  - Fail-closed behavior when both settings are unset or empty.
   - Conflict rejection (`22023`) when `app.workspace_id <> app.tenant_id`.
   - Malformed UUID rejection (`22P02`) on either GUC without short-circuiting.
   - Single-backend physical connection reuse (`max: 1`) across commits, rollbacks, and `ROLLBACK TO SAVEPOINT`.
