@@ -1,13 +1,14 @@
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { smsIdempotencyKey, WORKFLOW_SEND_SMS_REQUEST } from "../../src/service/sms-requests.ts";
+import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { reviewsAppPool, withRolledBackTransaction } from "../support/db.ts";
 import { createWorld, installTestShop, lead, reviewInput, type World } from "../support/world.ts";
 
 const TENANT_SCOPES = [
-  { name: "canonical-only", keys: ["app.workspace_id"] },
-  { name: "legacy-only", keys: ["app.tenant_id"] },
-  { name: "dual", keys: ["app.workspace_id", "app.tenant_id"] },
+  { name: "canonical-only", legacy: null },
+  { name: "conflicting legacy", legacy: "other" },
+  { name: "malformed legacy", legacy: "not-a-uuid" },
 ] as const;
 const NO_SCOPE = { workspace: null, legacy: null, resolved: null };
 
@@ -27,10 +28,10 @@ async function scopeOf(db: pg.PoolClient, normalize = false) {
   return rows[0];
 }
 
-async function setTenantScope(db: pg.PoolClient, keys: readonly string[], tenant: string) {
-  for (const key of keys) {
-    await db.query("select set_config($1, $2, true)", [key, tenant]);
-  }
+async function bindScope(db: pg.PoolClient, workspace: string | null, legacy: string | null) {
+  if (workspace !== null)
+    await db.query("select set_config('app.workspace_id', $1, true)", [workspace]);
+  if (legacy !== null) await db.query("select set_config('app.tenant_id', $1, true)", [legacy]);
 }
 
 async function expectPgError(
@@ -168,7 +169,7 @@ async function expectWorkflowRows(db: pg.PoolClient, runs: string[]) {
   }
 }
 
-describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
+describe("Step 6 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   let w: World;
   let app: pg.Pool;
   let a: Tenant;
@@ -218,25 +219,29 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
     await w?.close();
   });
 
-  it.each([...TENANT_SCOPES, { name: "unscoped", keys: [] }])(
+  it.each([
+    ...TENANT_SCOPES.map((scope) => ({ ...scope, scoped: true })),
+    { name: "unscoped", scoped: false, legacy: null },
+    { name: "legacy-only", scoped: false, legacy: "other" },
+  ])(
     "returns tenant data and preserves the $name caller scope for all nine self-scopers",
-    async ({ keys }) => {
+    async ({ scoped, legacy }) => {
       await withRolledBackTransaction(app, async (db) => {
-        // Uppercase UUIDs let the test detect resetting an existing matching GUC to canonical text.
-        await setTenantScope(db, keys, a.id.toUpperCase());
-        const before = await scopeOf(db, keys.length === 0);
-        const expectedScope = {
-          workspace: keys.some((key) => key === "app.workspace_id") ? a.id.toUpperCase() : null,
-          legacy: keys.some((key) => key === "app.tenant_id") ? a.id.toUpperCase() : null,
-          resolved: keys.length ? a.id : null,
-        };
-        expect(await scopeOf(db, true)).toEqual(expectedScope);
+        const workspace = scoped ? a.id.toUpperCase() : null;
+        const legacyValue = legacy === "other" ? b.id : legacy;
+        await bindScope(db, workspace, legacyValue);
+        const before = await scopeOf(db, true);
+        expect(before).toEqual({
+          workspace,
+          legacy: legacyValue,
+          resolved: scoped ? a.id : null,
+        });
         for (const scoper of SCOPERS) {
           const { rows } = await call(db, scoper, a);
           expect(rows, scoper.name).toMatchObject([scoper.expected(a)]);
-          expect(await scopeOf(db, keys.length === 0), scoper.name).toEqual(before);
+          expect(await scopeOf(db, true), scoper.name).toEqual(before);
           expect((await db.query("select id from review")).rows, scoper.name).toEqual(
-            keys.length ? [{ id: a.reviewId }] : [],
+            scoped ? [{ id: a.reviewId }] : [],
           );
         }
         await db.query("set local role none");
@@ -250,10 +255,10 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
   );
 
   it.each(TENANT_SCOPES)(
-    "rejects every cross-tenant self-scoper call under $name scope",
-    async ({ keys }) => {
+    "rejects every cross-tenant self-scoper call with canonical A and $name settings",
+    async ({ legacy }) => {
       await withRolledBackTransaction(app, async (db) => {
-        await setTenantScope(db, keys, a.id);
+        await bindScope(db, a.id, legacy === "other" ? b.id : legacy);
         const before = await scopeOf(db);
         for (const scoper of SCOPERS) {
           await expectPgError(
@@ -316,16 +321,25 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
     });
   });
 
-  it.each([...TENANT_SCOPES, { name: "workflow worker", keys: [] }])(
+  it.each([
+    ...TENANT_SCOPES.map((scope) => ({ ...scope, worker: false })),
+    { name: "workflow worker", legacy: "other", worker: true },
+  ])(
     "runs SMS lookup and both deletion predicates with $name access",
-    async ({ keys }) => {
+    async ({ legacy, worker }) => {
       await withRolledBackTransaction(app, async (db) => {
-        const worker = keys.length === 0;
+        const legacyValue = legacy === "other" ? b.id : legacy;
+        await bindScope(db, worker ? null : a.id, legacyValue);
         if (worker) {
           await db.query("select set_config('app.workflow_worker', 'true', true)");
-          expect(await scopeOf(db, true)).toEqual(NO_SCOPE);
-        } else {
-          await setTenantScope(db, keys, a.id);
+          expect(await scopeOf(db, true)).toEqual({ ...NO_SCOPE, legacy: legacyValue });
+          const claim = await db.query(`
+            update workflow_runs set status = 'running'
+            where status = 'queued' returning run_id
+          `);
+          expect(claim.rows.map(({ run_id }) => run_id).toSorted()).toEqual(
+            [reminder, foreignReminder, textWorkspace].toSorted(),
+          );
         }
 
         const otherOrder = await seedRun(db, a.id, "other-order");
@@ -365,16 +379,65 @@ describe("R0 workflow RLS and self-scoping SQL on PostgreSQL 18", () => {
     },
   );
 
-  it("denies unscoped workflow access without worker opt-in", async () => {
+  it.each(["unscoped", "legacy-only"])(
+    "denies %s workflow access without worker opt-in",
+    async (kind) => {
+      await withRolledBackTransaction(app, async (db) => {
+        const legacy = kind === "legacy-only" ? a.id : null;
+        await bindScope(db, null, legacy);
+        expect(await scopeOf(db, true)).toEqual({ ...NO_SCOPE, legacy });
+        await expectWorkflowRows(db, []);
+        expect((await db.query(SHOP_WORKFLOW_DELETE, [a.id])).rowCount).toBe(0);
+        await expectPgError(
+          db,
+          () => seedRun(db, a.id, "unscoped"),
+          { code: "42501" },
+          "unscoped workflow insert",
+        );
+      });
+    },
+  );
+
+  it("honors accepted shares and allows only the canonical target to accept", async () => {
+    const groups = createProductGroupService({ pool: app, clock: w.clock });
+    await groups.upsertGroup(a.id, { groupKey: "r6-share", scope: "regional_store", title: "R6" });
+    await groups.addMembers(a.id, "r6-share", [{ productId: "r0-sku" }]);
+    const share = await groups.grantShare(a.id, {
+      groupKey: "r6-share",
+      targetTenantId: b.id,
+      targetProductId: "r0-sku",
+    });
     await withRolledBackTransaction(app, async (db) => {
-      expect(await scopeOf(db, true)).toEqual(NO_SCOPE);
-      await expectWorkflowRows(db, []);
+      const accept = () =>
+        db.query("update product_review_group_share set status = 'accepted' where id = $1", [
+          share.id,
+        ]);
+      const readable = () => db.query("select * from public.shared_readable_products()");
+
+      await bindScope(db, null, b.id);
+      expect((await accept()).rowCount).toBe(0);
+      expect((await readable()).rows).toEqual([]);
+
+      await bindScope(db, a.id, b.id);
       await expectPgError(
         db,
-        () => seedRun(db, a.id, "unscoped"),
-        { code: "42501" },
-        "unscoped workflow insert",
+        accept,
+        { code: "42501", message: "only share target may accept a share" },
+        "canonical owner",
       );
+      expect((await readable()).rows).toEqual([]);
+
+      await bindScope(db, b.id, a.id);
+      expect((await accept()).rowCount).toBe(1);
+      expect((await readable()).rows).toEqual([{ owner_tenant_id: a.id, product_id: "r0-sku" }]);
+      expect(
+        (await db.query("select id from review order by id")).rows.map(({ id }) => id),
+      ).toEqual([a.reviewId, b.reviewId].toSorted());
+      expect(await scopeOf(db)).toEqual({ workspace: b.id, legacy: a.id, resolved: b.id });
+
+      await bindScope(db, "", b.id);
+      expect((await readable()).rows).toEqual([]);
+      expect((await db.query("select id from review")).rows).toEqual([]);
     });
   });
 });

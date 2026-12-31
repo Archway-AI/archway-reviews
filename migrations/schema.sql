@@ -190,33 +190,13 @@ CREATE TYPE public.verification_status AS ENUM (
 );
 
 CREATE FUNCTION public.archway_tenant_id() RETURNS uuid
-    LANGUAGE plpgsql STABLE PARALLEL RESTRICTED
-    SET search_path TO 'pg_catalog'
+    LANGUAGE sql STABLE PARALLEL RESTRICTED
+    SET search_path TO 'pg_catalog', 'pg_temp'
     AS $$
-DECLARE
-  v_workspace_raw pg_catalog.text := NULLIF(pg_catalog.current_setting('app.workspace_id', true), '');
-  v_tenant_raw pg_catalog.text := NULLIF(pg_catalog.current_setting('app.tenant_id', true), '');
-  v_workspace pg_catalog.uuid;
-  v_tenant pg_catalog.uuid;
-BEGIN
-  IF v_workspace_raw IS NULL AND v_tenant_raw IS NULL THEN
-    RETURN NULL;
-  END IF;
-  IF v_workspace_raw IS NOT NULL THEN
-    v_workspace := v_workspace_raw::pg_catalog.uuid;
-  END IF;
-  IF v_tenant_raw IS NOT NULL THEN
-    v_tenant := v_tenant_raw::pg_catalog.uuid;
-  END IF;
-  IF v_workspace IS NOT NULL AND v_tenant IS NOT NULL AND v_workspace <> v_tenant THEN
-    RAISE EXCEPTION 'conflicting tenant scope GUCs'
-      USING ERRCODE = '22023';
-  END IF;
-  RETURN COALESCE(v_workspace, v_tenant);
-END;
+  SELECT NULLIF(pg_catalog.current_setting('app.workspace_id', true), '')::uuid;
 $$;
 
-COMMENT ON FUNCTION public.archway_tenant_id() IS 'Fail-closed PG18 tenant scope helper reading app.workspace_id and legacy app.tenant_id; rejects conflicting GUCs with 22023 and malformed UUIDs with 22P02.';
+COMMENT ON FUNCTION public.archway_tenant_id() IS 'Step 6 tenant scope helper reads only app.workspace_id. The legacy app.tenant_id setting is retired and ignored.';
 
 CREATE FUNCTION public.assign_checkout_cro_variant(p_tenant_id uuid, p_lock_key text, p_experiment_id text, p_cart_token text, p_candidate_variant_key text, p_valid_variant_keys text[], p_slot text, p_currency_code text, p_subtotal_cents bigint, p_exposed_at timestamp with time zone, p_expected_lifecycle_generation bigint, p_shop_domain text DEFAULT NULL::text, p_quote_review_ids uuid[] DEFAULT NULL::uuid[], p_quote_revisions integer[] DEFAULT NULL::integer[]) RETURNS TABLE("variantKey" text, "newlyExposed" boolean, "installationActive" boolean, "quotesCurrent" boolean)
     LANGUAGE plpgsql

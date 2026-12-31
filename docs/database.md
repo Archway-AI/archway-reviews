@@ -1,26 +1,24 @@
 # Archway Reviews Database Architecture (PostgreSQL 18)
 
-Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0069`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
+Archway Reviews runs on **PostgreSQL 18+** with forward-only SQL migrations in `migrations/` (`0001`..`0070`), least-privilege runtime role isolation (`reviews_app`, `NOSUPERUSER NOBYPASSRLS`), and `ENABLE + FORCE ROW LEVEL SECURITY` on every tenant-scoped table.
 
 ## Tenant Scope Helper (`public.archway_tenant_id()`)
 
-Migration `0068_rls_tenant_helper_and_comments.sql` defines `public.archway_tenant_id() RETURNS uuid` (`LANGUAGE plpgsql STABLE SECURITY INVOKER PARALLEL RESTRICTED SET search_path = pg_catalog`) and rewrites all standard UUID tenant-scoped RLS policies in-place to `(SELECT public.archway_tenant_id())` so PostgreSQL 18 evaluates the helper as an `InitPlan` rather than per row, with zero duplicate permissive policies.
+Migration `0068_rls_tenant_helper_and_comments.sql` moved standard UUID tenant policies to `(SELECT public.archway_tenant_id())` so PostgreSQL 18 evaluates scope once per statement as an InitPlan. Migration `0070_retire_legacy_guc_reader.sql` completes Step 6 by replacing the helper in place.
 
-### Strict Dual-GUC Truth Table
+### Step 6 tenant scope
 
-Through Step 5 (R5), `public.archway_tenant_id()` accepts canonical and legacy scopes and rejects conflicting or malformed settings. Step 6 (R6) retires the legacy reader.
+`public.archway_tenant_id()` reads only `app.workspace_id`. The legacy `app.tenant_id` setting is retired and ignored, even when it conflicts with the canonical UUID or contains malformed text.
 
-| `app.workspace_id`      | `app.tenant_id`           | Result                                                                  |
-| ----------------------- | ------------------------- | ----------------------------------------------------------------------- |
-| Missing / empty         | Missing / empty           | `NULL`. Scoped rows are invisible and tenant inserts fail with `42501`. |
-| Valid UUID `A`          | Missing / empty           | Returns `A`                                                             |
-| Missing / empty         | Valid UUID `A`            | Returns `A` (rolling-upgrade compatibility)                             |
-| Valid UUID `A`          | Valid UUID `A`            | Returns `A`                                                             |
-| Valid UUID `A`          | Valid UUID `B` (`A <> B`) | Raises `22023` (`conflicting tenant scope GUCs`)                        |
-| Malformed non-empty     | Missing / empty / valid   | Raises `22P02` (`invalid_text_representation`)                          |
-| Missing / empty / valid | Malformed non-empty       | Raises `22P02` (`invalid_text_representation`)                          |
+| `app.workspace_id`  | Result                                                                       |
+| ------------------- | ---------------------------------------------------------------------------- |
+| Missing or empty    | `NULL`. Private tenant rows are invisible. Tenant inserts fail with `42501`. |
+| Valid UUID          | Returns that UUID.                                                           |
+| Malformed non-empty | Raises `22P02` (`invalid_text_representation`).                              |
 
-### Step 5 runtime scoping
+Before rolling back to any writer that depends on legacy fallback, deploy a forward migration that restores the dual reader on every affected database.
+
+### Runtime scoping
 
 The transaction wrappers in `src/store/db.ts` and the binders in `src/service/review-core.ts` set only `app.workspace_id` to the Reviews tenant UUID. Each bind uses one round trip with `is_local = true` inside an explicit transaction. Self-scoping SQL routines use the same setting when they need to establish scope and preserve any matching caller scope.
 
@@ -62,12 +60,10 @@ Standard tenant-UUID tables use `(SELECT public.archway_tenant_id())`. The datab
 
 ## Schema Snapshot and Live PG18 Contract Gate
 
-- **Frozen migration history**: Step 5 freezes all 70 numbered migrations through `0069` and the schema snapshot. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
+- **Frozen migration history**: Step 6 preserves all 70 numbered migrations through `0069` byte for byte. Every schema change lands as a new numbered forward-only migration with `SET LOCAL lock_timeout = '5s'`.
 - **Canonical schema snapshot**: `migrations/schema.sql` is a deterministic PostgreSQL 18 `pg_dump --schema-only --no-owner --no-privileges --exclude-table=public.schema_migrations` output stripped of volatile PG18 headers (`--` comments, `\restrict`/`\unrestrict`, session timeout `SET` lines, `pg_attver`). `src/store/migrate.ts` ignores `schema.sql`.
 - **Live PG18 contract gate**: `test/store/pg-contract-gate.test.ts` verifies under `reviews_app` (`NOSUPERUSER NOBYPASSRLS`) on live PostgreSQL 18:
-  - Canonical-only production writers and two-tenant isolation with canonical-only, legacy-only, and matching dual settings.
-  - Fail-closed behavior when both settings are unset or empty.
-  - Conflict rejection (`22023`) when `app.workspace_id <> app.tenant_id`.
-  - Malformed UUID rejection (`22P02`) on either GUC without short-circuiting.
+  - Canonical-only production writers and two-tenant isolation. Valid and malformed legacy values confer no scope and have no effect on canonical scope.
+  - Fail-closed behavior for missing or empty canonical scope and `22P02` for malformed canonical UUIDs.
   - Single-backend physical connection reuse (`max: 1`) across commits, rollbacks, and `ROLLBACK TO SAVEPOINT`.
   - Complete `COMMENT ON TABLE` coverage across all Reviews tables, preserved `0009`/`0017`/`0023` specialized policies, and zero drift against `migrations/schema.sql`.

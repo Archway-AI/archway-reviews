@@ -1,7 +1,4 @@
-// Live PostgreSQL 18 catalog, dual-GUC RLS, single-backend pooling, and schema.sql drift gate.
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -16,6 +13,7 @@ import {
   withRolledBackTransaction,
   type TestDb,
 } from "../support/db.ts";
+import { dumpNormalizedSchema } from "../support/pg18-schema.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -23,113 +21,6 @@ const COMMITTED_SCHEMA_SQL = readFileSync(
   new URL("../../migrations/schema.sql", import.meta.url),
   "utf8",
 );
-
-function normalizePg18SchemaDump(raw: string): string {
-  return (
-    raw
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .filter((line) => {
-        if (line.startsWith("--")) return false;
-        if (/^\\(?:un)?restrict\b/.test(line)) return false;
-        if (
-          /^SET\s+(?:transaction_timeout|idle_in_transaction_session_timeout|default_table_access_method)\s*=/.test(
-            line,
-          )
-        ) {
-          return false;
-        }
-        if (line.includes("pg_attver")) return false;
-        return true;
-      })
-      .join("\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim() + "\n"
-  );
-}
-
-function findLocalPg18Dump(): string | null {
-  const candidates: string[] = [];
-  if (process.env.PG_BIN) candidates.push(join(process.env.PG_BIN, "pg_dump"));
-  candidates.push(
-    "/opt/homebrew/opt/postgresql@18/bin/pg_dump",
-    "/usr/local/opt/postgresql@18/bin/pg_dump",
-    "/usr/lib/postgresql/18/bin/pg_dump",
-    "pg_dump",
-  );
-  for (const candidate of candidates) {
-    if (candidate.includes("/") && !existsSync(candidate)) continue;
-    try {
-      const version = execFileSync(candidate, ["--version"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const match = version.match(/\(PostgreSQL\)\s+(\d+)/);
-      if (match && Number(match[1]) >= 18) return candidate;
-    } catch {
-      // Continue searching candidates.
-    }
-  }
-  return null;
-}
-
-function findDockerPg18Image(): string {
-  if (process.env.TEST_POSTGRES_IMAGE) return process.env.TEST_POSTGRES_IMAGE;
-  try {
-    const out = execFileSync("docker", ["images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const lines = out
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const tagged18 = lines.find((l) => /^postgres:18\b/.test(l));
-    if (tagged18) return tagged18.split(" ")[0]!;
-    const digestPostgres = lines.find((l) => /^postgres:<none>\s/.test(l));
-    if (digestPostgres) return digestPostgres.split(" ")[1]!;
-  } catch {
-    // Fall back to canonical tag.
-  }
-  return "postgres:18";
-}
-
-function dumpNormalizedSchema(connectionString: string): string {
-  const parsed = new URL(connectionString);
-  const password = decodeURIComponent(parsed.password);
-  parsed.password = "";
-  const extraArgs = [
-    "--schema-only",
-    "--no-owner",
-    "--no-privileges",
-    "--exclude-table=public.schema_migrations",
-  ];
-  const localPgDump = findLocalPg18Dump();
-  if (localPgDump) {
-    const raw = execFileSync(localPgDump, [...extraArgs, "--dbname", parsed.toString()], {
-      encoding: "utf8",
-      maxBuffer: 32 << 20,
-      env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
-    });
-    return normalizePg18SchemaDump(raw);
-  }
-  if (
-    process.platform === "darwin" &&
-    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
-  ) {
-    parsed.hostname = "host.docker.internal";
-  }
-  const image = findDockerPg18Image();
-  const dockerArgs = ["run", "--rm", "--network", "host"];
-  if (password) dockerArgs.push("-e", "PGPASSWORD");
-  dockerArgs.push(image, "pg_dump", ...extraArgs, "--dbname", parsed.toString());
-  const raw = execFileSync("docker", dockerArgs, {
-    encoding: "utf8",
-    maxBuffer: 32 << 20,
-    env: { ...process.env, ...(password ? { PGPASSWORD: password } : {}) },
-  });
-  return normalizePg18SchemaDump(raw);
-}
 
 async function poolState(db: pg.Pool | pg.PoolClient) {
   const { rows } = await db.query<{
@@ -157,7 +48,7 @@ function tenantBinds(statements: readonly string[]) {
   return statements.filter((sql) => /set_config\('app\.(?:workspace_id|tenant_id)'/.test(sql));
 }
 
-describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () => {
+describe("PG18 catalog, Step 6 RLS, pooling, and schema.sql contract gate", () => {
   let w: World;
   let appPool: pg.Pool;
   let singleAppPool: pg.Pool;
@@ -196,28 +87,41 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
 
   it("defines public.archway_tenant_id() as STABLE SECURITY INVOKER PARALLEL RESTRICTED with pinned pg_catalog search_path", async () => {
     const { rows } = await w.pool.query<{
+      arguments: string;
+      result: string;
+      language: string;
       volatile: string;
       secdef: boolean;
       parallel: string;
       proconfig: string[];
       appExec: boolean;
+      appOwns: boolean;
     }>(`
       select
+        pg_get_function_identity_arguments(p.oid) as arguments,
+        pg_get_function_result(p.oid) as result,
+        l.lanname as language,
         p.provolatile as volatile,
         p.prosecdef as secdef,
         p.proparallel as parallel,
         p.proconfig as proconfig,
-        has_function_privilege('reviews_app', p.oid, 'execute') as "appExec"
+        has_function_privilege('reviews_app', p.oid, 'execute') as "appExec",
+        pg_has_role('reviews_app', p.proowner, 'MEMBER') as "appOwns"
       from pg_proc p
-      where p.oid = 'public.archway_tenant_id()'::regprocedure
+      join pg_language l on l.oid = p.prolang
+      where p.pronamespace = 'public'::regnamespace and p.proname = 'archway_tenant_id'
     `);
     expect(rows).toEqual([
       {
+        arguments: "",
+        result: "uuid",
+        language: "sql",
         volatile: "s",
         secdef: false,
         parallel: "r",
-        proconfig: ["search_path=pg_catalog"],
+        proconfig: ["search_path=pg_catalog, pg_temp"],
         appExec: true,
+        appOwns: false,
       },
     ]);
   });
@@ -322,23 +226,27 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
     expect(summary.rows).toEqual([{ published_count: 1 }]);
   });
 
-  it("resolves the explicit Step 5 compatibility matrix under reviews_app", async () => {
+  it("uses canonical scope and ignores valid or malformed legacy settings under reviews_app", async () => {
     const roleCheck = await appPool.query(
       "select current_user as role, rolsuper, rolbypassrls from pg_roles where rolname = current_user",
     );
     expect(roleCheck.rows).toEqual([{ role: "reviews_app", rolsuper: false, rolbypassrls: false }]);
 
     for (const [workspace, legacy, resolved, products] of [
-      [tenantA, "", tenantA, ["prod-a"]],
-      ["", tenantB, tenantB, ["prod-b"]],
-      [tenantA, tenantA.toUpperCase(), tenantA, ["prod-a"]],
+      [null, null, null, []],
       ["", "", null, []],
+      [tenantA, "", tenantA, ["prod-a"]],
+      [null, tenantB, null, []],
+      [tenantA, tenantB, tenantA, ["prod-a"]],
+      [tenantA, tenantA.toUpperCase(), tenantA, ["prod-a"]],
+      [null, "not-a-uuid", null, []],
+      [tenantA, "not-a-uuid", tenantA, ["prod-a"]],
     ] as const) {
       await withRolledBackTransaction(singleAppPool, async (db) => {
-        await db.query(
-          "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
-          [workspace, legacy],
-        );
+        if (workspace !== null) await db.query(CANONICAL_BIND, [workspace]);
+        if (legacy !== null) {
+          await db.query("select set_config('app.tenant_id', $1, true)", [legacy]);
+        }
         expect(await poolState(db)).toMatchObject({
           workspace: workspace || null,
           tenant: legacy || null,
@@ -349,51 +257,33 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
     }
   });
 
-  it("fails closed when scope is missing, rejects conflicting GUCs with 22023, and rejects malformed UUIDs with 22P02", async () => {
-    const client = await appPool.connect();
-    try {
-      // Missing scope: SELECT sees 0 rows, INSERT rejected with 42501.
-      await client.query("begin");
-      expect((await client.query("select 1 from review")).rowCount).toBe(0);
-      await expect(
-        client.query(
-          `insert into email_opt_out_inbox (tenant_id, workspace_id, event_id, recipient_digest)
-           values ($1, gen_random_uuid(), gen_random_uuid(), decode(repeat('aa', 32), 'hex'))`,
-          [tenantA],
-        ),
-      ).rejects.toMatchObject({ code: "42501" });
-      await client.query("rollback");
-
-      // Conflicting app.workspace_id vs app.tenant_id -> 22023.
-      await client.query("begin");
-      await client.query(
-        "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
-        [tenantA, tenantB],
-      );
-      await expect(client.query("select 1 from review")).rejects.toMatchObject({
-        code: "22023",
+  it("rejects unscoped, legacy-only, and cross-tenant inserts with 42501", async () => {
+    for (const [workspace, legacy] of [
+      ["", ""],
+      ["", tenantB],
+      [tenantA, tenantB],
+    ] as const) {
+      await withRolledBackTransaction(singleAppPool, async (db) => {
+        await db.query(CANONICAL_BIND, [workspace]);
+        await db.query("select set_config('app.tenant_id', $1, true)", [legacy]);
+        await expect(
+          db.query(
+            `insert into email_opt_out_inbox (tenant_id, workspace_id, event_id, recipient_digest)
+             values ($1, gen_random_uuid(), gen_random_uuid(), decode(repeat('aa', 32), 'hex'))`,
+            [tenantB],
+          ),
+        ).rejects.toMatchObject({ code: "42501" });
       });
-      await client.query("rollback");
+    }
+  });
 
-      // Malformed non-empty UUID in either GUC (even when the other is valid) -> 22P02.
-      for (const [ws, tn] of [
-        ["not-a-uuid", ""],
-        ["", "not-a-uuid"],
-        ["not-a-uuid", tenantA],
-        [tenantA, "not-a-uuid"],
-      ] as const) {
-        await client.query("begin");
-        await client.query(
-          "select set_config('app.workspace_id', $1, true), set_config('app.tenant_id', $2, true)",
-          [ws, tn],
-        );
-        await expect(client.query("select 1 from review"), `${ws}|${tn}`).rejects.toMatchObject({
-          code: "22P02",
-        });
-        await client.query("rollback");
-      }
-    } finally {
-      client.release();
+  it("rejects a malformed canonical UUID with 22P02 even alongside a valid legacy UUID", async () => {
+    for (const legacy of ["", tenantA]) {
+      await withRolledBackTransaction(singleAppPool, async (db) => {
+        await db.query(CANONICAL_BIND, ["not-a-uuid"]);
+        await db.query("select set_config('app.tenant_id', $1, true)", [legacy]);
+        await expect(db.query("select 1 from review")).rejects.toMatchObject({ code: "22P02" });
+      });
     }
   });
 
@@ -480,10 +370,13 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
 
     await withTenantTransaction(singleAppPool, tenantA, async (db) => {
       expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
-      await db.query("savepoint conflicting_scope");
-      await db.query("select set_config('app.tenant_id', $1, true)", [tenantB]);
-      await expect(db.query("select 1 from review")).rejects.toMatchObject({ code: "22023" });
-      await db.query("rollback to savepoint conflicting_scope");
+      await db.query("savepoint malformed_scope");
+      await db.query(CANONICAL_BIND, ["not-a-uuid"]);
+      await expect(db.query("select public.archway_tenant_id()")).rejects.toMatchObject({
+        code: "22P02",
+      });
+      await db.query("rollback to savepoint malformed_scope");
+      await db.query("release savepoint malformed_scope");
       expect(await poolState(db)).toEqual(scoped(tenantA, "prod-a"));
 
       await db.query("savepoint inner_scope");
@@ -553,6 +446,22 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
     expect(await poolState(singleAppPool)).toEqual(replacement);
   });
 
+  it("exposes no private rows on any of the 97 FORCE RLS tables with legacy-only scope", async () => {
+    const { rows: tables } = await w.pool.query<{ name: string }>(`
+      select format('%I.%I', n.nspname, c.relname) as name
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relkind in ('r', 'p') and c.relforcerowsecurity
+      order by name
+    `);
+    expect(tables).toHaveLength(97);
+    await withRolledBackTransaction(singleAppPool, async (db) => {
+      await db.query("select set_config('app.tenant_id', $1, true)", [tenantB]);
+      for (const { name } of tables) {
+        expect((await db.query(`select 1 from ${name} limit 1`)).rows, name).toEqual([]);
+      }
+    });
+  });
+
   it("covers all public tables with comments and preserves specialized authorization predicates", async () => {
     const missingComments = await w.pool.query<{ table_name: string }>(`
       select c.relname as table_name
@@ -614,19 +523,23 @@ describe("PG18 catalog, Step 5 RLS, pooling, and schema.sql contract gate", () =
     expect(policy.with_check).toBe(policy.using);
 
     const legacyReferences = await w.pool.query(`
-      with definitions as (
-        select p.oid::regprocedure::text as object_name,
-               case when p.prokind in ('f', 'p') then pg_get_functiondef(p.oid) end as definition
-        from pg_proc p
-        join pg_namespace n on n.oid = p.pronamespace
-        where n.nspname not in ('pg_catalog', 'information_schema')
-          and p.oid <> 'public.archway_tenant_id()'::regprocedure
-        union all
-        select polrelid::regclass::text || '.' || polname,
-               concat_ws(' ', pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid))
-        from pg_policy
+      WITH definitions AS (
+        SELECT 'routine' AS kind, p.oid::regprocedure::text AS object_name,
+               CASE WHEN p.prokind IN ('f','p') THEN pg_get_functiondef(p.oid) END AS body
+          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname NOT IN ('pg_catalog','information_schema')
+        UNION ALL
+        SELECT 'policy', polrelid::regclass::text || '.' || polname,
+               concat_ws(' ', pg_get_expr(polqual,polrelid), pg_get_expr(polwithcheck,polrelid))
+          FROM pg_policy
+        UNION ALL
+        SELECT 'view', c.oid::regclass::text, pg_get_viewdef(c.oid,true)
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('v','m') AND n.nspname NOT IN ('pg_catalog','information_schema')
       )
-      select object_name from definitions where strpos(lower(definition), 'app.tenant_id') > 0
+      SELECT kind, object_name FROM definitions
+       WHERE body ~* '(archway[.](workspace_id|system_scope)|app[.](current_org_id|current_user_id|tenant_id|current_tenant_id))'
+       ORDER BY 1,2;
     `);
     expect(legacyReferences.rows).toEqual([]);
   });

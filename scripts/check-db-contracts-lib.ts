@@ -32,6 +32,10 @@ function stripSqlComments(sql: string): string {
   return sql.replace(/--[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
+function stripSqlCommentStatements(sql: string): string {
+  return sql.replace(/\bcomment\s+on\s+[^;]*?\bis\s+'(?:''|[^'])*'\s*;/gi, "");
+}
+
 function stripTsComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/[^\n]*/g, "$1");
 }
@@ -148,7 +152,7 @@ function checkMigrationsAndDefiners(
       });
     }
 
-    if (/['"]app\.tenant_id['"]|\bapp\.tenant_id\b/i.test(cleaned)) {
+    if (/['"]app\.tenant_id['"]|\bapp\.tenant_id\b/i.test(stripSqlCommentStatements(cleaned))) {
       violations.push({
         file: `migrations/${file}`,
         detail: "references retired legacy GUC app.tenant_id in a post-freeze migration",
