@@ -23,7 +23,7 @@ Yotpo, Judge.me, and Okendo lock review history, moderation queues, and checkout
 
 ```mermaid
 flowchart LR
-  Storefront["Storefront and Checkout (<25 KB Shadow-DOM + Shopify UI)"] -->|Public reads and submissions| API["Reviews API (Node 24, :3000)"]
+  Storefront["Storefront and Checkout (<25 KB gzipped Shadow-DOM + Shopify UI)"] -->|Public reads and submissions| API["Reviews API (Node 24, :3000)"]
   Studio["Reviews Studio (React 19 BFF, :4421)"] -->|Admin and Config-as-Code| API
   Hosts["Shopify Plus and Archway Commerce"] -->|Webhooks and signed checkout render| API
   API -->|app.workspace_id + FORCE RLS| PG["PostgreSQL 18 (reviews_app role)"]
