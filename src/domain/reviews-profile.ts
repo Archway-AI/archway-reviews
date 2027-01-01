@@ -1481,8 +1481,9 @@ const LEGACY_POSTAL_PLACEHOLDERS = new Set([
 
 function isLegacyPostalPlaceholder(value: string): boolean {
   const words = value
+    .normalize("NFKC")
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (!words) return true;
   if (LEGACY_POSTAL_PLACEHOLDERS.has(words)) return true;

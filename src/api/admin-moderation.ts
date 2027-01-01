@@ -51,7 +51,7 @@ import type { SetupStatusService } from "../service/setup-status.ts";
 import { DECIDED_STATES, type DecidedState } from "../domain/publication.ts";
 import { MAX_QUEUE_RESPONSE_BYTES, takeWithinByteBudget } from "../store/reads.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
-import { parseShopifyUserId } from "./host-oauth.ts";
+import { parseShopifyUserId } from "../domain/shopify-user-id.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import {
   REVIEW_CSV_HEADER,

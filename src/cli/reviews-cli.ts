@@ -14,7 +14,11 @@ import {
 import { basename, dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { signAdminS2SRequest } from "../domain/s2s-auth.ts";
-import { CONFIG_SCHEMA_RESOURCE_URI, MCP_PROTOCOL_VERSION, REVIEWS_MCP_TOOLS } from "../api/mcp.ts";
+import {
+  CONFIG_SCHEMA_RESOURCE_URI,
+  MCP_PROTOCOL_VERSION,
+  REVIEWS_MCP_TOOLS,
+} from "../domain/mcp-catalog.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,

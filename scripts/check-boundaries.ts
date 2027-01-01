@@ -301,6 +301,51 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
     }
   }
 
+  // 7. Offline CLI entrypoints must stay free of static api/service/store imports so commands like
+  //    `node src/cli/reviews-cli-main.ts migrate preview` run on bare Node without `pnpm install`.
+  for (const rel of [
+    "src/cli/reviews-cli.ts",
+    "src/cli/agent-pack.ts",
+    "src/cli/migrate-preview.ts",
+  ]) {
+    const full = join(repoRoot, rel);
+    const source = readFileSync(full, "utf8");
+    for (const match of source.matchAll(
+      /(?:^|\n)\s*(?:import|export)\b[^;'"]*?\bfrom\s*["']([^"']+)["']/g,
+    )) {
+      const specifier = match[1] as string;
+      if (
+        specifier.startsWith("../api/") ||
+        specifier.startsWith("../service/") ||
+        specifier.startsWith("../store/")
+      ) {
+        violations.push({
+          file: rel,
+          specifier,
+          rule: "offline CLI modules may not statically import api, service, or store modules",
+        });
+      }
+    }
+  }
+
+  // 8. Customer Accounts UI extension solicitation guard must match src/domain/incentive-disclosure.ts
+  //    byte-for-byte so server and extension copy guards can never drift apart.
+  const domainDisclosure = readFileSync(
+    join(repoRoot, "src", "domain", "incentive-disclosure.ts"),
+    "utf8",
+  );
+  const extDisclosure = readFileSync(
+    join(repoRoot, "extensions", "customer-account-ui", "src", "incentive-disclosure.ts"),
+    "utf8",
+  );
+  if (extDisclosure !== domainDisclosure) {
+    violations.push({
+      file: "extensions/customer-account-ui/src/incentive-disclosure.ts",
+      specifier: "src/domain/incentive-disclosure.ts",
+      rule: "customer-account-ui/src/incentive-disclosure.ts must stay byte-for-byte identical to src/domain/incentive-disclosure.ts",
+    });
+  }
+
   return violations;
 }
 

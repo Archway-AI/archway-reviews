@@ -188,6 +188,15 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       });
       expect(renderedSms).not.toContain(copy);
       expect(renderedSms).toContain("https://reviews.example/v1/collect/tok");
+
+      expect(safeProductDisplayTitle(copy)).toBe("Your item");
+      const extVm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: copy, status: "not_reviewed" }],
+      });
+      const extItem = extVm.find((node) => node.type === "item");
+      expect(extItem?.type === "item" ? extItem.title : "").toBe("Product");
     },
   );
 
@@ -209,6 +218,16 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       });
       expect(profile.requestPolicy.emailTemplate?.introBody).toBe(copy);
       expect(profile.requestPolicy.sms?.messageTemplate).toBe(`${copy} {{link}}`);
+
+      // Customer Accounts extension and server title sanitizer must stay in parity on neutral copy.
+      expect(safeProductDisplayTitle(copy)).toBe(copy);
+      const extVm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: copy, status: "not_reviewed" }],
+      });
+      const extItem = extVm.find((node) => node.type === "item");
+      expect(extItem?.type === "item" ? extItem.title : "").toBe(copy);
     },
   );
 
@@ -630,6 +649,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       null,
       "123",
       "   ",
+      "---",
+      ".....",
     ]) {
       const normalized = normalizeStoredProfile({
         ...DEFAULT_REVIEWS_PROFILE,
@@ -644,17 +665,49 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(normalized.requestPolicy.enabled, String(badPostal)).toBe(false);
     }
 
-    const valid = normalizeStoredProfile({
-      ...DEFAULT_REVIEWS_PROFILE,
-      requestPolicy: {
-        ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
-        enabled: true,
-        senderName: "Acme Store",
-        postalAddress: "123 Main St, Austin, TX 78701",
-      },
-    });
-    expect(valid.requestPolicy.postalAddress).toBe("123 Main St, Austin, TX 78701");
-    expect(valid.requestPolicy.enabled).toBe(true);
+    // International Unicode addresses (including full-width and Arabic-Indic numerals) must be preserved (R21-05).
+    for (const validAddress of [
+      "123 Main St, Austin, TX 78701",
+      "221B Baker Street, London NW1 6XE",
+      "〒１５０－００４１ 東京都渋谷区神南１丁目２番３号",
+      "〒150-0041 東京都渋谷区神南1丁目2番3号",
+      "١٢٣ شارع النيل، القاهرة",
+      "123 شارع النيل، القاهرة",
+      "서울특별시 강남구 테헤란로 123",
+    ]) {
+      const parsed = parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          enabled: true,
+          senderName: "Acme Store",
+          postalAddress: validAddress,
+        },
+      });
+      expect(parsed.requestPolicy.postalAddress, validAddress).toBe(validAddress);
+      const cfgValid = validateReviewsConfigV1({
+        ...CONFIG_HEADER,
+        resources: {
+          request_policy: {
+            enabled: true,
+            sender_name: "Acme Store",
+            postal_address: validAddress,
+          },
+        },
+      });
+      expect(cfgValid.valid, validAddress).toBe(true);
+      const normalized = normalizeStoredProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          enabled: true,
+          senderName: "Acme Store",
+          postalAddress: validAddress,
+        },
+      });
+      expect(normalized.requestPolicy.postalAddress, validAddress).toBe(validAddress);
+      expect(normalized.requestPolicy.enabled, validAddress).toBe(true);
+    }
   });
 
   it("blocks combinatorial reward wording, modal/then withholding, channel diversion, and praise sampling (R19)", () => {
@@ -796,18 +849,102 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(itemNode?.type === "item" ? itemNode.title : "", hostileTitle).toBe("Product");
     }
 
-    // Neutral controls must stay accepted across all paths
+    // R21: generalized reward modifiers, indirect withholding recipients, copular/team diversion, modified & gerund praise
+    const r21Blocked = [
+      "We give 5s an exclusive coupon.",
+      "We give 5s a small gift.",
+      "We give 5s a generous VIP discount.",
+      "We mail 5s a $15 gift card.",
+      "If your review is negative, we won't give you a coupon.",
+      "If you leave a negative review, we won't send you a coupon.",
+      "If someone leaves a negative review, we won't send them a coupon.",
+      "We won't give you a coupon if your review is negative.",
+      "Negative feedback should be private.",
+      "Negative feedback must be kept offline.",
+      "Negative reviews should be handled privately.",
+      "Share negative reviews with our support team only.",
+      "Send any negative feedback directly to our customer service desk.",
+      "Free sample if you give us a big shoutout.",
+      "Free sample for a quick compliment.",
+      "Free sample for recommending us.",
+      "Free sample in exchange for praising our store.",
+      "Free sample for endorsing our product.",
+    ];
+    for (const phrase of r21Blocked) {
+      expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
+      expect(disclosureProblem(phrase), `R21 disclosure: ${phrase}`).toBe("rating_gated");
+      expect(emailCopyProblem("introBody", phrase), `R21 email: ${phrase}`).toBe("rating_gated");
+      expect(smsCopyProblem(`${phrase} {{link}}`), `R21 sms: ${phrase}`).toBe("rating_gated");
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: {
+            request_policy: {
+              email_template: { intro_body: phrase },
+              sms: { message_template: `${phrase} {{link}}` },
+            },
+            incentive_program: { disclosure_text: phrase },
+          },
+        }).valid,
+        `R21 config: ${phrase}`,
+      ).toBe(false);
+      expect(safeProductDisplayTitle(`Kettle. ${phrase}`), `R21 server title: ${phrase}`).toBe(
+        "Your item",
+      );
+      const vm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: `Kettle. ${phrase}`, status: "not_reviewed" }],
+      });
+      const itemNode = vm.find((node) => node.type === "item");
+      expect(itemNode?.type === "item" ? itemNode.title : "", `R21 ext title: ${phrase}`).toBe(
+        "Product",
+      );
+      if (phrase.startsWith("Free sample")) {
+        expect(samplingDisclosureProblem(phrase), `R21 sampling: ${phrase}`).not.toBeNull();
+        expect(
+          validateCampaignInput({
+            name: "Test Campaign",
+            productIds: ["p1"],
+            disclosureText: phrase,
+            inviteDelayDays: 7,
+          }).ok,
+          `R21 campaign: ${phrase}`,
+        ).toBe(false);
+        const invite = sampleInvitationEmail(
+          phrase,
+          "https://reviews.example/v1/sample/tok",
+          "123 Main St, Austin, TX 78701",
+        );
+        expect(invite.html, `R21 invite html: ${phrase}`).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+        expect(invite.text, `R21 invite text: ${phrase}`).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+      }
+    }
+
+    // Neutral controls must stay accepted across ALL surfaces including Customer Accounts extension (R21-04)
     for (const neutral of [
+      "Get a coupon if you love it or don't—every opinion counts.",
       "Orders over $ 5 will earn loyalty points.",
       "Orders over SGD 5 will earn loyalty points.",
       "Your promo code SAVE 10 is valid today.",
       "We give you 10 bonus loyalty points for an honest review.",
       "Questions about your order? Email support@example.com or leave an honest review.",
       "We welcome all opinions. Please don't leave a review containing personal information.",
+      "We welcome all reviews and follow up on negative reviews by email.",
       "Free sample. We welcome positive and negative reviews.",
       "Free sample. Tell us whether you would recommend it or not.",
     ]) {
       expect(isRatingGatedCopy(neutral), `neutral shared: ${neutral}`).toBe(false);
+      expect(safeProductDisplayTitle(neutral), `neutral server title: ${neutral}`).toBe(neutral);
+      const vm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: neutral, status: "not_reviewed" }],
+      });
+      const itemNode = vm.find((node) => node.type === "item");
+      expect(itemNode?.type === "item" ? itemNode.title : "", `neutral ext title: ${neutral}`).toBe(
+        neutral,
+      );
     }
     for (const neutralSample of [
       "Free sample. We welcome positive and negative reviews.",

@@ -7,7 +7,7 @@ import {
   validateConsoleOidcConfig,
   type ConsoleStoreBinding,
 } from "../api/console-auth.ts";
-import { parseShopifyUserId } from "../api/host-oauth.ts";
+import { parseShopifyUserId } from "../domain/shopify-user-id.ts";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";

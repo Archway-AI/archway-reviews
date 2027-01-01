@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import * as checkoutBaseUrl from "../../extensions/checkout-ui-extension/src/api-base-url.ts";
@@ -78,6 +79,23 @@ describe("extension copies of shared code stay in step", () => {
     for (const code of [...codes, "", "usd"]) {
       expect(extensionDecimals(code), code).toBe(checkoutDecimals(code));
     }
+  });
+
+  it("customer-account-ui incentive-disclosure.ts matches src/domain/incentive-disclosure.ts verbatim", () => {
+    const domainCopy = readFileSync(
+      fileURLToPath(new URL("../../src/domain/incentive-disclosure.ts", import.meta.url)),
+      "utf8",
+    );
+    const extCopy = readFileSync(
+      fileURLToPath(
+        new URL(
+          "../../extensions/customer-account-ui/src/incentive-disclosure.ts",
+          import.meta.url,
+        ),
+      ),
+      "utf8",
+    );
+    expect(extCopy).toBe(domainCopy);
   });
 
   it("render-contract.ts stays compatible with the server's wire types", () => {

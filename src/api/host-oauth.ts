@@ -20,6 +20,7 @@ import type { Clock } from "../domain/deadline.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY, DEFAULT_REVIEWS_PROFILE } from "../domain/reviews-profile.ts";
+import { parseShopifyUserId } from "../domain/shopify-user-id.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { HostAdapterError } from "../service/host-rating-adapters.ts";
@@ -498,12 +499,7 @@ export interface VerifiedShopifySession {
 }
 
 const MANAGED_INSTALL_APP = "reviews";
-const SHOPIFY_USER_ID = /^(?:gid:\/\/shopify\/(?:User|StaffMember)\/)?([1-9]\d{0,19})$/;
-
-/** A Shopify user id as `host_install.lead_user_ids` stores it: the bare number. */
-export function parseShopifyUserId(raw: string): string | null {
-  return SHOPIFY_USER_ID.exec(raw.trim())?.[1] ?? null;
-}
+export { parseShopifyUserId };
 
 function shopifyGrant(deployment: string) {
   const key = parseTenantKey({

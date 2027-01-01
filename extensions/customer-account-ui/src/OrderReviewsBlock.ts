@@ -11,6 +11,7 @@ import {
   validateApiBaseUrlSetting,
   validateExtensionBaseUrl,
 } from "./api-base-url.ts";
+import { isRatingGatedCopy } from "./incentive-disclosure.ts";
 
 export type OrderReviewItemStatus = "not_reviewed" | "submitted" | "published";
 
@@ -250,39 +251,9 @@ function truncationDisclosure(
 }
 
 /** Defense-in-depth client guard so solicitation embedded in a product title never reaches the UI. */
-const SOLICITING_TITLE_PATTERNS: readonly RegExp[] = [
-  /(?<!\b(?:0|1|zero|one)\s*(?:[-–—]|to)\s*)\b(?:[45]|four|five)(?:\s*(?:[-–—]|or|to)\s*(?:5|five))?\s*\+?\s*[-–—]?\s*stars?\b/i,
-  /\b(?:rates?|scores?|gives?|leaves?|posts?|submits?)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:[45]|four|five)\b/i,
-  /\b(?:no\s+(?:coupons?|rewards?|discounts?|vouchers?|gifts?|gift\s*cards?|credits?|free\s+shipping|(?:loyalty\s+|bonus\s+|reward\s+)?points?)|not\s+eligible|(?:will\s+not|would\s+not|cannot)\s+(?:get|earn|receive|qualify))[^.!?]{0,45}\b(?:negative|bad|poor|low|critical|[123][- ]?stars?)\b/i,
-  /\b(?:if|when)\s+(?:your\s+|the\s+)?(?:reviews?|ratings?|scores?|feedback)\s+(?:is|are)\s+(?:negative|bad|poor|low|critical|[123][- ]?stars?)\s*(?:,\s*(?:then\s+)?|then\s+)?(?:(?:you|buyers?|customers?|we)\s+)?(?:(?:will|would|can|may)\s+)?(?:no\b|will\s+not|would\s+not|cannot|get\s+no|receive\s+no|earn\s+no|forfeit|lose|not\s+eligible|ineligible|disqualified)/i,
-  /\bno\s+(?:negative|bad|poor|low|critical|[123][- ]?stars?)\s+(?:reviews?|ratings?|scores?|feedback)\b/i,
-  /\b(?:negative|bad|poor|low|critical|[123][- ]?stars?)\s+(?:reviews?|ratings?|scores?|feedback)\s+(?:(?:(?:should|must|will|can|may)\s+(?:stay|remain|be\s+kept)\s+(?:private(?:ly)?|offline))|(?:by|via|through|to|with)\s+(?:email|e-mail|support|dm|private\s+message)\s+only|only\s+(?:by|via|through|to|with)\s+(?:email|e-mail|support|dm|private\s+message)|private(?:ly)?\s+only)/i,
-  /\b(?:keep|send|email|direct|route|share)\s+(?:any\s+|all\s+|your\s+)?(?:negative|bad|poor|low|critical|[123][- ]?stars?)\s+(?:reviews?|ratings?|scores?|feedback)\s+(?:private(?:ly)?|offline|(?:by|via|to|with)\s+(?:email|e-mail|support)\s*(?:only|instead)?)/i,
-  /\b(?:do\s+not|never|avoid|refrain\s+from)\s+(?:leave|leaving|write|writing|post|posting|submit|submitting|give|giving|rate|rating)\s+(?:us\s+)?(?:a\s+|an\s+|any\s+)?(?:negative|bad|poor|low|critical|[123][- ]?stars?|one\s+star)\b/i,
-  /\b(?:only\s+(?:a\s+)?(?:[45]'?s?|five)|(?:a\s+)?[45]'?s?)\s+(?:(?:is|are|will|can|would|should|may|might|must|gets?)\s+(?:(?:[a-z]{2,20}ly|very|so|quite|always|only|still)\s+){0,2}(?:be\s+(?:(?:[a-z]{2,20}ly|very|so|quite|always|only|still)\s+){0,2})?)?(?:eligible|qualified|rewarded|awarded|given|granted|paid|required|earns?|earn|wins?|win|gets?|get|receives?|receive|unlocks?|unlock|means?|doubles?|triples?|worth)\b/i,
-  /\b(?:(?:only|[a-z]{2,20}ly)\s+)?(?:reward|rewards|pay|pays|credit|credits|incentivi[sz]e[sd]?)\s+(?:(?:only|all|every|a|the)\s+){0,2}(?:[45]'?s|fives|fours|(?:perfect\s+)?[45]|five)\b/i,
-  /\b(?:(?:only|[a-z]{2,20}ly)\s+)?(?:give|gives|award|awards|grant|grants|send|sends|issue|issues|offer|offers)\s+(?:only\s+)?(?:(?:a|an|any|extra|bonus|double|free|loyalty)\s+){0,2}(?:coupons?|discounts?|vouchers?|gifts?|gift\s*cards?|rewards?|points?|credits?|free\s+shipping)\s+(?:only\s+)?(?:to|for)\s+(?:(?:only|all|every|a|the)\s+){0,2}(?:[45]'?s|fives|fours|[45]|five|positive\s+reviews?)\b/i,
-  /\b(?:(?:only|[a-z]{2,20}ly)\s+)?(?:give|gives|award|awards|grant|grants|send|sends|issue|issues|offer|offers)\s+(?:(?:only|all|every|a|the)\s+){0,2}(?:[45]'?s|fives|fours|positive\s+reviews?)\s+(?:(?:a|an|any|extra|bonus|double|free|loyalty)\s+){0,2}(?:coupons?|discounts?|vouchers?|gifts?|gift\s*cards?|rewards?|points?|credits?|free\s+shipping)\b/i,
-  /\b(?:for|in\s+exchange\s+for|in\s+return\s+for|if\s+you\s+(?:leave|give|write|post|submit|share|send)(?:\s+us)?)\s+(?:a\s+|an\s+|your\s+)?(?:praise|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|kudos)\b/i,
-  /\b(?:positive|good|great|glowing|favou?rable|high[- ]?star|outstanding|excellent|perfect)\s+(?:\w+\s+)?(?:reviews?|ratings?|scores?|feedback|endorsements?|compliments?|recommendations?)\b(?![\s,]+or\s+(?:negative|bad|poor|low))/i,
-];
-
 function safeOrderItemTitle(raw: string): string {
   const cleaned = plain(raw);
-  if (!cleaned) return "Product";
-  const folded = cleaned
-    .replace(/\p{Cf}/gu, "")
-    .normalize("NFKC")
-    .replace(/[\u2018\u2019\u02bc\u02b9]/g, "'")
-    .replace(/[\u2010\u2011\u2012\u2212]/g, "-");
-  const expanded = folded
-    .replace(/\b(i|you|we|they|it|she|he|that|there|who)'ll\b/gi, "$1 will")
-    .replace(/\b(i|you|we|they|it|she|he|that|there|who)'d\b/gi, "$1 would")
-    .replace(/\b(you|we|they)'re\b/gi, "$1 are")
-    .replace(/\bwon't\b/gi, "will not")
-    .replace(/\bcan't\b/gi, "cannot")
-    .replace(/\b(do|does|did|would|could|should|is|are|was|were)n't\b/gi, "$1 not");
-  return SOLICITING_TITLE_PATTERNS.some((pattern) => pattern.test(expanded)) ? "Product" : cleaned;
+  return cleaned && !isRatingGatedCopy(cleaned) ? cleaned : "Product";
 }
 
 /** Pure projection of the API response. Renders nothing when the fetch failed or is empty. */
