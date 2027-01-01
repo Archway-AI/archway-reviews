@@ -67,6 +67,7 @@ rand_base64() {
 if [[ -f "$ENV_FILE" && "$FORCE" -ne 1 ]]; then
   echo "Keeping existing ${ENV_FILE} (pass --force to regenerate)."
 else
+  POSTGRES_PORT="${POSTGRES_PORT:-5442}"
   POSTGRES_PASSWORD="$(rand_hex 24)"
   REVIEWS_APP_PASSWORD="$(rand_hex 24)"
   KEYRING_MASTER_K1="$(rand_base64 32)"
@@ -83,13 +84,13 @@ NODE_ENV=development
 HOST=127.0.0.1
 PORT=3000
 STUDIO_PORT=4420
-POSTGRES_PORT=5432
+POSTGRES_PORT=${POSTGRES_PORT}
 POSTGRES_DB=reviews
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 REVIEWS_APP_PASSWORD=${REVIEWS_APP_PASSWORD}
-MIGRATION_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:5432/reviews
-DATABASE_URL=postgresql://reviews_app:${REVIEWS_APP_PASSWORD}@127.0.0.1:5432/reviews
+MIGRATION_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/reviews
+DATABASE_URL=postgresql://reviews_app:${REVIEWS_APP_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/reviews
 APP_BASE_URL=http://localhost:3000
 STUDIO_BASE_URL=http://localhost:4420
 REQUIRE_STRICT_DB_ROLE=true

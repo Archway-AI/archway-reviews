@@ -53,7 +53,7 @@ cd archway-reviews
 ./scripts/quickstart.sh
 ```
 
-3. Start PostgreSQL 18, migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4420`).
+3. Start PostgreSQL 18 (`:5442`), migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4420`).
 
 ```sh
 docker compose up -d --build --wait
