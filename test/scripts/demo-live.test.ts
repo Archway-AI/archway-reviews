@@ -248,4 +248,121 @@ describe("scripts/demo-live.sh", () => {
     expect(res.code).not.toBe(0);
     expect(res.stderr).toContain("22222222-2222-4222-8222-222222222222");
   });
+
+  it("fails closed when the default auto-publish demo tenant unexpectedly returns state pending", async () => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        sendJson(res, 200, { ok: true, db: "ok" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/pk_demo_local_reviews_v1/reviews") {
+        sendJson(res, 201, {
+          reviewId: "33333333-3333-4333-8333-333333333333",
+          state: "pending",
+        });
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/pk_demo_local_reviews_v1/products/prod-001/reviews"
+      ) {
+        sendJson(res, 200, { reviews: [], summary: { count: 0, averageRating: null } });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "reviews-demo-default-pending-"));
+    cleanupPaths.push(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, `PORT=${addr.port}\n`, "utf8");
+
+    const stubDocker = join(dir, "docker");
+    writeFileSync(stubDocker, "#!/usr/bin/env bash\nexit 1\n", "utf8");
+    chmodSync(stubDocker, 0o755);
+
+    const stubPsql = join(dir, "psql");
+    writeFileSync(
+      stubPsql,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "cat >/dev/null",
+        'echo "11111111-1111-4111-8111-111111111111|pk_demo_local_reviews_v1"',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    chmodSync(stubPsql, 0o755);
+
+    const cleanEnv: NodeJS.ProcessEnv = {
+      PATH: `${dir}:${process.env.PATH ?? ""}`,
+      HOME: process.env.HOME ?? dir,
+      TMPDIR: dir,
+    };
+
+    const res = await runDemo(["--env-file", envFile], cleanEnv);
+    expect(res.code).toBe(1);
+    expect(res.stdout).not.toContain("Live local demo succeeded.");
+    expect(res.stderr).toContain("published");
+    expect(res.stderr).toContain("pending");
+    expect(res.stderr).toContain("33333333-3333-4333-8333-333333333333");
+  });
+
+  it("prints an explicit moderation message when an existing --public-key tenant returns state pending", async () => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        sendJson(res, 200, { ok: true, db: "ok" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/pk_moderated_demo_key_5678/reviews") {
+        sendJson(res, 201, {
+          reviewId: "44444444-4444-4444-8444-444444444444",
+          state: "pending",
+        });
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/pk_moderated_demo_key_5678/products/prod-001/reviews"
+      ) {
+        sendJson(res, 200, { reviews: [], summary: { count: 0, averageRating: null } });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "reviews-demo-moderated-"));
+    cleanupPaths.push(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, "", "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--public-key",
+        "pk_moderated_demo_key_5678",
+      ],
+      process.env,
+    );
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain(
+      "Review submitted for moderation (state=pending; public readback not expected until approved).",
+    );
+    expect(res.stdout).toContain("44444444-4444-4444-8444-444444444444");
+    expect(res.stdout).not.toContain("Live local demo succeeded.");
+    expect(res.stdout).not.toContain("reviewIdFound");
+  });
 });
