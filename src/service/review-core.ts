@@ -32,7 +32,11 @@ import {
 import type { Keyring } from "../domain/keyring.ts";
 import { preserveErasedOrderReward } from "../store/incentives.ts";
 import type { ModerationAlertRecord } from "../domain/moderation-alerts.ts";
-import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
+import {
+  DEFAULT_PUBLISH_POLICY,
+  policyOptions,
+  type PublishPolicyConfig,
+} from "../domain/policy.ts";
 import {
   checkedPolicy,
   diffConfig,
@@ -94,10 +98,12 @@ import {
 } from "../store/db.ts";
 import { productList, type ListedProduct } from "../store/product-list.ts";
 import { storedProductNames } from "../store/product-names.ts";
+import { REVIEW_EXPORT_PAGE_ROWS } from "../domain/review-export.ts";
 import {
   decidedReviewPage,
   decidedRatingSnapshot,
   decidedReviewExport,
+  decidedReviewExportPage,
   decidedReviewReplyStats,
   decidedReviewReplyPage,
   MAX_DECIDED_RESPONSE_BYTES,
@@ -117,6 +123,7 @@ import {
 import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import {
   enqueue,
+  enqueueRatingSyncForRatedProducts,
   enqueueWidgetThemeRefresh,
   listOutbox,
   markDone,
@@ -162,6 +169,14 @@ import {
   enqueueShopRedactionRemovals,
   openRemovalDeliveries,
 } from "../store/retail-syndication.ts";
+import { deleteFlowDeliveriesForReview } from "../store/shopify-flow-deliveries.ts";
+import { getProgram as readIncentiveProgram } from "../store/incentives.ts";
+import { reconcileWidgetRefreshJob } from "../store/widget-refresh.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+} from "../domain/email-template.ts";
+import { assembledSmsCopyIsRatingGated } from "../domain/sms-settings.ts";
 import {
   duplicateExists,
   feedState,
@@ -212,6 +227,18 @@ import {
   type TenantRow,
 } from "../store/tenants.ts";
 
+export interface ReviewPublishedLifecycleEvent {
+  readonly kind: "review.published";
+  readonly tenantId: string;
+  readonly reviewId: string;
+  readonly decisionId: string;
+  readonly productId: string | null;
+  readonly customerId: string | null;
+  readonly verifiedBuyer: boolean;
+  readonly incentiveDisclosed: boolean;
+  readonly hasMedia: boolean;
+}
+
 export type ReviewLifecycleEvent =
   | {
       readonly kind: "review.submitted";
@@ -222,8 +249,9 @@ export type ReviewLifecycleEvent =
       readonly verifiedBuyer: boolean;
       readonly incentiveDisclosed: boolean;
     }
+  | ReviewPublishedLifecycleEvent
   | {
-      readonly kind: "review.published" | "review.rejected";
+      readonly kind: "review.rejected";
       readonly tenantId: string;
       readonly reviewId: string;
       readonly decisionId: string;
@@ -243,8 +271,11 @@ export interface ReviewCoreDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
-  /** Post-commit, for each review the deadline publishes. It sends no `onReviewEvent`. */
-  readonly onDeadlinePublished?: (tenantId: string, reviewId: string) => void | Promise<void>;
+  /**
+   * Optional in-transaction hook fired when a review publishes (manual, auto-publish, or deadline).
+   * Commits with the publication decision so outbox rows are never lost on a post-commit crash.
+   */
+  readonly onReviewPublishedInTx?: (db: Db, event: ReviewPublishedLifecycleEvent) => Promise<void>;
   /**
    * Runs once with all new moderation alerts inside the sweep's transaction, so what it writes
    * commits with the alerts or not at all. Takes precedence over `onModerationAlertInTx`.
@@ -300,7 +331,7 @@ export interface SubmitReviewInput {
   };
   readonly order?: { readonly orderId?: string; readonly lineItemId?: string };
   readonly language?: string;
-  readonly source?: "request_email" | "onsite" | "api" | "sampling";
+  readonly source?: "request_email" | "request_sms" | "onsite" | "api" | "sampling";
   readonly collectionMethod?: "post_fulfillment" | "unsolicited";
   readonly verification?: {
     readonly status: "verified_buyer" | "verified_reviewer" | "unverified";
@@ -454,12 +485,13 @@ export interface ReviewCore {
   ): Promise<{ version: number; changed: boolean }>;
   exportProfile(tenantId: string): Promise<ProfileExport>;
   planProfile(tenantId: string, raw: unknown): Promise<ProfilePlan>;
+  /** `ratingSyncQueued`: products queued for rating sync because this apply turned it on. */
   applyProfile(
     tenantId: string,
     raw: unknown,
     expected: ProfileApproval,
     actor: Actor,
-  ): Promise<{ version: number; changed: boolean }>;
+  ): Promise<{ version: number; changed: boolean; ratingSyncQueued?: number }>;
   /** A new policy version. Only a person approves one (§5.3). */
   publishPolicy(tenantId: string, raw: unknown, actor: Actor): Promise<{ version: number }>;
 
@@ -528,6 +560,8 @@ export interface ReviewCore {
   ): Promise<string[]>;
   /** Drains durable `media_deletion_outbox` rows via `deleteMediaBlob` with retry backoff. */
   drainPendingMediaDeletions(tenantId: string, limit?: number): Promise<number>;
+  /** Deletes up to `limit` expired on-site verification tokens. Returns how many it deleted. */
+  pruneExpiredOnsiteVerifications(tenantId: string, limit?: number): Promise<number>;
   /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
   requestTenantRedaction(tenantId: string): Promise<boolean>;
   /**
@@ -631,6 +665,15 @@ export interface ReviewCore {
     tenantId: string,
     options?: DecidedReviewListOptions,
   ): ReturnType<typeof decidedReviewExport>;
+  /**
+   * The same rows without the cap, one page at a time: pass the last row's ID as `after` for the
+   * next page. An empty page ends the export.
+   */
+  exportReviewRowsPage(
+    tenantId: string,
+    options: DecidedReviewListOptions,
+    after: string | null,
+  ): ReturnType<typeof decidedReviewExportPage>;
   exportReviewRatings(
     tenantId: string,
     options?: DecidedReviewListOptions,
@@ -731,7 +774,12 @@ async function screenRevision(
   const findings = runScreening(
     { title: content.title, body: content.body, authorName },
     policy.config.checks,
-    { duplicate },
+    {
+      duplicate,
+      ...(policyOptions(policy.config).custom_profanity_words
+        ? { customProfanityWords: policyOptions(policy.config).custom_profanity_words! }
+        : {}),
+    },
   );
   const created = screeningTransition("none", "create");
   const finished = screeningTransition(
@@ -802,9 +850,19 @@ async function autoPublishIfClean(
   screening: ScreeningOutcome,
   now: Date,
 ): Promise<PublishedEventDetail | null> {
-  if (screening.flagged || !screening.policy.config.auto_publish_clean) return null;
+  const config = { ...screening.policy.config, ...policyOptions(screening.policy.config) };
+  const verifiedOnly = config.auto_publish_verified_only === true;
+  if (screening.flagged || !(config.auto_publish_clean || verifiedOnly)) return null;
   const review = await lockOrThrow(db, tenantId, reviewId);
   if (review.currentRevision !== revision || review.heldBackAs != null) return null;
+  if (verifiedOnly) {
+    const status = await db.query<{ verified: boolean }>(
+      `select (app_verification_status = 'verified_buyer') as verified
+       from review where tenant_id = $1 and id = $2`,
+      [tenantId, reviewId],
+    );
+    if (status.rows[0]?.verified !== true) return null;
+  }
   const { record } = await applyDecision(
     db,
     review,
@@ -813,6 +871,13 @@ async function autoPublishIfClean(
     `auto_publish:${reviewId}:${revision}`,
     now,
   );
+  if (config.auto_publish_clean_media === true) {
+    await db.query(
+      `update review_media set status = 'published'
+       where tenant_id = $1 and review_id = $2 and status = 'pending' and not requires_media_approval`,
+      [tenantId, reviewId],
+    );
+  }
   const detail = await decisionEventDetail(db, tenantId, reviewId, "publish");
   return {
     decision: record,
@@ -896,10 +961,13 @@ async function applyDecision(
   }
 
   const awaitingRevision = review.state === "published";
+  // An overlapping export's hold writes no decision, so a person's publish is what releases it.
+  const releasesHold =
+    command.action === "publish" && review.state === "unpublished" && review.heldBackAs != null;
   let event: PublicationEvent;
   switch (command.action) {
     case "publish":
-      event = awaitingRevision ? "publish_revision" : "publish";
+      event = releasesHold ? "release_hold" : awaitingRevision ? "publish_revision" : "publish";
       break;
     case "reject":
       event = awaitingRevision ? "reject_revision" : "reject";
@@ -923,9 +991,24 @@ async function applyDecision(
     if (!pending) throw new ReviewError("no_pending_revision");
   }
 
+  // Releasing a hold puts back what was published before it. A person who sends that approved
+  // revision releases it, and a newer edit keeps waiting for moderation. A rejected revision stays
+  // rejected: when the current one was rejected, only the approved one can be released.
+  let releasedRevision: number | null = review.currentRevision;
+  if (event === "release_hold") {
+    const approved = review.publishedRevision;
+    const sentApproved =
+      approved !== null &&
+      command.action === "publish" &&
+      command.revision === approved &&
+      !(await revisionWasRejected(db, review.id, approved));
+    if (sentApproved || (await revisionWasRejected(db, review.id, review.currentRevision)))
+      releasedRevision = approved;
+  }
+  if (releasedRevision === null) throw new ReviewError("no_pending_revision");
+
   if (command.action !== "revert") {
-    const covered =
-      command.action === "unpublish" ? review.publishedRevision : review.currentRevision;
+    const covered = command.action === "unpublish" ? review.publishedRevision : releasedRevision;
     if (command.revision !== covered) {
       throw new ReviewError("stale_revision", {
         sent: command.revision,
@@ -944,13 +1027,19 @@ async function applyDecision(
     if (pending.rows.length > 0) throw new ReviewError("pending_media");
   }
 
-  let revisionN = review.currentRevision;
+  let revisionN = releasedRevision;
   let revertsDecisionId: string | null = null;
   if (command.action === "revert") {
     const target = isUuid(command.decisionId)
       ? await decisionById(db, review.tenantId, review.id, command.decisionId)
       : undefined;
     if (!target) throw new ReviewError("decision_not_found");
+    // Only a reject or an unpublish has a state to return to. Reverting a publish would publish.
+    if (target.action !== "reject" && target.action !== "unpublish")
+      throw new ReviewError("illegal_transition", {
+        reason: "decision_not_revertable",
+        action: target.action,
+      });
     const effective = await effectiveReviewDecisionId(db, review.id);
     if (target.scope !== "review" || effective !== target.id) {
       throw new ReviewError("decision_not_revertable");
@@ -987,6 +1076,16 @@ async function applyDecision(
         now,
       });
       break;
+    case "release_hold":
+      newPublishedRating = await setReviewState(db, {
+        review,
+        state: step.to,
+        publishedRevision: releasedRevision,
+        publishedAt: true,
+        now,
+      });
+      await clearHeldBack(db, review.tenantId, review.id);
+      break;
     case "reject_revision":
       await clearHeldBack(db, review.tenantId, review.id);
       break;
@@ -1006,6 +1105,7 @@ async function applyDecision(
     !(actor.kind === "rule" && actor.name === "auto_publish") &&
     (event === "publish" ||
       event === "publish_revision" ||
+      event === "release_hold" ||
       (event === "revert" && step.to === "published"))
   ) {
     await db.query(
@@ -1033,7 +1133,8 @@ async function applyDecision(
   if (review.subjectKind === "product") {
     let feedEvent: FeedEvent | undefined;
     if (reason !== null && event !== "reject_revision") feedEvent = feedEventForRemoval(reason);
-    else if (event === "revert" && step.to === "published") feedEvent = "republish";
+    else if ((event === "revert" || event === "release_hold") && step.to === "published")
+      feedEvent = "republish";
     if (feedEvent) {
       const current = await feedState(db, review.id);
       if (current) {
@@ -1048,9 +1149,11 @@ async function applyDecision(
   const cause: OutboxCause | undefined =
     event === "publish" || event === "publish_revision" || event === "unpublish"
       ? event
-      : event === "revert" && step.to === "published"
-        ? "revert"
-        : undefined;
+      : event === "release_hold"
+        ? "publish"
+        : event === "revert" && step.to === "published"
+          ? "revert"
+          : undefined;
   if (cause) {
     await enqueue(db, {
       tenantId: review.tenantId,
@@ -1241,6 +1344,10 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
     review.id,
   ]);
   await db.query("delete from review_translation_lease where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
+  await db.query("delete from review_onsite_verification where tenant_id = $1 and review_id = $2", [
     review.tenantId,
     review.id,
   ]);
@@ -1629,6 +1736,32 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             canonicalJson(current.profile.requestPolicy) !==
             canonicalJson(plan.desired.requestPolicy)
           ) {
+            const incentive = await readIncentiveProgram(db, tenantId);
+            if (incentive?.enabled) {
+              const reqPolicy = plan.desired.requestPolicy;
+              const emailTpl = reqPolicy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+              if (
+                assembledEmailCopyIsRatingGated(
+                  emailTpl,
+                  reqPolicy.senderName,
+                  null,
+                  incentive.disclosureText,
+                  reqPolicy.postalAddress,
+                ) ||
+                (reqPolicy.sms?.messageTemplate !== undefined &&
+                  assembledSmsCopyIsRatingGated(
+                    reqPolicy.sms.messageTemplate,
+                    reqPolicy.senderName,
+                    incentive.disclosureText,
+                  ))
+              ) {
+                throw new ReviewError("profile_invalid", {
+                  issues: [
+                    "requestPolicy combines with incentive_program.disclosure_text to ask for or reward a particular rating",
+                  ],
+                });
+              }
+            }
             await insertRequestPolicy(db, {
               tenantId,
               config: plan.desired.requestPolicy,
@@ -1644,14 +1777,23 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             approvedByRole: actor.role,
             now,
           });
+          if (canonicalJson(current.profile.widgets) !== canonicalJson(plan.desired.widgets)) {
+            await reconcileWidgetRefreshJob(db, tenantId, "widget_settings_changed", now);
+          }
           if (!sameWidgetTheme(current.profile.widgets.theme, plan.desired.widgets.theme)) {
             await enqueueWidgetThemeRefresh(db, tenantId, now);
           }
+          // Sync queues nothing while off, so turning it on pushes every published rating.
+          const ratingSyncQueued =
+            !current.profile.widgets.metafieldSyncEnabled &&
+            plan.desired.widgets.metafieldSyncEnabled
+              ? await enqueueRatingSyncForRatedProducts(db, tenantId, now)
+              : 0;
           await assertTenantConfigWithinLimitsInTx(db, tenantId, {
             profileOverride: plan.desired,
             errorCode: "profile_invalid",
           });
-          return { version, changed: true };
+          return { version, changed: true, ratingSyncQueued };
         },
         deps.beforeCommit,
       );
@@ -1727,6 +1869,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           now,
         });
         const published = await autoPublishIfClean(db, tenantId, reviewId, 1, screening, now);
+        if (published && deps.onReviewPublishedInTx) {
+          await deps.onReviewPublishedInTx(db, {
+            kind: "review.published",
+            tenantId,
+            reviewId,
+            decisionId: published.decision.id,
+            productId: published.productId,
+            customerId: published.customerId,
+            verifiedBuyer: published.verifiedBuyer,
+            incentiveDisclosed: published.incentiveDisclosed,
+            hasMedia: published.hasMedia,
+          });
+        }
         // Terminal leaf (Level 4-5): coordinate matching review submissions (sampling, onsite,
         // request link, or API) with any open `customer_redaction_job` by appending `reviewId`
         // and incrementing `revision` so in-flight redactions loop and erase it before completing.
@@ -1798,6 +1953,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           names.rows[0]?.name ?? null,
         );
         const published = await autoPublishIfClean(db, tenantId, reviewId, n, screening, now);
+        if (published && deps.onReviewPublishedInTx) {
+          await deps.onReviewPublishedInTx(db, {
+            kind: "review.published",
+            tenantId,
+            reviewId,
+            decisionId: published.decision.id,
+            productId: published.productId,
+            customerId: published.customerId,
+            verifiedBuyer: published.verifiedBuyer,
+            incentiveDisclosed: published.incentiveDisclosed,
+            hasMedia: published.hasMedia,
+          });
+        }
         // Terminal leaf (Level 4-5): if an open redaction job targets this review's identity,
         // bump its revision so in-flight redaction loops to erase the newly submitted revision.
         const meta = await db.query<{
@@ -1853,10 +2021,23 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             | undefined;
           if (
             !replayed &&
-            deps.onReviewEvent &&
+            (deps.onReviewEvent || (decision.action === "publish" && deps.onReviewPublishedInTx)) &&
             (decision.action === "publish" || decision.action === "reject")
           ) {
             meta = await decisionEventDetail(db, tenantId, review.id, decision.action);
+            if (decision.action === "publish" && deps.onReviewPublishedInTx) {
+              await deps.onReviewPublishedInTx(db, {
+                kind: "review.published",
+                tenantId,
+                reviewId: decision.reviewId,
+                decisionId: decision.id,
+                productId: review.productId,
+                customerId: meta?.customerId ?? null,
+                verifiedBuyer: meta?.verifiedBuyer ?? false,
+                incentiveDisclosed: meta?.incentiveDisclosed ?? false,
+                hasMedia: meta?.hasMedia ?? false,
+              });
+            }
           }
           return { decision, replayed, productId: review.productId, meta };
         });
@@ -1933,20 +2114,42 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const row = await queueRow(db, tenantId, id, { textOnly: true });
           if (!row || row.heldBackAs !== null) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
-          return (
-            await applyDecision(
-              db,
-              review,
-              { action: "publish", revision: review.currentRevision },
-              { kind: "rule", name: "deadline", policyVersion: policy.version },
-              `deadline:${review.id}:${review.currentRevision}`,
-              now,
-            )
-          ).record;
+          const { record: decision, replayed } = await applyDecision(
+            db,
+            review,
+            { action: "publish", revision: review.currentRevision },
+            { kind: "rule", name: "deadline", policyVersion: policy.version },
+            `deadline:${review.id}:${review.currentRevision}`,
+            now,
+          );
+          const detail = replayed
+            ? undefined
+            : await decisionEventDetail(db, tenantId, review.id, "publish");
+          if (detail && deps.onReviewPublishedInTx) {
+            await deps.onReviewPublishedInTx(db, {
+              kind: "review.published",
+              tenantId,
+              reviewId: id,
+              decisionId: decision.id,
+              productId: review.productId,
+              customerId: detail.customerId,
+              verifiedBuyer: detail.verifiedBuyer,
+              incentiveDisclosed: detail.incentiveDisclosed,
+              hasMedia: detail.hasMedia,
+            });
+          }
+          return { decision, productId: review.productId, detail };
         });
-        if (record) {
-          decided.push(record);
-          await Promise.resolve(deps.onDeadlinePublished?.(tenantId, id)).catch(() => {});
+        if (!record) continue;
+        decided.push(record.decision);
+        // The same post-commit event a person's publish sends, so webhooks, integrations, Flow
+        // and the held-back coupon all follow a deadline publish too.
+        if (record.detail) {
+          await emitPublished(tenantId, id, {
+            decision: record.decision,
+            productId: record.productId,
+            ...record.detail,
+          });
         }
       }
       return decided;
@@ -2139,6 +2342,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await enqueueEraseRemoval(db, { tenantId, reviewId, now });
         }
         await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
+        // Every item, open, resolved or superseded, holds the export's copy of the buyer's text.
+        await db.query("delete from remoderation_item where tenant_id = $1 and review_id = $2", [
+          tenantId,
+          reviewId,
+        ]);
+        await deleteFlowDeliveriesForReview(db, tenantId, reviewId);
         await db.query(
           `update review set author_customer_id = null, author_display_name = null,
              author_email_hmac = null, author_email_key_id = null, order_id = null,
@@ -2193,6 +2402,22 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
       }
       return deleted;
+    },
+
+    async pruneExpiredOnsiteVerifications(tenantId, limit = 500) {
+      if (!isUuid(tenantId)) return 0;
+      return ttx(tenantId, async (db) => {
+        const { rowCount } = await db.query(
+          `delete from review_onsite_verification
+            where tenant_id = $1
+              and id in (select id from review_onsite_verification
+                          where tenant_id = $1 and expires_at <= $2
+                          order by expires_at
+                          limit $3)`,
+          [tenantId, clock.now(), limit],
+        );
+        return rowCount ?? 0;
+      });
     },
 
     async requestTenantRedaction(tenantId) {
@@ -2346,6 +2571,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
         await db.query("delete from review_erased_order_key where tenant_id = $1", [tenantId]);
         await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
+        await db.query("delete from customer_data_request_export where tenant_id = $1", [tenantId]);
+        await db.query("delete from pending_host_order_event where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_onsite_verification where tenant_id = $1", [tenantId]);
+        await db.query("delete from tenant_sms_credential where tenant_id = $1", [tenantId]);
         await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
         // A bounded redaction pass can reach this sweep before every review has
         // been erased. Scrub retained reservations before awaiting late receipts.
@@ -2373,6 +2602,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
         await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
+        await db.query("delete from widget_refresh_job where tenant_id = $1", [tenantId]);
+        await db.query("delete from shopify_flow_delivery where tenant_id = $1", [tenantId]);
         await db.query("delete from import_preview where tenant_id = $1", [tenantId]);
         await db.query("delete from collection_command where tenant_id = $1", [tenantId]);
         await db.query("delete from reply_command where tenant_id = $1", [tenantId]);
@@ -2912,6 +3143,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           id: review.id,
           productName: names.get(review.productId ?? "") ?? null,
           state: review.state,
+          ...(review.heldBackAs ? { heldBackAs: review.heldBackAs } : {}),
           revision: {
             ...revision,
             title: revision.title === null ? null : clipText(revision.title, MAX_TITLE_CHARS),
@@ -2957,6 +3189,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("invalid_command");
       const filter = checkedDecidedReviewFilter(options);
       return readDecided(tenantId, (db) => decidedReviewExport(db, tenantId, filter));
+    },
+    async exportReviewRowsPage(tenantId, options, after) {
+      if (options.limit !== undefined || options.offset !== undefined)
+        throw new ReviewError("invalid_command");
+      if (after !== null && !isUuid(after)) throw new ReviewError("invalid_command");
+      const filter = checkedDecidedReviewFilter(options);
+      return readDecided(tenantId, (db) =>
+        decidedReviewExportPage(db, tenantId, filter, after, REVIEW_EXPORT_PAGE_ROWS),
+      );
     },
     async exportReviewRatings(tenantId, options = {}) {
       if (options.limit !== undefined || options.offset !== undefined)

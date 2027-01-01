@@ -7,6 +7,7 @@ import {
   validateConsoleOidcConfig,
   type ConsoleStoreBinding,
 } from "../api/console-auth.ts";
+import { parseShopifyUserId } from "../api/host-oauth.ts";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
@@ -19,6 +20,7 @@ import {
 import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
+import type { SmtpSecurity } from "../service/mail-providers.ts";
 import { parseShadowSinkUrl } from "../service/shadow-fence.ts";
 import type { SmsRuntimeConfig } from "../service/sms-providers.ts";
 
@@ -30,12 +32,25 @@ const STANDALONE_ADMIN_AUTH_ENV_KEYS = [
   "OAUTH_AUDIENCE",
 ];
 const LOOPBACK_DB_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+/** A single-label name such as `postgres`: a Docker Compose service, never a public host. */
+const INTERNAL_DB_HOST = /^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/i;
+const DOMAIN_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const EMAIL_ADDRESS = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@([^@\s]+)$/;
+/**
+ * `shopify` (default): Shopify bills each tenant and the plan gates paid capabilities.
+ * `disabled`: self-hosted. No billing provider runs and every tenant gets `FULL_ENTITLEMENTS`
+ * (every capability on, no monthly order limit, every syndication channel). FTC 16 CFR 465
+ * guarantees do not depend on the mode: review collection and display are never gated by plan.
+ */
+export const BILLING_MODES = ["shopify", "disabled"] as const;
+export type BillingMode = (typeof BILLING_MODES)[number];
 const TLS_SSL_MODES = ["require", "verify-ca", "verify-full"];
 const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
 const WORKSPACE_BINDINGS_ENV_KEY = "EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON";
 const MAIL_ENV_KEYS = {
   campaigns: ["CAMPAIGNS_BASE_URL", "CAMPAIGNS_ADMIN_KEY"],
   klaviyo_event: ["KLAVIYO_API_KEY", "KLAVIYO_API_BASE_URL"],
+  postmark: ["POSTMARK_SERVER_TOKEN"],
   resend: ["RESEND_API_KEY", "RESEND_WEBHOOK_SECRET"],
   ses: [
     "SES_REGION",
@@ -44,6 +59,15 @@ const MAIL_ENV_KEYS = {
     "SES_ENDPOINT",
     "SES_CONFIGURATION_SET",
     "SES_WEBHOOK_SECRET",
+  ],
+  smtp: [
+    "SMTP_HOST",
+    "SMTP_PORT",
+    "SMTP_USER",
+    "SMTP_PASS",
+    "SMTP_SECURE",
+    "SMTP_REQUIRE_TLS",
+    "SMTP_ALLOW_PRIVATE_HOST",
   ],
 } as const;
 const TWILIO_SENDER_BINDINGS_ENV_KEY = "TWILIO_SENDER_BINDINGS_JSON";
@@ -261,6 +285,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) invalid(name);
     return Number(value);
   }
+  function flag(name: string, fallback = false) {
+    const value = env[name];
+    if (value === undefined) return fallback;
+    if (value === "false") return false;
+    return value === "true" ? true : invalid(name);
+  }
   function webUrl(name: string, originOnly = false) {
     const value = required(name);
     const url = parseWebEndpoint(value, name === "STOREFRONT_REVALIDATE_URL");
@@ -352,13 +382,41 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       case "resend":
         return { provider: "resend" as const, apiKey: credential("RESEND_API_KEY") };
       case "klaviyo_event":
+        // Each tenant's own Klaviyo connector key comes first; this key serves tenants without one.
         return {
           provider: "klaviyo_event" as const,
-          apiKey: credential("KLAVIYO_API_KEY"),
+          ...(env.KLAVIYO_API_KEY !== undefined ? { apiKey: credential("KLAVIYO_API_KEY") } : {}),
           ...(env.KLAVIYO_API_BASE_URL !== undefined
             ? { baseUrl: webUrl("KLAVIYO_API_BASE_URL", true) }
             : {}),
         };
+      case "postmark":
+        return { provider: "postmark" as const, serverToken: credential("POSTMARK_SERVER_TOKEN") };
+      case "smtp": {
+        const host = required("SMTP_HOST");
+        if (/[\s/]/.test(host)) invalid("SMTP_HOST");
+        // SMTP_SECURE: TLS from the first byte (port 465). Otherwise STARTTLS, unless
+        // SMTP_REQUIRE_TLS=false allows plaintext, which never carries credentials.
+        const tls: SmtpSecurity = flag("SMTP_SECURE")
+          ? "smtps"
+          : flag("SMTP_REQUIRE_TLS", true)
+            ? "starttls"
+            : "none";
+        const username = env.SMTP_USER === undefined ? undefined : required("SMTP_USER");
+        const password = env.SMTP_PASS === undefined ? undefined : credential("SMTP_PASS");
+        if ((username === undefined) !== (password === undefined))
+          invalid("SMTP_USER and SMTP_PASS (set both or neither)");
+        if (username !== undefined && tls === "none")
+          invalid("SMTP_REQUIRE_TLS (credentials need TLS)");
+        return {
+          provider: "smtp" as const,
+          host,
+          port: number("SMTP_PORT", tls === "smtps" ? 465 : 587, 65_535),
+          secure: tls,
+          ...(username !== undefined && password !== undefined ? { username, password } : {}),
+          allowPrivateHost: flag("SMTP_ALLOW_PRIVATE_HOST"),
+        };
+      }
       case "campaigns": {
         const baseUrl = webUrl("CAMPAIGNS_BASE_URL", true);
         const adminKey = credential("CAMPAIGNS_ADMIN_KEY");
@@ -585,7 +643,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     return secrets;
   }
   function parseAdminAuthConfig() {
-    const mode = assertUnambiguousAdminAuthMode(env, STANDALONE_ADMIN_AUTH_ENV_KEYS);
+    // ALLOW_COEXISTENT_ADMIN_HMAC=true lets CLI and BFF automation sign with ADMIN_HMAC_SECRET
+    // while people sign in through console OIDC. OAuth bearer settings still conflict with OIDC.
+    const staticKeys = flag("ALLOW_COEXISTENT_ADMIN_HMAC")
+      ? STANDALONE_ADMIN_AUTH_ENV_KEYS.filter((key) => key !== "ADMIN_HMAC_SECRET")
+      : STANDALONE_ADMIN_AUTH_ENV_KEYS;
+    const mode = assertUnambiguousAdminAuthMode(env, staticKeys);
     let consoleOidc: ReturnType<typeof validateConsoleOidcConfig> | undefined;
     if (mode === "off") {
       const stray = Object.keys(env).find(
@@ -697,8 +760,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   }
   dbParts.push(...db.searchParams.getAll("host"), ...db.searchParams.getAll("password"));
   if (dbParts.some((part) => PLACEHOLDER_SECRET.test(part))) invalid("DATABASE_URL");
+  // ALLOW_INSECURE_INTERNAL_DB=true also trusts single-label hosts (`postgres:5432` in Docker
+  // Compose) without TLS. Any dotted name or IP that is not loopback still needs sslmode.
+  const allowInternalDb = flag("ALLOW_INSECURE_INTERNAL_DB");
   const localDb = [decodeURIComponent(db.hostname), ...db.searchParams.getAll("host")].every(
-    (dbHost) => dbHost.startsWith("/") || LOOPBACK_DB_HOSTS.includes(dbHost.toLowerCase()),
+    (dbHost) =>
+      dbHost.startsWith("/") ||
+      LOOPBACK_DB_HOSTS.includes(dbHost.toLowerCase()) ||
+      (allowInternalDb && INTERNAL_DB_HOST.test(dbHost)),
   );
   const sslModes = db.searchParams.getAll("sslmode");
   if (
@@ -724,24 +793,48 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (media && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(media.bucket)) invalid("MEDIA_S3_BUCKET");
   if (media && !/^[a-z0-9-]+$/.test(media.region)) invalid("MEDIA_S3_REGION");
   if (media && !/^[A-Za-z0-9_-]+$/.test(media.accessKeyId)) invalid("MEDIA_S3_ACCESS_KEY_ID");
-  function flag(name: string, fallback = false) {
-    const value = env[name];
-    if (value === undefined) return fallback;
-    if (value === "false") return false;
-    return value === "true" ? true : invalid(name);
-  }
+  const mediaStorageDir =
+    env.MEDIA_STORAGE_DIR === undefined ? undefined : required("MEDIA_STORAGE_DIR");
+  if (mediaStorageDir !== undefined && (media || !mediaStorageDir.startsWith("/")))
+    invalid(media ? "MEDIA_STORAGE_DIR (conflicts with MEDIA_S3_*)" : "MEDIA_STORAGE_DIR");
   // HS256 admin sessions are opt-in: SHOPIFY_CLIENT_ID alone may exist only for extensions or OIDC.
   const shopifyAdminRole = env.SHOPIFY_ADMIN_SESSION_ROLE ?? "moderator";
   if (shopifyAdminRole !== "moderator" && shopifyAdminRole !== "lead")
     invalid("SHOPIFY_ADMIN_SESSION_ROLE");
-  const shopifyAdminSession: { readonly role: "moderator" | "lead" } | undefined = flag(
-    "SHOPIFY_ADMIN_SESSION_AUTH_ENABLED",
-  )
-    ? { role: shopifyAdminRole }
-    : undefined;
+  const shopifyLeadUserIds = (env.SHOPIFY_LEAD_USER_IDS ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => parseShopifyUserId(entry) ?? invalid("SHOPIFY_LEAD_USER_IDS"));
+  const shopifyAdminSession:
+    { readonly role: "moderator" | "lead"; readonly leadUserIds: readonly string[] } | undefined =
+    flag("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED")
+      ? { role: shopifyAdminRole, leadUserIds: [...new Set(shopifyLeadUserIds)] }
+      : undefined;
   if (shopifyAdminSession && !shopify) invalid("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
-  if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
-    invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
+  if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && !mediaStorageDir && production)
+    invalid("MEDIA_S3_* (or MEDIA_STORAGE_DIR, or ALLOW_IN_MEMORY_MEDIA=true)");
+  const billingMode: BillingMode =
+    env.BILLING_MODE === undefined
+      ? shopify
+        ? "shopify"
+        : "disabled"
+      : (BILLING_MODES.find((mode) => mode === env.BILLING_MODE) ?? invalid("BILLING_MODE"));
+  const defaultSenderDomain =
+    env.DEFAULT_SENDER_DOMAIN === undefined
+      ? mail && mail.provider !== "shadow_sink"
+        ? invalid("DEFAULT_SENDER_DOMAIN (required with a live MAIL_PROVIDER)")
+        : undefined
+      : DOMAIN_NAME.test(required("DEFAULT_SENDER_DOMAIN"))
+        ? env.DEFAULT_SENDER_DOMAIN
+        : invalid("DEFAULT_SENDER_DOMAIN");
+  const defaultSupportEmail =
+    env.DEFAULT_SUPPORT_EMAIL === undefined ? undefined : required("DEFAULT_SUPPORT_EMAIL");
+  if (
+    defaultSupportEmail !== undefined &&
+    !DOMAIN_NAME.test(EMAIL_ADDRESS.exec(defaultSupportEmail)?.[1] ?? "")
+  )
+    invalid("DEFAULT_SUPPORT_EMAIL");
   const shopifyShellSecret =
     env.REVIEWS_SHOPIFY_SHELL_SECRET !== undefined
       ? secret("REVIEWS_SHOPIFY_SHELL_SECRET")
@@ -769,11 +862,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         ? "group_rollup"
         : invalid("REVIEWS_RATING_SYNC_SCOPE");
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
-  if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
-  if (production && env.ADMIN_HMAC_SECRET !== undefined && httpWorkers > 1)
-    invalid("ADMIN_HMAC_SECRET (requires HTTP_WORKERS=1 in production)");
-  if (production && shopifyShellSecret && httpWorkers > 1)
-    invalid("REVIEWS_SHOPIFY_SHELL_SECRET (requires HTTP_WORKERS=1 in production)");
+  // Each worker holds its own in-memory media, so an upload is missing on every other worker.
+  if (httpWorkers > 1 && !media && !mediaStorageDir)
+    invalid("HTTP_WORKERS (more than 1 needs MEDIA_STORAGE_DIR or MEDIA_S3_*)");
+  const backgroundWorker = !flag("REVIEWS_DISABLE_BACKGROUND_WORKER");
+  const databasePoolMax = number("DATABASE_POOL_MAX", 20, 100);
+  // The maintenance leader lock holds one connection while its stages query the same pool.
+  if (backgroundWorker && databasePoolMax < 2)
+    invalid("DATABASE_POOL_MAX (background maintenance needs at least 2)");
   const aiGenerationRateLimitPerMinute = number(
     "AI_GENERATION_RATE_LIMIT_PER_MINUTE",
     30,
@@ -782,14 +878,17 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   );
   return {
     databaseUrl,
-    databasePoolMax: number("DATABASE_POOL_MAX", 20, 100),
+    databasePoolMax,
     host,
     port: number("PORT", 3000, 65535),
     appBaseUrl: webUrl("APP_BASE_URL", true),
     keyring: parseKeyring(required("KEYRING_JSON"), required("KEYRING_PRIMARY_KEY_ID")),
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
+    billingMode,
     billingTestMode: flag("SHOPIFY_BILLING_TEST_MODE"),
+    ...(defaultSenderDomain !== undefined ? { defaultSenderDomain } : {}),
+    ...(defaultSupportEmail !== undefined ? { defaultSupportEmail } : {}),
     requireStrictDbRole: flag("REQUIRE_STRICT_DB_ROLE", env.NODE_ENV === "production"),
     trustProxyHops: number("TRUST_PROXY_HOPS", 0, MAX_PROXY_HOPS, 0),
     mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
@@ -825,8 +924,9 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(consoleOidc ? { consoleOidc } : {}),
     ...(consoleS2s ? { consoleS2s } : {}),
     media,
+    ...(mediaStorageDir !== undefined ? { mediaStorageDir } : {}),
     workerIntervalMs: number("WORKER_INTERVAL_MS", 60000, 2147483647),
-    backgroundWorker: !flag("REVIEWS_DISABLE_BACKGROUND_WORKER"),
+    backgroundWorker,
     httpWorkers,
     publicReadRateLimitPerMinute: number("PUBLIC_READ_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
     adminRateLimitPerMinute: number("ADMIN_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),

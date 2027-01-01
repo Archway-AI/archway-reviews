@@ -66,6 +66,8 @@ export interface WidgetReviewItem {
     readonly kind: string;
     readonly url?: string | null;
     readonly playbackUrl?: string | null;
+    /** Progressive MP4 rendition of a video, for browsers without native HLS. */
+    readonly mp4Url?: string | null;
     readonly posterUrl?: string | null;
     readonly width: number | null;
     readonly height: number | null;
@@ -85,6 +87,7 @@ export interface ProductJsonLdDocument {
   readonly name: string;
   readonly url: string;
   readonly sku?: string;
+  readonly image?: string;
   readonly aggregateRating?: {
     readonly "@type": "AggregateRating";
     readonly ratingValue: string;
@@ -212,6 +215,8 @@ export function buildProductReviewsJsonLd(params: {
   readonly productUrl: string;
   readonly productId: string;
   readonly sku?: string;
+  /** Absolute https image URL for the product. */
+  readonly image?: string;
   readonly existingProductIdRef?: string;
   readonly summary: WidgetRatingSummary;
   readonly reviews: readonly WidgetReviewItem[];
@@ -232,6 +237,7 @@ export function buildProductReviewsJsonLd(params: {
     name: params.productName,
     url: params.productUrl,
     ...(params.sku ? { sku: params.sku } : {}),
+    ...(params.image ? { image: params.image } : {}),
     ...(summary
       ? {
           aggregateRating: {
@@ -302,11 +308,14 @@ function renderMedia(item: WidgetReviewItem["media"][number], s: WidgetStrings):
   if (item.kind === "image" && src)
     return `<img loading="lazy" src="${src}" alt="${esc(s.customerReviewPhoto)}">`;
   if (item.kind !== "video") return "";
-  const playback = safeMediaUrl(item.playbackUrl);
-  if (!playback && !src) return "";
+  // HLS first for Safari; desktop Chrome, Edge and Firefox skip it by type and play the MP4.
+  const m3u8 = /\.m3u8($|[?#])/i;
+  const hls = safeMediaUrl(item.playbackUrl) || (m3u8.test(src) ? src : "");
+  const mp4 = safeMediaUrl(item.mp4Url) || (src && !m3u8.test(src) ? src : "");
+  if (!hls && !mp4) return "";
   const sources =
-    (playback ? `<source src="${playback}" type="application/vnd.apple.mpegurl">` : "") +
-    (src && src !== playback ? `<source src="${src}">` : "");
+    (hls ? `<source src="${hls}" type="application/vnd.apple.mpegurl">` : "") +
+    (mp4 ? `<source src="${mp4}" type="video/mp4">` : "");
   const poster = safeMediaUrl(item.posterUrl);
   return `<video controls preload="metadata" playsinline${poster ? ` poster="${poster}"` : ""}>${sources}</video>`;
 }
@@ -437,7 +446,7 @@ function renderReviewList(
       const replies = r.replies
         .map(
           (rep) =>
-            `<div class="archway-review-reply"><p>${escapeHtml(rep.body)}</p><time datetime="${escapeHtml(rep.postedAt)}">${escapeHtml(rep.postedAt.slice(0, 10))}</time></div>`,
+            `<div class="archway-review-reply"><p${buyerDirection}>${escapeHtml(rep.body)}</p><time datetime="${escapeHtml(rep.postedAt)}">${escapeHtml(rep.postedAt.slice(0, 10))}</time></div>`,
         )
         .join("");
       const rating = starRating(r.rating);
@@ -463,10 +472,23 @@ export interface WidgetAiSummary {
   readonly criticalThemes: readonly string[];
 }
 
-function themePills(themes: readonly string[]): string {
+/**
+ * In an RTL widget, isolates buyer-, merchant- and AI-written text: `<bdi>` keeps "18–24" and "55+"
+ * in order and `dir="auto"` keeps an English sentence's period at its end. Other locales stay as is.
+ */
+function bidi(locale: string) {
+  const rtl = widgetDirection(locale) === "rtl";
+  return {
+    dir: rtl ? ' dir="auto"' : "",
+    isolate: (html: string) => (rtl ? `<bdi>${html}</bdi>` : html),
+  };
+}
+
+function themePills(themes: readonly string[], dir = ""): string {
   return (
-    themes.map((theme) => `<span class="archway-theme">${escapeHtml(theme)}</span>`).join(" ") ||
-    "—"
+    themes
+      .map((theme) => `<span class="archway-theme"${dir}>${escapeHtml(theme)}</span>`)
+      .join(" ") || "—"
   );
 }
 
@@ -477,12 +499,13 @@ export function renderAiSummaryHtml(summary: WidgetAiSummary, localeTag?: string
   // English keeps its legacy ungrouped count ("1234 reviews"); other locales group their numbers.
   const shownCount = locale === "en" ? String(count) : formatWidgetNumber(count, locale);
   const basis = pluralizeWidget(s.aiSummaryReviews ?? s.reviewCount, count, locale, shownCount);
+  const { dir } = bidi(locale);
   return `<section class="archway-ai-summary">
     <h3>${esc(s.aiSummaryHeading)}</h3>
     <p class="tabular-nums">${esc(basis)} · ${escapeHtml(span)}</p>
-    <p>${escapeHtml(summary.summaryText)}</p>
-    <h4>${esc(s.positiveThemes)}</h4>${themePills(summary.positiveThemes)}
-    <h4>${esc(s.criticalThemes)}</h4>${themePills(summary.criticalThemes)}
+    <p${dir}>${escapeHtml(summary.summaryText)}</p>
+    <h4>${esc(s.positiveThemes)}</h4>${themePills(summary.positiveThemes, dir)}
+    <h4>${esc(s.criticalThemes)}</h4>${themePills(summary.criticalThemes, dir)}
   </section>`;
 }
 
@@ -500,6 +523,7 @@ export function renderAttributeRollupsHtml(
 ): string {
   if (!attributes.length) return "";
   const { locale, s } = uiFor(localeTag);
+  const { isolate } = bidi(locale);
   const rows = attributes.map(
     ({ attributeKey, label, totalResponses, averageScale, valueCounts }) => {
       const scale =
@@ -507,9 +531,9 @@ export function renderAttributeRollupsHtml(
           ? `<meter min="1" max="5" value="${averageScale}" aria-label="${escapeHtml(label)}"></meter> ${escapeHtml(formatWidgetDecimal(averageScale, locale))} / 5`
           : "";
       const values = valueCounts
-        .map(({ value, count }) => `<li>${escapeHtml(value)} · ${safeCount(count)}</li>`)
+        .map(({ value, count }) => `<li>${isolate(escapeHtml(value))} · ${safeCount(count)}</li>`)
         .join("");
-      return `<div data-attribute="${escapeHtml(attributeKey)}"><h4>${escapeHtml(label)} (${safeCount(totalResponses)})</h4>${scale}<ul>${values}</ul></div>`;
+      return `<div data-attribute="${escapeHtml(attributeKey)}"><h4>${isolate(escapeHtml(label))} (${safeCount(totalResponses)})</h4>${scale}<ul>${values}</ul></div>`;
     },
   );
   return `<section class="archway-attributes tabular-nums"><h3>${esc(s.buyerAttributes)}</h3>${rows.join("")}</section>`;
@@ -608,7 +632,7 @@ export interface WidgetQaItem {
   readonly body: string;
   readonly authorDisplayName: string | null;
   readonly answers: readonly {
-    readonly authorKind: "merchant" | "verified_buyer";
+    readonly authorKind: "merchant" | "verified_buyer" | "community";
     readonly authorDisplayName: string | null;
     readonly body: string;
   }[];
@@ -624,8 +648,14 @@ export function renderProductQaHtml(
   const items = published.map((q) => {
     const answers = q.answers
       .map((a) => {
-        const badge = a.authorKind === "merchant" ? s.merchant : s.verifiedBuyer;
-        return `<div class="archway-answer"><strong>${escapeHtml(a.authorDisplayName || s.anonymous)}</strong> <span class="archway-badge">${esc(badge)}</span><p>${escapeHtml(a.body)}</p></div>`;
+        const badge =
+          a.authorKind === "merchant"
+            ? s.merchant
+            : a.authorKind === "verified_buyer"
+              ? s.verifiedBuyer
+              : null;
+        const shown = badge === null ? "" : ` <span class="archway-badge">${esc(badge)}</span>`;
+        return `<div class="archway-answer"><strong>${escapeHtml(a.authorDisplayName || s.anonymous)}</strong>${shown}<p>${escapeHtml(a.body)}</p></div>`;
       })
       .join("");
     return `<article id="question-${escapeHtml(q.id)}"><h4>${escapeHtml(q.body)}</h4><p>${escapeHtml(q.authorDisplayName || s.anonymous)}</p>${answers}</article>`;
@@ -635,17 +665,25 @@ export function renderProductQaHtml(
 
 /** The fields an FAQPage reads. A `WidgetQaItem` fits; so does a parsed storefront question. */
 export type WidgetFaqItem = Pick<WidgetQaItem, "state" | "body"> & {
-  readonly answers: readonly { readonly body: string }[];
+  readonly answers: readonly { readonly body: string; readonly authorKind?: string }[];
 };
 
-/** Script-safe FAQPage JSON text. Omit the script when there are no published answers. */
+/**
+ * Script-safe FAQPage JSON text. Omit the script when there are no published answers. Google reads
+ * one `acceptedAnswer` object per question, never a list: the store's answer when there is one,
+ * else the first. `answerCount` still counts them all.
+ */
 export function buildProductQaJsonLd(questions: readonly WidgetFaqItem[]): string {
   const mainEntity = questions
     .filter((q) => q.state === "published" && q.answers.length > 0)
     .map((q) => ({
       "@type": "Question",
       name: q.body,
-      acceptedAnswer: q.answers.map((a) => ({ "@type": "Answer", text: a.body })),
+      answerCount: q.answers.length,
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: (q.answers.find((a) => a.authorKind === "merchant") ?? q.answers[0])!.body,
+      },
     }));
   return mainEntity.length
     ? serializeSafeJsonLd({ "@context": "https://schema.org", "@type": "FAQPage", mainEntity })
@@ -886,7 +924,7 @@ function isReview(value: unknown): value is WidgetReviewItem {
         isRecord(item) &&
         typeof item.id === "string" &&
         typeof item.kind === "string" &&
-        [item.url, item.playbackUrl, item.posterUrl].every(
+        [item.url, item.playbackUrl, item.mp4Url, item.posterUrl].every(
           (url) => url == null || typeof url === "string",
         ) &&
         [item.width, item.height].every((size) => size === null || Number.isFinite(size)),

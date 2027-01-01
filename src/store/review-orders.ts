@@ -23,7 +23,7 @@ export async function readReviewOrders(
        ]::int[] as ratings
      from review
      where tenant_id = $1 and state = 'published' and subject_kind = 'product'
-       and source = 'request_email' and verification_method = 'signed_link'
+       and source in ('request_email', 'request_sms') and verification_method = 'signed_link'
        and app_verification_status = 'verified_buyer' and order_id is not null
        and published_rating is not null and submitted_at >= '1970-01-02T00:00:00Z'
        and submitted_at >= $2 and submitted_at < $3

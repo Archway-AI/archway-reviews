@@ -7,7 +7,7 @@ import type { ArchwayCanonicalEvent } from "../domain/attribution.ts";
 import {
   createPinnedHttpsTransport,
   defaultResolveHostIps,
-  selectPinnedIp,
+  selectPinnedIps,
   type PinnedHttpsTransport,
 } from "./pinned-https.ts";
 
@@ -74,8 +74,9 @@ export function createPixelForwarder(deps: PixelForwarderDeps): PixelForwarder {
   }
 
   async function send(batch: readonly ArchwayCanonicalEvent[]): Promise<void> {
-    const pinnedIp = selectPinnedIp(await resolveHostIps(hostname));
-    if (pinnedIp === undefined) {
+    const pinnedIps = selectPinnedIps(await resolveHostIps(hostname));
+    const pinnedIp = pinnedIps?.[0];
+    if (!pinnedIps || pinnedIp === undefined) {
       failed += batch.length;
       log(`pixel forwarder refused a private or unresolved ingest address (${batch.length})`);
       return;
@@ -83,6 +84,7 @@ export function createPixelForwarder(deps: PixelForwarderDeps): PixelForwarder {
     const { status } = await transport({
       url,
       pinnedIp,
+      pinnedIps,
       headers: {
         "content-type": "application/json",
         "user-agent": "archway-reviews-pixel-forwarder",

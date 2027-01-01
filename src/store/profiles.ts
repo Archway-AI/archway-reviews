@@ -1,5 +1,9 @@
 import type { RequestPolicyConfig, ReviewsProfileV1 } from "../domain/reviews-profile.ts";
-import { normalizeStoredProfile, profileSha256 } from "../domain/reviews-profile.ts";
+import {
+  normalizeStoredProfile,
+  normalizeStoredRequestPolicy,
+  profileSha256,
+} from "../domain/reviews-profile.ts";
 import type { Db } from "./db.ts";
 
 export interface ProfileRevisionRow<Profile = ReviewsProfileV1> {
@@ -105,5 +109,6 @@ export async function activeRequestPolicy(
     `select version, config from request_policy where tenant_id = $1 order by version desc limit 1`,
     [tenantId],
   );
-  return rows[0];
+  const row = rows[0];
+  return row && { version: row.version, config: normalizeStoredRequestPolicy(row.config) };
 }

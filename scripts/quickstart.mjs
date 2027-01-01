@@ -1,0 +1,398 @@
+#!/usr/bin/env node
+// One-command local quickstart: automates the Docker Compose flow in the README.
+//   1. write the env files (scripts/init-env.mjs)   2. docker compose up -d --build --wait
+//   3. create the demo store                       4. save its id in apps/admin/.env
+//   5. restart Studio so password sign-in turns on
+//
+// Usage: node scripts/quickstart.mjs [--dir <path>] [--force [--confirm-reset-secrets]] [--dry-run]
+//
+// Safe to repeat: existing secrets are kept and the store id line is replaced, never duplicated.
+// Docker commands run with the chosen directory as cwd. No secret value is ever printed.
+//
+// --force asks init-env.mjs for new secrets. New database passwords or a new KEYRING_MASTER_KEY
+// cannot open an existing database volume or its encrypted data, so --force first stops if the
+// compose PostgreSQL volume still exists, and init-env.mjs refuses to replace env files that
+// already name an installation unless --confirm-reset-secrets is also given.
+import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, posix, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const INIT_ENV = join(dirname(fileURLToPath(import.meta.url)), "init-env.mjs");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TENANT_LINE = /^#?\s*STUDIO_DEFAULT_TENANT_ID=.*$/;
+const USAGE =
+  "Usage: node scripts/quickstart.mjs [--dir <path>] [--force [--confirm-reset-secrets]] [--dry-run]";
+
+class Failure extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.exitCode = exitCode;
+  }
+}
+
+function setTenantId(dir, tenantId) {
+  const path = join(dir, "apps", "admin", ".env");
+  let content;
+  let mode;
+  try {
+    content = readFileSync(path, "utf8");
+    mode = statSync(path).mode & 0o777;
+  } catch {
+    throw new Failure(`Cannot read apps/admin/.env in ${dir}.`);
+  }
+  const line = `STUDIO_DEFAULT_TENANT_ID=${tenantId}`;
+  const lines = content.split("\n");
+  const first = lines.findIndex((l) => TENANT_LINE.test(l));
+  let next;
+  if (first === -1) {
+    next =
+      content === "" || content.endsWith("\n") ? `${content}${line}\n` : `${content}\n${line}\n`;
+  } else {
+    lines[first] = line;
+    next = lines.filter((l, i) => i <= first || !TENANT_LINE.test(l)).join("\n");
+  }
+  writeFileSync(path, next);
+  chmodSync(path, mode);
+}
+
+function parseTenant(stdout) {
+  let result;
+  try {
+    result = JSON.parse(stdout);
+  } catch {
+    throw new Failure("Step 3 printed output that is not JSON, so the store id is unknown.");
+  }
+  if (typeof result?.tenantId !== "string" || !UUID.test(result.tenantId))
+    throw new Failure("Step 3 did not return a valid tenantId (a UUID).");
+  if (typeof result.publicKey !== "string" || result.publicKey === "")
+    throw new Failure("Step 3 did not return a publicKey.");
+  return { tenantId: result.tenantId, publicKey: result.publicKey };
+}
+
+const docker = (...args) => ({ argv: ["docker", "compose", ...args] });
+
+function normalizeMount(entry) {
+  if (typeof entry === "string") {
+    const parts = entry.split(":");
+    if (parts.length === 1 && parts[0]) {
+      return { type: "anonymous", source: "", target: parts[0] };
+    }
+    if (parts.length < 2) return null;
+    const source = parts[0];
+    const target = parts[1];
+    const type =
+      !source || source.startsWith("/") || source.startsWith(".") || source.startsWith("~")
+        ? source
+          ? "bind"
+          : "anonymous"
+        : "volume";
+    return { type, source, target };
+  }
+  if (entry && typeof entry === "object") {
+    return {
+      type: typeof entry.type === "string" ? entry.type : "",
+      source: typeof entry.source === "string" ? entry.source : "",
+      target: typeof entry.target === "string" ? entry.target : "",
+    };
+  }
+  return null;
+}
+
+const stripTrailingSlashes = (p) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+
+/** Normalizes an absolute POSIX path. Returns null for empty, relative, root, or ambiguous paths. */
+function normalizeAbsolutePosix(raw) {
+  if (typeof raw !== "string" || !raw.startsWith("/")) return null;
+  const normalized = stripTrailingSlashes(posix.normalize(raw));
+  if (!normalized.startsWith("/") || normalized === "/") return null;
+  return normalized;
+}
+
+function readPgDataEnv(environment) {
+  if (!environment) return null;
+  if (Array.isArray(environment)) {
+    for (const entry of environment) {
+      if (typeof entry === "string" && entry.startsWith("PGDATA=")) {
+        const value = entry.slice("PGDATA=".length);
+        return value === "" ? null : value;
+      }
+    }
+    return null;
+  }
+  if (typeof environment === "object") {
+    const value = environment.PGDATA;
+    return typeof value === "string" && value !== "" ? value : null;
+  }
+  return null;
+}
+
+/** True when a mount at `mountTarget` actually covers `dataDir` (never child-only mounts). */
+const mountCoversDir = (mountTarget, dataDir) =>
+  mountTarget === dataDir || dataDir.startsWith(`${mountTarget}/`);
+
+/**
+ * The actual PostgreSQL Docker volume name mounted by `services.postgres` in `dir`.
+ * `docker compose config --format json` resolves every Compose file, override, `COMPOSE_PROJECT_NAME`,
+ * `.env` entry and explicit volume `name:`. When `PGDATA` is explicitly set, it is authoritative:
+ * we normalize the POSIX path and require a single named Docker volume covering that directory
+ * (ignoring unrelated mounts and refusing child-only mounts). Otherwise we inspect the default
+ * `/var/lib/postgresql` data mount. We fail closed on bind mounts, anonymous volumes, missing or
+ * ambiguous mounts, or undeclared volumes so `--force` can never replace secrets while an active
+ * database volume exists under another name.
+ */
+function resolvePostgresVolume(dir) {
+  const refuse = (why) =>
+    new Failure(
+      `Refusing --force: could not work out the database volume name (${why}), so the reset ` +
+        "stopped. Nothing was deleted or changed. Fix the Compose configuration, " +
+        "then run this again.",
+    );
+  const result = spawnSync("docker", ["compose", "config", "--format", "json"], {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000,
+  });
+  if (result.error?.code === "ENOENT")
+    throw new Failure("docker was not found on PATH. Install Docker, then run this again.");
+  if (result.error) throw refuse(`docker compose config: ${result.error.message}`);
+  if (result.status !== 0) {
+    const detail = (result.stderr ?? "").trim().split("\n")[0];
+    throw refuse(
+      `docker compose config exited ${result.status ?? "by signal"}${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  let config;
+  try {
+    config = JSON.parse(result.stdout);
+  } catch {
+    throw refuse("docker compose config printed output that is not JSON");
+  }
+  const pgService = config?.services?.postgres;
+  if (!pgService || typeof pgService !== "object")
+    throw refuse("Compose configuration has no services.postgres definition");
+  const rawPgData = readPgDataEnv(pgService.environment);
+  const rawVolumes = Array.isArray(pgService.volumes) ? pgService.volumes : [];
+  const mounts = rawVolumes
+    .map(normalizeMount)
+    .map((m) => {
+      if (!m) return null;
+      const target = normalizeAbsolutePosix(m.target);
+      return target ? { ...m, target } : null;
+    })
+    .filter(Boolean);
+
+  let dataMounts;
+  if (rawPgData !== null) {
+    const pgData = normalizeAbsolutePosix(rawPgData);
+    if (!pgData)
+      throw refuse(`services.postgres PGDATA (${rawPgData}) is not a valid absolute POSIX path`);
+    const covering = mounts.filter((m) => mountCoversDir(m.target, pgData));
+    if (covering.length === 0)
+      throw refuse(`services.postgres mounts no volume covering PGDATA (${pgData})`);
+    const deepest = Math.max(...covering.map((m) => m.target.length));
+    dataMounts = covering.filter((m) => m.target.length === deepest);
+  } else {
+    dataMounts = mounts.filter(
+      (m) => m.target === "/var/lib/postgresql" || m.target.startsWith("/var/lib/postgresql/"),
+    );
+  }
+  if (dataMounts.length === 0)
+    throw refuse("services.postgres mounts no PostgreSQL data directory");
+  if (dataMounts.length > 1)
+    throw refuse(
+      `services.postgres has ${dataMounts.length} PostgreSQL data mounts; cannot safely identify one volume`,
+    );
+  const [mount] = dataMounts;
+  if (mount.type !== "volume" || !mount.source)
+    throw refuse(
+      `services.postgres data mount (${mount.target}) uses ${mount.type || "an unsupported mount"} instead of a named Docker volume`,
+    );
+  const declared = config?.volumes?.[mount.source];
+  if (!declared || typeof declared !== "object")
+    throw refuse(`mounted volume "${mount.source}" is not declared in Compose volumes`);
+  if (typeof declared.name === "string" && declared.name !== "") return declared.name;
+  if (declared.external === true) return mount.source;
+  throw refuse(`Compose volumes.${mount.source} does not specify an effective Docker volume name`);
+}
+
+/** Fails when the PostgreSQL volume exists: it keeps the passwords from its first boot. */
+function refuseExistingVolume(volume) {
+  const result = spawnSync("docker", ["volume", "inspect", volume], {
+    encoding: "utf8",
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  if (result.error?.code === "ENOENT")
+    throw new Failure("docker was not found on PATH. Install Docker, then run this again.");
+  if (result.error) throw new Failure(`Checking for ${volume}: ${result.error.message}`);
+  // Only a definite "no such volume" lets --force go on; an unreachable daemon fails closed.
+  if (result.status !== 0 && /no such volume/i.test(result.stderr ?? "")) return;
+  if (result.status !== 0) {
+    process.stderr.write(result.stderr ?? "");
+    throw new Failure(
+      `Could not check whether the database volume ${volume} exists, so --force stopped. ` +
+        "Start Docker, then run this again.",
+    );
+  }
+  throw new Failure(`Refusing --force: the database volume ${volume} already exists.
+
+New POSTGRES_PASSWORD, REVIEWS_APP_PASSWORD or KEYRING_MASTER_KEY values cannot open that
+database or decrypt its review data. Nothing was changed.
+
+  To keep this installation, run without --force: existing secrets are kept.
+  To change only Studio's sign-in password and session secret:
+    node scripts/init-env.mjs --rotate-studio-password
+  To start over and delete every store and review in it:
+    docker compose down -v
+    node scripts/quickstart.mjs --force --confirm-reset-secrets`);
+}
+
+// Each step is a command (`argv`) or an in-process action (`action`). The real run and
+// --dry-run both walk this one list, so the printed plan is the executed sequence.
+function buildSteps({ dir, force, confirmReset }) {
+  const resetFlags = force ? ["--force", ...(confirmReset ? ["--confirm-reset-secrets"] : [])] : [];
+  return [
+    ...(force
+      ? [
+          {
+            name: "Check that no database volume is left",
+            describe:
+              "docker volume inspect <volume named by docker compose config --format json> " +
+              "(stop if it exists, or if Compose cannot name it)",
+            action: () => refuseExistingVolume(resolvePostgresVolume(dir)),
+          },
+        ]
+      : []),
+    {
+      name: "Write the env files",
+      argv: [process.execPath, INIT_ENV, "--dir", dir, ...resetFlags],
+      capture: true,
+      onSuccess: (out, state) => {
+        state.envSummary = out.stdout.split("\n")[0];
+      },
+    },
+    { name: "Start the stack", ...docker("up", "-d", "--build", "--wait") },
+    {
+      name: "Create the demo store",
+      ...docker(
+        "exec",
+        "-T",
+        "api",
+        "node",
+        "src/cli/reviews-cli-main.ts",
+        "tenant",
+        "create",
+        "--host",
+        "commerce",
+        "--shop",
+        "demo",
+        "--seed-demo",
+        "--json",
+      ),
+      capture: true,
+      onSuccess: (out, state) => Object.assign(state, parseTenant(out.stdout)),
+    },
+    {
+      name: "Save the store id in apps/admin/.env",
+      describe: "set STUDIO_DEFAULT_TENANT_ID in apps/admin/.env",
+      action: (state) => setTenantId(dir, state.tenantId),
+    },
+    { name: "Restart Studio", ...docker("up", "-d", "--wait", "studio") },
+  ];
+}
+
+function runCommand(step, dir) {
+  const [file, ...args] = step.argv;
+  const result = spawnSync(file, args, {
+    cwd: dir,
+    encoding: "utf8",
+    stdio: step.capture ? ["inherit", "pipe", "pipe"] : "inherit",
+  });
+  if (result.error?.code === "ENOENT" && file === "docker")
+    throw new Failure("docker was not found on PATH. Install Docker, then run this again.");
+  if (result.error) throw new Failure(`${step.name}: ${result.error.message}`);
+  if (result.status !== 0) {
+    if (step.capture) process.stderr.write(result.stderr ?? "");
+    throw new Failure(
+      `${step.name} failed (exit ${result.status ?? "signal"}).`,
+      result.status || 1,
+    );
+  }
+  return { stdout: result.stdout ?? "" };
+}
+
+function describe(step) {
+  return step.describe ?? step.argv.join(" ");
+}
+
+function finish(state) {
+  console.log(`
+Archway Reviews is running.
+  API ready check: http://localhost:3000/readyz
+  Studio:          http://localhost:4420
+  Store id:        ${state.tenantId}
+  Public widget key: ${state.publicKey}
+
+Sign in to Studio with the password in STUDIO_ADMIN_PASSWORD in apps/admin/.env.`);
+}
+
+function main() {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        dir: { type: "string", default: "." },
+        force: { type: "boolean", default: false },
+        "confirm-reset-secrets": { type: "boolean", default: false },
+        "dry-run": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    }));
+  } catch (error) {
+    console.error(`${error.message}\n${USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  if (values.help) {
+    console.log(USAGE);
+    return;
+  }
+  if (values["confirm-reset-secrets"] && !values.force) {
+    console.error(`--confirm-reset-secrets only applies together with --force.\n${USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  const dir = resolve(values.dir);
+  const steps = buildSteps({
+    dir,
+    force: values.force,
+    confirmReset: values["confirm-reset-secrets"],
+  });
+  if (values["dry-run"]) {
+    console.log(`Dry run in ${dir}. Nothing will be run or changed. Steps:`);
+    steps.forEach((step, i) => console.log(`  ${i + 1}. ${step.name}: ${describe(step)}`));
+    return;
+  }
+  const state = {};
+  try {
+    steps.forEach((step, i) => {
+      console.log(`[${i + 1}/${steps.length}] ${step.name}`);
+      if (step.action) step.action(state);
+      else {
+        const out = runCommand(step, dir);
+        step.onSuccess?.(out, state);
+      }
+      if (step.argv?.[1] === INIT_ENV && state.envSummary) console.log(state.envSummary);
+    });
+  } catch (error) {
+    if (!(error instanceof Failure)) throw error;
+    console.error(error.message);
+    process.exitCode = error.exitCode;
+    return;
+  }
+  finish(state);
+}
+
+main();

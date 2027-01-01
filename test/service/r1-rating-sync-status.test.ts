@@ -1,8 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { insertProfileRevision } from "../../src/store/profiles.ts";
 import { metafieldSyncCounts } from "../../src/store/setup-status.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -25,26 +23,27 @@ describe("rating sync: profile switch, failure visibility and coverage counts", 
     return reviewId;
   }
 
+  /** Switches sync through `applyProfile`, the path that queues the reviewed products. */
+  async function setSync(tenantId: string, metafieldSyncEnabled: boolean) {
+    const profile = (await w.core.exportProfile(tenantId)).profile;
+    const proposal = { ...profile, widgets: { ...profile.widgets, metafieldSyncEnabled } };
+    const result = await w.core.applyProfile(
+      tenantId,
+      proposal,
+      await w.core.planProfile(tenantId, proposal),
+      lead,
+    );
+    return result.ratingSyncQueued ?? 0;
+  }
+
   const counts = (tenantId: string) =>
     withTenantTransaction(w.pool, tenantId, (db) => metafieldSyncCounts(db, tenantId));
   const openJobs = async (tenantId: string) =>
     (await w.core.outbox(tenantId, { open: true })).filter((j) => j.kind === "sync_rating");
 
-  it("holds rating jobs open while metafield sync is off and syncs them once it is back on", async () => {
-    const t = await w.tenant();
-    const setSyncEnabled = (metafieldSyncEnabled: boolean) =>
-      withTenantTransaction(w.pool, t.id, (db) =>
-        insertProfileRevision(db, {
-          tenantId: t.id,
-          profile: {
-            ...DEFAULT_REVIEWS_PROFILE,
-            widgets: { ...DEFAULT_REVIEWS_PROFILE.widgets, metafieldSyncEnabled },
-          },
-          approvedById: "o-1",
-          approvedByRole: "owner",
-          now: w.clock.now(),
-        }),
-      );
+  it("queues no rating job while metafield sync is off and queues the reviewed product when it is turned on", async () => {
+    const t = await w.liveTenant();
+    const setSyncEnabled = (metafieldSyncEnabled: boolean) => setSync(t.id, metafieldSyncEnabled);
     const publish = async (rating: number, tag: string) => {
       const { reviewId } = await w.core.submitReview(
         t.id,
@@ -77,14 +76,12 @@ describe("rating sync: profile switch, failure visibility and coverage counts", 
     await publish(1, "one");
     await sync.drainOutbox(t.id);
     expect(hostValues).toEqual(["5.0"]);
-    expect((await openJobs(t.id)).map((job) => job.productId)).toContain("p-cycle");
-    expect(await counts(t.id)).toMatchObject({
-      syncedProducts: 0,
-      pendingProducts: 1,
-      failedProducts: 0,
-    });
+    // Migration mode queues nothing, so the new review leaves no open job.
+    expect(await openJobs(t.id)).toEqual([]);
 
-    await setSyncEnabled(true);
+    // Turning sync on through a profile apply queues the reviewed product again.
+    expect(await setSyncEnabled(true)).toBe(1);
+    expect((await openJobs(t.id)).map((job) => job.productId)).toEqual(["p-cycle"]);
     await sync.drainOutbox(t.id);
     expect(hostValues).toEqual(["5.0", "3.0"]);
     expect(await openJobs(t.id)).toEqual([]);
@@ -92,21 +89,10 @@ describe("rating sync: profile switch, failure visibility and coverage counts", 
   });
 
   it("sends nothing and keeps the job open when sync is switched off during the host wait", async () => {
-    const t = await w.tenant();
+    // Live store: the job is queued while sync is on, then sync is switched off mid-drain.
+    const t = await w.liveTenant();
     await publishedReview(t.id, "p-wait");
-    const setSyncEnabled = (metafieldSyncEnabled: boolean) =>
-      withTenantTransaction(w.pool, t.id, (db) =>
-        insertProfileRevision(db, {
-          tenantId: t.id,
-          profile: {
-            ...DEFAULT_REVIEWS_PROFILE,
-            widgets: { ...DEFAULT_REVIEWS_PROFILE.widgets, metafieldSyncEnabled },
-          },
-          approvedById: "o-1",
-          approvedByRole: "owner",
-          now: w.clock.now(),
-        }),
-      );
+    const setSyncEnabled = (metafieldSyncEnabled: boolean) => setSync(t.id, metafieldSyncEnabled);
     const sent: string[] = [];
     let disableDuringWait = true;
     const sync = createRatingSyncService({
@@ -135,8 +121,8 @@ describe("rating sync: profile switch, failure visibility and coverage counts", 
     expect(await counts(t.id)).toMatchObject({ syncedProducts: 1, pendingProducts: 0 });
   });
 
-  it("still writes when the switch is on (default profile)", async () => {
-    const t = await w.tenant();
+  it("still writes when the switch is on (live store)", async () => {
+    const t = await w.liveTenant();
     await publishedReview(t.id, "p-on");
     const writes: string[] = [];
     const sync = createRatingSyncService({
@@ -154,7 +140,7 @@ describe("rating sync: profile switch, failure visibility and coverage counts", 
   });
 
   it("persists a failed attempt so setup status reports the failed product", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     await publishedReview(t.id, "p-fail");
     const sync = createRatingSyncService({
       pool: w.pool,

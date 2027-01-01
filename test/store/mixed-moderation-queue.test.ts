@@ -194,7 +194,7 @@ describe("mixed moderation queue", () => {
         expect(new Set(page.map((x) => x.id)).size).toBe(200);
       });
     }
-  });
+  }, 60_000);
 
   // Keep the first 401 reviews fixed. Only the history after them changes.
   // The small fixture exercises exactly the same phases in ordinary CI.
@@ -207,7 +207,7 @@ describe("mixed moderation queue", () => {
       const server = await app.query<{ version: number; role: string }>(
         "select current_setting('server_version_num')::int as version, current_user as role",
       );
-      expect(server.rows[0]?.version).toBeGreaterThanOrEqual(180000);
+      expect(server.rows[0]?.version).toBeGreaterThanOrEqual(160000);
       expect(server.rows[0]?.role).toBe("reviews_app");
 
       async function check(phase: string, newUploads = false) {

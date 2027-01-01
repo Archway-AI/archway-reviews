@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { CANONICAL_API_ORIGIN } from "../../../extensions/checkout-ui-extension/src/CheckoutBlocks.ts";
 import type { AdminSetupStatus, ReviewsAdminClient } from "../src/client.ts";
 import {
   authorizeUrl,
@@ -30,7 +29,6 @@ import {
   type StudioEnv,
 } from "../src/studio/server.ts";
 import {
-  CHECKOUT_CANONICAL_API_ORIGIN,
   extensionApiBase,
   parseStudioSession,
   sampleStudioSession,
@@ -618,35 +616,39 @@ describe("P2 #7 refresh failures are tracked per consumer", () => {
 });
 
 describe("P2 #16 checkout extension API origin", () => {
-  it("mirrors the extension's canonical origin", () => {
-    expect(CHECKOUT_CANONICAL_API_ORIGIN).toBe(CANONICAL_API_ORIGIN);
-    expect(buildStudioSession(new URL(`${ORIGIN}/`), {}).checkoutAllowedOrigins).toEqual([
-      CANONICAL_API_ORIGIN,
-    ]);
+  const PINNED = "https://api.acme.example";
+
+  it("pins no hosted origin by default and reads REVIEWS_CHECKOUT_ALLOWED_ORIGINS", () => {
+    expect(buildStudioSession(new URL(`${ORIGIN}/`), {}).checkoutAllowedOrigins).toEqual([]);
     expect(
       buildStudioSession(new URL(`${ORIGIN}/`), {
-        REVIEWS_CHECKOUT_ALLOWED_ORIGINS: "https://api.acme.example, http://evil.example",
+        REVIEWS_CHECKOUT_ALLOWED_ORIGINS: `${PINNED}, http://evil.example`,
       }).checkoutAllowedOrigins,
-    ).toEqual(["https://api.acme.example"]);
+    ).toEqual([PINNED]);
   });
 
   it("warns and supplies the supported origin when the public API origin is not allowed", () => {
-    expect(extensionApiBase("https://api.reviews.archwayai.com", [CANONICAL_API_ORIGIN])).toEqual({
-      value: "https://api.reviews.archwayai.com",
+    expect(extensionApiBase(PINNED, [PINNED])).toEqual({
+      value: PINNED,
       unsupportedOrigin: null,
     });
-    expect(extensionApiBase("https://reviews.acme.example/api", [CANONICAL_API_ORIGIN])).toEqual({
-      value: CANONICAL_API_ORIGIN,
+    expect(extensionApiBase("https://reviews.acme.example/api", [PINNED])).toEqual({
+      value: PINNED,
       unsupportedOrigin: "https://reviews.acme.example",
     });
     const html = renderToStaticMarkup(
-      <CheckoutEditorGuide
-        publicApiUrl="https://reviews.acme.example"
-        allowedOrigins={[CANONICAL_API_ORIGIN]}
-      />,
+      <CheckoutEditorGuide publicApiUrl="https://reviews.acme.example" allowedOrigins={[PINNED]} />,
     );
     expect(html).toContain("data-checkout-origin-warning");
     expect(html).toContain("allowedOrigins");
-    expect(html).toContain(CANONICAL_API_ORIGIN);
+    expect(html).toContain(PINNED);
+  });
+
+  it("recommends the deployment's own public API when no origin is pinned", () => {
+    expect(extensionApiBase("https://reviews.acme.example/api/", [])).toEqual({
+      value: "https://reviews.acme.example/api",
+      unsupportedOrigin: null,
+    });
+    expect(extensionApiBase(null, [])).toEqual({ value: null, unsupportedOrigin: null });
   });
 });

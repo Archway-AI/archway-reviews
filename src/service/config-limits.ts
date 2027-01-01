@@ -14,14 +14,23 @@ import {
   type RetailSyndicationTargetConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../domain/config-v1.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+} from "../domain/email-template.ts";
 import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
+import {
+  normalizeIncentiveDisclosureForReward,
+  safeIncentiveDisclosureForReward,
+} from "../domain/incentive-disclosure.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
   DEFAULT_REQUEST_POLICY,
   DEFAULT_REVIEWS_PROFILE,
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
+import { DEFAULT_SMS_SETTINGS, assembledSmsCopyIsRatingGated } from "../domain/sms-settings.ts";
 import * as configStore from "../store/config-v1.ts";
 import type { Db } from "../store/db.ts";
 import * as integrationStore from "../store/ecosystem-integrations.ts";
@@ -95,6 +104,8 @@ export async function readCurrentConfigInTx(
 ): Promise<{
   readonly doc: ReviewsConfigDocumentV1;
   readonly hasProfileRevision: boolean;
+  readonly requestPolicyRepaired: boolean;
+  readonly incentiveProgramRepaired: boolean;
   readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
   readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
   readonly storedIntegrationConnectors: readonly integrationStore.StoredIntegrationConnector[];
@@ -110,10 +121,68 @@ export async function readCurrentConfigInTx(
       requestPolicy: (await activeRequestPolicy(db, tenantId))?.config ?? DEFAULT_REQUEST_POLICY,
     };
 
-  const incentiveRow = await incentiveStore.getProgram(db, tenantId);
-  const incentiveConfig = incentiveRow
-    ? incentiveProgramFromDomain(incentiveRow)
+  const incentiveFound = await incentiveStore.getProgramWithRepairStatus(db, tenantId);
+  const incentiveRow = incentiveFound?.program ?? null;
+  let incentiveProgramRepaired = Boolean(incentiveFound?.disclosureRepaired);
+  let requestPolicyRepaired = Boolean(
+    !options.profileOverride && profileRev?.requestPolicyRepaired,
+  );
+  let incentiveConfig = incentiveRow
+    ? incentiveProgramFromDomain({
+        ...incentiveRow,
+        disclosureText: normalizeIncentiveDisclosureForReward(
+          incentiveRow.disclosureText,
+          incentiveRow.rewardType,
+        ),
+      })
     : DEFAULT_INCENTIVE_PROGRAM_V1;
+
+  // Normalize historical cross-resource combinations (e.g. individually valid SMS/email +
+  // incentive disclosure that concatenate into prohibited solicitation copy) so exported configs
+  // always pass combined validation and self-diff cleanly. Track both repair flags so live Config
+  // v1 apply persists coupled repairs atomically instead of letting historical fragments resurface.
+  let exportedRequestPolicy = profile.requestPolicy;
+  if (incentiveConfig.enabled) {
+    const originalDisclosure = incentiveConfig.disclosure_text;
+    const emailTpl = exportedRequestPolicy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+    const smsSettings = exportedRequestPolicy.sms;
+    const emailCollides = assembledEmailCopyIsRatingGated(
+      emailTpl,
+      exportedRequestPolicy.senderName,
+      null,
+      originalDisclosure,
+      exportedRequestPolicy.postalAddress,
+    );
+    const smsCollides = Boolean(
+      smsSettings &&
+      assembledSmsCopyIsRatingGated(
+        smsSettings.messageTemplate,
+        exportedRequestPolicy.senderName,
+        originalDisclosure,
+      ),
+    );
+    if (emailCollides) {
+      exportedRequestPolicy = {
+        ...exportedRequestPolicy,
+        emailTemplate: DEFAULT_EMAIL_TEMPLATE,
+      };
+      requestPolicyRepaired = true;
+    }
+    if (smsCollides && smsSettings) {
+      exportedRequestPolicy = {
+        ...exportedRequestPolicy,
+        sms: { ...smsSettings, messageTemplate: DEFAULT_SMS_SETTINGS.messageTemplate },
+      };
+      requestPolicyRepaired = true;
+    }
+    if (emailCollides || smsCollides) {
+      const safeDisclosure = safeIncentiveDisclosureForReward(incentiveConfig.reward_type);
+      incentiveProgramRepaired = true;
+      if (safeDisclosure !== incentiveConfig.disclosure_text) {
+        incentiveConfig = { ...incentiveConfig, disclosure_text: safeDisclosure };
+      }
+    }
+  }
 
   const storedGroups = await configStore.listProductGroupsWithMembers(db, tenantId);
   const productGroups: ProductReviewGroupConfigV1[] = storedGroups.map((g) => ({
@@ -154,7 +223,7 @@ export async function readCurrentConfigInTx(
   const doc = buildReviewsConfigDocument({
     host: hostConfigFromProfile(profile.host, hostSecretRefs),
     publish_policy: profile.publishPolicy,
-    request_policy: requestPolicyFromProfile(profile.requestPolicy),
+    request_policy: requestPolicyFromProfile(exportedRequestPolicy),
     widgets: widgetsFromProfile(profile.widgets),
     checkout_cro: profile.checkoutCro,
     incentive_program: incentiveConfig,
@@ -167,6 +236,8 @@ export async function readCurrentConfigInTx(
   return {
     doc,
     hasProfileRevision: Boolean(profileRev),
+    requestPolicyRepaired,
+    incentiveProgramRepaired,
     storedWebhooks,
     storedSyndicationTargets: storedTargets,
     storedIntegrationConnectors,

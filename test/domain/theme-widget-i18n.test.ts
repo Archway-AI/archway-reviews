@@ -95,21 +95,27 @@ describe("theme widget strings", () => {
     const liquid = read("blocks", "reviews-core.liquid");
     const open = `<script type="application/json" data-archway-i18n>`;
     expect(liquid.split(open)).toHaveLength(2);
-    const body = liquid.slice(
-      liquid.indexOf(open) + open.length,
+    // The script prints one capture, and `<` / `>` are escaped across all of it at once.
+    const script = liquid.slice(
+      liquid.indexOf(open),
       liquid.indexOf("</script>", liquid.indexOf(open)),
     );
+    expect(script).toBe(
+      `${open}{{ archway_i18n | replace: '<', json_lt | replace: '>', json_gt }}`,
+    );
+    const capture = /\{%- capture archway_i18n -%\}([\s\S]*?)\{%- endcapture -%\}/.exec(liquid);
+    const body = capture![1]!;
+    expect(liquid.split("capture archway_i18n")).toHaveLength(2);
     const keys = [...body.matchAll(/"([a-z_]+)":/g)].map((m) => m[1]);
     expect(keys).toEqual([...I18N_KEYS]);
     for (const key of I18N_KEYS) {
-      expect(body).toContain(
-        `"${key}": {{ 'archway_reviews.widget.${key}' | t | json | replace: '<', json_lt | replace: '>', json_gt }}`,
-      );
+      expect(body).toContain(`"${key}": {{ 'archway_reviews.widget.${key}' | t | json }}`);
     }
-    // Nothing else is interpolated into the script.
+    // Nothing else is interpolated, and the rest is JSON punctuation with no `<` or `>`.
     expect(body.match(/\{\{/g)).toHaveLength(I18N_KEYS.length);
+    expect(body.replace(/\{\{[^}]*\}\}/g, "")).not.toMatch(/[<>]/);
     expect(liquid.indexOf(open)).toBeLessThan(liquid.indexOf("'archway-reviews.js' | asset_url"));
-    expect(liquid.indexOf(open)).toBeGreaterThan(liquid.indexOf("capture json_gt"));
+    expect(liquid.indexOf(capture![0])).toBeGreaterThan(liquid.indexOf("capture json_gt"));
   });
 
   const locales = readdirSync(join(EXT, "locales")).filter(
@@ -224,7 +230,7 @@ describe("theme widget strings", () => {
       qa_name: "Name (optional)",
       qa_name_hint: "Leave this blank to hide your name from shoppers.",
       qa_email: "Email (optional)",
-      qa_email_hint: "For a reply notification. It is kept private.",
+      qa_email_hint: "Optional. It is kept private and never shown.",
       qa_submit: "Submit question",
       qa_cancel: "Cancel",
       qa_required: "Write your question.",
@@ -282,6 +288,54 @@ describe("theme widget strings", () => {
       free_product: "Incentivized Review",
       store_response: "{store} replied",
       no_reviews: "No published reviews yet",
+      product_reviews: "Product reviews",
+      store_reviews: "Store reviews",
+      loading_reviews: "Loading reviews",
+      load_error: "Reviews could not load",
+      try_again: "Try again",
+      close: "Close",
+      previous: "Previous",
+      next: "Next",
+      helpful_yes: "Yes",
+      helpful_no: "No",
+      video_unsupported: "This browser cannot play this video here.",
+      open_video: "Open video",
+      family_reviews: "Show reviews from this product family",
+      wr_rating: "Your rating",
+      wr_headline: "Headline (optional)",
+      wr_body: "Your review",
+      wr_name: "Display name (required)",
+      wr_email: "Email (required)",
+      wr_email_hint:
+        "Kept private and never shown. Adding it does not by itself mark your review as verified.",
+      wr_media: "Photos or video (optional)",
+      wr_choose: "Choose files",
+      wr_submit: "Submit review",
+      wr_thanks: "Thank you. We received your review.",
+      wr_live: "Your review is now live.",
+      wr_pending: "Reviews are checked before they are published.",
+      wr_error: "We could not send your review. Please try again.",
+      ai_none: "None mentioned",
+      ai_likes: "Customers like",
+      ai_consider: "Things to consider",
+      wr_load_error: "The review form could not load. Try again.",
+      family_error: "Reviews from this product family could not load.",
+      topic_positive: "Positive",
+      topic_mixed: "Mixed",
+      topic_negative: "Negative",
+      vote_yes_label: "Helpful ({count})",
+      vote_no_label: "Not helpful ({count})",
+      translated_from: "Translated from {language} by AI",
+      lightbox_label: "Review media",
+      photo_from: "Photo from {name}",
+      video_from: "Video from {name}",
+      photo_unavailable: "This photo is not available.",
+      wr_need_rating: "Choose a star rating.",
+      wr_need_body: "Write your review.",
+      wr_need_name: "Enter a display name.",
+      wr_need_email: "Enter your email.",
+      wr_need_answer: "Answer this question.",
+      wr_remove: "Remove",
     });
   });
 
@@ -297,9 +351,16 @@ describe("theme widget strings", () => {
         expect((value as string).trim(), `${file} ${key}`).not.toBe("");
         expect(value, `${file} ${key}`).not.toBe(english[key]);
         expect(value as string, `${file} ${key}`).not.toMatch(/[<>]/);
-        if (key === "filter_by" || key === "remove_filter") {
-          expect((value as string).match(/\{name\}/g)).toEqual(["{name}"]);
-        }
+        const token = {
+          filter_by: "{name}",
+          remove_filter: "{name}",
+          photo_from: "{name}",
+          video_from: "{name}",
+          vote_yes_label: "{count}",
+          vote_no_label: "{count}",
+          translated_from: "{language}",
+        }[key as string];
+        if (token) expect((value as string).match(/\{[^}]+\}/g), `${file} ${key}`).toEqual([token]);
       }
     },
   );

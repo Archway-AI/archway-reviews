@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createProductGroupsHandler } from "../../src/api/product-groups.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
-import { createWorld, lead, type World } from "../support/world.ts";
+import { createWorld, lead, moderator, type World } from "../support/world.ts";
 
 const APP = "https://reviews.example.org";
 
@@ -246,5 +246,36 @@ describe("product group admin routes", () => {
         title: expect.stringContaining("Renamed"),
       });
     }
+  });
+
+  it("deletes a group by key, lead only, with 404 for a missing or other tenant's group", async () => {
+    const { owner, sister, send } = await setup();
+    await send(owner, "POST", "/v1/admin/product-groups", create("kettles"));
+    await send(owner, "POST", "/v1/admin/product-groups", create("season/winter"));
+
+    const asModerator = createProductGroupsHandler({
+      pool: w.pool,
+      productGroups: createProductGroupService({ pool: w.pool, clock: w.clock }),
+      authenticate: async () => ({ tenantId: owner, actor: moderator }),
+    });
+    expect(
+      (
+        await asModerator(
+          new Request(`${APP}/v1/admin/product-groups/kettles`, { method: "DELETE" }),
+        )
+      ).status,
+    ).toBe(403);
+    expect((await send(sister, "DELETE", "/v1/admin/product-groups/kettles")).status).toBe(404);
+
+    expect(await send(owner, "DELETE", "/v1/admin/product-groups/kettles")).toEqual({
+      status: 200,
+      json: { deleted: true, productIds: ["p-1", "p-2"] },
+    });
+    expect((await send(owner, "DELETE", "/v1/admin/product-groups/kettles")).status).toBe(404);
+    // A slash-containing key is addressed by its encoded segment.
+    expect((await send(owner, "DELETE", "/v1/admin/product-groups/season%2Fwinter")).status).toBe(
+      200,
+    );
+    expect((await send(owner, "GET", "/v1/admin/product-groups")).json.groups).toEqual([]);
   });
 });

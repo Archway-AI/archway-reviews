@@ -630,6 +630,7 @@ describe("Postgres video processing", () => {
           mediaId,
           {
             durationMs: 1250,
+            mp4Url: null,
             playbackUrl:
               provider === "mux"
                 ? "https://stream.mux.com/public-playback.m3u8"

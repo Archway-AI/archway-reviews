@@ -13,6 +13,7 @@ import {
   type RenderedCheckoutBlock,
   type StoreSummarySnapshot,
 } from "../domain/checkout-cro.ts";
+import { isCheckoutExperimentSlot } from "../domain/checkout-cro-spec.ts";
 import { checkoutLiftReport, type CheckoutLiftReport } from "../domain/cro-stats.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -56,6 +57,8 @@ export interface OrderAttributionInput {
   readonly cartToken?: string | null;
   readonly alternateCartTokens?: readonly (string | null | undefined)[];
   readonly totalCents: number;
+  /** The order subtotal before shipping and tax, in the currency's minor units, when known. */
+  readonly subtotalMinor?: number | null;
   readonly currencyCode: string;
   readonly checkoutExperiments: Readonly<Record<string, string>>;
 }
@@ -84,6 +87,8 @@ export interface CheckoutCroServiceDeps {
   readonly tenantSecret: (tenantId: string) => string;
   /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
+  /** Optional in-transaction hook for each newly recorded checkout experiment conversion. */
+  readonly onExperimentConvertedInTx?: (db: Db, event: CanonicalCroEvent) => Promise<void>;
   /**
    * Optional entitlements lookup for callers managing their own connection. The render reads the
    * profile and the cart after the lookup resolves, and renders nothing when the tenant was
@@ -151,6 +156,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     clock,
     tenantSecret,
     onEvent,
+    onExperimentConvertedInTx,
     getEntitlements,
     getEntitlementsInTx,
     entitlementsForSubscription,
@@ -235,11 +241,11 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     const { checkoutCro } = bundle.profile;
 
     // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
-    const runningExp = checkoutCro.experiments.find(
-      (e) => e.slot === req.slot && e.status === "running",
-    );
+    // A stored experiment on a slot that is not eligible is never served or assigned.
+    const experimentsHere = isCheckoutExperimentSlot(req.slot) ? checkoutCro.experiments : [];
+    const runningExp = experimentsHere.find((e) => e.slot === req.slot && e.status === "running");
     const concludedExp = !runningExp
-      ? checkoutCro.experiments.find(
+      ? experimentsHere.find(
           (e) => e.slot === req.slot && e.status === "concluded" && e.winnerVariantKey !== null,
         )
       : undefined;
@@ -622,23 +628,31 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
         });
         if (inserted.length === 0) return [];
         const insertedIds = new Set(inserted.map((row) => row.experimentId));
-        return matched.filter((entry) => insertedIds.has(entry.experimentId));
+        const recorded = matched.filter((entry) => insertedIds.has(entry.experimentId));
+        const events = recorded.map(({ experimentId, variantKey, cartToken }) =>
+          buildCheckoutExperimentConvertedEvent({
+            tenantId,
+            experimentId,
+            variantKey,
+            orderId: input.orderId,
+            cartToken,
+            currencyCode: input.currencyCode,
+            orderTotalCents: Math.round(input.totalCents),
+            orderSubtotalMinor: input.subtotalMinor ?? null,
+            occurredAt: now,
+          }),
+        );
+        if (onExperimentConvertedInTx) {
+          for (const event of events) {
+            await onExperimentConvertedInTx(db, event);
+          }
+        }
+        return events;
       });
 
       if (onEvent) {
-        for (const { experimentId, variantKey, cartToken } of newlyRecorded) {
-          await onEvent(
-            buildCheckoutExperimentConvertedEvent({
-              tenantId,
-              experimentId,
-              variantKey,
-              orderId: input.orderId,
-              cartToken,
-              currencyCode: input.currencyCode,
-              orderTotalCents: Math.round(input.totalCents),
-              occurredAt: now,
-            }),
-          );
+        for (const event of newlyRecorded) {
+          await onEvent(event);
         }
       }
 

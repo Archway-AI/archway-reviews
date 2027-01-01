@@ -4,12 +4,13 @@
 // rating head).
 
 import { ALL_REVIEWS_CSS, CARD_CSS, SUMMARY_CSS } from "./styles.ts";
-import type { ListOptions, ReviewsApi } from "./api.ts";
-import { ArchwayElement, intAttr, starShape } from "./base.ts";
+import type { ListOptions, StorefrontApi } from "./api.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { intAttr, starShape } from "./base.ts";
 import { moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
 import { h, langDir, plural, reviewCount, starLabel, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { openLightbox } from "./lightbox.ts";
+import { showLightbox } from "./lazy-forms.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
@@ -39,7 +40,7 @@ export function resolveScope(el: Element): Scope {
 
 /** One page of a product list or a scoped (store / all) list. */
 export function loadPage(
-  api: ReviewsApi,
+  api: StorefrontApi,
   scope: Scope,
   productId: string | null,
   options: ListOptions,
@@ -71,7 +72,7 @@ export function once(fn: () => void): () => void {
 /** Opens the shared lightbox on one review media item, among every loaded item. */
 export function cardActions(
   reviews: () => readonly Review[],
-  api?: ReviewsApi,
+  api?: StorefrontApi,
   onOpen?: (review: Review) => void,
 ): CardActions {
   const openMedia = (review: Review, mediaIndex: number, showVerified: boolean) => {
@@ -79,7 +80,7 @@ export function cardActions(
     const items = mediaItems(reviews());
     const id = review.media[mediaIndex]?.id;
     const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
-    openLightbox(items, Math.max(0, at), { showVerified });
+    showLightbox(items, Math.max(0, at), { showVerified });
   };
   if (!api) return { openMedia };
   return {
@@ -235,7 +236,7 @@ interface Shell {
   readonly status: HTMLElement;
 }
 
-export class ArchwayAllReviews extends ArchwayElement {
+export class ArchwayAllReviews extends ArchwayApiElement {
   static readonly observedAttributes = ["page-size", "heading", "scope", "product-id"];
   protected readonly css = CARD_CSS + SUMMARY_CSS + ALL_REVIEWS_CSS;
 
@@ -281,6 +282,7 @@ export class ArchwayAllReviews extends ArchwayElement {
       });
       if (run !== this.#run) return;
       this.#config = page.config;
+      this.studio(page.config.theme);
       this.#cursor = page.nextCursor;
       const prior = mode === "more" ? this.#reviews : [];
       this.#reviews = appendNew(prior, page.reviews);
@@ -311,7 +313,7 @@ export class ArchwayAllReviews extends ArchwayElement {
     this.#shell.more.hidden = true;
   }
 
-  #paint(api: ReviewsApi, fresh: readonly Review[], replace: boolean): void {
+  #paint(api: StorefrontApi, fresh: readonly Review[], replace: boolean): void {
     const shell = this.#shell;
     if (!shell) return;
     const scope = resolveScope(this);

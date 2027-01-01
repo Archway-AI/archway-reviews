@@ -376,7 +376,7 @@ export function renderCheckoutBlockSpec(params: {
         ...expPart,
       };
     case "rating_banner": {
-      const useVerified = spec.verifiedOnly || summary.verifiedCount > 0;
+      const useVerified = spec.verifiedOnly === true;
       const activeCount = useVerified ? summary.verifiedCount : summary.publishedCount;
       const activeAvg = useVerified ? summary.verifiedAverageRating : summary.averageRating;
       if (
@@ -725,6 +725,8 @@ export function buildCheckoutExperimentConvertedEvent(params: {
   readonly cartToken: string | null;
   readonly currencyCode: string;
   readonly orderTotalCents: number;
+  /** The order subtotal before shipping and tax, in the currency's minor units, when known. */
+  readonly orderSubtotalMinor?: number | null;
   readonly occurredAt: Date;
 }): CanonicalCroEvent {
   return {
@@ -747,6 +749,9 @@ export function buildCheckoutExperimentConvertedEvent(params: {
       order_id: params.orderId,
       currency_code: params.currencyCode,
       order_total_cents: params.orderTotalCents,
+      ...(typeof params.orderSubtotalMinor === "number"
+        ? { order_subtotal_minor: params.orderSubtotalMinor }
+        : {}),
     },
   };
 }

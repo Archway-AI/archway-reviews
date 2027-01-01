@@ -13,6 +13,7 @@ import {
 import {
   INTEGRATION_KINDS,
   INTEGRATION_SETTINGS_V1_KEYS,
+  OPTIONAL_INTEGRATION_SETTINGS_V1,
 } from "../../src/domain/ecosystem-integrations.ts";
 
 const doc = (ecosystem_integrations: unknown) => ({
@@ -320,7 +321,9 @@ describe("resources.ecosystem_integrations JSON Schema", () => {
       const rule = section.items.allOf[i];
       expect(rule?.if.properties.kind.const).toBe(kind);
       expect(rule?.then.properties.settings.required).toEqual(
-        Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]),
+        Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]).filter(
+          (key) => !OPTIONAL_INTEGRATION_SETTINGS_V1[kind].includes(key),
+        ),
       );
     }
   });

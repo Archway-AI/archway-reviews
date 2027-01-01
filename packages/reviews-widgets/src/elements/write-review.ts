@@ -3,7 +3,7 @@
 // and focus goes back to the button that opened it. The storefront build ships it in the forms
 // chunk that loads on first use (see lazy-forms.ts).
 
-import type { ReviewsApi } from "./api.ts";
+import { customQuestions, submitReview, uploadReviewMedia, type StorefrontApi } from "./api.ts";
 import { activeIn, h, icon, ICONS, stars, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
@@ -27,8 +27,8 @@ dialog.ar-ov::backdrop{background:none}
 .ar-dlg .ar-act{padding:1rem 1.25rem;margin:0 -1.25rem -1.25rem;background:var(--_surface);border-top:1px solid var(--_border)}
 .ar-dlg .ar-empty::before{content:"⚠";color:var(--ar-error,#df3939);margin-inline-end:.5rem}
 .ar-dlg>p{margin:0}
-.ar-dlg h2{margin:0;font-size:18px;line-height:24px;font-weight:600;padding-right:2.5rem}
-.ar-x{position:absolute;top:.6rem;right:.6rem}
+.ar-dlg h2{margin:0;font-size:18px;line-height:24px;font-weight:600;padding-inline-end:2.5rem}
+.ar-x{position:absolute;top:.6rem;inset-inline-end:.6rem}
 .ar-pick{display:flex;gap:.15rem}
 .ar-pick button{padding:.1rem;border:0;background:none;color:var(--_star-empty);line-height:0;border-radius:6px}
 .ar-pick button.on{color:var(--_star)}
@@ -71,7 +71,7 @@ function picker(shape: StarShape, onPick: (n: number) => void) {
   });
   const el = h(
     "div",
-    { class: "ar-pick", role: "radiogroup", "aria-label": "Your rating" },
+    { class: "ar-pick", role: "radiogroup", "aria-label": t("wr_rating", "Your rating") },
     buttons,
   );
   const paint = () =>
@@ -115,7 +115,8 @@ function customQuestion(q: CustomQuestion): AskedQuestion {
       q,
       f: field(q.label + (q.required ? "" : " (optional)"), menu, { hint: q.helpText ?? "" }),
       value: () => menu.value || null,
-      problem: () => (q.required && !menu.value ? "Answer this question." : null),
+      problem: () =>
+        q.required && !menu.value ? t("wr_need_answer", "Answer this question.") : null,
     };
   }
   const multi = q.kind === "multi_choice";
@@ -147,7 +148,7 @@ function customQuestion(q: CustomQuestion): AskedQuestion {
     },
     problem() {
       const n = picked().length;
-      if (!n) return q.required ? "Answer this question." : null;
+      if (!n) return q.required ? t("wr_need_answer", "Answer this question.") : null;
       return q.kind === "multi_choice" && n > q.maxSelections
         ? `Choose up to ${q.maxSelections}.`
         : null;
@@ -156,7 +157,7 @@ function customQuestion(q: CustomQuestion): AskedQuestion {
 }
 
 export interface WriteReviewContext {
-  readonly api: ReviewsApi;
+  readonly api: StorefrontApi;
   readonly productId: string;
   readonly productName: string | null;
   readonly shape: StarShape;
@@ -164,6 +165,8 @@ export interface WriteReviewContext {
   readonly host: ShadowRoot;
   /** Gets focus back when the modal closes. */
   readonly opener: HTMLElement;
+  /** Offer video uploads (`allow-video` on the hub). Photos only otherwise. */
+  readonly allowVideo?: boolean;
   onSubmitted(detail: { state: "published" | "pending"; reviewId: string | null }): void;
 }
 
@@ -176,6 +179,10 @@ const MEDIA_LIMITS = {
 } as const;
 
 const megabytes = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
+
+// The types the API stores. Naming them (not `image/*`) makes iOS convert HEIC photos to JPEG.
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const VIDEO_TYPES = ["video/mp4", "video/quicktime", "video/webm"];
 
 /** Opens the modal and returns a function that closes it. */
 export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolean) => void {
@@ -191,7 +198,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     ratingField.error(null);
   });
   pick.el.setAttribute("aria-required", "true");
-  const ratingField = field("Your rating", pick.el, { group: true });
+  const ratingField = field(t("wr_rating", "Your rating"), pick.el, { group: true });
   pick.el.after(word);
   const title = h("input", { type: "text", class: "ar-in", maxlength: "120" });
   const body = h("textarea", { class: "ar-in", maxlength: "5000" });
@@ -200,26 +207,35 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   const fileInput = h("input", {
     type: "file",
     hidden: true,
-    accept: "image/*,video/*",
+    accept: [...IMAGE_TYPES, ...(ctx.allowVideo ? VIDEO_TYPES : [])].join(),
     multiple: true,
   });
   const fileList = h("ul", { class: "ar-files" });
   body.setAttribute("aria-required", "true");
-  const bodyField = field("Your review", body);
+  const bodyField = field(t("wr_body", "Your review"), body);
   name.setAttribute("aria-required", "true");
-  const nameField = field("Display name (required)", name);
+  const nameField = field(t("wr_name", "Display name (required)"), name);
   email.setAttribute("aria-required", "true");
-  const emailField = field("Email (required)", email, {
-    hint: "Used to confirm your purchase. It is never shown.",
+  // Honest about what the address does: it stays private, and it alone verifies nothing.
+  const emailField = field(t("wr_email", "Email (required)"), email, {
+    hint: t(
+      "wr_email_hint",
+      "Kept private and never shown. Adding it does not by itself mark your review as verified.",
+    ),
   });
-  const mediaField = field("Photos or video (optional)", fileInput, {
-    hint: `Up to ${MEDIA_LIMITS.maxPhotos} photos, ${megabytes(MEDIA_LIMITS.maxImageBytes)} each, and ${MEDIA_LIMITS.maxVideos} video, ${megabytes(MEDIA_LIMITS.maxVideoBytes)}, when video is enabled.`,
-  });
+  const mediaField = field(
+    ctx.allowVideo ? t("wr_media", "Photos or video (optional)") : "Photos (optional)",
+    fileInput,
+    {
+      hint: `JPEG, PNG or WebP. Up to ${MEDIA_LIMITS.maxPhotos} photos, ${megabytes(MEDIA_LIMITS.maxImageBytes)} each${ctx.allowVideo ? `, and ${MEDIA_LIMITS.maxVideos} video (MP4, MOV or WebM), ${megabytes(MEDIA_LIMITS.maxVideoBytes)}` : ""}.`,
+    },
+  );
   const trap = honeypot();
   const questions = h("div", { class: "ar-form" });
   const custom: AskedQuestion[] = [];
   const formAlert = h("div");
-  const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, "Submit review");
+  const submitLabel = t("wr_submit", "Submit review");
+  const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, submitLabel);
 
   const paintFiles = () => {
     for (const url of urls.splice(0)) URL.revokeObjectURL(url);
@@ -249,26 +265,29 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
             {
               type: "button",
               class: "ar-link",
-              "aria-label": `Remove ${file.name}`,
+              "aria-label": `${t("wr_remove", "Remove")} ${file.name}`,
               onClick: () => {
                 files = files.filter((f) => f !== file);
                 paintFiles();
               },
             },
-            "Remove",
+            t("wr_remove", "Remove"),
           ),
         );
       }),
     );
   };
+  // Each pick adds to the files already chosen, up to the limits; "Remove" takes one away.
   fileInput.addEventListener("change", () => {
     const problems: string[] = [];
-    files = [];
     for (const file of Array.from(fileInput.files ?? [])) {
-      const video = file.type.startsWith("video/");
+      const video = VIDEO_TYPES.includes(file.type);
       const limit = video ? MEDIA_LIMITS.maxVideoBytes : MEDIA_LIMITS.maxImageBytes;
-      if (!video && !file.type.startsWith("image/")) {
-        problems.push(`${file.name} is not a photo or video.`);
+      if (files.some((f) => f.name === file.name && f.size === file.size)) continue;
+      if (video ? !ctx.allowVideo : !IMAGE_TYPES.includes(file.type)) {
+        problems.push(
+          `${file.name} is not a supported ${ctx.allowVideo ? "photo or video" : "photo"} type.`,
+        );
       } else if (file.size > limit) {
         problems.push(`${file.name} is too large. The limit is ${megabytes(limit)}.`);
       } else if (
@@ -282,6 +301,8 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
         files.push(file);
       }
     }
+    // Clear the picker so choosing the same file again fires `change`.
+    fileInput.value = "";
     mediaField.error(problems.length ? problems.join(" ") : null);
     paintFiles();
   });
@@ -308,7 +329,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   );
   const closeButton = h(
     "button",
-    { type: "button", class: "ar-icon-btn ar-x", "aria-label": "Close" },
+    { type: "button", class: "ar-icon-btn ar-x", "aria-label": t("close", "Close") },
     icon(ICONS.close, 20),
   );
 
@@ -355,8 +376,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   closeButton.addEventListener("click", () => close());
 
   // Custom questions load once, when the modal opens. A failure just means none are asked.
-  const questionsReady = api
-    .customQuestions(productId)
+  const questionsReady = customQuestions(api, productId)
     .then((list) => {
       for (const q of list) {
         const asked = customQuestion(q);
@@ -375,16 +395,16 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     // Wait briefly for the custom questions. If they failed or hang, the shopper still submits.
     await Promise.race([questionsReady, new Promise((resolve) => setTimeout(resolve, 3000))]);
     const checks: [Field, string | null][] = [
-      [ratingField, rating ? null : "Choose a star rating."],
-      [bodyField, body.value.trim() ? null : "Write your review."],
-      [nameField, name.value.trim() ? null : "Enter a display name."],
+      [ratingField, rating ? null : t("wr_need_rating", "Choose a star rating.")],
+      [bodyField, body.value.trim() ? null : t("wr_need_body", "Write your review.")],
+      [nameField, name.value.trim() ? null : t("wr_need_name", "Enter a display name.")],
       [
         emailField,
         !email.value.trim()
-          ? "Enter your email."
+          ? t("wr_need_email", "Enter your email.")
           : isEmail(email.value.trim())
             ? null
-            : "Enter a valid email address.",
+            : t("qa_email_error", "Enter a valid email address."),
       ],
       ...custom.map((asked): [Field, string | null] => [asked.f, asked.problem()]),
     ];
@@ -407,7 +427,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     }
     let result;
     try {
-      result = await api.submitReview({
+      result = await submitReview(api, {
         productId,
         rating: rating as Star,
         title: title.value.trim() || null,
@@ -419,12 +439,12 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
       });
     } catch {
       sending = send.disabled = false;
-      send.textContent = "Submit review";
+      send.textContent = submitLabel;
       formAlert.replaceChildren(
         h(
           "p",
           { class: "ar-err", role: "alert" },
-          "We could not send your review. Please try again.",
+          t("wr_error", "We could not send your review. Please try again."),
         ),
       );
       return;
@@ -433,25 +453,29 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     if (result.reviewId) {
       for (const file of files) {
         try {
-          await api.uploadReviewMedia(result.reviewId, file, result.uploadToken);
+          await uploadReviewMedia(api, result.reviewId, file, result.uploadToken);
         } catch {
           failed++;
         }
       }
     }
     ctx.onSubmitted({ state: result.state, reviewId: result.reviewId });
-    const done = h("button", { type: "button", class: "ar-btn ar-btn-primary" }, "Close");
+    const done = h(
+      "button",
+      { type: "button", class: "ar-btn ar-btn-primary" },
+      t("close", "Close"),
+    );
     done.addEventListener("click", () => close());
     dialog.replaceChildren(
       closeButton,
-      h("h2", { id: "ar-wr-h" }, "Thank you. We received your review."),
+      h("h2", { id: "ar-wr-h" }, t("wr_thanks", "Thank you. We received your review.")),
       h("p", { class: "ar-muted" }, subject),
       h(
         "p",
         { class: "ar-muted", role: "status" },
         result.state === "published"
-          ? "Your review is now live."
-          : "Reviews are checked before they are published.",
+          ? t("wr_live", "Your review is now live.")
+          : t("wr_pending", "Reviews are checked before they are published."),
       ),
       h(
         "p",
@@ -476,7 +500,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     "form",
     { class: "ar-form", novalidate: true },
     ratingField.el,
-    field("Headline (optional)", title, { hint: "Up to 120 characters." }).el,
+    field(t("wr_headline", "Headline (optional)"), title, { hint: "Up to 120 characters." }).el,
     bodyField.el,
     nameField.el,
     emailField.el,
@@ -489,7 +513,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
       h(
         "button",
         { type: "button", class: "ar-btn", onClick: () => fileInput.click() },
-        "Choose files",
+        t("wr_choose", "Choose files"),
       ),
     ),
     trap.el,
@@ -497,7 +521,11 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     h(
       "div",
       { class: "ar-act" },
-      h("button", { type: "button", class: "ar-btn", onClick: () => close() }, "Cancel"),
+      h(
+        "button",
+        { type: "button", class: "ar-btn", onClick: () => close() },
+        t("qa_cancel", "Cancel"),
+      ),
       send,
     ),
   );

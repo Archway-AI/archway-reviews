@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkBoundaries } from "../scripts/check-boundaries.ts";
+import {
+  checkBoundaries,
+  checkRepoBrandCleanRoom,
+  checkStudioCleanRoom,
+  parseForbiddenBrands,
+} from "../scripts/check-boundaries.ts";
 
 function tree(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "boundaries-"));
@@ -42,6 +47,31 @@ describe("boundaries:check", () => {
     });
     expect(checkBoundaries(root).map((v) => `${v.file}: ${v.specifier}`)).toEqual([
       "store/a.ts: ../service/s.ts",
+    ]);
+  });
+
+  it("flags private workspace packages always and listed brands only when configured", () => {
+    const repo = tree({
+      "apps/admin/src/studio/a.tsx": 'export const pkg = "@archway-ai/reviews";',
+      "apps/admin/src/studio/b.css": "/* Northwind Goods */",
+    });
+    const shown = (brands?: readonly string[]) =>
+      checkStudioCleanRoom(repo, brands).map((v) => `${v.file}: ${v.specifier}`);
+    expect(shown([])).toEqual(["apps/admin/src/studio/a.tsx: @archway-ai/"]);
+    expect(shown(parseForbiddenBrands(" northwind goods , ,Elsewhere "))).toEqual([
+      "apps/admin/src/studio/a.tsx: @archway-ai/",
+      "apps/admin/src/studio/b.css: northwind goods",
+    ]);
+    expect(parseForbiddenBrands(undefined)).toEqual([]);
+    const repoMatches = checkRepoBrandCleanRoom(
+      tree({
+        "test/sample.test.ts": "// forbidden-acme-brand",
+        "examples/sample.csv": "clean row",
+      }),
+      ["forbidden-acme-brand"],
+    );
+    expect(repoMatches.map((v) => `${v.file}: ${v.specifier}`)).toEqual([
+      "test/sample.test.ts: forbidden-acme-brand",
     ]);
   });
 

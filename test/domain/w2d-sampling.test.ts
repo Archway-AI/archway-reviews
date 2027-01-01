@@ -110,8 +110,12 @@ describe("disclosure neutrality lint", () => {
       "Free product whatever happens give us a great review",
       "Free sample for you whatever you think glowing reviews are appreciated",
       "Free sample no matter what best reviews win prizes",
+      "Free sample. Your rating must be 5 to keep it.",
+      "Free sample. A 5 rating is required to keep it.",
+      "Free sample. Only a 5 earns loyalty points.",
+      "Free sample. Don't leave a review with personal information or a low rating.",
     ]) {
-      expect(samplingDisclosureProblem(text), text).toBe("not_neutral");
+      expect(["rating_gated", "not_neutral"], text).toContain(samplingDisclosureProblem(text));
     }
   });
 
@@ -120,6 +124,11 @@ describe("disclosure neutrality lint", () => {
       "Received a free sample. We welcome your honest review whether it is good or bad.",
       "Received free product regardless of the rating you give",
       "Received a free sample. Share your view, whether you love it or not.",
+      "Free sample. Get a coupon if you love it or don't—every opinion counts.",
+      "Free sample. Rate us from one to five stars.",
+      "Free sample. If your review is positive or negative, you get 10% off.",
+      "Free sample. If your review or rating is positive or negative, you get 10% off.",
+      "Free sample. We welcome all opinions. Please don't leave a review containing personal information.",
     ]) {
       expect(samplingDisclosureProblem(text), text).toBeNull();
     }

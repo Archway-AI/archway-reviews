@@ -15,6 +15,7 @@ const env = {
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: secret(),
   SENDER_HMAC_SECRET: secret(),
+  DEFAULT_SENDER_DOMAIN: "reviews.example.org",
 };
 
 function signature(body: string, timestamp: number): string {

@@ -10,6 +10,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac, emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { FREE_PRODUCT_DISCLOSURE_TEXT, isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   SAMPLING_EMAIL_RETENTION_DAYS,
@@ -21,6 +22,7 @@ import {
   campaignTransition,
   canRecipientTransition,
   isCampaignAction,
+  samplingDisclosureProblem,
   validateCampaignInput,
   validateCampaignPatch,
   validateRecipientBatch,
@@ -35,6 +37,7 @@ import { mintSamplingToken, verifySamplingToken } from "../domain/sampling-link.
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import * as store from "../store/sampling.ts";
 import {
   bumpMatchingOpenRedactionJobsBatchInTx,
@@ -74,6 +77,8 @@ export interface SamplingServiceDeps {
   readonly sender: SamplingSenderPort;
   readonly appBaseUrl: string;
   readonly senderHmacSecret: string;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
   readonly core: Pick<ReviewCore, "submitReview" | "submitRevision" | "exportProfile">;
   /** True when the provider starts a flow from Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
@@ -194,10 +199,13 @@ const escapeHtml = (text: string): string =>
   );
 
 export function sampleInvitationEmail(disclosure: string, url: string, postal: string) {
+  const safeDisclosure =
+    samplingDisclosureProblem(disclosure) === null ? disclosure : FREE_PRODUCT_DISCLOSURE_TEXT;
+  const safePostal = postal && !isRatingGatedCopy(postal) ? postal : "";
   const neutral = "Share what you honestly think. Any rating is welcome.";
   return {
-    html: `<p>${escapeHtml(disclosure)}</p><p>${neutral}</p><p><a href="${escapeHtml(url)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
-    text: `${disclosure}\n\n${neutral}\n\nWrite your review\n${url}\n\n${postal}`,
+    html: `<p>${escapeHtml(safeDisclosure)}</p><p>${neutral}</p><p><a href="${escapeHtml(url)}">Write your review</a></p><p>${escapeHtml(safePostal)}</p>`,
+    text: `${safeDisclosure}\n\n${neutral}\n\nWrite your review\n${url}\n\n${safePostal}`,
   };
 }
 
@@ -427,8 +435,14 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       { workspaceId: tenantId, emailHmac: senderHash, nowSec },
       deriveWorkspaceHmacKey(senderHmacSecret, tenantId),
     );
-    const fromName = policy.senderName ?? "Store Reviews";
-    const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
+    const rawFromName = policy.senderName ?? "Store Reviews";
+    const fromName = isRatingGatedCopy(rawFromName) ? "Store Reviews" : rawFromName;
+    const safeDisclosure =
+      samplingDisclosureProblem(recipient.disclosureText) === null
+        ? recipient.disclosureText
+        : FREE_PRODUCT_DISCLOSURE_TEXT;
+    const fromDomain =
+      policy.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN;
     const postal = policy.postalAddress ?? "";
     try {
       // When backed by `RequestSender`, wrap the underlying transport with `samplingDispatch` so
@@ -455,7 +469,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         fromName,
         fromEmail: `reviews@${fromDomain}`,
         subject: `Your honest review of the product from ${fromName}`,
-        ...sampleInvitationEmail(recipient.disclosureText, sampleUrl, postal),
+        ...sampleInvitationEmail(safeDisclosure, sampleUrl, postal),
         ...(contextHeaders
           ? {
               headers: archwayContextHeaders("sampling_invited", {
@@ -463,7 +477,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
                 campaign_id: recipient.campaignId,
                 recipient_id: recipient.id,
                 product_id: recipient.productId,
-                disclosure_text: recipient.disclosureText,
+                disclosure_text: safeDisclosure,
               }),
             }
           : {}),
@@ -800,7 +814,10 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         );
         return {
           productId: context.productId,
-          disclosureText: context.disclosureText,
+          disclosureText:
+            samplingDisclosureProblem(context.disclosureText) === null
+              ? context.disclosureText
+              : FREE_PRODUCT_DISCLOSURE_TEXT,
           campaignName: context.campaignName,
         };
       });

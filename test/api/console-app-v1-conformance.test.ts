@@ -1008,13 +1008,14 @@ describe("startup configuration", () => {
       expect(message).toContain("CONSOLE_S2S_STORE_BINDINGS_JSON");
     });
 
-    it("refuses multiple HTTP workers, whose separate replay guards would admit a replay", () => {
-      const value = s2sSecretText();
-      const message = failure({ ...withSecret(value), HTTP_WORKERS: "2" });
-      expect(message).toContain("CONSOLE_S2S_SECRET");
-      expect(message).toContain("HTTP_WORKERS");
-      expect(message).not.toContain(value);
-      expect(parseRuntimeConfig({ ...withSecret(value), HTTP_WORKERS: "1" }).httpWorkers).toBe(1);
+    it("allows multiple HTTP workers, which share one Postgres replay guard", () => {
+      const config = parseRuntimeConfig({
+        ...withSecret(s2sSecretText()),
+        HTTP_WORKERS: "2",
+        MEDIA_STORAGE_DIR: "/srv/reviews-media",
+      });
+      expect(config.httpWorkers).toBe(2);
+      expect(config.consoleS2s).toBeDefined();
     });
   });
 });
@@ -1172,7 +1173,7 @@ describe("Console Tier 2 S2S", () => {
           path: "/v1/config/validate",
           search: "?trace=a.b&z=1",
           body: { config },
-          nonce: "nonce.with.dots-123",
+          nonce: `nonce.with.dots-${randomUUID()}`,
           ...scope(),
         }),
       );

@@ -205,6 +205,8 @@ describe("store reviews public API", () => {
         "language",
         "media",
         "productId",
+        "productTitle",
+        "productUrl",
         "rating",
         "replies",
         "subjectKind",
@@ -212,6 +214,8 @@ describe("store reviews public API", () => {
         "title",
         "verifiedBuyer",
       ]);
+      // A store review names no product.
+      expect(page.reviews[0]).toMatchObject({ productTitle: null, productUrl: null });
     });
 
     it("returns an empty page and a null average for a shop with no store reviews", async () => {
@@ -547,14 +551,14 @@ describe("store reviews public API", () => {
         });
         expect(preflight.status).toBe(204);
         expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
-        expect(preflight.headers.get("access-control-allow-methods")).toBe("GET, OPTIONS");
+        expect(preflight.headers.get("access-control-allow-methods")).toBe("GET, POST, OPTIONS");
         const posted = await fetch(base, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ rating: 5, body: "Posted through the server." }),
         });
         expect(posted.status).toBe(201);
-        expect(posted.headers.get("access-control-allow-origin")).toBeNull();
+        expect(posted.headers.get("access-control-allow-origin")).toBe("*");
       } finally {
         await http.close();
       }

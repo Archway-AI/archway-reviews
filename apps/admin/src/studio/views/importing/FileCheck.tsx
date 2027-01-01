@@ -61,16 +61,52 @@ function Summary({ report: r }: { report: Report }) {
   const metrics = [
     ["Product reviews", r.product],
     ["Store reviews", r.store],
-    ["Read as published", r.published],
-    ["Held back", r.held],
     ["Picture links", r.pictures],
-    ["Public replies", r.publicReplies],
-    ["Private replies", r.privateReplies],
     ["Verification claims", r.claims],
+    ["Reviews with buyer answers", r.attributes],
+    ["Skipped rows", r.skipped],
   ] as const;
+  const routes: readonly (readonly [string, number, string])[] = [
+    ["Published", r.published, "Read as published in the file."],
+    ...(r.pending === null
+      ? []
+      : ([["Pending", r.pending, "Wait for a timed moderation deadline."]] as const)),
+    ["Held back", r.held, "Need manual review before they go live."],
+    ["Replies ready (public)", r.publicReplies, "Show on the storefront."],
+    ["Replies ready (private)", r.privateReplies, "Stay off the storefront."],
+    ["Replies discarded", r.repliesDiscarded, "Not imported. The review still comes in."],
+  ];
   return (
     <>
-      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <dl
+        aria-label="Where reviews and replies go"
+        className="grid grid-cols-2 gap-3 sm:grid-cols-3"
+      >
+        {routes.map(([name, value, hint]) => (
+          <div key={name}>
+            <dt className="text-xs text-ds-muted">{name}</dt>
+            <dd className="font-semibold tabular-nums">{formatCount(value)}</dd>
+            <dd className="text-xs text-ds-muted">{hint}</dd>
+          </div>
+        ))}
+      </dl>
+      {r.repliesDiscarded > 0 && (
+        <p>
+          <strong>
+            {formatCount(r.repliesDiscarded)} {r.repliesDiscarded === 1 ? "reply" : "replies"}
+          </strong>
+          {" · "}
+          {r.repliesDiscardedExamples.length > 0
+            ? `${r.repliesDiscardedExamples
+                .map(
+                  ({ rowIndex, reason }) =>
+                    `Data row ${rowIndex + 1} (${reason.replaceAll("_", " ")})`,
+                )
+                .join(", ")}${r.repliesDiscarded > r.repliesDiscardedExamples.length ? "…" : "."}`
+            : "Row numbers are not available."}
+        </p>
+      )}
+      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         {metrics.map(([name, value]) => (
           <div key={name}>
             <dt className="text-xs text-ds-muted">{name}</dt>

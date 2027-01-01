@@ -1,7 +1,12 @@
 // <archway-reviews>: the product-page reviews and Q&A hub. One `HubState` drives every region.
-// Until the first load succeeds the shadow root keeps a <slot>, so the server-rendered light
-// DOM stays visible (no layout shift, still indexable). Every query change bumps `seq`, resets the
-// list and fetches page 1; a response for an old `seq` is dropped. Load more appends.
+// Until the first page arrives the shadow root keeps a <slot>, so the server-rendered light
+// DOM stays visible (no layout shift, still indexable). With server-rendered content there is no
+// loading skeleton beside it, and a failed load leaves that content in place. The first page
+// renders as soon as it arrives; the optional sections (AI summary, topics, Q&A, fit, media strip,
+// family rollup) fill in as each resolves. Each load gets a new `#load` id, and every late
+// response for an older load is dropped. Every query change bumps `seq`, resets the list, the
+// family reviews and a pinned deep-linked review, and fetches page 1; a response for an old `seq`
+// is dropped. Load more appends.
 //
 // Wave 2: the hub speaks the shopper's locale (`locale` attribute, else the page's <html lang>).
 // It sets `lang`, and `dir="rtl"` for Arabic and Hebrew, and asks the API for disclosed machine
@@ -10,17 +15,14 @@
 
 import { CARD_CSS, QA_CSS, REVIEWS_CSS, SUMMARY_CSS } from "./styles.ts";
 import {
-  buildProductQaJsonLd,
-  buildProductReviewsJsonLd,
   createReviewsTelemetry,
-  serializeSafeJsonLd,
   writeCartSessionAttribute,
   type ReviewsTelemetry,
   type ReviewsTelemetryEventType,
-  type WidgetReviewItem,
 } from "../index.ts";
-import { parseSummary, searchable, type ReviewsApi } from "./api.ts";
-import { ArchwayElement, boolAttr, starShape } from "./base.ts";
+import { parseSummary, searchable, type StorefrontApi } from "./api.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { boolAttr, starShape } from "./base.ts";
 import {
   appendNew,
   bar,
@@ -31,15 +33,13 @@ import {
   reviewSort,
 } from "./all-reviews.ts";
 import { mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
-import { activeIn, h, icon, ICONS, langDir, plural, starLabel } from "./dom.ts";
+import { activeIn, h, icon, ICONS, langDir, plural, starLabel, type Child } from "./dom.ts";
 import { t } from "./i18n.ts";
-import { openLightbox } from "./lightbox.ts";
 import { buildQa } from "./qa.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
   mediaItems,
-  toQaItem,
   type AiSummary,
   type AttributeFilter,
   type AttributeSummary,
@@ -49,10 +49,11 @@ import {
   type Question,
   type RatingSummary,
   type Review,
+  type ReviewPage,
   type ReviewQuery,
   type Topic,
 } from "./types.ts";
-import { withForms } from "./lazy-forms.ts";
+import { showLightbox, withForms } from "./lazy-forms.ts";
 
 export const REVIEWS_TAG = "archway-reviews";
 
@@ -72,6 +73,14 @@ interface HubState {
   rollup: GroupRollup | null;
   mediaStrip: MediaItem[];
   topics: Topic[];
+  /**
+   * Reviews shared across the product family, shown after the list and kept out of its filters.
+   * `idle` offers the button; `error` offers a retry.
+   */
+  family: readonly Review[];
+  familyState: "idle" | "loading" | "error" | "done";
+  /** A `#review-<id>` review that is not on the loaded pages, shown first. */
+  pinned: Review | null;
 }
 
 const initial = (): HubState => ({
@@ -88,6 +97,9 @@ const initial = (): HubState => ({
   rollup: null,
   mediaStrip: [],
   topics: [],
+  family: [],
+  familyState: "idle",
+  pinned: null,
 });
 
 const isFiltered = (q: ReviewQuery): boolean =>
@@ -101,6 +113,8 @@ const isFiltered = (q: ReviewQuery): boolean =>
 
 type Ui = {
   sum: HTMLElement;
+  ai: HTMLElement;
+  strip: HTMLElement;
   attrs: HTMLElement;
   chips: HTMLElement;
   topics: HTMLElement;
@@ -112,22 +126,26 @@ type Ui = {
   variant: HTMLSelectElement;
   search: HTMLInputElement;
   hint: HTMLElement;
+  qa: HTMLElement;
 };
-
-/** An optional section: a failed fetch, or a switched-off section, just resolves empty. */
-const optional = <T>(on: boolean, make: () => Promise<T>, empty: T): Promise<T> =>
-  on ? make().catch(() => empty) : Promise.resolve(empty);
 
 const pills = (items: readonly string[]) =>
   items.length
     ? h(
         "ul",
         { class: "ar-pills" },
-        items.map((item) => h("li", { class: "ar-badge" }, item)),
+        items.map((item) => h("li", { class: "ar-badge", dir: "auto" }, item)),
       )
-    : h("p", { class: "ar-muted" }, "None mentioned");
+    : h("p", { class: "ar-muted" }, t("ai_none", "None mentioned"));
 
-const chip = (label: string, pressed: boolean, k: string, onClick: () => void) =>
+/** Glyph and screen-reader word per topic sentiment. */
+const TOPIC_SENTIMENT = {
+  positive: ["✓", "topic_positive", "Positive"],
+  mixed: ["~", "topic_mixed", "Mixed"],
+  negative: ["✗", "topic_negative", "Negative"],
+} as const;
+
+const chip = (label: Child, pressed: boolean, k: string, onClick: () => void) =>
   h(
     "button",
     { type: "button", class: "ar-chip", "aria-pressed": String(pressed), "data-k": k, onClick },
@@ -140,7 +158,7 @@ const trackers = new Map<
   { readonly fetchImpl: typeof fetch | undefined; readonly tracker: ReviewsTelemetry }
 >();
 
-const removable = (label: string, name: string, k: string, onClick: () => void) =>
+const removable = (label: Child, name: string, k: string, onClick: () => void) =>
   h(
     "button",
     {
@@ -154,12 +172,14 @@ const removable = (label: string, name: string, k: string, onClick: () => void) 
     icon(ICONS.close, 12),
   );
 
-export class ArchwayReviews extends ArchwayElement {
+export class ArchwayReviews extends ArchwayApiElement {
   static observedAttributes = ["product-id", "public-key", "api-origin"];
 
   protected readonly css = CARD_CSS + QA_CSS + SUMMARY_CSS + REVIEWS_CSS;
   #s: HubState = initial();
   #seq = 0;
+  /** The product load: bumped by `#load` and on disconnect, never by a filter change. */
+  #load = 0;
   #started = false;
   /** Unset until the first successful load. The server-rendered slot stays visible meanwhile. */
   #ui: Ui | null = null;
@@ -167,15 +187,19 @@ export class ArchwayReviews extends ArchwayElement {
   readonly #cards = new Map<string, HTMLElement>();
   #closeWrite: ((restoreFocus?: boolean) => void) | null = null;
   #carted = false;
+  readonly #onHash = () => void this.#revealHash();
 
   connectedCallback(): void {
     this.#started = true;
-    void this.#load();
+    addEventListener("hashchange", this.#onHash);
+    void this.#loadAll();
   }
 
   disconnectedCallback(): void {
     this.#started = false;
     this.#seq++;
+    this.#load++;
+    removeEventListener("hashchange", this.#onHash);
     clearTimeout(this.#timer);
     this.#closeWrite?.(false);
   }
@@ -185,7 +209,7 @@ export class ArchwayReviews extends ArchwayElement {
   }
 
   override readonly reload = () => {
-    if (this.#started) void this.#load();
+    if (this.#started) void this.#loadAll();
   };
 
   #on(name: string, fallback = true): boolean {
@@ -204,6 +228,11 @@ export class ArchwayReviews extends ArchwayElement {
 
   get #translateTo(): string | null {
     return this.#on("translate") ? this.widgetLocale : null;
+  }
+
+  /** The merchant's heading (the theme block's `heading` setting), else the translated default. */
+  get #title(): string {
+    return this.getAttribute("heading")?.trim() || t("customer_reviews", "Customer reviews");
   }
 
   /** Best effort and never throws. The first interaction also tags the Shopify cart. */
@@ -234,13 +263,15 @@ export class ArchwayReviews extends ArchwayElement {
 
   #set(patch: Partial<HubState>, focus?: string): void {
     this.#s = { ...this.#s, ...patch };
-    this.#render(focus, !!patch.query);
+    // The family state also drives the summary's "Show reviews from this product family" button.
+    this.#render(focus, !!patch.query || !!patch.familyState);
   }
 
   // -------------------------------------------------------------------------------- loading
 
-  async #load(): Promise<void> {
-    const seq = ++this.#seq;
+  async #loadAll(): Promise<void> {
+    const load = ++this.#load;
+    ++this.#seq;
     clearTimeout(this.#timer);
     this.#closeWrite?.(false);
     this.#closeWrite = null;
@@ -252,7 +283,8 @@ export class ArchwayReviews extends ArchwayElement {
     const api = this.api;
     const id = this.#productId;
     if (!api || !id) return this.mount(h("slot"));
-    const heading = h("h2", null, t("customer_reviews", "Customer reviews"));
+    const ssr = !!this.querySelector(":scope>:not(template,script)");
+    const heading = h("h2", null, this.#title);
     // Keep an open dialog mounted while the first page replaces its placeholder.
     const content = h("div");
     const status = h("p", { "aria-live": "polite" });
@@ -270,65 +302,112 @@ export class ArchwayReviews extends ArchwayElement {
           write && h("div", { class: "ar-write" }, write),
         ),
       );
-    state(
-      h(
-        "div",
-        { role: "status" },
-        h("h2", null, "Loading reviews"),
-        h("div", { class: "ar-skeleton" }),
-        h("div", { class: "ar-skeleton" }),
-      ),
+    // Server-rendered reviews stay the only list until the first load; the button joins them.
+    if (ssr) {
+      content.replaceChildren(h("slot"), status);
+      if (write) content.append(h("div", { class: "ar-write" }, write));
+    } else
+      state(
+        h(
+          "div",
+          { role: "status" },
+          h("h2", null, t("loading_reviews", "Loading reviews")),
+          h("div", { class: "ar-skeleton" }),
+          h("div", { class: "ar-skeleton" }),
+        ),
+      );
+    // Each optional section fills in on its own. A failed fetch, or a switched-off section, just
+    // leaves it empty. `done` resolves once the section has settled either way.
+    const optional = <K extends keyof HubState>(
+      key: K,
+      attr: string,
+      make: () => Promise<HubState[K]>,
+    ): Promise<void> =>
+      this.#on(attr)
+        ? make().then(
+            (value) => {
+              if (load !== this.#load) return;
+              this.#s = { ...this.#s, [key]: value };
+              // The Q&A panel is built once the questions settle (below).
+              if (key !== "questions") this.#render(undefined, true);
+            },
+            () => {},
+          )
+        : Promise.resolve();
+    void optional("aiSummary", "show-ai-summary", () => api.aiSummary(id));
+    void optional("attributes", "show-attributes", () => api.attributes(id));
+    const asked = optional("questions", "show-qa", () => api.questions(id));
+    void optional("rollup", "show-group", () =>
+      api.groupRollup(id).then((r) => (r?.publishedCount ? r : null)),
     );
+    void optional("mediaStrip", "show-media-strip", () =>
+      api
+        .productReviews(id, { query: { ...DEFAULT_QUERY, withMedia: true }, limit: 20 })
+        .then((p) => mediaItems(p.reviews)),
+    );
+    void optional("topics", "show-topics", () => api.topics(id));
     try {
-      const translateTo = this.#translateTo;
-      const [page, aiSummary, attributes, questions, rollup, mediaStrip, topics] =
-        await Promise.all([
-          api.productReviews(id, { query: DEFAULT_QUERY, limit: this.#limit(), translateTo }),
-          optional(this.#on("show-ai-summary"), () => api.aiSummary(id), null),
-          optional(this.#on("show-attributes"), () => api.attributes(id), []),
-          optional(this.#on("show-qa"), () => api.questions(id), []),
-          optional(this.#on("show-group"), () => api.groupRollup(id), null),
-          optional(
-            this.#on("show-media-strip"),
-            () =>
-              api
-                .productReviews(id, { query: { ...DEFAULT_QUERY, withMedia: true }, limit: 20 })
-                .then((p) => mediaItems(p.reviews)),
-            [] as MediaItem[],
-          ),
-          optional(this.#on("show-topics"), () => api.topics(id), [] as Topic[]),
-        ]);
-      if (seq !== this.#seq) return;
-      this.#s = {
-        ...this.#s,
-        ...page,
-        aiSummary,
-        attributes,
-        questions,
-        rollup: rollup?.groupKeys.length ? rollup : null,
-        mediaStrip,
-        topics,
-      };
+      const page = await api.productReviews(id, {
+        query: DEFAULT_QUERY,
+        limit: this.#limit(),
+        translateTo: this.#translateTo,
+      });
+      if (load !== this.#load) return;
+      this.#s = { ...this.#s, ...page };
+      this.studio(page.config.theme);
       this.#ui = this.#shell(api, id, content, write, status);
       this.#render();
-      this.#syncJsonLd(id);
+      // Once the questions settle (loaded, failed or switched off), the Q&A panel and the
+      // structured data can be built. Structured data describes the unfiltered first page,
+      // whatever the shopper filters next.
+      void asked.then(() => {
+        if (load !== this.#load) return;
+        this.#fillQa(api, id);
+        this.#syncJsonLd(id, load, page);
+      });
       this.#track("widget_viewed");
+      void this.#revealHash();
     } catch {
-      if (seq === this.#seq) {
+      if (load === this.#load && !ssr) {
         this.#ui = null;
         state(
           h(
             "div",
             { class: "ar-empty ar-row", role: "alert" },
-            h("strong", null, "Reviews could not load"),
-            h("button", { class: "ar-btn", onClick: () => this.reload() }, "Try again"),
+            h("strong", null, t("load_error", "Reviews could not load")),
+            h(
+              "button",
+              { class: "ar-btn", onClick: () => this.reload() },
+              t("try_again", "Try again"),
+            ),
           ),
         );
       }
     }
   }
 
-  async #fetchList(more: boolean): Promise<void> {
+  /**
+   * A `#review-<id>` link (QR codes, Google product feeds, review emails) points inside the shadow
+   * root, where the browser cannot find it on its own. A review beyond the loaded pages is fetched,
+   * checked against this product, and shown first.
+   */
+  async #revealHash(): Promise<void> {
+    const target = location.hash.slice(1);
+    const api = this.api;
+    const load = this.#load;
+    if (!target.startsWith("review-") || !this.#ui || !api) return;
+    if (!this.root.getElementById(target)) {
+      const review = await api.review(target.slice(7), this.#translateTo).catch(() => null);
+      if (load !== this.#load || review?.productId !== this.#productId) return;
+      this.#set({ pinned: review });
+    }
+    const card = this.root.getElementById(target);
+    card?.setAttribute("data-linked", "");
+    card?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  /** Page 1 again (or the next page). `summary` also refreshes the rating summary. */
+  async #fetchList(more: boolean, summary = false): Promise<void> {
     const api = this.api;
     const id = this.#productId;
     if (!api || !id || (more && (this.#s.list === "more" || this.#s.list === "loading"))) return;
@@ -344,10 +423,11 @@ export class ArchwayReviews extends ArchwayElement {
       });
       if (seq !== this.#seq) return;
       this.#set({
-        reviews: appendNew(this.#s.reviews, page.reviews),
+        reviews: more ? appendNew(this.#s.reviews, page.reviews) : page.reviews,
         nextCursor: page.nextCursor,
         filteredCount: page.filteredCount,
         list: "idle",
+        ...(summary ? { summary: page.summary, query: this.#s.query } : {}),
       });
     } catch {
       if (seq === this.#seq) this.#set({ list: "error" });
@@ -357,7 +437,18 @@ export class ArchwayReviews extends ArchwayElement {
   #setQuery(patch: Partial<ReviewQuery>, focus?: string): void {
     const query = { ...this.#s.query, ...patch };
     this.#cards.clear();
-    this.#set({ query, reviews: [], nextCursor: null, list: "loading" }, focus);
+    this.#set(
+      {
+        query,
+        reviews: [],
+        nextCursor: null,
+        list: "loading",
+        family: [],
+        familyState: "idle",
+        pinned: null,
+      },
+      focus,
+    );
     this.emit("filter-change", query);
     this.#track("filter_used", query.topic ? { topic: query.topic } : undefined);
     void this.#fetchList(false);
@@ -372,7 +463,7 @@ export class ArchwayReviews extends ArchwayElement {
 
   // ---------------------------------------------------------------------------------- shell
 
-  #writeButton(api: ReviewsApi, id: string, status: HTMLElement) {
+  #writeButton(api: StorefrontApi, id: string, status: HTMLElement) {
     const write = this.#on("show-write-review")
       ? h(
           "button",
@@ -396,20 +487,25 @@ export class ArchwayReviews extends ArchwayElement {
             shape: starShape(this),
             host: this.root,
             opener: write,
-            onSubmitted: (detail) => this.emit("review-submitted", detail),
+            allowVideo: this.#on("allow-video", false),
+            onSubmitted: (detail) => {
+              this.emit("review-submitted", detail);
+              // Show a live review at once. A full reload would also close the thank-you dialog.
+              if (detail.state === "published") void this.#fetchList(false, true);
+            },
           });
         },
         () => {
           write.removeAttribute("aria-busy");
           status.className = "";
-          status.textContent = "The review form could not load. Try again.";
+          status.textContent = t("wr_load_error", "The review form could not load. Try again.");
         },
       );
     });
     return write;
   }
   #shell(
-    api: ReviewsApi,
+    api: StorefrontApi,
     id: string,
     content: HTMLElement,
     write: HTMLButtonElement | null,
@@ -469,6 +565,7 @@ export class ArchwayReviews extends ArchwayElement {
     const list = h("div", {
       class: "ar-list",
       part: "list",
+      "data-layout": this.getAttribute("layout") || this.#s.config.theme?.layout,
       onClick: (event) => {
         const card = (event.target as Element).closest?.("[part=review-card]");
         if (card) this.#track("review_clicked", { reviewId: card.id.slice(7) });
@@ -487,36 +584,21 @@ export class ArchwayReviews extends ArchwayElement {
       list,
       more,
     );
-    const qaPanel = this.#on("show-qa")
-      ? h(
-          "div",
-          {
-            role: "region",
-            id: "ar-panel-qa",
-            "aria-label": `${t("questions", "Questions & Answers")} (${this.#s.questions.length})`,
-          },
-          buildQa({
-            locale: this.widgetLocale,
-            api,
-            productId: id,
-            questions: this.#s.questions,
-            showVerified: this.#s.config.showVerifiedBadge,
-            onAsked: () => this.emit("question-submitted", { productId: id }),
-          }),
-        )
-      : null;
+    const qa = h("div");
     const sum = h("div");
     const attrs = h("div", { class: "ar-attrs", part: "attributes" });
-    qaPanel?.addEventListener("click", () => this.#track("qa_viewed"), { once: true });
+    qa.addEventListener("click", () => this.#track("qa_viewed"), { once: true });
     const ratings = h("div");
+    const ai = h("div");
+    const strip = h("div");
     const empty = !this.#s.summary.count && !this.#s.reviews.length;
     const topics = h("div", {
       class: "ar-chips",
       role: "group",
       part: "topics",
-      "aria-label": "Filter by AI-suggested topic",
+      "aria-label": t("ai_topics", "AI-suggested topics:"),
     });
-    const title = t("customer_reviews", "Customer reviews");
+    const title = this.#title;
     const locale = this.widgetLocale;
     content.replaceChildren(
       h(
@@ -530,13 +612,7 @@ export class ArchwayReviews extends ArchwayElement {
         h(
           "section",
           { class: "ar-box" },
-          h(
-            "div",
-            { class: "ar-row" },
-            h("h2", null, title),
-            empty ? null : sum,
-            empty ? null : write,
-          ),
+          h("div", { class: "ar-row" }, h("h2", null, title), sum, empty ? null : write),
           empty
             ? [list, status, write && h("div", { class: "ar-write" }, write)]
             : h(
@@ -551,24 +627,26 @@ export class ArchwayReviews extends ArchwayElement {
                   chips,
                 ),
                 hint,
-                this.#s.topics.length ? topics : null,
+                topics,
               ),
         ),
         !empty && this.#on("show-attributes") ? attrs : null,
-        this.#strip(),
+        strip,
         empty
           ? null
           : h(
               "div",
               { class: "ar-cols" },
               reviewsPanel,
-              h("aside", { class: "ar-tools" }, this.#aiCard(), ratings),
+              h("aside", { class: "ar-tools" }, ai, ratings),
             ),
-        qaPanel,
+        qa,
       ),
     );
     return {
       sum,
+      ai,
+      strip,
       attrs,
       chips,
       topics,
@@ -580,7 +658,32 @@ export class ArchwayReviews extends ArchwayElement {
       variant,
       search,
       hint,
+      qa,
     };
+  }
+
+  /** Builds the Q&A panel once, when both the shell and the settled questions are there. */
+  #fillQa(api: StorefrontApi, id: string): void {
+    const ui = this.#ui;
+    if (!ui || ui.qa.firstChild || !this.#on("show-qa")) return;
+    ui.qa.replaceChildren(
+      h(
+        "div",
+        {
+          role: "region",
+          id: "ar-panel-qa",
+          "aria-label": `${t("questions", "Questions & Answers")} (${this.#s.questions.length})`,
+        },
+        buildQa({
+          locale: this.widgetLocale,
+          api,
+          productId: id,
+          questions: this.#s.questions,
+          showVerified: this.#s.config.showVerifiedBadge,
+          onAsked: () => this.emit("question-submitted", { productId: id }),
+        }),
+      ),
+    );
   }
 
   #aiCard(): HTMLElement | null {
@@ -598,10 +701,10 @@ export class ArchwayReviews extends ArchwayElement {
         "aria-label": t("ai_summary", "AI review summary"),
       },
       h("h2", null, t("ai_summary", "What reviewers say")),
-      h("p", null, a.summaryText),
-      a.positiveThemes.length ? h("h3", { class: "ar-h" }, "Customers like") : null,
+      h("p", { dir: "auto" }, a.summaryText),
+      a.positiveThemes.length ? h("h3", { class: "ar-h" }, t("ai_likes", "Customers like")) : null,
       a.positiveThemes.length ? pills(a.positiveThemes) : null,
-      h("h3", { class: "ar-h" }, "Things to consider"),
+      h("h3", { class: "ar-h" }, t("ai_consider", "Things to consider")),
       pills(a.criticalThemes),
       h(
         "p",
@@ -626,7 +729,7 @@ export class ArchwayReviews extends ArchwayElement {
       mediaStrip.map((item, index) =>
         mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () => {
           this.#track("media_opened", { reviewId: item.review.id });
-          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge });
+          showLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge });
         }),
       ),
     );
@@ -644,6 +747,8 @@ export class ArchwayReviews extends ArchwayElement {
       ui.attrs.replaceChildren(...this.#attrNodes());
       ui.chips.replaceChildren(...this.#chipNodes());
       ui.topics.replaceChildren(...this.#topicNodes());
+      ui.ai.replaceChildren(this.#aiCard() ?? "");
+      ui.strip.replaceChildren(this.#strip() ?? "");
       const histogram = ui.sum.querySelector(".ar-hist");
       if (histogram)
         ui.ratings.replaceChildren(
@@ -682,7 +787,11 @@ export class ArchwayReviews extends ArchwayElement {
           this.#track("media_opened", { reviewId: review.id });
         },
       );
-    for (const review of reviews) {
+    const { pinned, family, familyState } = this.#s;
+    const seen = new Set<string>();
+    for (const review of [...(pinned ? [pinned] : []), ...reviews, ...family]) {
+      if (seen.has(review.id)) continue;
+      seen.add(review.id);
       let card = this.#cards.get(review.id);
       if (!card) {
         card = reviewCard(review, {
@@ -699,7 +808,11 @@ export class ArchwayReviews extends ArchwayElement {
     }
     if (reviews.length === 0 && list === "loading") {
       nodes.push(
-        h("div", { class: "ar-skeleton", role: "status", "aria-label": "Loading reviews" }),
+        h("div", {
+          class: "ar-skeleton",
+          role: "status",
+          "aria-label": t("loading_reviews", "Loading reviews"),
+        }),
       );
     } else if (reviews.length === 0 && list !== "error") {
       const emptyLabel = t("no_reviews", "No published reviews yet");
@@ -718,7 +831,16 @@ export class ArchwayReviews extends ArchwayElement {
     }
     if (list === "error") {
       nodes.push(
-        retryNotice("We could not load reviews.", () => void this.#fetchList(reviews.length > 0)),
+        retryNotice(t("load_error", "Reviews could not load"), () =>
+          this.#fetchList(reviews.length > 0),
+        ),
+      );
+    }
+    if (familyState === "error") {
+      nodes.push(
+        retryNotice(t("family_error", "Reviews from this product family could not load."), () =>
+          this.#loadFamily(),
+        ),
       );
     }
     ui.list.replaceChildren(...nodes);
@@ -735,16 +857,20 @@ export class ArchwayReviews extends ArchwayElement {
 
   #summaryNodes(): Node[] {
     const { summary, rollup, query } = this.#s;
-    const nodes: Node[] = [
-      ratingHead(
-        summary,
-        starShape(this),
-        this.#on("show-histogram") && {
-          rating: query.rating,
-          pick: (n) => this.#setQuery({ rating: this.#s.query.rating === n ? null : n }, `h${n}`),
-        },
-      ),
-    ];
+    const nodes: Node[] = summary.count
+      ? [
+          ratingHead(
+            summary,
+            starShape(this),
+            this.#on("show-histogram") && {
+              rating: query.rating,
+              pick: (n) =>
+                this.#setQuery({ rating: this.#s.query.rating === n ? null : n }, `h${n}`),
+            },
+          ),
+        ]
+      : [];
+    // The family rollup shows even when this variant has no reviews of its own.
     if (rollup) {
       nodes.push(
         h(
@@ -758,10 +884,36 @@ export class ArchwayReviews extends ArchwayElement {
           rollup.includesCrossStoreShares
             ? h("span", { class: "ar-muted" }, "Includes reviews shared from our other stores")
             : null,
+          rollup.publishedCount > summary.count && this.#s.familyState === "idle"
+            ? h(
+                "button",
+                { type: "button", class: "ar-link", onClick: () => void this.#loadFamily() },
+                t("family_reviews", "Show reviews from this product family"),
+              )
+            : null,
         ),
       );
     }
     return nodes;
+  }
+
+  /**
+   * Shows the published reviews shared across the product family (`/group-reviews`) after the
+   * list. A filter change or a new load drops them, and a late answer for either is ignored.
+   */
+  async #loadFamily(): Promise<void> {
+    const api = this.api;
+    const { query } = this.#s;
+    const load = this.#load;
+    if (!api) return;
+    this.#set({ familyState: "loading" });
+    try {
+      const family = await api.groupReviews(this.#productId);
+      if (load === this.#load && query === this.#s.query)
+        this.#set({ family, familyState: "done" });
+    } catch {
+      if (load === this.#load && query === this.#s.query) this.#set({ familyState: "error" });
+    }
   }
 
   get #answers(): readonly AttributeFilter[] {
@@ -788,7 +940,7 @@ export class ArchwayReviews extends ArchwayElement {
         h(
           "h3",
           { class: "ar-h" },
-          a.label,
+          h("bdi", null, a.label),
           " ",
           h("span", { class: "ar-muted ar-num" }, `(${a.totalResponses})`),
         ),
@@ -823,7 +975,8 @@ export class ArchwayReviews extends ArchwayElement {
                     onClick: () => this.#answer(a.attributeKey, on ? null : v.value, k),
                   }
                 : { class: "ar-orow" },
-              h("span", null, v.value),
+              // <bdi> isolates the value, so "18–24" and "55+" keep their order in RTL.
+              h("bdi", null, v.value),
               bar((v.count / a.totalResponses) * 100),
               h("span", { class: "ar-num ar-muted" }, v.count),
             );
@@ -852,7 +1005,7 @@ export class ArchwayReviews extends ArchwayElement {
         : removable(rating, rating, "x-rating", () => this.#setQuery({ rating: null }, "all")),
       ...this.#answers.map(({ key, value }) => {
         const label = this.#s.attributes.find((a) => a.attributeKey === key)?.label ?? key;
-        return removable(`${label}: ${value}`, label, `x-attr-${key}`, () =>
+        return removable([label, ": ", h("bdi", null, value)], label, `x-attr-${key}`, () =>
           this.#answer(key, null, "all"),
         );
       }),
@@ -865,17 +1018,27 @@ export class ArchwayReviews extends ArchwayElement {
   #topicNodes(): Node[] {
     const active = this.#s.query.topic;
     if (this.#s.topics.length === 0) return [];
-    // The labels are machine-written, so they say so, like the AI summary.
+    // The labels are machine-written, so they say so, like the AI summary. Each chip shows its
+    // sentiment and mention count, like the server-rendered chips.
     return [
       h("span", { class: "ar-muted" }, t("ai_topics", "AI-suggested topics:")),
-      ...this.#s.topics.map((topic) =>
-        chip(topic.label, active === topic.slug, `tp:${topic.slug}`, () =>
-          this.#setQuery(
-            { topic: this.#s.query.topic === topic.slug ? null : topic.slug },
-            `tp:${topic.slug}`,
-          ),
-        ),
-      ),
+      ...this.#s.topics.map((topic) => {
+        const [glyph, key, word] = TOPIC_SENTIMENT[topic.sentiment];
+        return chip(
+          [
+            h("span", { "aria-hidden": "true" }, glyph),
+            ` ${topic.label} (${topic.mentionCount})`,
+            h("span", { class: "ar-sr" }, `, ${t(key, word)}`),
+          ],
+          active === topic.slug,
+          `tp:${topic.slug}`,
+          () =>
+            this.#setQuery(
+              { topic: this.#s.query.topic === topic.slug ? null : topic.slug },
+              `tp:${topic.slug}`,
+            ),
+        );
+      }),
     ];
   }
 
@@ -887,37 +1050,26 @@ export class ArchwayReviews extends ArchwayElement {
     }
   }
 
-  /** Runs once after the first load, so a filtered list never leaks into structured data. */
-  #syncJsonLd(id: string): void {
-    this.#clearJsonLd();
-    if (!this.#on("jsonld", false)) return;
-    const add = (text: string) => {
-      const script = h("script", { type: "application/ld+json", "data-archway-jsonld": "" }, text);
-      this.append(script);
-    };
-    const { summary, reviews, config, questions } = this.#s;
-    const name = this.getAttribute("product-name")?.trim();
-    const url = this.getAttribute("product-url")?.trim();
-    if (name && url && config.richSnippetsProductJsonLd && summary.count > 0) {
-      // Structured data carries the reviewer's own words, never a machine translation.
-      const items: WidgetReviewItem[] = reviews.map(({ translation, ...r }) => ({
-        ...r,
-        ...(translation ? { title: translation.title, body: translation.body } : {}),
-        language: translation?.from ?? null,
-      }));
-      add(
-        serializeSafeJsonLd(
-          buildProductReviewsJsonLd({
-            productName: name,
-            productUrl: url,
-            productId: id,
-            summary,
-            reviews: items,
-          }),
-        ),
-      );
-    }
-    const faq = buildProductQaJsonLd(questions.map(toQaItem));
-    if (faq) add(faq);
+  /**
+   * Runs once per load with its first, unfiltered page, so a filtered list never leaks into
+   * structured data. It is keyed to the product load, not the list query, so sorting or filtering
+   * before the forms chunk arrives still adds it. The storefront script fetches the builder with
+   * the forms chunk; a failed load just adds nothing.
+   */
+  #syncJsonLd(productId: string, load: number, { summary, reviews, config }: ReviewPage): void {
+    if (load !== this.#load || !this.#on("jsonld", false)) return;
+    const { questions } = this.#s;
+    withForms(
+      "reviewsJsonLd",
+      (build) => {
+        if (load !== this.#load) return;
+        this.#clearJsonLd();
+        for (const text of build({ productId, host: this, summary, reviews, config, questions }))
+          this.append(
+            h("script", { type: "application/ld+json", "data-archway-jsonld": "" }, text),
+          );
+      },
+      () => {},
+    );
   }
 }

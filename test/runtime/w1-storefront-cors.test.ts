@@ -71,6 +71,11 @@ describe("storefront CORS for review submission and uploads", () => {
       status: 204,
       methods: "POST, OPTIONS",
     });
+    expect(await preflight(`/v1/${key}/store-reviews`)).toMatchObject({
+      status: 204,
+      origin: "*",
+      methods: "GET, POST, OPTIONS",
+    });
     expect(await preflight(`/v1/${key}/products/p1/reviews`)).toMatchObject({
       status: 204,
       methods: "GET, OPTIONS",
@@ -79,6 +84,16 @@ describe("storefront CORS for review submission and uploads", () => {
 
   it("answers a cross-origin review POST with Access-Control-Allow-Origin: *", async () => {
     const res = await fetch(`${base}/v1/${key}/reviews`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://shop.example" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  it("answers a cross-origin store review POST with Access-Control-Allow-Origin: *", async () => {
+    const res = await fetch(`${base}/v1/${key}/store-reviews`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: "https://shop.example" },
       body: JSON.stringify({}),

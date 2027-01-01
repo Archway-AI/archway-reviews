@@ -10,7 +10,7 @@ import {
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { insertSanitizedMedia } from "../../src/store/requests.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
-import { lead, reviewInput, TestClock } from "../support/world.ts";
+import { enableMetafieldSync, lead, reviewInput, TestClock } from "../support/world.ts";
 
 describe("W0-A publish_policy.auto_publish_clean (rating-blind, flag-gated)", () => {
   let db: TestDb;
@@ -37,6 +37,7 @@ describe("W0-A publish_policy.auto_publish_clean (rating-blind, flag-gated)", ()
       host: "shopify",
       shopKey: `auto-${(shop += 1)}.myshopify.com`,
     });
+    await enableMetafieldSync(db.pool, t.id, clock.now());
     const { version } = await core.publishPolicy(
       t.id,
       { ...DEFAULT_PUBLISH_POLICY, auto_publish_clean: autoPublishClean },

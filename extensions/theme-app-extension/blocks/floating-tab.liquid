@@ -11,7 +11,13 @@
 {% endcomment %}
 {%- assign tab_side = 'right' -%}
 {%- if block.settings.side == 'left' -%}{%- assign tab_side = 'left' -%}{%- endif -%}
-{%- assign tab_label = block.settings.label | strip | default: 'Reviews' -%}
+{%- assign default_tab_label = 'archway_reviews.widget.reviews' | t -%}
+{%- assign raw_tab_label = block.settings.label | default: '' | strip -%}
+{%- if raw_tab_label == 'Reviews' or raw_tab_label == 'Customer reviews' or raw_tab_label == 'Verified reviews' or raw_tab_label == 'Product reviews' -%}
+  {%- assign tab_label = raw_tab_label -%}
+{%- else -%}
+  {%- assign tab_label = default_tab_label -%}
+{%- endif -%}
 
 {%- if request.design_mode -%}
   {%- assign design_note = 'design_mode.floating_tab' | t -%}
@@ -47,10 +53,17 @@
       "default": "right"
     },
     {
-      "type": "text",
+      "type": "select",
       "id": "label",
       "label": "t:settings.floating_tab_label.label",
-      "default": "Reviews"
+      "default": "",
+      "options": [
+        { "value": "", "label": "t:settings.floating_tab_label.options__1.label" },
+        { "value": "Reviews", "label": "t:settings.floating_tab_label.options__2.label" },
+        { "value": "Customer reviews", "label": "t:settings.floating_tab_label.options__3.label" },
+        { "value": "Verified reviews", "label": "t:settings.floating_tab_label.options__4.label" },
+        { "value": "Product reviews", "label": "t:settings.floating_tab_label.options__5.label" }
+      ]
     },
     {
       "type": "select",

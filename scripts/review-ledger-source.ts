@@ -81,17 +81,35 @@ function read(input: ExportFile, receiptDigest: string, scope: LedgerScope) {
   return { info, csv: Buffer.from(input.csv) };
 }
 
-export type Batch = { hash: string; offset: number; rows: number; of: number; multipart: boolean };
+export type Batch = {
+  hash: string;
+  /** Optional alternate batch hash (for example fileId-scoped Studio multipart batches). */
+  altHash?: string;
+  offset: number;
+  rows: number;
+  of: number;
+  multipart: boolean;
+};
 function parts(scope: LedgerScope, bytes: Buffer, rows: number): Batch[] {
-  // The importer keys a completed stream on SHA256(format + ":" + SHA256(payload)).
-  const hash = (payload: string | Uint8Array) => sha(scope.vendor + "_csv:" + sha(payload));
+  // Whole and legacy parts key on SHA256(format + ":" + SHA256(payload)).
+  // File-scoped Studio multipart parts key on SHA256(format + ":file:" + fileId + ":" + offset + ":" + rows + ":" + of + ":" + SHA256(payload)).
+  const format = scope.vendor + "_csv";
+  const hash = (payload: string | Uint8Array) => sha(format + ":" + sha(payload));
   if (scope.delivery === "whole")
     return [{ hash: hash(bytes), offset: 0, of: rows, rows, multipart: false }];
+  const rawFileId = sha(bytes);
   // Studio's File.text() strips a leading UTF-8 BOM before repeating headers.
   const requests = splitCsv(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   check(requests.reduce((n, part) => n + part.rows, 0) === rows);
   return requests.map((p) => ({
     hash: hash(p.payload),
+    ...(p.part
+      ? {
+          altHash: sha(
+            `${format}:file:${rawFileId}:${p.part.offset}:${p.part.rows}:${p.part.of}:${sha(p.payload)}`,
+          ),
+        }
+      : {}),
     offset: p.part?.offset ?? 0,
     rows: p.rows,
     of: rows,
@@ -168,7 +186,11 @@ async function index(
       privateTagDigest: privateTagDigest(record.archway_private_tags_json),
       reply:
         row && reply
-          ? { digest: sha(reply), shown: row.replyIsPublic, time: row.replyDate?.getTime() ?? null }
+          ? {
+              digest: sha(reply),
+              shown: row.replyIsPublic === true,
+              time: row.replyDate?.getTime() ?? null,
+            }
           : null,
     });
   }

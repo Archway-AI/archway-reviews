@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -175,7 +175,7 @@ describe("scripts/demo-live.sh", () => {
     chmodSync(stubPsql, 0o755);
 
     const cleanEnv: NodeJS.ProcessEnv = {
-      PATH: `${dir}:${process.env.PATH ?? ""}`,
+      PATH: `${dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
       HOME: process.env.HOME ?? dir,
       TMPDIR: dir,
     };
@@ -300,7 +300,7 @@ describe("scripts/demo-live.sh", () => {
     chmodSync(stubPsql, 0o755);
 
     const cleanEnv: NodeJS.ProcessEnv = {
-      PATH: `${dir}:${process.env.PATH ?? ""}`,
+      PATH: `${dir}:${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
       HOME: process.env.HOME ?? dir,
       TMPDIR: dir,
     };

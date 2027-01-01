@@ -47,18 +47,24 @@ async function readBody(request: Request) {
 }
 
 export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHandlerDeps) {
-  const origins = new Set(["https://extensions.shopifycdn.com", ...(deps.allowedOrigins ?? [])]);
+  // Session-token (Bearer) endpoints called from sandboxed extension workers, whose Origin varies
+  // (`null`, *.shopifycdn.com, shop checkout domains). With no explicit allowlist, answer `*`.
+  // Never send credentials headers: the token rides in `Authorization`, not cookies.
+  const allowlist = deps.allowedOrigins?.length
+    ? new Set(["https://extensions.shopifycdn.com", ...deps.allowedOrigins])
+    : null;
   return async (request: Request): Promise<Response> => {
     const origin = request.headers.get("origin");
     const headers = new Headers({
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
-      vary: "Origin",
+      ...(allowlist ? { vary: "Origin" } : {}),
       "access-control-allow-headers": "authorization, content-type",
       "access-control-allow-methods": "POST, OPTIONS",
     });
-    if (origin && origins.has(origin)) headers.set("access-control-allow-origin", origin);
+    if (!allowlist) headers.set("access-control-allow-origin", "*");
+    else if (origin && allowlist.has(origin)) headers.set("access-control-allow-origin", origin);
     const respond = (status: number, body: unknown) => Response.json(body, { status, headers });
     const unauthorized = () => respond(401, { error: "unauthorized" });
     if (

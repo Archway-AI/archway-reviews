@@ -1,0 +1,33 @@
+# Shopify Flow trigger emitted by Archway Reviews. One extension per directory: Shopify CLI applies
+# the top-level [settings] to every [[extensions]] entry in a file.
+#
+# FTC 16 CFR 465.7: no trigger carries a star rating, score or sentiment. Flow can branch on
+# verification, incentive disclosure and experiment assignment, never on how positive a review
+# is, so a merchant cannot build "publish / request / reward only happy reviewers" workflows.
+api_version = "2026-10"
+
+[[extensions]]
+name = "Checkout experiment converted"
+type = "flow_trigger"
+handle = "checkout-experiment-converted"
+description = "An order completed in a checkout social-proof experiment."
+
+[settings]
+
+  [[settings.fields]]
+  type = "order_reference"
+
+  [[settings.fields]]
+  type = "single_line_text_field"
+  key = "Experiment key"
+  description = "The checkout experiment the order was assigned to."
+
+  [[settings.fields]]
+  type = "single_line_text_field"
+  key = "Variant key"
+  description = "The variant shown to the buyer (including the control holdout)."
+
+  [[settings.fields]]
+  type = "number_decimal"
+  key = "Order subtotal"
+  description = "Order subtotal in the shop currency."

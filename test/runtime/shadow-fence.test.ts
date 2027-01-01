@@ -12,7 +12,10 @@ import {
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../../src/service/shadow-fence.ts";
-import { createShopifyFlowDispatcher } from "../../src/service/shopify-flow.ts";
+import {
+  buildFlowTriggerPayload,
+  createShopifyFlowSender,
+} from "../../src/service/shopify-flow.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { insertRequestPolicy } from "../../src/store/profiles.ts";
 import { createWorld, lead, reviewInput } from "../support/world.ts";
@@ -139,8 +142,8 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
     let liveCalls = 0;
     const tenantId = randomUUID();
 
-    // 1) Shopify Flow dispatcher in shadow mode never resolves a shop session or hits Shopify.
-    const flow = createShopifyFlowDispatcher({
+    // 1) Shopify Flow sender in shadow mode never resolves a shop session or hits Shopify.
+    const flow = createShopifyFlowSender({
       resolveShopSession: async () => {
         liveCalls += 1;
         throw new Error("live_shopify_session_must_not_be_called");
@@ -152,7 +155,7 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
       shadowMode: true,
       shadowSinkUrl: sinkUrl,
     });
-    const dispatched = await flow.dispatch(tenantId, {
+    const payload = buildFlowTriggerPayload({
       handle: "review-published",
       productId: "123456",
       customerId: "999",
@@ -161,7 +164,7 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
       incentiveDisclosed: false,
       hasMedia: false,
     });
-    expect(dispatched).toBe(true);
+    expect(await flow.send(tenantId, "review-published", payload ?? {})).toEqual({ ok: true });
 
     // 2) Shadow coupon provider creates + revokes synthetic discounts via shadow sink.
     const coupons = createShadowCouponProvider({ sinkUrl });
@@ -274,7 +277,7 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
         },
       });
 
-      const { id: tenantId } = await w.tenant();
+      const { id: tenantId } = await w.liveTenant();
       await deps.billing.recordSubscriptionUpdate(tenantId, {
         planTier: "growth",
         status: "active",

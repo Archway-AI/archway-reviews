@@ -58,6 +58,7 @@ async function setup(host: Host, counter: ReturnType<typeof createQueryCounter>)
       KEYRING_PRIMARY_KEY_ID: "k1",
       CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
       SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+      BILLING_MODE: "shopify",
     }),
     clock,
     { mailProvider, couponProvider },

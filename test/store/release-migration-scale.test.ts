@@ -25,6 +25,12 @@ const SESSIONS_PER_DAY = 250;
 
 const R0_MIGRATION = "0069_workflow_rls_and_self_scopers.sql";
 const R6_MIGRATION = "0070_retire_legacy_guc_reader.sql";
+const W2_MIGRATION = "0071_oss_ha_nonces_gdpr_video_qa.sql";
+const W2_WIRING_MIGRATION = "0072_oss_sms_source_and_bundle_mp4.sql";
+const R2_HARDENING_MIGRATION = "0073_oss_r2_hardening.sql";
+const R4_MIGRATION = "0074_oss_r4_gates.sql";
+const R5_MIGRATION = "0075_oss_r5_hardening.sql";
+const R6_LIFECYCLE_MIGRATION = "0076_oss_r6_lifecycle_hardening.sql";
 const REDACTION_TRIGGER_FUNCTION = "reviews_tenant_redacted_clear_sync_state()";
 const SELF_SCOPERS = [
   "read_checkout_cro_bundle(uuid, text, text[])",
@@ -150,11 +156,11 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     await admin.end();
   });
 
-  it("applies every migration from 0001 through 0070, in order, on an empty database", async () => {
-    const { rows } = await pool.query<{ is_pg18: boolean }>(
-      "select current_setting('server_version_num')::int between 180000 and 189999 as is_pg18",
+  it("applies every migration from 0001 through 0074, in order, on an empty database", async () => {
+    const { rows } = await pool.query<{ supported: boolean }>(
+      "select current_setting('server_version_num')::int >= 160000 as supported",
     );
-    expect(rows).toEqual([{ is_pg18: true }]);
+    expect(rows).toEqual([{ supported: true }]);
 
     // SHA-256 of the sorted sha256sum manifest for 0001–0069 at base-r5.
     const historicalManifest = createHash("sha256");
@@ -175,9 +181,9 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       "1e67f31e36d83a2641a732b983f9f36335fa5ac5f5ffa1a339c3c7587eaec55f",
     );
     expect(applied).toEqual(files);
-    expect(applied).toHaveLength(71);
+    expect(applied).toHaveLength(77);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
-    for (let n = 1; n <= 70; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
+    for (let n = 1; n <= 73; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
     expect(applied).toContain("0051_collection_command.sql");
     expect(applied).toContain("0056_import_reply_restrictions.sql");
     expect(applied).toContain("0057_checkout_amount_basis.sql");
@@ -190,10 +196,16 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     expect(applied).toContain("0064_order_reward_consumed.sql");
     expect(applied).toContain("0065_review_erased_order_reward.sql");
     expect(applied).toContain("0067_shop_intake_recent.sql");
-    expect(applied.slice(-3)).toEqual([
+    expect(applied.slice(-9)).toEqual([
       "0068_rls_tenant_helper_and_comments.sql",
       R0_MIGRATION,
       R6_MIGRATION,
+      W2_MIGRATION,
+      W2_WIRING_MIGRATION,
+      R2_HARDENING_MIGRATION,
+      R4_MIGRATION,
+      R5_MIGRATION,
+      R6_LIFECYCLE_MIGRATION,
     ]);
     expect(
       (
@@ -308,10 +320,19 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       expect(await tenantHelperCatalog(upgrade)).toEqual(r5Helper);
       expect(await visibleRuns("app.tenant_id")).toEqual(existingRun);
 
-      await expectMigrationStage(upgrade, [R6_MIGRATION]);
+      const remaining = [
+        R6_MIGRATION,
+        W2_MIGRATION,
+        W2_WIRING_MIGRATION,
+        R2_HARDENING_MIGRATION,
+        R4_MIGRATION,
+        R5_MIGRATION,
+        R6_LIFECYCLE_MIGRATION,
+      ];
+      await expectMigrationStage(upgrade, remaining);
       const finalLedger = await ledger();
-      expect(finalLedger.at(-1)?.name).toBe(R6_MIGRATION);
-      expect(finalLedger.slice(0, -1)).toEqual(upgradedLedger);
+      expect(finalLedger.slice(-remaining.length).map(({ name }) => name)).toEqual(remaining);
+      expect(finalLedger.slice(0, -remaining.length)).toEqual(upgradedLedger);
       expect(await tenantHelperCatalog(upgrade)).toEqual({
         ...r5Helper,
         language: "sql",
@@ -321,9 +342,18 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       });
       expect(await visibleRuns("app.tenant_id")).toEqual([]);
       expect(await visibleRuns("app.workspace_id")).toEqual(existingRun);
-      expect(await selfScoperCatalog(upgrade)).toEqual(upgradedCatalog);
+      const finalCatalog = await selfScoperCatalog(upgrade);
+      expect(finalCatalog).toEqual(await selfScoperCatalog(pool));
+      // 0072 rewrites one product page bundle body. Owners, grants and settings stay as they were.
+      const withoutBody = (catalog: typeof finalCatalog) =>
+        catalog.map(({ signature, attributes, app_execute, app_owns }) => ({
+          signature,
+          attributes,
+          app_execute,
+          app_owns,
+        }));
+      expect(withoutBody(finalCatalog)).toEqual(withoutBody(upgradedCatalog));
       expect(await workflowPolicy(upgrade)).toEqual(await workflowPolicy(pool));
-      expect(upgradedCatalog).toEqual(await selfScoperCatalog(pool));
       expect(await databaseRoleProblems(upgradeApp, { video: true })).toEqual([]);
       await expectMigrationStage(upgrade, []);
       expect(await ledger()).toEqual(finalLedger);
@@ -343,6 +373,38 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     }
   }, 120_000);
 
+  it("0073 deletes verification tokens of erased reviews and validates the 0071 and 0072 checks", async () => {
+    const core = createReviewCore({ pool, clock, keyring });
+    const tenant = await core.createTenant({ host: "shopify", shopKey: "rc-0073.myshopify.com" });
+    const kept = await core.submitReview(tenant.id, reviewInput());
+    const erased = await core.submitReview(tenant.id, reviewInput());
+    await core.eraseReview(tenant.id, erased.reviewId);
+    for (const reviewId of [kept.reviewId, erased.reviewId]) {
+      await pool.query(
+        `insert into review_onsite_verification (id, tenant_id, review_id, token_hash, email_hmac, expires_at)
+         values (gen_random_uuid(), $1, $2, $3, $4, now() + interval '1 day')`,
+        [tenant.id, reviewId, randomBytes(32), randomBytes(32)],
+      );
+    }
+
+    await pool.query("delete from schema_migrations where name = $1", [R2_HARDENING_MIGRATION]);
+    await expectMigrationStage(pool, [R2_HARDENING_MIGRATION]);
+
+    const { rows } = await pool.query<{ review_id: string }>(
+      "select review_id from review_onsite_verification where tenant_id = $1",
+      [tenant.id],
+    );
+    expect(rows).toEqual([{ review_id: kept.reviewId }]);
+    const checks = await pool.query<{ conname: string; convalidated: boolean }>(
+      `select conname, convalidated from pg_constraint where conname = any($1) order by conname`,
+      [["product_answer_author_kind_check", "product_question_asker_email_key"]],
+    );
+    expect(checks.rows).toEqual([
+      { conname: "product_answer_author_kind_check", convalidated: true },
+      { conname: "product_question_asker_email_key", convalidated: true },
+    ]);
+  });
+
   it("enables and forces row level security on every public table but the migration log and tenant", async () => {
     const { rows } = await appPool.query<{
       name: string;
@@ -358,7 +420,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
          and c.relname not in ('schema_migrations', 'tenant')
        order by c.relname`,
     );
-    expect(rows).toHaveLength(97);
+    expect(rows).toHaveLength(104);
     expect(rows.filter((row) => !row.enabled || !row.forced || !row.active)).toEqual([]);
   });
 

@@ -184,6 +184,8 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       const flow = createShopifyFlowActionService({
         pool: w.pool,
         clock: w.clock,
+        keyring,
+        senderHmacSecret: "flow-action-sender-hmac-secret-32-bytes",
         requests: t.requests,
         incentives: t.incentives,
         qaAndAi: {
@@ -221,6 +223,8 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
       const actions = createShopifyFlowActionService({
         pool,
         clock: w.clock,
+        keyring,
+        senderHmacSecret: "flow-action-sender-hmac-secret-32-bytes",
         requests: {
           async handleOrderFulfilled() {
             throw new Error("Unexpected review request");

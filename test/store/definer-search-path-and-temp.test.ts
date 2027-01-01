@@ -18,12 +18,30 @@ const GRANT_SCRIPT = readFileSync(
 );
 
 const EXPECTED_DEFINERS = [
+  "public.claim_api_replay_nonce(p_scope text, p_nonce_hash bytea, p_expires_at timestamp with time zone, p_now timestamp with time zone)",
+  "public.lookup_onsite_verification_tenant(p_token_hash bytea)",
+  "public.prune_api_replay_nonces(p_before timestamp with time zone, p_limit integer)",
   "public.resolve_feed_token(p_token_hash text, p_channel text, p_now timestamp with time zone)",
   "public.resolve_installed_commerce_tenant(p_org_key text, p_org_uuid uuid)",
   "public.resolve_installed_shopify_tenant(p_shop_domain text)",
   "public.resolve_shopify_tenant_by_identity(p_shop_id text, p_shop_domain text)",
   "public.resolve_video_asset_tenant(p_provider text, p_external_asset_id text)",
   "public.shared_readable_products()",
+] as const;
+
+const HARDENED_BY_0032 = [
+  "resolve_feed_token",
+  "resolve_installed_commerce_tenant",
+  "resolve_installed_shopify_tenant",
+  "resolve_shopify_tenant_by_identity",
+  "resolve_video_asset_tenant",
+  "shared_readable_products",
+] as const;
+
+const ADDED_BY_0071 = [
+  "claim_api_replay_nonce",
+  "lookup_onsite_verification_tenant",
+  "prune_api_replay_nonces",
 ] as const;
 
 interface ParsedDefiner {
@@ -60,14 +78,9 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
   describe("static migration and grant-script audit", () => {
     it("pins every SECURITY DEFINER function's final migration definition to search_path = pg_catalog, pg_temp and row_security = off", () => {
       const latest = collectFinalDefinerHeaders();
-      expect([...latest.keys()].toSorted()).toEqual([
-        "resolve_feed_token",
-        "resolve_installed_commerce_tenant",
-        "resolve_installed_shopify_tenant",
-        "resolve_shopify_tenant_by_identity",
-        "resolve_video_asset_tenant",
-        "shared_readable_products",
-      ]);
+      expect([...latest.keys()].toSorted()).toEqual(
+        [...HARDENED_BY_0032, ...ADDED_BY_0071].toSorted(),
+      );
 
       for (const def of latest.values()) {
         const searchPathMatches = [...def.header.matchAll(/\bset\s+search_path\s*=\s*([^\n;]+)/gi)];
@@ -92,10 +105,14 @@ describe("SECURITY DEFINER search_path and database TEMPORARY hardening (migrati
         readFileSync(join(MIGRATIONS_DIR, MIGRATION_0032), "utf8"),
       );
       expect(migration0032).toMatch(/revoke\s+all\s+on\s+function[\s\S]*from\s+public\s*;/i);
-      for (const name of latest.keys()) {
+      for (const name of HARDENED_BY_0032) {
         expect(migration0032, `${MIGRATION_0032} must mention ${name}`).toContain(
           `public.${name}(`,
         );
+      }
+      const grantScript = stripSqlComments(GRANT_SCRIPT);
+      for (const name of latest.keys()) {
+        expect(grantScript, `grant-app-role.sql must grant ${name}`).toContain(`public.${name}(`);
       }
       expect(migration0032).toMatch(/revoke\s+temporary\s+on\s+database\s+%I\s+from\s+public/i);
       expect(migration0032).toMatch(

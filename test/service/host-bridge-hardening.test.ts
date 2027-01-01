@@ -16,7 +16,11 @@ import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
-import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
+import {
+  createHostWebhookBridge,
+  type CustomerDataExport,
+  type HostWebhookBridgeDeps,
+} from "../../src/service/host-bridge.ts";
 import type { ResolveShopSession } from "../../src/service/host-rating-adapters.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import {
@@ -182,6 +186,7 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
       readonly billing?: ReturnType<typeof createBillingService>;
       readonly resolveShopSession?: ResolveShopSession;
       readonly fetchImpl?: typeof fetch;
+      readonly dataRequests?: Pick<HostWebhookBridgeDeps, "keyring" | "onDataRequest" | "log">;
     } = {},
   ) {
     const host = shopifyHost({
@@ -202,6 +207,7 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
       ...(options.billing ? { billing: options.billing, billingTestMode: false } : {}),
       ...(options.resolveShopSession ? { resolveShopSession: options.resolveShopSession } : {}),
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...options.dataRequests,
       ...webhookLedgers(w),
     });
   }
@@ -1044,6 +1050,100 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
 
       expect(first).toMatchObject({ status: 200, outcome: "processed" });
       expect(replay).toMatchObject({ status: 200, outcome: "stale", detail: "body_seen" });
+    });
+  });
+
+  describe("customers/data_request export", () => {
+    const dataRequest = (shop: string, webhookId: string, requestId: number) => ({
+      topic: "customers/data_request",
+      shopDomain: shop,
+      webhookId,
+      body: {
+        shop_id: 1,
+        shop_domain: shop,
+        customer: { id: 8801, email: "Ada@Example.com" },
+        orders_requested: [],
+        data_request: { id: requestId },
+      },
+    });
+
+    it("finds the customer's guest reviews by email, leaves other customers out, and logs counts only", async () => {
+      const shop = "data-request-export.myshopify.com";
+      const { id: tenantId } = await w.tenant(shop);
+      const own = await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          author: { customerId: "8801", displayName: "Ada", email: "ada@example.com" },
+          order: { orderId: "order-ada-1", lineItemId: "li-1" },
+        }),
+      );
+      w.clock.advance(1000);
+      const guest = await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          content: { title: "Guest checkout", body: "Bought without an account.", rating: 3 },
+          author: { displayName: "A.", email: "ada@example.com" },
+          order: { orderId: "order-ada-guest", lineItemId: "li-2" },
+        }),
+      );
+      await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          author: { customerId: "8802", displayName: "Bo", email: "bo@example.com" },
+          order: { orderId: "order-bo", lineItemId: "li-3" },
+        }),
+      );
+      const exports: CustomerDataExport[] = [];
+      const lines: string[] = [];
+      const bridge = shopifyBridge({
+        dataRequests: {
+          keyring,
+          onDataRequest: async (dataExport) => void exports.push(dataExport),
+          log: (line) => lines.push(line),
+        },
+      });
+
+      const res = await deliver(bridge, dataRequest(shop, "wh-data-request-1", 31));
+      expect(res).toMatchObject({ status: 200, outcome: "processed" });
+      expect(exports).toHaveLength(1);
+      expect(exports[0]).toMatchObject({ tenantId, customerId: "8801", dataRequestId: "31" });
+      expect(exports[0]!.reviews.map((review) => [review.id, review.title])).toEqual([
+        [own.reviewId, "Nice mug"],
+        [guest.reviewId, "Guest checkout"],
+      ]);
+      expect(lines.map((line) => JSON.parse(line))).toEqual([
+        {
+          event: "customers_data_request.compiled",
+          tenantId,
+          dataRequestId: "31",
+          delivered: true,
+          counts: {
+            reviews: 2,
+            questions: 0,
+            answers: 0,
+            sampling: 0,
+            reviewRequests: 0,
+            optOuts: 0,
+          },
+        },
+      ]);
+      expect(lines.join()).not.toMatch(/ada@example\.com/i);
+    });
+
+    it("fails the delivery when the export sink fails, so the host sends it again", async () => {
+      const shop = "data-request-sink-down.myshopify.com";
+      await w.tenant(shop);
+      const bridge = shopifyBridge({
+        dataRequests: {
+          keyring,
+          onDataRequest: async () => {
+            throw new Error("export store unavailable");
+          },
+          log: () => {},
+        },
+      });
+      const res = await deliver(bridge, dataRequest(shop, "wh-data-request-2", 32));
+      expect(res.status).toBeGreaterThanOrEqual(500);
     });
   });
 

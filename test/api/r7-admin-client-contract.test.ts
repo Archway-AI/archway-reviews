@@ -10,6 +10,7 @@ import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createMemoryCouponProvider } from "../../src/service/incentives.ts";
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
+import { saveDataRequestExport } from "../../src/store/data-request-exports.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -146,7 +147,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
         modelId: "contract-model",
       }),
     });
-    app = createReviewsAppHandler(deps);
+    app = createReviewsAppHandler({
+      ...deps,
+      orderBackfill: {
+        run: async () => ({
+          ordersScanned: 0,
+          ordersStored: 0,
+          requestsScheduled: 0,
+          nextCursor: null,
+          windowTruncated: false,
+          truncatedOrders: 0,
+        }),
+      },
+    });
     const shop = `contract-${randomUUID()}.myshopify.com`;
     const tenant = await deps.core.createTenant({ host: "shopify", shopKey: shop });
     const target = await deps.core.createTenant({
@@ -289,6 +302,33 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       (await same(client.listDecidedReviews(options))).items.map((row) => row.id),
     );
     expect(await same(other.exportReviewRows(options))).toEqual([]);
+    const header =
+      "review_id,product_id,product_title,state,rating,verified_buyer,author_display_name," +
+      "title,body,submitted_at,published_at,reply_body,reply_posted_at,helpful_yes,helpful_no," +
+      "media_urls\r\n";
+    const csv = await client.exportReviewsCsv(options);
+    expect(csv.startsWith(header)).toBe(true);
+    expect(csv.endsWith("\r\n")).toBe(true);
+    expect(
+      csv
+        .slice(header.length)
+        .split("\r\n")
+        .slice(0, -1)
+        .map((line) => line.split(",")[0]),
+    ).toEqual(index.map((row) => row.id));
+    expect(csv).not.toContain("sam@example.com");
+    expect(await other.exportReviewsCsv(options)).toBe(header);
+  });
+
+  it("W2-A sends a one-off review request through the default requester", async () => {
+    const input = { to: "buyer@example.com", productId: "mug", orderId: "1001" };
+    const sent = await same(client.sendManualReviewRequest(input));
+    expect(sent.requestId).not.toBe("");
+    expect(await same(client.sendManualReviewRequest(input))).toEqual({
+      requestId: sent.requestId,
+      status: "duplicate",
+      queued: false,
+    });
   });
 
   it("round-trips a team note without adding a public response", async () => {
@@ -540,6 +580,29 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(tested).toMatchObject({ ok: true, statusCode: 200, shadow: false });
     await same(client.listIntegrationDeliveries({ kind: "klaviyo", limit: 10 }), "deliveries");
     await same(client.listFlowActionRuns({ limit: 10 }), "runs");
+    const flowDeliveryId = randomUUID();
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        `insert into shopify_flow_delivery
+           (id, tenant_id, event_id, handle, payload_json, status, attempts, next_attempt_at, last_error, created_at)
+         values ($1, $2, $3, 'review-published', $4::jsonb, 'failed', 2, $5, 'timeout', $5)`,
+        [
+          flowDeliveryId,
+          tenantId,
+          `contract-flow-${flowDeliveryId}`,
+          JSON.stringify({ "Review ID": ids.published }),
+          w.clock.now(),
+        ],
+      ),
+    );
+    const flowDeliveries = await same(client.listFlowDeliveries({ limit: 10 }), "deliveries");
+    expect(flowDeliveries.find((d) => d.id === flowDeliveryId)).toMatchObject({
+      id: flowDeliveryId,
+      trigger: "review-published",
+      reviewId: ids.published,
+    });
+    const replayedFlow = await same(client.replayFlowDelivery(flowDeliveryId));
+    expect(replayedFlow).toMatchObject({ ok: true, id: flowDeliveryId, status: "pending" });
     await same(client.deleteIntegration("klaviyo"));
   });
 
@@ -567,6 +630,10 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(other.acceptIncomingShare(share.id));
     await same(other.revokeIncomingShare(share.id));
     await same(client.revokeProductGroupShare("mugs", share.id));
+    expect(await same(client.deleteGroup("mugs"))).toEqual({ deleted: true, productIds: ["mug"] });
+    const left = await same(client.listProductGroups(), "groups");
+    expect(left.map((group) => group.groupKey)).not.toContain("mugs");
+    await expect(client.deleteGroup("mugs")).rejects.toMatchObject({ status: 404 });
   });
 
   it("decodes feeds, retail syndication and Shop app ingest", async () => {
@@ -729,6 +796,77 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     const replies = await client.listReviewReplies(reviewId, { limit: 10 });
     expect(replies.total).toBe(1);
     expect(replies.items.map((reply) => reply.id)).toEqual([accepted.id]);
+  });
+
+  it("matches the privacy export, order backfill and SMS credential routes", async () => {
+    const saved = await saveDataRequestExport(w.pool, {
+      tenantId,
+      shopifyDataRequestId: "dr-contract-1",
+      payload: { shop: "contract", reviews: [] },
+      reviewCount: 0,
+      questionCount: 0,
+      samplingCount: 0,
+      createdAt: w.clock.now(),
+      expiresAt: new Date(w.clock.now().getTime() + 30 * DAY),
+    });
+    const list = await client.listDataRequestExports({ limit: 10 });
+    expect(list.exports.some((row) => row.id === saved.id)).toBe(true);
+    const raw = await client.getDataRequestExport(saved.id);
+    expect(JSON.parse(raw)).toEqual({ shop: "contract", reviews: [] });
+    const backfill = await same(
+      client.runOrderBackfill({ mode: "evidence_only", lookbackDays: 30 }),
+    );
+    expect(backfill.ordersScanned).toBe(0);
+    const sms = await same(
+      client.saveSmsCredentials({
+        provider: "twilio",
+        accountSid: `AC${"a".repeat(32)}`,
+        authToken: "b".repeat(32),
+        senderNumbers: ["+14155550199"],
+      }),
+    );
+    expect(sms).toMatchObject({ provider: "twilio" });
+  });
+
+  it("decodes cutover activation, overlap remoderation and reconnect refusal", async () => {
+    const cutover = await same(
+      client.activateCutover({
+        confirmIncumbentDisabled: true,
+        enableMetafieldSync: true,
+        enableRequests: false,
+      }),
+    );
+    expect(cutover).toMatchObject({
+      ok: true,
+      metafieldSyncEnabled: true,
+      requestsEnabled: false,
+    });
+    const first = [
+      "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status",
+      "rm-1,101,mug,5,Nice,First text,Ana,2026-11-01T10:00:00Z,published",
+      "rm-2,101,mug,4,Good,Second text,Ben,2026-11-02T10:00:00Z,published",
+    ].join("\n");
+    const second = [
+      "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status",
+      "rm-1,101,mug,5,Nice,Updated first text,Ana,2026-11-01T10:00:00Z,published",
+      "rm-2,101,mug,4,Good,Updated second text,Ben,2026-11-02T10:00:00Z,published",
+    ].join("\n");
+    await client.runImport({ format: "judgeme", payload: first });
+    const overlap = await client.runImport({ format: "judgeme", payload: second });
+    expect(overlap.counts.remoderationOpened).toBe(2);
+    const page = await same(client.listRemoderation({ limit: 10, offset: 0 }));
+    expect(page.totalOpen).toBe(2);
+    expect(page.items).toHaveLength(2);
+    const [firstItem, secondItem] = page.items;
+    const single = await same(client.resolveRemoderation(firstItem!.id, "keep_existing"));
+    expect(single).toMatchObject({
+      ok: true,
+      id: firstItem!.id,
+      resolution: "keep_existing",
+    });
+    const bulk = await same(client.bulkResolveRemoderation([secondItem!.id], "accept_incoming"));
+    expect(bulk).toMatchObject({ ok: true, resolved: 1 });
+    await expect(client.reconnectHost()).rejects.toMatchObject({ status: 404 });
   });
 
   it("exercised every JSON endpoint of the client", () => {

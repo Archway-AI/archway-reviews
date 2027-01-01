@@ -645,7 +645,8 @@ describe("<archway-floating-tab>", () => {
     expect(el.isOpen).toBe(true);
     expect(all(el, "[part=list] [part=report]")).toHaveLength(2);
     expect(one(el, "[part=summary]").textContent).toContain("12 reviews");
-    expect(one(el, "h2").textContent).toBe("Store reviews");
+    // A product's drawer says so instead of "Store reviews".
+    expect(one(el, "h2").textContent).toBe("Product reviews");
     expect(root(el).querySelector("[part=histogram]")).toBeNull();
     expect(all(el, "[part=list] .ar-card")).toHaveLength(2);
     expect(all(el, "[part=list] [part=vote-up]").length).toBe(2);

@@ -5,6 +5,7 @@ import { BillingPanel } from "./settings/BillingPanel.tsx";
 import { ConfigPanel } from "./settings/ConfigPanel.tsx";
 import { IntegrationsPanel } from "./settings/IntegrationsPanel.tsx";
 import { ModerationPanel } from "./settings/ModerationPanel.tsx";
+import { PrivacyPanel } from "./settings/PrivacyPanel.tsx";
 import { SetupPanel } from "./settings/SetupPanel.tsx";
 
 export function SettingsView() {
@@ -20,6 +21,7 @@ export function SettingsView() {
           moderation: <ModerationPanel />,
           integrations: <IntegrationsPanel />,
           billing: <BillingPanel />,
+          privacy: <PrivacyPanel />,
           config: <ConfigPanel />,
         }}
       />

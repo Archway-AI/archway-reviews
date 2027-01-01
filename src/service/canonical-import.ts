@@ -91,6 +91,7 @@ interface ExistingReviewState {
 interface ExistingReviewRow {
   readonly id: string;
   readonly importKey: string | null;
+  readonly refSource: string | null;
   readonly refSourceId: string | null;
   readonly state: PublicationState;
   readonly subjectKind: "product" | "store";
@@ -213,16 +214,19 @@ const MATCHED = `with matched as (
   union
   select ref.review_id as id
   from review_external_ref ref
+  join unnest($3::text[], $4::text[]) as named(source, source_id)
+    on ref.source = named.source and ref.source_id = named.source_id
   where ref.tenant_id = $1
-    and ref.source = 'import_okendo'
-    and ref.source_id = any($3::text[])
 )`;
+
+/** One map key per old-app reference: the same ID from two vendors names two reviews. */
+const externalKey = (source: string, sourceId: string): string => `${source}\0${sourceId}`;
 
 async function loadExistingReviews(
   db: Db,
   tenantId: string,
   importKeys: readonly string[],
-  externalIds: readonly string[],
+  refs: readonly { readonly source: string; readonly sourceId: string }[],
   lock: boolean,
 ): Promise<{
   readonly byImportKey: Map<string, ExistingReviewState>;
@@ -230,9 +234,15 @@ async function loadExistingReviews(
 }> {
   const byImportKey = new Map<string, ExistingReviewState>();
   const byExternalId = new Map<string, ExistingReviewState>();
-  if (importKeys.length === 0 && externalIds.length === 0) {
+  if (importKeys.length === 0 && refs.length === 0) {
     return { byImportKey, byExternalId };
   }
+  const params = [
+    tenantId,
+    importKeys,
+    refs.map((ref) => ref.source),
+    refs.map((ref) => ref.sourceId),
+  ];
 
   // On its own, ahead of the read: a query sees no decision that was saved while it waited for a lock.
   if (lock) {
@@ -240,7 +250,7 @@ async function loadExistingReviews(
       `${MATCHED}
        select r.id from matched m join review r on r.tenant_id = $1 and r.id = m.id
        order by r.id for update of r`,
-      [tenantId, importKeys, externalIds],
+      params,
     );
   }
 
@@ -249,6 +259,7 @@ async function loadExistingReviews(
      select
        r.id,
        r.import_key as "importKey",
+       ref.source as "refSource",
        ref.source_id as "refSourceId",
        r.state::text as state,
        r.subject_kind::text as "subjectKind",
@@ -283,10 +294,11 @@ async function loadExistingReviews(
      join review r
        on r.tenant_id = $1 and r.id = m.id
      left join review_external_ref ref
-       on ref.tenant_id = r.tenant_id and ref.review_id = r.id and ref.source = 'import_okendo'
+       on ref.tenant_id = r.tenant_id and ref.review_id = r.id
+         and ref.source = any($3::text[])
      left join review_revision rev
        on rev.tenant_id = r.tenant_id and rev.review_id = r.id and rev.n = r.current_revision`,
-    [tenantId, importKeys, externalIds],
+    params,
   );
 
   const byId = new Map<string, ExistingReviewState>();
@@ -297,7 +309,8 @@ async function loadExistingReviews(
       byId.set(row.id, state);
     }
     if (row.importKey !== null) byImportKey.set(row.importKey, state);
-    if (row.refSourceId !== null) byExternalId.set(row.refSourceId, state);
+    if (row.refSource !== null && row.refSourceId !== null)
+      byExternalId.set(externalKey(row.refSource, row.refSourceId), state);
   }
   return { byImportKey, byExternalId };
 }
@@ -369,8 +382,14 @@ export function createCanonicalImportService(
     }
 
     const importKeys = [...new Set(validated.map((r) => r.importKey))];
-    const externalIds = [...new Set(validated.map((r) => r.externalId))];
-    const refs = externalIds.map((sourceId) => ({ source: "import_okendo", sourceId }));
+    const refs = [
+      ...new Map(
+        validated.map((r) => [
+          externalKey(r.reviewSource, r.externalId),
+          { source: r.reviewSource, sourceId: r.externalId },
+        ]),
+      ).values(),
+    ];
 
     const runInTx = async (db: Db): Promise<CanonicalImportSummary> => {
       if (dryRun) {
@@ -407,13 +426,13 @@ export function createCanonicalImportService(
         db,
         tenantId,
         importKeys,
-        externalIds,
+        refs,
         !dryRun,
       );
 
       const erased = (item: NormalizedCanonicalReview) =>
         byImportKey.get(item.importKey)?.state === "erased" ||
-        byExternalId.get(item.externalId)?.state === "erased" ||
+        byExternalId.get(externalKey(item.reviewSource, item.externalId))?.state === "erased" ||
         tombstones.importKeys.has(item.importKey) ||
         tombstones.refs.has(`${item.reviewSource}\0${item.externalId}`);
       // A stale record can still name its product, but an erased one must have no effect.
@@ -467,7 +486,7 @@ export function createCanonicalImportService(
         authorDisplayName: string | null;
         authorEmailHmac: string | null;
         authorEmailKeyId: string | null;
-        readonly source: "import_okendo";
+        readonly source: NormalizedCanonicalReview["reviewSource"];
         verificationStatus: "verified_buyer" | "unverified";
         verificationMethod: "order_match" | "none";
         verifiedAtIso: string | null;
@@ -573,7 +592,9 @@ export function createCanonicalImportService(
         }
 
         const confirmed = purchases.has(item);
-        const existing = byImportKey.get(item.importKey) ?? byExternalId.get(item.externalId);
+        const existing =
+          byImportKey.get(item.importKey) ??
+          byExternalId.get(externalKey(item.reviewSource, item.externalId));
         const effectiveCreatedIso =
           item.sourceCreatedAt?.isoMicros ?? item.sourceUpdatedAt?.isoMicros ?? nowUtc.isoMicros;
         const effectiveUpdatedIso =
@@ -742,7 +763,7 @@ export function createCanonicalImportService(
             decidedHere: false,
           };
           byImportKey.set(item.importKey, insertedState);
-          byExternalId.set(item.externalId, insertedState);
+          byExternalId.set(externalKey(item.reviewSource, item.externalId), insertedState);
           created += 1;
           continue;
         }
@@ -1015,7 +1036,7 @@ export function createCanonicalImportService(
           existing.latestRating = item.content.rating;
         }
         byImportKey.set(item.importKey, existing);
-        byExternalId.set(item.externalId, existing);
+        byExternalId.set(externalKey(item.reviewSource, item.externalId), existing);
         updated += 1;
       }
 

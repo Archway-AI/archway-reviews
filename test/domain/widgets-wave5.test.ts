@@ -47,9 +47,9 @@ describe("review media", () => {
       },
     ]);
     expect(html).toContain(
-      '<video controls preload="metadata" playsinline><source src="https://video.example.com/ready.m3u8?a=1&amp;b=2" type="application/vnd.apple.mpegurl"><source src="/raw.mp4?a=3&amp;b=4"></video>',
+      '<video controls preload="metadata" playsinline><source src="https://video.example.com/ready.m3u8?a=1&amp;b=2" type="application/vnd.apple.mpegurl"><source src="/raw.mp4?a=3&amp;b=4" type="video/mp4"></video>',
     );
-    expect(html).toContain('playsinline><source src="/fallback.mp4"></video>');
+    expect(html).toContain('playsinline><source src="/fallback.mp4" type="video/mp4"></video>');
     expect(html).toContain(
       'playsinline><source src="/only.m3u8" type="application/vnd.apple.mpegurl"></video>',
     );
@@ -68,6 +68,21 @@ describe("review media", () => {
     expect(html.match(/<source /g)).toHaveLength(1);
   });
 
+  it("adds the MP4 rendition after HLS so browsers without HLS still play it", () => {
+    const hls = "https://video.example.com/ready.m3u8";
+    const html = renderReviewListHtml([
+      {
+        ...review,
+        media: [
+          { ...media, playbackUrl: hls, url: hls, mp4Url: "https://video.example.com/ready.mp4" },
+        ],
+      },
+    ]);
+    expect(html).toContain(
+      `playsinline><source src="${hls}" type="application/vnd.apple.mpegurl"><source src="https://video.example.com/ready.mp4" type="video/mp4"></video>`,
+    );
+  });
+
   it("escapes video, poster and image URLs", () => {
     const html = renderReviewsListHtml([
       {
@@ -83,7 +98,7 @@ describe("review media", () => {
       },
     ]);
     expect(html).toContain(
-      '<video controls preload="metadata" playsinline poster="/preview&quot; onerror=&quot;bad"><source src="https://example.com/mug.mp4?x=&quot;&amp;y=2"></video>',
+      '<video controls preload="metadata" playsinline poster="/preview&quot; onerror=&quot;bad"><source src="https://example.com/mug.mp4?x=&quot;&amp;y=2" type="video/mp4"></video>',
     );
     expect(html).toContain('<img loading="lazy" src="/mug&lt;1&gt;.jpg"');
   });
@@ -196,10 +211,9 @@ it("emits script-safe FAQPage JSON only for answered published questions", () =>
       {
         "@type": "Question",
         name: "Microwave safe? " + injection,
-        acceptedAnswer: [
-          { "@type": "Answer", text: "Yes. " + injection },
-          { "@type": "Answer", text: "Works well." },
-        ],
+        // One accepted answer object, never a list (Google rejects an array here).
+        answerCount: 2,
+        acceptedAnswer: { "@type": "Answer", text: "Yes. " + injection },
       },
     ],
   });

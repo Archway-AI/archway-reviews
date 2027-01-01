@@ -1,0 +1,23 @@
+# Shopify Flow trigger emitted by Archway Reviews. One extension per directory: Shopify CLI applies
+# the top-level [settings] to every [[extensions]] entry in a file.
+#
+# FTC 16 CFR 465.7: no trigger carries a star rating, score or sentiment. Flow can branch on
+# verification, incentive disclosure and experiment assignment, never on how positive a review
+# is, so a merchant cannot build "publish / request / reward only happy reviewers" workflows.
+api_version = "2026-10"
+
+[[extensions]]
+name = "Product question submitted"
+type = "flow_trigger"
+handle = "question-submitted"
+description = "A shopper asked a question about a product."
+
+[settings]
+
+  [[settings.fields]]
+  type = "product_reference"
+
+  [[settings.fields]]
+  type = "single_line_text_field"
+  key = "Question ID"
+  description = "Archway Reviews question ID."

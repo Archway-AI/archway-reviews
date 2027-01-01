@@ -16,6 +16,7 @@ import {
   isIntegrationKind,
   parseIntegrationSettings,
   planIntegrationDeliveries,
+  SUBJECT_EMAIL_KINDS,
   type IntegrationAction,
   type IntegrationEvent,
   type IntegrationKind,
@@ -26,7 +27,12 @@ import {
 } from "../domain/ecosystem-integrations.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
+import {
+  decryptTenantText,
+  encryptTenantText,
+  type KeyPurpose,
+  type Keyring,
+} from "../domain/keyring.ts";
 import { nextWebhookRetryAt, type RetryAfter } from "../domain/outbound-webhooks.ts";
 import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
@@ -49,12 +55,13 @@ import type {
   DeliveryPreparation,
   ReviewSubject,
 } from "./integration-handlers.ts";
+import { isNativeLoyaltyAwardUrl } from "./loyalty-incentives.ts";
 import { klaviyoEventHandler, klaviyoProfileHandler, klaviyoTestCall } from "./klaviyo-sync.ts";
 import {
   createDispatchLookup,
   createPinnedHttpsTransport,
   defaultResolveHostIps,
-  selectPinnedIp,
+  selectPinnedIps,
   type PinnedHttpsTransport,
 } from "./pinned-https.ts";
 import { SHADOW_RESOLVE_HOST_IPS, createShadowIntegrationTransport } from "./shadow-fence.ts";
@@ -137,8 +144,16 @@ type SendResult =
   | { readonly kind: "refused"; readonly error: string }
   | { readonly kind: "failed"; readonly error: "timeout" | "network_error" };
 
+/** The keyring purposes a buyer or asker address is sealed under. */
+type SealedAddressPurpose = Extract<KeyPurpose, "order_pii" | "sampling_pii">;
+
 type Destination =
-  | { readonly kind: "pinned"; readonly url: URL; readonly pinnedIp: string }
+  | {
+      readonly kind: "pinned";
+      readonly url: URL;
+      readonly pinnedIp: string;
+      readonly pinnedIps: readonly string[];
+    }
   | Exclude<SendResult, { kind: "status" }>;
 
 const DEFAULT_HANDLERS: Partial<Record<IntegrationAction, DeliveryHandler>> = {
@@ -147,13 +162,16 @@ const DEFAULT_HANDLERS: Partial<Record<IntegrationAction, DeliveryHandler>> = {
   "helpdesk.ticket": helpdeskTicketHandler,
 };
 
-/** The one request that proves each kind's settings and credential work. */
+/**
+ * The one request that proves each kind's settings and credential work. Null when the settings
+ * name nowhere to send it: a native-only loyalty connector has no webhook endpoint.
+ */
 const TEST_CALLS: {
   readonly [K in IntegrationKind]: (
     settings: IntegrationSettingsByKind[K],
     credential: string,
     now: Date,
-  ) => DeliveryHttpCall;
+  ) => DeliveryHttpCall | null;
 } = {
   klaviyo: (_settings, credential) => klaviyoTestCall(credential),
   zendesk: (settings, credential, now) => helpdeskTestCall("zendesk", settings, credential, now),
@@ -161,15 +179,17 @@ const TEST_CALLS: {
   archway_helpdesk: (settings, credential, now) =>
     helpdeskTestCall("archway_helpdesk", settings, credential, now),
   loyalty: (settings: LoyaltySettings, credential, now) =>
-    signedArchwayCall({
-      url: settings.endpointUrl,
-      secret: credential,
-      eventId: `connection-test:${now.getTime()}`,
-      topic: "connection.test",
-      userAgent: LOYALTY_USER_AGENT,
-      now,
-      payload: { type: "connection.test" },
-    }),
+    settings.endpointUrl === null
+      ? null
+      : signedArchwayCall({
+          url: settings.endpointUrl,
+          secret: credential,
+          eventId: `connection-test:${now.getTime()}`,
+          topic: "connection.test",
+          userAgent: LOYALTY_USER_AGENT,
+          now,
+          payload: { type: "connection.test" },
+        }),
 };
 
 const BODY_KEYS = new Set(["enabled", "settings", "credential"]);
@@ -243,11 +263,53 @@ async function resolveDestination(
     // A DNS failure is usually transient, so it is retried with backoff, not dead-lettered.
     return { kind: "failed", error: "network_error" };
   }
-  const pinnedIp = selectPinnedIp(ips);
-  if (!pinnedIp) return { kind: "refused", error: "ssrf_rejected:private_ip" };
-  return { kind: "pinned", url: checked.url, pinnedIp };
+  const pinnedIps = selectPinnedIps(ips);
+  const pinnedIp = pinnedIps?.[0];
+  if (!pinnedIps || !pinnedIp) return { kind: "refused", error: "ssrf_rejected:private_ip" };
+  return { kind: "pinned", url: checked.url, pinnedIp, pinnedIps };
 }
 
+/**
+ * The review's sealed buyer address: its order's, or, when no order row exists, the sampling
+ * recipient's that wrote it. An onsite review stores only an email HMAC, so it has none.
+ */
+async function sealedBuyerAddress(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  orderId: string | null,
+): Promise<{
+  readonly purpose: SealedAddressPurpose;
+  readonly sealed: store.SealedCredential;
+  readonly emailHmac: string | null;
+  readonly customerId: string | null;
+} | null> {
+  const order = orderId ? await readRequestOrder(db, tenantId, orderId) : undefined;
+  if (order) {
+    if (order.revokedAt || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+      return null;
+    }
+    return {
+      purpose: "order_pii",
+      sealed: { ciphertext: order.recipientEmailEnc, keyId: order.recipientEmailEncKeyId },
+      emailHmac: order.emailHmac,
+      customerId: order.customerId,
+    };
+  }
+  const { rows } = await db.query<{ ciphertext: string; keyId: string; emailHmac: string }>(
+    `select email_enc as ciphertext, email_enc_key_id as "keyId", email_hmac as "emailHmac"
+     from sampling_recipient
+     where tenant_id = $1 and review_id = $2 and email_enc is not null
+       and opted_out_at is null
+     order by submitted_at desc nulls last, id
+     limit 1`,
+    [tenantId, reviewId],
+  );
+  const recipient = rows[0];
+  if (!recipient) return null;
+  const { ciphertext, keyId, emailHmac } = recipient;
+  return { purpose: "sampling_pii", sealed: { ciphertext, keyId }, emailHmac, customerId: null };
+}
 export type IntegrationDeliveryService = ReturnType<typeof createIntegrationDeliveryService>;
 
 export function createIntegrationDeliveryService(deps: IntegrationDeliveryServiceDeps) {
@@ -284,6 +346,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
       const { status, retryAfter } = await transport({
         url: target.url,
         pinnedIp: target.pinnedIp,
+        pinnedIps: target.pinnedIps,
         method: call.method,
         headers: call.headers,
         body: call.body,
@@ -300,7 +363,11 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     }
   }
 
-  function decryptOrNull(tenantId: string, purpose: "order_pii", sealed: store.SealedCredential) {
+  function decryptOrNull(
+    tenantId: string,
+    purpose: SealedAddressPurpose,
+    sealed: store.SealedCredential,
+  ) {
     try {
       return decryptTenantText(keyring, tenantId, purpose, sealed.keyId, sealed.ciphertext);
     } catch {
@@ -352,17 +419,12 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     if (!review) return null;
     const subject = { reviewId, ...review, erased: review.state === "erased" };
     const none = { ...subject, email: null, suppressed: false };
-    if (subject.erased || !review.orderId) return none;
-    const order = await readRequestOrder(db, tenantId, review.orderId);
-    if (!order || order.revokedAt || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
-      return none;
-    }
-    const email = decryptOrNull(tenantId, "order_pii", {
-      ciphertext: order.recipientEmailEnc,
-      keyId: order.recipientEmailEncKeyId,
-    });
+    if (subject.erased) return none;
+    const buyer = await sealedBuyerAddress(db, tenantId, reviewId, review.orderId);
+    if (!buyer) return none;
+    const email = decryptOrNull(tenantId, buyer.purpose, buyer.sealed);
     if (!email || !isSingleEmailAddress(email)) return none;
-    if (await isAddressSuppressed(db, tenantId, email, order)) {
+    if (await isAddressSuppressed(db, tenantId, email, buyer)) {
       return { ...subject, email: null, suppressed: true };
     }
     return { ...subject, email, suppressed: false };
@@ -492,7 +554,10 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         return outcome(retryOrDeadLetter(row, null, sent.error, now));
       case "status": {
         const { status } = sent;
-        if (status >= 200 && status < 300) {
+        if (
+          (status >= 200 && status < 300) ||
+          (status === 409 && isNativeLoyaltyAwardUrl(prepared.call.url))
+        ) {
           return outcome({ status: "delivered", statusCode: status });
         }
         if (status >= 400 && status < 500 && !isRetryableStatus(status)) {
@@ -561,13 +626,12 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     if (email === null || !isSingleEmailAddress(email)) {
       return store.enqueueDeliveries(db, tenantId, planned, now);
     }
-    // Only the Klaviyo rows need the asker's address; every other row is queued without it.
-    const klaviyo = planned.filter((row) => row.connectorKind === "klaviyo");
-    const others = planned.filter((row) => row.connectorKind !== "klaviyo");
+    const needEmail = planned.filter((row) => SUBJECT_EMAIL_KINDS.has(row.connectorKind));
+    const others = planned.filter((row) => !SUBJECT_EMAIL_KINDS.has(row.connectorKind));
     const sealed =
-      klaviyo.length > 0 ? encryptTenantText(keyring, tenantId, "order_pii", email) : null;
+      needEmail.length > 0 ? encryptTenantText(keyring, tenantId, "order_pii", email) : null;
     return (
-      (await store.enqueueDeliveries(db, tenantId, klaviyo, now, sealed)) +
+      (await store.enqueueDeliveries(db, tenantId, needEmail, now, sealed)) +
       (await store.enqueueDeliveries(db, tenantId, others, now))
     );
   }
@@ -680,8 +744,9 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         settings: IntegrationSettings,
         credential: string,
         now: Date,
-      ) => DeliveryHttpCall;
+      ) => DeliveryHttpCall | null;
       const call = build(loaded.connector.settings, credential, clock.now());
+      if (call === null) return connectionResult(null, "endpoint_missing");
       const target = await resolveDestination(
         call,
         createDispatchLookup(resolveHostIps, timeoutMs),

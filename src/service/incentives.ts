@@ -4,6 +4,10 @@ import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+} from "../domain/email-template.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { couponEmail } from "../domain/incentive-program.ts";
@@ -20,6 +24,7 @@ import {
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
+import { assembledSmsCopyIsRatingGated } from "../domain/sms-settings.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
@@ -35,6 +40,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
 
 interface CouponInput {
@@ -519,6 +525,36 @@ export function createIncentiveService(deps: {
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
+        if (program.enabled) {
+          const activePolicy = (await activeRequestPolicy(db, tenantId))?.config;
+          const profilePolicy = (await activeProfileRevision(db, tenantId))?.profile.requestPolicy;
+          const policies = [profilePolicy, activePolicy].filter(
+            (p): p is NonNullable<typeof p> => p !== undefined,
+          );
+          if (policies.length === 0) policies.push(DEFAULT_REQUEST_POLICY);
+          for (const policy of policies) {
+            const emailTpl = policy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+            if (
+              assembledEmailCopyIsRatingGated(
+                emailTpl,
+                policy.senderName,
+                null,
+                program.disclosureText,
+                policy.postalAddress,
+              ) ||
+              (policy.sms?.messageTemplate !== undefined &&
+                assembledSmsCopyIsRatingGated(
+                  policy.sms.messageTemplate,
+                  policy.senderName,
+                  program.disclosureText,
+                ))
+            ) {
+              throw new ReviewError("invalid_command", {
+                reason: "rating_gated_incentive_forbidden",
+              });
+            }
+          }
+        }
         const saved = await store.upsertProgram(db, tenantId, program, clock.now());
         await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
         return saved;
@@ -942,6 +978,8 @@ export interface IncentiveAutomationDeps {
   };
   /** True when the transactional provider reads Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
 }
 
 export interface IncentiveAutomation {
@@ -1171,7 +1209,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       stream: "transactional",
       toEmail,
       fromName: storeName,
-      fromEmail: `reviews@${policy.senderDomain ?? "reviews.archwayai.com"}`,
+      fromEmail: `reviews@${policy.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN}`,
       subject: email.subject,
       html: email.html,
       text: email.text,

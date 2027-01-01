@@ -8,12 +8,14 @@
 //        { reviews, summary, filteredCount, nextCursor, config }
 //   GET  /v1/:pk/reviews?scope=all|store|product&...  same filters but no `q`
 //        { reviews, nextCursor, summary, config }
+//   GET  /v1/:pk/reviews/:id?translateTo                       { review }
 //   POST /v1/:pk/products/ratings-batch                         { productIds }
 //   POST /v1/:pk/reviews/:id/vote                               { vote: "yes" | "no" }
 //   POST /v1/:pk/reviews/:id/report                             { reason, note? }
 //   POST /v1/:pk/reviews          { ..., customAnswers? }  ->  { reviewId, state, uploadToken }
 //   POST /v1/:pk/reviews/:id/media                              (raw file body, x-upload-token)
 //   GET  /v1/public/:pk/products/:id/qa | summary-ai | group-rollup | custom-questions | topics
+//   GET  /v1/public/:pk/products/:id/group-reviews?limit        { reviews: SharedProductReviewItem[] }
 //   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
 //   POST /v1/public/:pk/products/:id/questions
 
@@ -37,6 +39,7 @@ import {
   type ReviewSubmission,
   type Scope,
   type Star,
+  type StudioTheme,
   type Topic,
   type VoteCounts,
 } from "./types.ts";
@@ -92,7 +95,8 @@ export function searchable(text: string): boolean {
   return t.length >= 2 && t.length <= 100 && /[\p{L}\p{N}]/u.test(t);
 }
 
-export interface ReviewsApi {
+/** What the storefront elements use. The forms add the requests in `ReviewsApi`. */
+export interface StorefrontApi {
   readonly config: ApiConfig;
   productReviews(productId: string, options: ListOptions): Promise<ReviewPage>;
   scopedReviews(scope: Exclude<Scope, "product">, options: ListOptions): Promise<ReviewPage>;
@@ -101,12 +105,25 @@ export interface ReviewsApi {
   attributes(productId: string): Promise<AttributeSummary[]>;
   aiSummary(productId: string): Promise<AiSummary | null>;
   groupRollup(productId: string): Promise<GroupRollup | null>;
+  /** Published reviews shared across the product's group (other colorways, sister stores). */
+  groupReviews(productId: string): Promise<Review[]>;
+  /** One published review by id, or null when there is none (a `#review-<id>` deep link). */
+  review(reviewId: string, translateTo?: string | null): Promise<Review | null>;
   topics(productId: string): Promise<Topic[]>;
+  vote(reviewId: string, vote: HelpfulVote): Promise<VoteCounts | null>;
+  report(reviewId: string, reason: string): Promise<void>;
+  /**
+   * A JSON request to the API: GET, or POST with `payload`. Throws `ApiError` on a non-2xx status.
+   * The shopper form requests below call the API through this.
+   */
+  request(path: string, payload?: object, signal?: AbortSignal): Promise<unknown>;
+}
+
+/** The full client: `StorefrontApi` plus the shopper form requests. */
+export interface ReviewsApi extends StorefrontApi {
   customQuestions(productId: string): Promise<CustomQuestion[]>;
   submitReview(input: ReviewSubmission): Promise<SubmitReviewResult>;
   askQuestion(productId: string, input: QuestionSubmission): Promise<void>;
-  vote(reviewId: string, vote: HelpfulVote): Promise<VoteCounts | null>;
-  report(reviewId: string, reason: string): Promise<void>;
   uploadReviewMedia(reviewId: string, file: Blob, uploadToken: string | null): Promise<void>;
 }
 
@@ -116,11 +133,11 @@ export interface ReviewsApi {
 
 type Rec = Record<string, unknown>;
 
-function isRec(value: unknown): value is Rec {
+export function isRec(value: unknown): value is Rec {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function str(value: unknown): string | null {
+export function str(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
@@ -128,12 +145,12 @@ function num(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function count(value: unknown): number {
+export function count(value: unknown): number {
   const n = num(value);
   return n !== null && n > 0 ? Math.floor(n) : 0;
 }
 
-function list<T>(value: unknown, parse: (item: unknown) => T | null): T[] {
+export function list<T>(value: unknown, parse: (item: unknown) => T | null): T[] {
   if (!Array.isArray(value)) return [];
   const out: T[] = [];
   for (const item of value) {
@@ -162,6 +179,7 @@ function parseMedia(value: unknown): ReviewMedia | null {
     kind,
     url: str(value.url),
     playbackUrl: str(value.playbackUrl),
+    mp4Url: str(value.mp4Url),
     posterUrl: str(value.posterUrl),
     width: num(value.width),
     height: num(value.height),
@@ -232,6 +250,22 @@ export function parseReview(value: unknown): Review | null {
   };
 }
 
+/**
+ * A `/group-reviews` row (`SharedProductReviewItem` in src/domain/product-groups.ts). It names the
+ * date `publishedAt`, the author `authorDisplayName` and the product `sourceProductId`; the rest
+ * (disclosures, rating, media, attributes, product title) reads as on a direct product review.
+ */
+export function parseSharedReview(value: unknown): Review | null {
+  return isRec(value)
+    ? parseReview({
+        ...value,
+        submittedAt: value.submittedAt ?? value.publishedAt,
+        authorName: value.authorName ?? value.authorDisplayName,
+        productId: value.productId ?? value.sourceProductId,
+      })
+    : null;
+}
+
 export function parseSummary(value: unknown): RatingSummary {
   const rec = isRec(value) ? value : {};
   const hist = isRec(rec.histogram) ? rec.histogram : {};
@@ -250,6 +284,37 @@ export function parseSummary(value: unknown): RatingSummary {
   };
 }
 
+/** `--ar-*` declarations whose names and values cannot break out of a declaration. */
+const declarations = (vars: Rec): string =>
+  Object.entries(vars)
+    .filter(([k, v]) => /^--ar-[a-z-]+$/.test(k) && /^[\w #,.'-]{1,120}$/.test(String(v)))
+    .map(([k, v]) => `${k}:${v}`)
+    .join(";");
+
+/** Named Studio colors, used when `cssVars` does not carry the same var. */
+const THEME_COLORS =
+  "accentColor:accent starColor:star backgroundColor:bg textColor:fg mutedColor:muted borderColor:border";
+
+/** The Studio theme (`config.theme`), validated value by value. Null when absent. */
+export function parseTheme(value: unknown): StudioTheme | null {
+  if (!isRec(value)) return null;
+  const vars: Rec = {};
+  for (const pair of THEME_COLORS.split(" ")) {
+    const [key = "", name] = pair.split(":");
+    if (/^#[0-9a-f]{6}$/i.test(String(value[key]))) vars[`--ar-${name}`] = value[key];
+  }
+  const radius = num(value.radius ?? value.borderRadiusPx);
+  if (radius !== null && radius >= 0 && radius <= 48) vars["--ar-radius"] = `${radius}px`;
+  const { colorScheme, layout, starStyle } = value;
+  return {
+    vars: declarations({ ...vars, ...(isRec(value.cssVars) ? value.cssVars : {}) }),
+    darkVars: isRec(value.autoDarkCssVars) ? declarations(value.autoDarkCssVars) : "",
+    colorScheme: colorScheme === "dark" || colorScheme === "auto" ? colorScheme : "light",
+    layout: layout === "grid" || layout === "cards" ? layout : "list",
+    starStyle: starStyle === "rounded" ? "circle" : "star",
+  };
+}
+
 function parseDisplay(value: unknown): DisplayConfig {
   if (!isRec(value)) return DEFAULT_DISPLAY;
   const pageSize = num(value.pageSize);
@@ -258,6 +323,7 @@ function parseDisplay(value: unknown): DisplayConfig {
     showPhotos: value.showPhotos !== false,
     pageSize: pageSize !== null && pageSize >= 1 && pageSize <= 50 ? Math.floor(pageSize) : 10,
     richSnippetsProductJsonLd: value.richSnippetsProductJsonLd !== false,
+    theme: parseTheme(value.theme),
   };
 }
 
@@ -398,37 +464,6 @@ function parseRollup(value: unknown): GroupRollup | null {
   };
 }
 
-/** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
-export function parseCustomQuestion(value: unknown): CustomQuestion | null {
-  if (!isRec(value)) return null;
-  const attributeKey = str(value.attributeKey);
-  const label = str(value.label);
-  if (!attributeKey || !label) return null;
-  const base = {
-    attributeKey,
-    label,
-    helpText: str(value.helpText) || null,
-    required: value.required === true,
-  };
-  const { kind } = value;
-  if (kind === "scale_1_5") {
-    const lowLabel = str(value.lowLabel);
-    const midLabel = str(value.midLabel);
-    const highLabel = str(value.highLabel);
-    return lowLabel && midLabel && highLabel
-      ? { ...base, kind, lowLabel, midLabel, highLabel }
-      : null;
-  }
-  const options = list(value.options, str);
-  if (options.length === 0) return null;
-  if (kind === "multi_choice") {
-    return { ...base, kind, options, maxSelections: count(value.maxSelections) || options.length };
-  }
-  return kind === "single_choice" || kind === "profile_attribute"
-    ? { ...base, kind, options }
-    : null;
-}
-
 function parseVote(value: unknown): VoteCounts | null {
   if (!isRec(value)) return null;
   const yes = num(value.helpfulYesCount);
@@ -466,7 +501,14 @@ function querySearch(options: ListOptions): URLSearchParams {
   return params;
 }
 
-export function createApi(config: ApiConfig): ReviewsApi {
+/** A read that takes longer than this is aborted, so a hung optional section never stalls a widget. */
+export const READ_TIMEOUT_MS = 8000;
+
+/**
+ * The storefront client without the form requests, so the storefront script stays small. The
+ * forms call `customQuestions`, `submitReview`, `askQuestion` and `uploadReviewMedia` with it.
+ */
+export function createStorefrontApi(config: ApiConfig): StorefrontApi {
   const origin = config.apiOrigin.replace(/\/+$/, "");
   const pk = encodeURIComponent(config.publicKey);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -478,7 +520,9 @@ export function createApi(config: ApiConfig): ReviewsApi {
         ? { accept: "application/json", "content-type": "application/json" }
         : { accept: "application/json" },
       ...(payload ? { body: JSON.stringify(payload) } : {}),
-      ...(signal ? { signal } : {}),
+      // Posts keep no default timeout: aborting a slow submit could make the shopper send it twice.
+      signal:
+        signal ?? (payload ? null : (globalThis.AbortSignal?.timeout?.(READ_TIMEOUT_MS) ?? null)),
     });
     const text = await res.text();
     let body: unknown = null;
@@ -507,6 +551,7 @@ export function createApi(config: ApiConfig): ReviewsApi {
 
   return {
     config,
+    request,
     async productReviews(productId, options) {
       const qs = querySearch(options).toString();
       return parsePage(
@@ -543,51 +588,24 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     aiSummary: (productId) => optional(`${product(productId)}/summary-ai`, parseAiSummary, null),
     groupRollup: (productId) => optional(`${product(productId)}/group-rollup`, parseRollup, null),
+    groupReviews: (productId) =>
+      optional(
+        `${product(productId)}/group-reviews?limit=20`,
+        (v) => list(isRec(v) ? v.reviews : null, parseSharedReview),
+        [],
+      ),
+    review: (reviewId, translateTo) =>
+      optional(
+        `/v1/${pk}/reviews/${encodeURIComponent(reviewId)}${translateTo ? `?translateTo=${encodeURIComponent(translateTo)}` : ""}`,
+        (v) => parseReview(isRec(v) ? v.review : null),
+        null,
+      ),
     topics: (productId) =>
       optional(
         `${product(productId)}/topics`,
         (v) => list(isRec(v) ? v.topics : null, parseTopic).slice(0, 12),
         [],
       ),
-    customQuestions: (productId) =>
-      optional(
-        `${product(productId)}/custom-questions`,
-        (v) => list(isRec(v) ? v.questions : v, parseCustomQuestion),
-        [],
-      ),
-    async submitReview({ customAnswers, ...input }) {
-      const body = await request(
-        `/v1/${pk}/reviews`,
-        Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
-      );
-      const rec = isRec(body) ? body : {};
-      return {
-        state: rec.state === "published" ? "published" : "pending",
-        reviewId: str(rec.reviewId),
-        uploadToken: str(rec.uploadToken),
-      };
-    },
-    async askQuestion(productId, { body, authorDisplayName, email, website, submissionId }) {
-      const result = await request(
-        `${product(productId)}/questions`,
-        // JSON omits absent keys and blank optional fields.
-        {
-          body,
-          submissionId,
-          authorDisplayName: authorDisplayName || undefined,
-          email: email || undefined,
-          website,
-        },
-        // Retrying a timed-out post reuses the same receipt.
-        globalThis.AbortSignal?.timeout?.(30_000),
-      );
-      if (
-        !website.trim() &&
-        (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
-      ) {
-        throw new ApiError(502, null);
-      }
-    },
     async vote(reviewId, vote) {
       return parseVote(
         await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, { vote }),
@@ -596,20 +614,136 @@ export function createApi(config: ApiConfig): ReviewsApi {
     async report(reviewId, reason) {
       await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/report`, { reason });
     },
-    async uploadReviewMedia(reviewId, file, uploadToken) {
-      const res = await doFetch(
-        `${origin}/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/media`,
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": file.type || "application/octet-stream",
-            ...(uploadToken ? { "x-upload-token": uploadToken } : {}),
-          },
-          body: file,
-        },
-      );
-      if (!res.ok) throw new ApiError(res.status, null);
-    },
   };
+}
+
+/** The full client for apps and headless storefronts: `createStorefrontApi` plus the form requests. */
+export function createApi(config: ApiConfig): ReviewsApi {
+  const api = createStorefrontApi(config);
+  return {
+    ...api,
+    customQuestions: (productId) => customQuestions(api, productId),
+    submitReview: (input) => submitReview(api, input),
+    askQuestion: (productId, input) => askQuestion(api, productId, input),
+    uploadReviewMedia: (reviewId, file, token) => uploadReviewMedia(api, reviewId, file, token),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shopper form requests. Only the forms (in the on-demand forms chunk) and `createApi` use them.
+// ---------------------------------------------------------------------------------------------
+
+const pkOf = (api: StorefrontApi) => encodeURIComponent(api.config.publicKey);
+const productPath = (api: StorefrontApi, id: string) =>
+  `/v1/public/${pkOf(api)}/products/${encodeURIComponent(id)}`;
+
+/** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
+export function parseCustomQuestion(value: unknown): CustomQuestion | null {
+  if (!isRec(value)) return null;
+  const attributeKey = str(value.attributeKey);
+  const label = str(value.label);
+  if (!attributeKey || !label) return null;
+  const base = {
+    attributeKey,
+    label,
+    helpText: str(value.helpText) || null,
+    required: value.required === true,
+  };
+  const { kind } = value;
+  if (kind === "scale_1_5") {
+    const lowLabel = str(value.lowLabel);
+    const midLabel = str(value.midLabel);
+    const highLabel = str(value.highLabel);
+    return lowLabel && midLabel && highLabel
+      ? { ...base, kind, lowLabel, midLabel, highLabel }
+      : null;
+  }
+  const options = list(value.options, str);
+  if (options.length === 0) return null;
+  if (kind === "multi_choice") {
+    return { ...base, kind, options, maxSelections: count(value.maxSelections) || options.length };
+  }
+  return kind === "single_choice" || kind === "profile_attribute"
+    ? { ...base, kind, options }
+    : null;
+}
+
+/** The shop's custom review questions. 404 means it asks none. */
+export async function customQuestions(
+  api: StorefrontApi,
+  productId: string,
+): Promise<CustomQuestion[]> {
+  try {
+    const value = await api.request(`${productPath(api, productId)}/custom-questions`);
+    return list(isRec(value) ? value.questions : value, parseCustomQuestion);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return [];
+    throw error;
+  }
+}
+
+export async function submitReview(
+  api: StorefrontApi,
+  { customAnswers, ...input }: ReviewSubmission,
+): Promise<SubmitReviewResult> {
+  const body = await api.request(
+    `/v1/${pkOf(api)}/reviews`,
+    Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
+  );
+  const rec = isRec(body) ? body : {};
+  return {
+    state: rec.state === "published" ? "published" : "pending",
+    reviewId: str(rec.reviewId),
+    uploadToken: str(rec.uploadToken),
+  };
+}
+
+export async function askQuestion(
+  api: StorefrontApi,
+  productId: string,
+  { body, authorDisplayName, email, website, submissionId }: QuestionSubmission,
+): Promise<void> {
+  const result = await api.request(
+    `${productPath(api, productId)}/questions`,
+    // JSON omits absent keys and blank optional fields.
+    {
+      body,
+      submissionId,
+      authorDisplayName: authorDisplayName || undefined,
+      email: email || undefined,
+      website,
+    },
+    // Retrying a timed-out post reuses the same receipt.
+    globalThis.AbortSignal?.timeout?.(30_000),
+  );
+  if (
+    !website.trim() &&
+    (!isRec(result) || !str(result.id)?.trim() || result.state !== "pending")
+  ) {
+    throw new ApiError(502, null);
+  }
+}
+
+/** Sends one photo or video as the raw request body. */
+export async function uploadReviewMedia(
+  api: StorefrontApi,
+  reviewId: string,
+  file: Blob,
+  uploadToken: string | null,
+): Promise<void> {
+  const { apiOrigin, fetchImpl } = api.config;
+  const doFetch = fetchImpl ?? ((input, init) => fetch(input, init));
+  const res = await doFetch(
+    `${apiOrigin.replace(/\/+$/, "")}/v1/${pkOf(api)}/reviews/${encodeURIComponent(reviewId)}/media`,
+    {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": file.type || "application/octet-stream",
+        ...(uploadToken ? { "x-upload-token": uploadToken } : {}),
+      },
+      body: file,
+    },
+  );
+  if (!res.ok) throw new ApiError(res.status, null);
 }

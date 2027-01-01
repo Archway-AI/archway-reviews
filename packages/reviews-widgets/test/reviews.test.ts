@@ -807,7 +807,7 @@ describe("tabs and Q&A", () => {
     expect(hint("input[autocomplete=name]")).toEqual([
       "Leave this blank to hide your name from shoppers.",
     ]);
-    expect(hint("input[type=email]")).toEqual(["For a reply notification. It is kept private."]);
+    expect(hint("input[type=email]")).toEqual(["Optional. It is kept private and never shown."]);
     const publicHint =
       "Up to 1,000 characters. Your question may be public. Leave out personal details.";
     expect(hint("textarea")).toEqual([publicHint]);
@@ -1154,7 +1154,10 @@ describe("write a review", () => {
     expect(hp.getAttribute("tabindex")).toBe("-1");
     expect(hp.getAttribute("autocomplete")).toBe("off");
     expect(hp.closest("[aria-hidden=true]")).not.toBeNull();
-    expect(q(el, "input[type=file]")?.getAttribute("accept")).toBe("image/*,video/*");
+    // Named types, so iOS converts HEIC photos to JPEG. Video only with allow-video.
+    expect(q(el, "input[type=file]")?.getAttribute("accept")).toBe(
+      "image/jpeg,image/png,image/webp",
+    );
 
     dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(q(el, "[role=dialog]")).toBeNull();
@@ -1203,8 +1206,11 @@ describe("write a review", () => {
 
   it("refuses oversized and extra videos before upload and accepts the exact limit", async () => {
     setup({ customQuestions });
-    const el = await ready();
+    const el = await ready({ "allow-video": "true" });
     await open(el);
+    expect(q(el, "input[type=file]")?.getAttribute("accept")).toBe(
+      "image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm",
+    );
     const form = fill(el, 5);
     answer(el, "softness", "4");
     answer(el, "used_with", "Jeans");
@@ -1222,6 +1228,32 @@ describe("write a review", () => {
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => !!q(el, ".ar-dlg h2")?.textContent?.startsWith("Thank you"));
     expect(mock.uploads).toHaveLength(1);
+  });
+
+  it("adds each pick to the chosen photos, up to the limit, and refuses video unless allowed", async () => {
+    setup({ customQuestions });
+    const el = await ready();
+    await open(el);
+    const input = q<HTMLInputElement>(el, "input[type=file]")!;
+    const pick = (...names: string[]) => {
+      const files = names.map((name) =>
+        name.endsWith(".mp4")
+          ? new File(["x"], name, { type: "video/mp4" })
+          : new File(["x"], name, { type: name.endsWith(".heic") ? "image/heic" : "image/jpeg" }),
+      );
+      Object.defineProperty(input, "files", { value: files, configurable: true });
+      input.dispatchEvent(new Event("change"));
+    };
+    pick("a.jpg", "b.jpg");
+    pick("c.jpg", "clip.mp4", "raw.heic");
+    const chosen = () => qa(el, ".ar-files li").map((li) => li.querySelector("span")?.textContent);
+    expect(chosen()).toEqual(["a.jpg", "b.jpg", "c.jpg"]);
+    const form = q(el, ".ar-dlg form")!;
+    expect(form.textContent).toContain("clip.mp4 is not a supported photo type.");
+    expect(form.textContent).toContain("raw.heic is not a supported photo type.");
+    pick("d.jpg", "e.jpg", "f.jpg");
+    expect(chosen()).toEqual(["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]);
+    expect(form.textContent).toContain("You can add up to 5 photos. f.jpg was skipped.");
   });
 
   it("submits the review, uploads media and shows the moderation notice", async () => {
@@ -1709,29 +1741,39 @@ describe("wave 2: language, topics, free product, beacons", () => {
     });
     const el = await ready();
     const chips = qa(el, "[part=topics] .ar-chip");
-    expect(chips.map((c) => c.textContent)).toEqual(["Shipping", "Fit"]);
+    // Sentiment and mention count, like the server-rendered chips. The glyph is hidden from
+    // screen readers, which hear the sentiment as a word instead.
+    expect(chips.map((c) => c.textContent)).toEqual([
+      "✗ Shipping (2), Negative",
+      "✓ Fit (2), Positive",
+    ]);
+    expect(chips[0]!.querySelector("[aria-hidden=true]")?.textContent).toBe("✗");
+    expect(chips[0]!.querySelector(".ar-sr")?.textContent).toBe(", Negative");
     expect(q(el, "[part=topics]")!.textContent).toContain("AI-suggested topics");
     chips[0]!.click();
     await until(() => cardCount(el) === 2, "topic filter");
     expect(lastList().get("topic")).toBe("shipping");
-    expect(byText(el, "[part=topics] .ar-chip", "Shipping")!.getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    expect(
+      byText(el, "[part=topics] .ar-chip", "✗ Shipping (2), Negative")!.getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true");
     byText(el, ".ar-chip", "Reset")!.click();
     await until(() => cardCount(el) === 3, "cleared");
     expect(lastList().has("topic")).toBe(false);
   });
 
   it("hides the topic row when the plan has no topics or show-topics is false", async () => {
+    // The row stays empty, and the stylesheet hides an empty row.
     setup();
     let el = await ready();
-    expect(q(el, "[part=topics]")).toBeNull();
+    expect(q(el, "[part=topics]")?.childNodes).toHaveLength(0);
     document.body.replaceChildren();
     setup({
       topics: { p1: [{ slug: "fit", label: "Fit", sentiment: "positive", mentionCount: 1 }] },
     });
     el = await ready({ "show-topics": "false" });
-    expect(q(el, "[part=topics]")).toBeNull();
+    expect(q(el, "[part=topics]")?.childNodes).toHaveLength(0);
     expect(mock.calls.some((c) => c.path.endsWith("/topics"))).toBe(false);
   });
 
@@ -1756,7 +1798,7 @@ describe("wave 2: language, topics, free product, beacons", () => {
       fetchImpl,
     );
     const el = await ready();
-    byText(el, "[part=topics] .ar-chip", "Fit")!.click();
+    byText(el, "[part=topics] .ar-chip", "✓ Fit (1), Positive")!.click();
     byText(el, "#ar-panel-qa button", "Ask a question")!.click();
     const events = () => sent.flatMap((s) => s.body.events as unknown[]);
     await until(() => events().length >= 3, "beacons");

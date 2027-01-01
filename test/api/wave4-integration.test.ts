@@ -318,7 +318,7 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
       const baseProfile = parseProfile(
         JSON.parse(
           readFileSync(
-            new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
+            new URL("../../examples/northwind-goods.reviews-profile.json", import.meta.url),
             "utf8",
           ),
         ),
@@ -330,7 +330,8 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
       const plan = await deps.core.planProfile(tenant.id, profile);
       await deps.core.applyProfile(tenant.id, profile, plan, lead);
 
-      // Seed 3 published reviews (5, 4, 2 stars) so AI summary & Checkout CRO both have live data.
+      // Seed 3 published verified reviews (5, 4, 2 stars) so AI summary & Checkout CRO both have
+      // live data: the profile's rating banner counts only verified buyers (`verifiedOnly`).
       const reviewIds: string[] = [];
       for (const [idx, rating] of [5, 4, 2].entries()) {
         const { reviewId } = await deps.core.submitReview(
@@ -339,6 +340,12 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
             subject: { kind: "product", productId: "book-1" },
             content: { title: `Title ${idx}`, body: `Detailed review body ${idx}`, rating },
             author: { displayName: `Buyer ${idx}` },
+            order: { orderId: `wave4-order-${idx}` },
+            verification: {
+              status: "verified_buyer",
+              method: "signed_link",
+              verifiedAt: w.clock.now(),
+            },
           }),
         );
         await deps.core.decide(
@@ -376,9 +383,8 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         }),
       );
       expect(renderRes.status).toBe(200);
-      expect(renderRes.headers.get("access-control-allow-origin")).toBe(
-        "https://extensions.shopifycdn.com",
-      );
+      // No allowlist is configured, so the public endpoint answers any origin.
+      expect(renderRes.headers.get("access-control-allow-origin")).toBe("*");
       const rendered = (await renderRes.json()) as {
         blocks: unknown[];
         cartAttributes: { checkout_experiments?: string };

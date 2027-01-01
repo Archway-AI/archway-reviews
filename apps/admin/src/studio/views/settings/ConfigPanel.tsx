@@ -4,6 +4,7 @@ import { DraftGuard } from "../../DraftGuard.tsx";
 import {
   Badge,
   Button,
+  Checkbox,
   Disclosure,
   Dialog,
   DialogContent,
@@ -270,6 +271,22 @@ export function planFieldsFor(
   return { expectedRevision: diff.plan.base_revision, planHash: diff.plan.plan_hash };
 }
 
+/** What a plan removes. A plan with any removal needs the person's explicit say-so to apply. */
+export function plannedRemovals(plan: AdminConfigDiffPlan): readonly string[] {
+  if (plan.summary.delete === 0) return [];
+  return plan.operations.filter((op) => op.action === "delete").map((op) => humanize(op.resource));
+}
+
+/** The apply fields a plan needs. A removal is sent only with the person's confirmation. */
+export function applyFieldsFor(
+  plan: AdminConfigDiffPlan,
+  removalsConfirmed: boolean,
+): { readonly prune?: boolean; readonly authorizeDestructive?: boolean } {
+  return plan.summary.delete > 0 && removalsConfirmed
+    ? { prune: plan.prune, authorizeDestructive: true }
+    : {};
+}
+
 export function DryRunResult(props: { readonly receipt: AdminConfigApplyReceipt }) {
   return (
     <div className="min-w-0 space-y-3" role="status" data-config-dry-run="">
@@ -319,6 +336,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   const [validation, setValidation] = useState<SourceBound<AdminConfigValidation> | null>(null);
   const [diff, setDiff] = useState<DiffState | null>(null);
   const [dryRun, setDryRun] = useState<SourceBound<AdminConfigApplyReceipt> | null>(null);
+  const [removalsConfirmed, setRemovalsConfirmed] = useState<DiffState | null>(null);
   const text = edited ?? props.initial;
   const textRef = useRef(text);
   textRef.current = text;
@@ -342,6 +360,7 @@ function ConfigEditor(props: { readonly initial: string }) {
     setValidation(null);
     setDiff(null);
     setDryRun(null);
+    setRemovalsConfirmed(null);
   };
   const change = (next: string) => {
     textRef.current = next;
@@ -395,7 +414,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   const [confirming, setConfirming] = useState<DiffState | null>(null);
   const [failedPlan, setFailedPlan] = useState<DiffState | null>(null);
   const apply = useAction(
-    async (doc: unknown, current: DiffState) => {
+    async (doc: unknown, current: DiffState, confirmedRemovals: boolean) => {
       submittedRef.current = current.text;
       try {
         return await client.applyConfigV1({
@@ -404,6 +423,7 @@ function ConfigEditor(props: { readonly initial: string }) {
           expectedRevision: current.plan.base_revision,
           planHash: current.plan.plan_hash,
           idempotencyKey: crypto.randomUUID(),
+          ...applyFieldsFor(current.plan, confirmedRemovals),
         });
       } catch (error) {
         setFailedPlan(current);
@@ -528,6 +548,7 @@ function ConfigEditor(props: { readonly initial: string }) {
   );
 
   const changeCount = shownDiff ? changeRows(shownDiff.plan).length : undefined;
+  const removals = shownDiff ? plannedRemovals(shownDiff.plan) : [];
   const results = (
     <>
       <SectionCard
@@ -631,11 +652,29 @@ function ConfigEditor(props: { readonly initial: string }) {
                       {describeError(apply.error).title}. {describeError(apply.error).description}
                     </p>
                   ) : null}
+                  {removals.length > 0 ? (
+                    <label
+                      data-config-removals=""
+                      className="flex items-start gap-2 rounded-ds-md border border-ds-danger p-3 text-sm text-ds-foreground"
+                    >
+                      <Checkbox
+                        checked={removalsConfirmed === shownDiff}
+                        disabled={busy}
+                        onCheckedChange={(checked) =>
+                          setRemovalsConfirmed(checked === true ? shownDiff : null)
+                        }
+                      />
+                      <span>
+                        This change removes settings: {removals.join(", ")}. I understand they will
+                        be deleted.
+                      </span>
+                    </label>
+                  ) : null}
                   <ApplyApproval
                     approveLabel="Apply"
                     summary="Apply this configuration to your store."
                     pending={apply.pending}
-                    disabled={busy}
+                    disabled={busy || (removals.length > 0 && removalsConfirmed !== shownDiff)}
                     cancel={
                       <Button disabled={busy} onClick={() => setConfirming(null)}>
                         Cancel
@@ -643,7 +682,8 @@ function ConfigEditor(props: { readonly initial: string }) {
                     }
                     onApprove={() => {
                       const doc = parse();
-                      if (doc !== undefined) void apply.run(doc, shownDiff);
+                      if (doc !== undefined)
+                        void apply.run(doc, shownDiff, removalsConfirmed === shownDiff);
                     }}
                   />
                 </>

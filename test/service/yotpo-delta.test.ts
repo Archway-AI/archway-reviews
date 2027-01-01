@@ -30,7 +30,7 @@ const delta = [
 ].join("\n");
 
 it.each(["shopify", "commerce"] as const)(
-  "preserves revisions and decisions on a Yotpo overlap and queues only visibility disagreements on %s",
+  "preserves revisions and decisions on a Yotpo overlap and queues every disagreement on %s",
   async (host) => {
     const w = await createWorld();
     const pool = await reviewsAppPool(w.pool);
@@ -112,7 +112,8 @@ it.each(["shopify", "commerce"] as const)(
         merged: 5,
         publishedOnImport: 0,
         queuedForModeration: 0,
-        remoderationOpened: 4,
+        // Four visibility changes, and the edited rating and text, which a person reviews too.
+        remoderationOpened: 5,
         unmapped: 0,
         tombstoneSkipped: 0,
       });
@@ -121,7 +122,8 @@ it.each(["shopify", "commerce"] as const)(
       // An explicit delete or removal label normalizes to hidden. Neither is an erasure request.
       const queue = await withTenantTransaction(pool, id, async (db) => {
         const { rows } = await db.query(
-          `select f.source_id, m.source_status_before, m.source_status_after, m.import_batch_id, m.resolved_at
+          `select f.source_id, m.conflict_kind, m.source_status_before, m.source_status_after,
+                  m.import_batch_id, m.resolved_at
            from remoderation_item m join review_external_ref f
              on f.tenant_id=m.tenant_id and f.review_id=m.review_id and f.source='import_yotpo'
            where m.tenant_id=$1 order by f.source_id`,
@@ -130,10 +132,11 @@ it.each(["shopify", "commerce"] as const)(
         return rows;
       });
       expect(queue).toEqual(
-        ["delete", "held", "hide", "remove"].map((reference) => ({
+        ["delete", "edit", "held", "hide", "remove"].map((reference) => ({
           source_id: reference,
+          conflict_kind: reference === "edit" ? "multiple" : "status",
           source_status_before: reference === "held" ? "pending" : "published",
-          source_status_after: reference === "held" ? "published" : "hidden",
+          source_status_after: ["edit", "held"].includes(reference) ? "published" : "hidden",
           import_batch_id: overlap.batchId,
           resolved_at: null,
         })),

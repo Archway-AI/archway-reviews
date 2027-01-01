@@ -191,19 +191,22 @@ describe("Shopify theme app extension theme", () => {
   it("anchors the section for QR links and carries the theme attributes and escaped vars", () => {
     const root =
       /<section\s+class="archway-reviews-section"[\s\S]*?\n {2}>/.exec(reviews)?.[0] ?? "";
-    expect(root).toContain('id="archway-reviews"');
+    expect(root).not.toContain('id="archway-reviews"');
+    // The id sits on the custom element host, so `#archway-reviews` links land on the upgraded widget.
+    expect(/<archway-reviews\s[^>]*id="archway-reviews"/.test(reviews)).toBe(true);
     expect(root).toContain('data-layout="{{ layout | escape }}"');
     expect(root).toContain('data-star-style="{{ star_style | escape }}"');
     expect(root).toContain('data-color-scheme="{{ color_scheme | escape }}"');
     expect(root).toContain('style="{{ theme_style | strip }}');
     expect(reviews).toContain("{%- for pair in theme.cssVars -%}");
     expect(reviews).toContain("{{- pair[0] | escape }}: {{ var_value | escape }};");
-    expect(reviews).toContain('href="#archway-reviews">Reviews</a>');
+    // The server-rendered floating tab link is gone; the app embed adds <archway-floating-tab>.
+    expect(reviews).not.toContain('href="#archway-reviews">Reviews</a>');
     for (const flag of ["showHistogram", "showAiSummary", "showAttributes", "showQa"]) {
       expect(reviews).toContain(`theme.${flag} != false`);
     }
     expect(reviews).toContain("{% if show_photos and theme.showMediaStrip %}");
-    expect(reviews).toContain("{% if theme.floatingTabEnabled %}");
+    expect(reviews).not.toContain("theme.floatingTabEnabled");
     expect(reviews).toContain("histogram[hist_key]");
   });
 
@@ -229,7 +232,7 @@ describe("Shopify theme app extension theme", () => {
     for (const style of ["rounded", "trustpilot"]) {
       expect(core).toContain(`[data-star-style="${style}"]`);
     }
-    expect(core).toContain('.archway-reviews-tab[data-position="left"]');
+    expect(core).not.toContain(".archway-reviews-tab");
   });
 });
 

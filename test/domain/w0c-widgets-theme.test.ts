@@ -265,7 +265,9 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     // The disclosures stay in the JSON-LD review body too, in the package's order.
     const insiderAt = liquid.indexOf("[Disclosure: {{ rev.insiderLabel }}] ");
     const incentiveAt = liquid.indexOf("[Incentivized review] ");
-    const bodyAt = liquid.search(/\{\{ rev\.body \}\}\s*\{%- endcapture -%\}/);
+    const bodyAt = liquid.indexOf(
+      "{%- assign disclosed_body = disclosed_prefix | append: ld_body -%}",
+    );
     expect(insiderAt).toBeGreaterThan(-1);
     expect(incentiveAt).toBeGreaterThan(insiderAt);
     expect(bodyAt).toBeGreaterThan(incentiveAt);
@@ -486,7 +488,8 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(typeof lookup(storefrontLocale, "design_mode.star_rating")).toBe("string");
     // The embed sits in <head>, so the missing-key note is a body::before banner, Theme Editor only.
     const core = read("blocks", "reviews-core.liquid");
-    expect(core).toMatch(/if request\.design_mode and public_key == blank/);
+    expect(core).toContain("{%- if public_key == blank or api_origin == blank -%}");
+    expect(core).toMatch(/if request\.design_mode and archway_connected == false/);
     expect(core).toContain("body::before");
     expect(core).toContain("add your public key");
   });
@@ -583,7 +586,10 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     }
     expect(tag).toContain('product-id="{{ product.id | escape }}"');
     expect(liquid).toContain("{%- assign tab_side = 'right' -%}");
-    expect(liquid).toContain("block.settings.label | strip | default: 'Reviews'");
+    expect(liquid).toContain(
+      "{%- assign default_tab_label = 'archway_reviews.widget.reviews' | t -%}",
+    );
+    expect(liquid).toContain("block.settings.label | default: '' | strip");
   });
 });
 

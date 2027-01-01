@@ -1,11 +1,16 @@
 /**
  * SMS review requests. Pure and browser-safe. No secret lives here: provider credentials come from
- * environment variables. The opt-out line is added by `renderSmsRequestText` and is never editable.
+ * environment variables or the tenant's sealed credential row. The opt-out line is added by
+ * `renderSmsRequestText` and is never editable.
  *
  * FTC 16 CFR 465: copy never asks for or rewards a particular rating. The quiet window keeps the
  * TCPA floor of no texts from 21:00 through 08:00 local time.
  */
-import { isRatingGatedCopy } from "./email-template.ts";
+import {
+  isRatingGatedCopy,
+  normalizeIncentiveDisclosureForReward,
+  safeIncentiveDisclosureForReward,
+} from "./incentive-disclosure.ts";
 
 export const SMS_PROVIDERS = ["capture", "twilio", "campaigns", "shadow_sink"] as const;
 
@@ -41,6 +46,25 @@ export const SMS_SETTINGS_KEYS: readonly (keyof SmsRequestSettings)[] = [
   "quietHoursEnd",
   "timeZone",
   "messageTemplate",
+];
+
+/**
+ * Settings beyond `SmsRequestSettings`, which Studio maps key for key. Config v1 carries them as
+ * well. Each is optional when stored, so older rows parse to the same object.
+ */
+export interface StoredSmsSettings extends SmsRequestSettings {
+  /** Whole hours a first text waits after the order's first email. Absent means 0. */
+  readonly smsDelayHoursAfterEmail?: number;
+}
+
+export interface ResolvedSmsSettings extends SmsRequestSettings {
+  readonly smsDelayHoursAfterEmail: number;
+}
+
+export const SMS_DELAY_HOURS_MAX = 168;
+const STORED_SMS_SETTINGS_KEYS: readonly (keyof StoredSmsSettings)[] = [
+  ...SMS_SETTINGS_KEYS,
+  "smsDelayHoursAfterEmail",
 ];
 
 export const SMS_PLACEHOLDERS = ["storeName", "link"] as const;
@@ -119,6 +143,12 @@ function isSenderNumber(value: unknown): value is string {
   return typeof value === "string" && E164.test(value);
 }
 
+function isDelayHours(value: unknown): value is number {
+  return (
+    Number.isInteger(value) && (value as number) >= 0 && (value as number) <= SMS_DELAY_HOURS_MAX
+  );
+}
+
 function isProvider(value: unknown): value is SmsRequestSettings["provider"] {
   return (SMS_PROVIDERS as readonly unknown[]).includes(value);
 }
@@ -129,10 +159,10 @@ function isProvider(value: unknown): value is SmsRequestSettings["provider"] {
  */
 export function parseSmsSettings(
   raw: unknown,
-  base: SmsRequestSettings | undefined,
+  base: StoredSmsSettings | undefined,
   label: string,
   issues: string[],
-): SmsRequestSettings | undefined {
+): StoredSmsSettings | undefined {
   if (raw === undefined) return base;
   if (raw === null) return undefined;
   if (!isRecord(raw)) {
@@ -140,12 +170,12 @@ export function parseSmsSettings(
     return base;
   }
   for (const key of Object.keys(raw)) {
-    if (!(SMS_SETTINGS_KEYS as readonly string[]).includes(key)) {
+    if (!(STORED_SMS_SETTINGS_KEYS as readonly string[]).includes(key)) {
       issues.push(`${label}.unknown key: ${key}`);
     }
   }
-  const from = base ?? DEFAULT_SMS_SETTINGS;
-  const pick = (key: keyof SmsRequestSettings): unknown =>
+  const from: StoredSmsSettings = base ?? DEFAULT_SMS_SETTINGS;
+  const pick = (key: keyof StoredSmsSettings): unknown =>
     raw[key] === undefined ? from[key] : raw[key];
 
   let enabled = from.enabled;
@@ -200,6 +230,15 @@ export function parseSmsSettings(
     messageTemplate = rawTemplate.trim();
   }
 
+  let smsDelayHoursAfterEmail = from.smsDelayHoursAfterEmail;
+  const rawDelay = pick("smsDelayHoursAfterEmail");
+  if (rawDelay === undefined || isDelayHours(rawDelay)) smsDelayHoursAfterEmail = rawDelay;
+  else {
+    issues.push(
+      `${label}.smsDelayHoursAfterEmail must be a whole number of hours from 0 to ${SMS_DELAY_HOURS_MAX}`,
+    );
+  }
+
   if (enabled && provider === "twilio" && senderNumber === null) {
     issues.push(`${label}.senderNumber is required when SMS is enabled with the twilio provider`);
   }
@@ -212,6 +251,7 @@ export function parseSmsSettings(
     quietHoursEnd,
     timeZone,
     messageTemplate,
+    ...(smsDelayHoursAfterEmail === undefined ? {} : { smsDelayHoursAfterEmail }),
   };
 }
 
@@ -219,8 +259,8 @@ export function parseSmsSettings(
  * Lenient read for stored JSON that skipped the strict parse: each invalid or missing field falls
  * back to its default. A settings object that would send from Twilio without a sender is disabled.
  */
-export function resolveSmsSettings(raw: unknown): SmsRequestSettings {
-  if (!isRecord(raw)) return DEFAULT_SMS_SETTINGS;
+export function resolveSmsSettings(raw: unknown): ResolvedSmsSettings {
+  if (!isRecord(raw)) return { ...DEFAULT_SMS_SETTINGS, smsDelayHoursAfterEmail: 0 };
   const d = DEFAULT_SMS_SETTINGS;
   const provider = isProvider(raw.provider) ? raw.provider : d.provider;
   const senderNumber = isSenderNumber(raw.senderNumber) ? raw.senderNumber : null;
@@ -238,6 +278,9 @@ export function resolveSmsSettings(raw: unknown): SmsRequestSettings {
       typeof raw.messageTemplate === "string" && smsCopyProblem(raw.messageTemplate) === null
         ? raw.messageTemplate.trim()
         : d.messageTemplate,
+    smsDelayHoursAfterEmail: isDelayHours(raw.smsDelayHoursAfterEmail)
+      ? raw.smsDelayHoursAfterEmail
+      : 0,
   };
 }
 
@@ -245,21 +288,86 @@ function oneLine(text: string): string {
   return text.replace(/[\p{Cc}\s]+/gu, " ").trim();
 }
 
+function fillSmsPlaceholders(tpl: string, vars: Readonly<Record<string, string>>): string {
+  return tpl.replace(PLACEHOLDER, (whole, name: string) =>
+    Object.hasOwn(vars, name) ? vars[name]! : whole,
+  );
+}
+
 /**
- * Fills `{{storeName}}` and `{{link}}`, then appends the opt-out line. The opt-out line is fixed
- * and never comes from the template.
+ * Canonical customer-visible SMS copy check after placeholder substitution, covering the rendered
+ * message body, optional store name, and optional appended incentive disclosure.
+ */
+export function assembledSmsCopyIsRatingGated(
+  messageTemplate: string | null | undefined,
+  storeName?: string | null,
+  incentiveDisclosure?: string | null,
+): boolean {
+  const cleanStore = oneLine(storeName ?? "");
+  const cleanDisclosure = oneLine(incentiveDisclosure ?? "");
+  const cleanTemplate = messageTemplate?.trim() || "";
+  const rendered = cleanTemplate
+    ? fillSmsPlaceholders(cleanTemplate, {
+        storeName: cleanStore || "our store",
+        link: "https://reviews.example/v1/collect/t",
+      })
+    : "";
+  const candidates = [
+    rendered,
+    cleanDisclosure,
+    ...(rendered && cleanDisclosure ? [`${rendered} ${cleanDisclosure}`] : []),
+    ...(cleanStore && rendered ? [`${cleanStore} ${rendered}`] : []),
+    ...(cleanStore && rendered && cleanDisclosure
+      ? [`${cleanStore} ${rendered} ${cleanDisclosure}`]
+      : []),
+  ].filter(Boolean);
+  return candidates.some((candidate) => isRatingGatedCopy(candidate));
+}
+
+/**
+ * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure when a reward is
+ * offered, and the opt-out line. Neither comes from the template.
  */
 export function renderSmsRequestText(input: {
   readonly template: string;
   readonly storeName: string;
   readonly link: string;
+  /** The offered incentive program's FTC disclosure, the same text the email shows. */
+  readonly incentiveDisclosure?: string | null;
+  /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
+  readonly incentiveRewardType?: string | null;
 }): string {
+  const rawStoreName = oneLine(input.storeName);
   const values: Readonly<Record<string, string>> = {
-    storeName: oneLine(input.storeName) || "our store",
+    storeName: rawStoreName && !isRatingGatedCopy(rawStoreName) ? rawStoreName : "our store",
     link: input.link,
   };
-  const body = input.template.replace(PLACEHOLDER, (whole, name: string) =>
-    Object.hasOwn(values, name) ? values[name]! : whole,
-  );
-  return `${body.trim()}\n${SMS_OPT_OUT_LINE}`;
+  const template = isRatingGatedCopy(input.template)
+    ? DEFAULT_SMS_SETTINGS.messageTemplate
+    : input.template;
+  let body = fillSmsPlaceholders(template, values);
+  if (isRatingGatedCopy(body)) {
+    body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, values);
+    if (isRatingGatedCopy(body)) {
+      body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, {
+        storeName: "our store",
+        link: input.link,
+      });
+    }
+  }
+  const rawDisclosure = oneLine(input.incentiveDisclosure ?? "");
+  let disclosure = rawDisclosure
+    ? normalizeIncentiveDisclosureForReward(rawDisclosure, input.incentiveRewardType)
+    : "";
+  if (disclosure && assembledSmsCopyIsRatingGated(body, values.storeName, disclosure)) {
+    body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, values);
+    if (isRatingGatedCopy(body)) {
+      body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, {
+        storeName: "our store",
+        link: input.link,
+      });
+    }
+    disclosure = safeIncentiveDisclosureForReward(input.incentiveRewardType);
+  }
+  return `${body.trim()}\n${disclosure ? `${disclosure}\n` : ""}${SMS_OPT_OUT_LINE}`;
 }

@@ -28,7 +28,7 @@ describe("POST /v1/admin/reviews/:reviewId/affiliation", () => {
 
   beforeAll(async () => {
     w = await createWorld();
-    tenant = await w.tenant();
+    tenant = await w.liveTenant();
     admin = createAdminModerationHandler({
       core: w.core,
       requests: { healthCard: () => Promise.reject(new Error("not used")) },

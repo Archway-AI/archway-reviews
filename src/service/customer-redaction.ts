@@ -1,9 +1,16 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import { emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { removeCheckoutOrders } from "../store/checkout-cro.ts";
+import { deleteDataRequestExportsForCustomer } from "../store/data-request-exports.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import {
+  deleteFlowDeliveriesForCustomerRedaction,
+  hasActiveFlowDeliveryForCustomerRedaction,
+} from "../store/shopify-flow-deliveries.ts";
 import { lockTenantState } from "../store/tenants.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
@@ -37,6 +44,8 @@ export interface CustomerRedactionDeps {
     VideoProcessingService,
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
   >;
+  /** Hashes the customer's plain emails to find data request exports saved under them. */
+  readonly keyring?: Keyring;
 }
 
 export interface CustomerRedactionInput {
@@ -169,9 +178,29 @@ export async function executeCustomerRedaction(
         { reviewIds, customerId, orderIds: redactedOrderIds },
         deps.clock.now(),
       );
+      // Every Shopify Flow delivery naming the customer, an order or a review, in any status, after
+      // any send gate that holds one. The log records a delivery a sender still held: one past its
+      // gate decided to send before this redaction and may be sending now.
+      const flowSubjects = { customerIds: [customerId], orderIds: redactedOrderIds, reviewIds };
+      if (
+        await hasActiveFlowDeliveryForCustomerRedaction(
+          db,
+          tenantId,
+          flowSubjects,
+          deps.clock.now(),
+        )
+      ) {
+        console.warn(JSON.stringify({ event: "shopify_flow.erased_while_leased", tenantId }));
+      }
+      await deleteFlowDeliveriesForCustomerRedaction(db, tenantId, flowSubjects);
       if (redactedOrderIds.length === 0) return;
       await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
       await removeCheckoutOrders(db, tenantId, redactedOrderIds, "erased", deps.clock.now());
+      await db.query(
+        `delete from pending_host_order_event
+         where tenant_id = $1 and order_id = any($2::text[])`,
+        [tenantId, [...redactedOrderIds]],
+      );
     };
 
     const handleResult = await deps.requests.handleCustomerRedact(
@@ -527,9 +556,19 @@ export async function executeCustomerRedaction(
     if (allReviewIds.length > 0) {
       await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
     }
-    await withTenantTransaction(deps.pool, tenantId, (db) =>
-      scrubOrderRecords(db, redactedOrderIds, allReviewIds),
-    );
+    const { keyring } = deps;
+    const exportHmacs = [
+      ...emailHmacs.map((entry) => entry.hmac),
+      ...(keyring
+        ? [...emails].flatMap((addr) =>
+            emailHmacsForAllKeys(keyring, tenantId, addr).map((entry) => entry.hmac),
+          )
+        : []),
+    ];
+    await withTenantTransaction(deps.pool, tenantId, async (db) => {
+      await scrubOrderRecords(db, redactedOrderIds, allReviewIds);
+      await deleteDataRequestExportsForCustomer(db, tenantId, customerId, exportHmacs);
+    });
     if (allReviewIds.length > 0) {
       await deps.core.finalizePendingErasures(tenantId, Math.max(100, allReviewIds.length), {
         reviewIds: allReviewIds,

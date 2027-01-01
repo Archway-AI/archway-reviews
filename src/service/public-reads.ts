@@ -11,7 +11,8 @@ import {
   type ReviewFilters,
   type ReviewSort,
 } from "../domain/review-query.ts";
-import { publicTopic, topicPattern, type PublicProductTopic } from "../domain/ai-topics.ts";
+import { publicTopic, topicPattern } from "../domain/ai-topics.ts";
+import type { AnswerAuthorKind } from "../domain/qa-and-ai.ts";
 import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
@@ -19,7 +20,6 @@ import {
   attributeSummary,
   findSummary,
   findTopics,
-  publishedInputHash,
   publishedQa,
   topicKeywords,
 } from "../store/qa-and-ai.ts";
@@ -53,11 +53,18 @@ import type { Locale } from "../domain/locales.ts";
 import type { TranslationRow } from "../store/translations.ts";
 import { detectLanguage } from "../domain/locales.ts";
 import { createTranslationService, type TranslationService } from "./translation.ts";
+import { readInsightFreshness, type ServedTopic } from "./qa-and-ai.ts";
 
 export interface PublicReview {
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  /**
+   * On a feed review only: its product's title and storefront URL as the host last reported them,
+   * null when unknown or a store review. A product page and a single review leave them out.
+   */
+  readonly productTitle?: string | null;
+  readonly productUrl?: string | null;
   readonly rating: number;
   readonly title: string | null;
   readonly body: string;
@@ -76,11 +83,14 @@ export interface PublicReview {
     kind: string;
     width: number | null;
     height: number | null;
+    /** A processed video's `mp4Url` when it has one, else its HLS `playbackUrl`. */
     url?: string;
     /** Only on a published video whose provider asset is ready. */
     playbackUrl?: string;
     posterUrl?: string;
     durationMs?: number;
+    /** The progressive MP4 for browsers without native HLS (Chrome, Edge, Firefox). */
+    mp4Url?: string;
   }[];
   readonly helpfulYesCount: number;
   readonly helpfulNoCount: number;
@@ -139,6 +149,8 @@ export interface WidgetAiSummary {
   readonly criticalThemes: readonly string[];
   /** ISO 8601. */
   readonly generatedAt: string;
+  /** Set while the refresh pass rebuilds a summary of older published reviews. */
+  readonly stale?: true;
 }
 
 export interface WidgetAttribute {
@@ -155,7 +167,7 @@ export interface WidgetQuestion {
   readonly body: string;
   readonly authorDisplayName: string | null;
   readonly answers: readonly {
-    authorKind: "merchant" | "verified_buyer";
+    authorKind: AnswerAuthorKind;
     authorDisplayName: string | null;
     body: string;
   }[];
@@ -173,8 +185,8 @@ export interface WidgetBundle {
   readonly aiSummary: WidgetAiSummary | null;
   readonly attributes: readonly WidgetAttribute[];
   readonly qa: readonly WidgetQuestion[];
-  /** Smart filter chips, only while they describe the reviews now published. */
-  readonly topics?: readonly PublicProductTopic[];
+  /** Smart filter chips of the reviews now published, or `stale` while a recount is due. */
+  readonly topics?: readonly ServedTopic[];
   readonly config: PublicPageConfig;
   readonly truncated?: true;
 }
@@ -195,6 +207,8 @@ export interface PublicFeed extends FeedPage {
   /** Every published review in the scope. No filter, sort or cursor ever changes it. */
   readonly summary: RatingSummary;
   readonly config: PublicPageConfig;
+  /** Set when some reviews on this page are being translated in the background. */
+  readonly translationPending?: true;
 }
 
 /** A shopper's page request. Absent parts are the defaults: `most_recent`, no filter, 10. */
@@ -279,7 +293,10 @@ export interface PublicReads {
    * A topic the product does not have gives an empty page.
    */
   productPage(tenantId: string, productId: string, options: PageOptions): Promise<PublicPage>;
-  /** The tenant's published reviews across products and the store, or one of the two. No search. */
+  /**
+   * The tenant's published reviews across products and the store, or one of the two. A search
+   * that runs past `FEED_SEARCH_TIMEOUT_MS` throws `BadReviewQuery("q")`.
+   */
   feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<PublicFeed>;
   /** Each listed product's live rating. A product with no published review counts 0. */
   productRatings(
@@ -309,7 +326,7 @@ function formatMedia(
 ): PublicReview["media"] {
   const privateVideo = videoProcessorConfigured && media.kind === "video";
   if (privateVideo && media.playbackUrl === undefined) return [];
-  const url = privateVideo ? media.playbackUrl : mediaUrlFor?.(media.id);
+  const url = privateVideo ? (media.mp4Url ?? media.playbackUrl) : mediaUrlFor?.(media.id);
   return [
     {
       id: media.id,
@@ -322,10 +339,17 @@ function formatMedia(
             playbackUrl: media.playbackUrl,
             posterUrl: media.posterUrl,
             ...(media.durationMs !== undefined ? { durationMs: media.durationMs } : {}),
+            ...(media.mp4Url !== undefined ? { mp4Url: media.mp4Url } : {}),
           }
         : {}),
     },
   ];
+}
+
+/** An `http(s)` storefront URL, or null, so a stored value can never become a script link. */
+function storefrontUrl(raw: string | null | undefined): string | null {
+  const url = raw ? URL.parse(raw) : null;
+  return url && (url.protocol === "https:" || url.protocol === "http:") ? url.href : null;
 }
 
 export function formatRow(
@@ -338,6 +362,9 @@ export function formatRow(
     id: row.id,
     subjectKind: row.subjectKind,
     productId: row.productId,
+    ...(row.productTitle !== undefined
+      ? { productTitle: row.productTitle, productUrl: storefrontUrl(row.productUrl) }
+      : {}),
     rating: row.rating,
     title: row.title,
     body: row.body,
@@ -451,6 +478,11 @@ export async function translatePublicReviews(
 }
 
 export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
+/**
+ * A feed search walks the shop's feed newest first and tests each review: about 240 ms for a rare
+ * word among 30,000 reviews. Past this budget the search is refused rather than left running.
+ */
+export const FEED_SEARCH_TIMEOUT_MS = 1_500;
 const PUBLIC_KEY_PATTERN = /^pk_[A-Za-z0-9_-]{4,64}$/;
 
 export function createPublicReads(
@@ -551,7 +583,7 @@ export function createPublicReads(
     return { ...page, reviews, ...(pending > 0 ? { translationPending: true as const } : {}) };
   }
 
-  /** The first page, or the page after `after`, of a product's newest reviews. One round trip. */
+  /** The first page, or the page after `after`, of a product's newest reviews. One statement. */
   async function readPage(
     db: Pick<Db, "query">,
     tenantId: string,
@@ -562,12 +594,13 @@ export function createPublicReads(
     mediaUrlFor: ((mediaId: string) => string) | undefined,
     options: PublicReadLanguageOptions = {},
   ): Promise<PublicPage> {
-    const { rows, summary } = await productPageBundle(db, tenantId, productId, {
+    const bundle = await productPageBundle(db, tenantId, productId, {
       limit: limit + 1,
       after,
       language: options.language,
     });
-    const queried = rows.map((row) => ({ ...row, sortKey: null }));
+    const { summary } = bundle;
+    const queried = bundle.rows.map((row) => ({ ...row, sortKey: null }));
     return {
       ...(await translatedPage(
         tenantId,
@@ -714,14 +747,18 @@ export function createPublicReads(
           undefined,
           options.mediaUrlFor,
         );
+        // The rule `getProductAiSummary` and `getProductTopics` serve by.
+        const freshness = await readInsightFreshness(db, tenantId, productId, new Date(now()));
         const stored = await findSummary(db, tenantId, productId);
-        const currentHash = await publishedInputHash(db, tenantId, productId);
-        // Same freshness rule as `getProductAiSummary`: only a summary of the reviews now published.
-        const fresh = stored !== undefined && stored.inputHash === currentHash;
+        const summaryShows = stored === undefined ? "hidden" : freshness([stored]);
         const storedTopics = await findTopics(db, tenantId, productId);
-        const topics = storedTopics.every((t) => t.inputHash === currentHash)
-          ? storedTopics.map(publicTopic)
-          : [];
+        const topicsShow = storedTopics.length === 0 ? "hidden" : freshness(storedTopics);
+        const topics: ServedTopic[] =
+          topicsShow === "hidden"
+            ? []
+            : storedTopics.map((t) =>
+                topicsShow === "stale" ? { ...publicTopic(t), stale: true } : publicTopic(t),
+              );
         const attributes = await attributeSummary(db, tenantId, productId);
         const questions = await publishedQa(db, tenantId, productId, MAX_WIDGET_QUESTIONS, 0);
         return {
@@ -729,7 +766,7 @@ export function createPublicReads(
           summary: page.summary,
           nextCursor: page.nextCursor,
           aiSummary:
-            fresh && stored !== undefined
+            summaryShows !== "hidden" && stored !== undefined
               ? {
                   summaryText: stored.summaryText,
                   sourceReviewCount: stored.sourceReviewCount,
@@ -738,6 +775,7 @@ export function createPublicReads(
                   positiveThemes: stored.positiveThemes,
                   criticalThemes: stored.criticalThemes,
                   generatedAt: stored.generatedAt.toISOString(),
+                  ...(summaryShows === "stale" ? { stale: true as const } : {}),
                 }
               : null,
           attributes: attributes.slice(0, MAX_WIDGET_ATTRIBUTES),
@@ -760,30 +798,48 @@ export function createPublicReads(
     },
 
     async feed(tenantId, scope, options) {
-      // Across a whole shop the planner walks the feed newest first and tests every review against
-      // the search: 240 ms for a rare word among 30,000 reviews. A product page searches only
-      // that product's reviews, in milliseconds.
-      if (options.filters?.searchTerms) throw new BadReviewQuery("q");
       const limit = pageLimit(options.limit);
       const sort = options.sort ?? "most_recent";
       const after =
         options.cursor === undefined ? undefined : decodeReviewCursor(options.cursor, sort);
       const widgets = await widgetsFor(tenantId);
       const subject: ReviewSubject = { kind: "feed", scope };
-      const { rows, summary } = await withTenantTransaction(pool, tenantId, async (db) => ({
-        rows: await queryPublishedReviews(db, tenantId, subject, {
-          sort,
-          filters: options.filters ?? NO_FILTERS,
-          limit: limit + 1,
-          after,
-        }),
-        summary: await publishedSummary(db, tenantId, subject),
-      }));
+      const filters = options.filters ?? NO_FILTERS;
+      let read;
+      try {
+        read = await withTenantTransaction(pool, tenantId, async (db) => {
+          const summary = await publishedSummary(db, tenantId, subject);
+          if (filters.searchTerms) {
+            await db.query(`set local statement_timeout = ${FEED_SEARCH_TIMEOUT_MS}`);
+          }
+          const rows = await queryPublishedReviews(db, tenantId, subject, {
+            sort,
+            filters,
+            limit: limit + 1,
+            after,
+            scope: { language: options.language },
+          });
+          return { rows, summary };
+        });
+      } catch (error) {
+        // 57014: query_canceled, here the search's statement timeout.
+        if (filters.searchTerms && (error as { code?: unknown }).code === "57014") {
+          throw new BadReviewQuery("q");
+        }
+        throw error;
+      }
+      const { rows, summary } = read;
       return {
-        ...shaped(
+        ...(await translatedPage(
+          tenantId,
           widgets,
-          formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured),
-        ),
+          shaped(
+            widgets,
+            formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured),
+          ),
+          rows,
+          options.translateTo,
+        )),
         summary,
         config: pageConfig(widgets),
       };

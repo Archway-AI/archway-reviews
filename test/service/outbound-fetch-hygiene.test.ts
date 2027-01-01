@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions, request as nodeHttpsRequest } from "node:https";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { readBoundedJson } from "../../src/service/bounded-response.ts";
 import { createCdnPurgeAdapter } from "../../src/service/cdn-purge.ts";
@@ -131,19 +130,20 @@ function recordingHttps(statusCode: number) {
     pinned?: unknown;
     method?: string | undefined;
   }[] = [];
-  const impl = ((opts: RequestOptions, onResponse: (res: IncomingMessage) => void) => {
-    const req = new EventEmitter() as ClientRequest;
-    req.end = (() => {
-      opts.lookup?.(opts.hostname ?? "", { all: true }, (_err, pinned) => {
-        requests.push({ hostname: opts.hostname, pinned, method: opts.method });
-      });
-      const res = Readable.from([]) as unknown as IncomingMessage;
-      res.statusCode = statusCode;
-      queueMicrotask(() => onResponse(res));
-      return req;
-    }) as ClientRequest["end"];
-    return req;
-  }) as typeof nodeHttpsRequest;
+  // Like a real ClientRequest, a writable stream: the request completes once its body ends.
+  const impl = ((opts: RequestOptions, onResponse: (res: IncomingMessage) => void) =>
+    new Writable({
+      write: (_chunk, _encoding, done) => done(),
+      final: (done) => {
+        opts.lookup?.(opts.hostname ?? "", { all: true }, (_err, pinned) => {
+          requests.push({ hostname: opts.hostname, pinned, method: opts.method });
+        });
+        const res = Readable.from([]) as unknown as IncomingMessage;
+        res.statusCode = statusCode;
+        queueMicrotask(() => onResponse(res));
+        done();
+      },
+    }) as unknown as ClientRequest) as typeof nodeHttpsRequest;
   return { requests, impl };
 }
 

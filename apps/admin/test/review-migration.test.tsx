@@ -23,7 +23,7 @@ const signal = new AbortController().signal;
 const yotpo = [
   "Review ID,Review Score,Review Content,Product ID,Published,Review Status,Comment Content,Comment Public,Review Creation Date,Published Image URL,Reviewer Type",
   'a,1,"private,\nmultiline",11,true,hidden,staff only,false,2025-02-01,https://example.org/photo,Verified Buyer',
-  "a,5,good,yotpo_site_reviews,true,published,thanks,true,invalid,,",
+  "a,5,good,yotpo_site_reviews,true,published,thanks,true,,,",
   "c,2,,12,true,published,,,,,",
 ].join("\r\n");
 
@@ -149,10 +149,35 @@ describe("Local CSV preview", () => {
         video: { count: 1 },
         disclosure: { count: 1 },
         variant: { count: 1 },
-        extra: { count: 1 },
+        // Okendo attributes import as review attributes, so they are counted, not warned about.
+        extra: { count: 0 },
         reply: { count: 1 },
       },
+      attributes: 1,
+      skipped: 1,
+      skippedByReason: { invalid_rating: 1 },
     });
+  });
+  it("skips unreadable dates as the CLI and the server do, instead of redating them", async () => {
+    const r = await checkFile(
+      "judgeme",
+      [
+        "id,product_id,rating,body,review_date,status",
+        "jm-1,p,5,Good,2026-01-02 10:00:00 UTC,published",
+        "jm-2,p,4,Good,31/31/2026,published",
+        "jm-3,p,3,Good,,published",
+      ].join("\n"),
+      signal,
+    );
+    expect(r).toMatchObject({
+      total: 3,
+      ready: 2,
+      published: 2,
+      skipped: 1,
+      skippedByReason: { invalid_date: 1 },
+      issues: { invalidDate: { count: 1, examples: [2] }, date: { count: 1, examples: [3] } },
+    });
+    expect(r.publishedStars.product).toEqual([0, 0, 1, 0, 1]);
   });
   it("counts star-only rows, blocked mappings and manual holds separately", async () => {
     const r = await checkFile(
@@ -201,7 +226,7 @@ describe("Local CSV preview", () => {
       signal,
     );
     expect(r.publishedStars.product).toEqual([1, 0, 0, 0, 1]);
-    expect(r.published + r.held + r.issues.skipped.count).toBe(r.total);
+    expect(r.published + r.held + r.skipped).toBe(r.total);
   });
   it("stops a superseded scan", async () => {
     await expect(checkFile("yotpo", yotpo, AbortSignal.abort())).rejects.toThrow();

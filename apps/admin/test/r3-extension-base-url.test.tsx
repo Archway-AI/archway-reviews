@@ -1,23 +1,20 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import {
-  CANONICAL_API_ORIGIN,
-  validateExtensionBaseUrl,
-} from "../../../extensions/shared/api-base-url.ts";
-import { CHECKOUT_CANONICAL_API_ORIGIN } from "../src/studio/session.ts";
+import { validateExtensionBaseUrl } from "../../../extensions/shared/api-base-url.ts";
 import { CheckoutEditorGuide } from "../src/studio/views/CroView.tsx";
 import { CustomerAccountCard } from "../src/studio/views/WidgetsView.tsx";
 
-const CANON = "https://api.reviews.archwayai.com";
+const CANON = "https://reviews.your-store.com";
+const PINNED = { allowedOrigins: [CANON] };
 
 describe("validateExtensionBaseUrl", () => {
-  it("accepts the canonical origin and keeps Studio in step with it", () => {
-    expect(CANONICAL_API_ORIGIN).toBe(CHECKOUT_CANONICAL_API_ORIGIN);
-    expect(validateExtensionBaseUrl(CANON)).toEqual({ ok: true, baseUrl: CANON });
+  it("accepts a pinned origin and no origin when nothing is pinned", () => {
+    expect(validateExtensionBaseUrl(CANON, PINNED)).toEqual({ ok: true, baseUrl: CANON });
+    expect(validateExtensionBaseUrl(CANON).ok).toBe(false);
   });
   it("drops trailing slashes", () => {
-    expect(validateExtensionBaseUrl(`${CANON}/`)).toEqual({ ok: true, baseUrl: CANON });
-    expect(validateExtensionBaseUrl(`${CANON}/api//`)).toEqual({
+    expect(validateExtensionBaseUrl(`${CANON}/`, PINNED)).toEqual({ ok: true, baseUrl: CANON });
+    expect(validateExtensionBaseUrl(`${CANON}/api//`, PINNED)).toEqual({
       ok: true,
       baseUrl: `${CANON}/api`,
     });
@@ -25,12 +22,12 @@ describe("validateExtensionBaseUrl", () => {
   it.each([
     ["query string", `${CANON}/?a=1`, "query"],
     ["fragment", `${CANON}/#x`, "fragment"],
-    ["userinfo", "https://user:pw@api.reviews.archwayai.com", "username"],
-    ["http", "http://api.reviews.archwayai.com", "HTTPS"],
+    ["userinfo", "https://user:pw@reviews.your-store.com", "username"],
+    ["http", "http://reviews.your-store.com", "HTTPS"],
     ["unsupported origin", "https://evil.example.com", "not one the extension accepts"],
     ["garbage", "not a url", "valid"],
   ])("rejects %s", (_name, raw, text) => {
-    const result = validateExtensionBaseUrl(raw);
+    const result = validateExtensionBaseUrl(raw, PINNED);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain(text);
   });
@@ -50,9 +47,8 @@ describe("validateExtensionBaseUrl", () => {
 const BAD = [
   `${CANON}/?a=1`,
   `${CANON}/#x`,
-  "https://user:pw@api.reviews.archwayai.com",
-  "http://api.reviews.archwayai.com",
-  "https://reviews.other.example",
+  "https://user:pw@reviews.your-store.com",
+  "http://reviews.your-store.com",
 ];
 
 describe("Checkout guide", () => {
@@ -63,11 +59,18 @@ describe("Checkout guide", () => {
     expect(html).toContain(CANON);
     expect(html).not.toContain("data-checkout-origin-warning");
   });
-  it.each(BAD)("warns for %s", (url) => {
+  it.each([...BAD, "https://reviews.other.example"])("warns for %s", (url) => {
     const html = renderToStaticMarkup(
       <CheckoutEditorGuide publicApiUrl={url} allowedOrigins={[CANON]} />,
     );
     expect(html).toContain("data-checkout-origin-warning");
+  });
+  it("accepts any public HTTPS address when the build pins no origin", () => {
+    const html = renderToStaticMarkup(
+      <CheckoutEditorGuide publicApiUrl="https://reviews.other.example/" />,
+    );
+    expect(html).toContain('value="https://reviews.other.example"');
+    expect(html).not.toContain("data-checkout-origin-warning");
   });
 });
 

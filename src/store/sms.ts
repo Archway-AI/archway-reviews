@@ -1,3 +1,4 @@
+import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { Db } from "./db.ts";
 
 export type SmsSuppressionReason = "stop" | "carrier_opt_out" | "invalid_number" | "manual";
@@ -180,5 +181,89 @@ export async function deleteSmsSendsForOrders(
   await db.query(
     "delete from sms_send_idempotency where tenant_id = $1 and idempotency_key = any($2::text[])",
     [tenantId, [...idempotencyKeys]],
+  );
+}
+
+/** The keyring purpose of the sealed auth token, shared with the other connector credentials. */
+const SMS_CREDENTIAL_PURPOSE = "integration_credential";
+
+/** A tenant's own Twilio account. Only ever held in memory: the token is sealed at rest. */
+export interface TenantSmsCredential {
+  readonly provider: "twilio";
+  readonly accountSid: string;
+  readonly authToken: string;
+  /** E.164 numbers on the tenant's account it may send from. */
+  readonly senderNumbers: readonly string[];
+}
+
+/**
+ * The tenant's own SMS account, or `undefined` when it has none, names a provider other than
+ * Twilio, or lacks a SID or token. Read per send, so a new account needs no restart.
+ */
+export async function readTenantSmsCredential(
+  db: Query,
+  keyring: Keyring,
+  tenantId: string,
+): Promise<TenantSmsCredential | undefined> {
+  const { rows } = await db.query<{
+    provider: string;
+    accountSid: string | null;
+    ciphertext: Buffer | null;
+    keyId: string | null;
+    senderNumbers: string[];
+  }>(
+    `select provider, account_sid as "accountSid", auth_token_ciphertext as ciphertext,
+       auth_token_key_id as "keyId", sender_numbers as "senderNumbers"
+     from tenant_sms_credential where tenant_id = $1`,
+    [tenantId],
+  );
+  const row = rows[0];
+  if (row?.provider !== "twilio" || !row.accountSid || !row.ciphertext || !row.keyId) {
+    return undefined;
+  }
+  return {
+    provider: "twilio",
+    accountSid: row.accountSid,
+    authToken: decryptTenantText(
+      keyring,
+      tenantId,
+      SMS_CREDENTIAL_PURPOSE,
+      row.keyId,
+      row.ciphertext.toString("base64url"),
+    ),
+    senderNumbers: row.senderNumbers,
+  };
+}
+
+export async function upsertTenantSmsCredential(
+  db: Query,
+  keyring: Keyring,
+  input: TenantSmsCredential & { readonly tenantId: string; readonly at: Date },
+): Promise<void> {
+  const sealed = encryptTenantText(
+    keyring,
+    input.tenantId,
+    SMS_CREDENTIAL_PURPOSE,
+    input.authToken,
+  );
+  await db.query(
+    `insert into tenant_sms_credential
+       (tenant_id, provider, account_sid, auth_token_ciphertext, auth_token_key_id,
+        sender_numbers, updated_at)
+     values ($1, $2, $3, $4, $5, $6, $7)
+     on conflict (tenant_id) do update set
+       provider = excluded.provider, account_sid = excluded.account_sid,
+       auth_token_ciphertext = excluded.auth_token_ciphertext,
+       auth_token_key_id = excluded.auth_token_key_id,
+       sender_numbers = excluded.sender_numbers, updated_at = excluded.updated_at`,
+    [
+      input.tenantId,
+      input.provider,
+      input.accountSid,
+      Buffer.from(sealed.ciphertext, "base64url"),
+      sealed.keyId,
+      [...input.senderNumbers],
+      input.at,
+    ],
   );
 }

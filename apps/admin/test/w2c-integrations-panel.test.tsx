@@ -4,7 +4,7 @@ import { FeedTokenRevealDialog } from "../src/studio/views/CatalogView.tsx";
 import { HELPDESK_FTC_REMINDER } from "../../../src/domain/ecosystem-integrations.ts";
 import { WebhookSecretBanner } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReviewsAdminApiError, type ReviewsAdminClient } from "../src/client.ts";
+import { ReviewsAdminApiError } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { IntegrationsPanel } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import {
@@ -13,6 +13,7 @@ import {
   mount,
   chooseOption,
   optionLabels,
+  runtimeFor,
   setValue,
   settle,
 } from "./dom-harness.tsx";
@@ -38,7 +39,11 @@ async function open() {
     test: vi.spyOn(client, "testIntegration"),
     deliveries: vi.spyOn(client, "listIntegrationDeliveries"),
   };
-  const view = mount(<IntegrationsPanel />, { client: client as Partial<ReviewsAdminClient> });
+  // Every card, the Archway suite's own targets included, as `STUDIO_ENABLE_ARCHWAY_INTEGRATIONS=true` shows them.
+  const runtime = runtimeFor(client);
+  const view = mount(<IntegrationsPanel />, {
+    runtime: { ...runtime, session: { ...runtime.session, archwayIntegrationsEnabled: true } },
+  });
   mounted.push(view);
   await settle();
   await settle();

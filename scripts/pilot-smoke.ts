@@ -1,7 +1,7 @@
-// Merchant pilot cutover smoke: one end-to-end run, against a real migrated PG18 database, from
+// Pilot cutover smoke: one end-to-end run, against a real migrated PostgreSQL database, from
 // governed profile apply through imports, product-group rollups, signed checkout blocks, lift
-// statistics and syndication feeds. Every review is synthetic (example.com addresses, generated
-// names); this script is the only place the pilot fixture is loaded.
+// statistics and syndication feeds. It applies examples/northwind-goods.reviews-profile.json.
+// Every review is synthetic (example.com addresses, generated names).
 //
 //   DATABASE_URL=postgres://... node scripts/pilot-smoke.ts
 //
@@ -33,7 +33,7 @@ const PROFILE_PATH = join(
   import.meta.dirname,
   "..",
   "examples",
-  "merchant-pilot.reviews-profile.json",
+  "northwind-goods.reviews-profile.json",
 );
 const EXPERIMENT_ID = "exp_checkout_reviews_banner_v1";
 const SLOT = "before_express_checkout";
@@ -192,7 +192,7 @@ function expectedRatings(): number[] {
   ];
 }
 
-export async function runMerchantPilotSmoke(options: PilotSmokeOptions): Promise<PilotSmokeReport> {
+export async function runPilotSmoke(options: PilotSmokeOptions): Promise<PilotSmokeReport> {
   const { pool } = options;
   const clock: Clock = options.clock ?? { now: () => new Date() };
   const started = performance.now();
@@ -278,7 +278,7 @@ export async function runMerchantPilotSmoke(options: PilotSmokeOptions): Promise
   await productGroups.upsertGroup(tenantId, {
     groupKey: GROUP_KEY,
     scope: "sku_family",
-    title: "Pilot personalized book (all formats)",
+    title: "Pilot book (all formats)",
   });
   const group = await productGroups.addMembers(tenantId, GROUP_KEY, [
     { productId: HARDCOVER, role: "primary" },
@@ -552,12 +552,12 @@ export async function runMerchantPilotSmoke(options: PilotSmokeOptions): Promise
 if (import.meta.main) {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
-    console.error("DATABASE_URL is required (a migrated, non-production PG18 database).");
+    console.error("DATABASE_URL is required (a migrated, non-production PostgreSQL database).");
     process.exit(1);
   }
   const pool = new pg.Pool({ connectionString, max: 4 });
   try {
-    const report = await runMerchantPilotSmoke({ pool });
+    const report = await runPilotSmoke({ pool });
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);

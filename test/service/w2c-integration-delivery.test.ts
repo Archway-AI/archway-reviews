@@ -257,6 +257,40 @@ describe("W2-C integration delivery engine", () => {
         error: "http_401",
       });
     });
+
+    it("saves a Smile.io connector with no webhook address and sends no connection test", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      const saved = await svc.saveConnector(
+        tenantId,
+        "loyalty",
+        {
+          enabled: true,
+          settings: { provider: "smile" },
+          credential: 'archway-native:v1:{"apiKey":"smile-test-key"}',
+        },
+        lead,
+      );
+      expect(saved.settings).toEqual({ provider: "smile", endpointUrl: null });
+      reset(async () => ({ status: 200 }));
+      expect(await svc.testConnection(tenantId, "loyalty", lead)).toEqual({
+        ok: false,
+        statusCode: null,
+        error: "endpoint_missing",
+        shadow: false,
+      });
+      expect(sent).toHaveLength(0);
+      await expect(
+        svc.saveConnector(
+          tenantId,
+          "loyalty",
+          { enabled: true, settings: { provider: "custom" } },
+          lead,
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { field: "settings.endpointUrl" },
+      });
+    });
   });
 
   describe("dispatch", () => {
@@ -505,10 +539,10 @@ describe("W2-C integration delivery engine", () => {
       });
       const queued = await rows(tenantId);
       expect(queued.map((row) => [row.action, row.sealedEmail !== null])).toEqual([
-        ["helpdesk.ticket", false],
+        ["helpdesk.ticket", true],
         ["klaviyo.event", true],
       ]);
-      expect(queued[1]!.sealedEmail).not.toContain("asker@example.com");
+      for (const row of queued) expect(row.sealedEmail).not.toContain("asker@example.com");
 
       reset();
       expect(await svc.dispatchDue(tenantId)).toMatchObject({ delivered: 2 });
@@ -522,7 +556,7 @@ describe("W2-C integration delivery engine", () => {
       expect(event.body).not.toContain("dishwasher");
       const ticket = bodyOf(sent.find((req) => req.url.hostname === "acme.zendesk.com")!);
       expect(ticket.ticket.subject).toBe("New product question: product prod-1");
-      expect(ticket.ticket.requester).toBeUndefined();
+      expect(ticket.ticket.requester).toEqual({ email: "asker@example.com" });
       expect((await rows(tenantId)).every((row) => row.sealedEmail === null)).toBe(true);
     });
   });

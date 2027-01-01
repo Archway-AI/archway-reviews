@@ -110,10 +110,20 @@ export type SamplingDisclosureProblem = DisclosureProblem | "not_neutral" | "mis
 const NEUTRAL_LEAD_IN =
   /\b(?:regardless\s+of|irrespective\s+of|no\s+matter|whatever|whichever|whether)\b(?:\s+(?!(?:please|but|so|then|and|we|i|to|in|for|if|only|unless|must|need|needs|have|has|leave|give|write|post|submit|positive|favou?rable|good|great|glowing|excellent|stellar|amazing|best|top|high|higher|better|(?:4|5|four|five)[- ]?stars?)\b)[\w'’-]+){0,5}/g;
 
-/** Text that asks for, or ties anything to, a rating or its sentiment. A range such as "1-5 star" is fine. */
+/** Balanced sentiment alternatives and full-scale star ranges that are explicitly rating-neutral. */
+const BALANCED_NEUTRAL_PHRASE =
+  /\b(?:(?:from\s+)?(?:0|1|zero|one)\s*(?:[-–—/]|to)\s*(?:5|five)\s*stars?|(?:if|when|whether)\s+(?:your\s+)?(?:reviews?|ratings?|scores?|feedback)(?:\s+(?:or|and)\s+(?:reviews?|ratings?|scores?|feedback))?\s+(?:is|are)\s+(?:(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high))|(?:(?:both|whether)\s+)?(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:(?:both|whether)\s+)?(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high)|(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?)\s+(?:(?:it|this|that|the\s+\w+)\s+)?or\s+(?:didn'?t|don'?t|wouldn'?t|not|hate|hated|dislike|disliked)(?:\s+(?:it|like\s+it|love\s+it))?)\b/gi;
+
+/**
+ * Sampling-specific conditionality beyond the shared `disclosureProblem` guard: forbids tying
+ * free-product participation to a rating, favorable modified review, or recommendation even when
+ * no monetary coupon is named. Runs after `BALANCED_NEUTRAL_PHRASE` removes balanced either-or
+ * statements and full-scale ranges.
+ */
 const NOT_NEUTRAL: readonly RegExp[] = [
   /(?<!\d\s*[-–—]\s*)\b(?:5|five)[- ]?stars?\b/,
-  /\b(?:positive|favou?rable|good|great|glowing|excellent|stellar|amazing|best|top|high|higher|better)\s+(?:\w+\s+)?(?:reviews?|ratings?|feedback|stars?|scores?)\b/,
+  /\b(?:positive|favou?rable|good|great|glowing|excellent|outstanding|superb|brilliant|phenomenal|exceptional|remarkable|terrific|marvelou?s|splendid|superior|stellar|amazing|awesome|wonderful|fantastic|perfect|flattering|best|top|high|higher|better)(?:\s+|[-–—])(?:(?!(?:or|and|nor|but|not|negative|unfavou?rable|bad|poor|low|critical|neutral|mixed)\b)\w+(?:\s+|[-–—])){0,2}(?:reviews?|ratings?|feedback|stars?|scores?|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|praise)\b/,
+  /\b(?:for|in\s+exchange\s+for|in\s+return\s+for|to\s+(?:get|earn|receive|claim|unlock)|if\s+you\s+(?:leave|give|write|post|submit|share|send)(?:\s+us)?)\s+(?:(?:your|a|an|some|any|our)\s+)?(?:praise|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|kudos|accolades?|raves?)\b/,
   /\b(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless|must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to)\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love)\b/,
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
 ];
@@ -129,7 +139,13 @@ const FREE_PRODUCT_WORDS =
 export function samplingDisclosureProblem(text: string): SamplingDisclosureProblem | null {
   const base = disclosureProblem(text);
   if (base) return base;
-  const flat = text.normalize("NFKC").toLowerCase().replace(NEUTRAL_LEAD_IN, " ");
+  const flat = text
+    .normalize("NFKC")
+    .replace(/[\u2018\u2019\u02bc\u02b9]/g, "'")
+    .replace(/[\u2010\u2011\u2012\u2212\uFE63\uFF0D]/g, "-")
+    .toLowerCase()
+    .replace(NEUTRAL_LEAD_IN, " ")
+    .replace(BALANCED_NEUTRAL_PHRASE, " ");
   if (NOT_NEUTRAL.some((pattern) => pattern.test(flat))) return "not_neutral";
   if (!FREE_PRODUCT_WORDS.test(text.normalize("NFKC").toLowerCase())) return "missing_free_product";
   return null;

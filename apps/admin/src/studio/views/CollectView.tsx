@@ -1,5 +1,6 @@
 import { analyticsKey } from "./analytics/words.ts";
 import { RequestPreview } from "./RequestPreview.tsx";
+import { OneOffRequestCard } from "./OneOffRequest.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@archwayai/ui/ui";
 import { Badge, RadioGroup, Disclosure } from "@archwayai/ui";
 import { fromHundredths, toHundredths } from "../../hundredths.ts";
@@ -27,6 +28,7 @@ import { trimTrailingSlashes } from "../../../../../src/domain/base-url.ts";
 import {
   DEFAULT_EMAIL_TEMPLATE,
   EMAIL_TEXT_FIELDS,
+  assembledEmailCopyIsRatingGated,
   type EmailAccentColor,
   type EmailCopyProblem,
   emailCopyProblem,
@@ -40,7 +42,11 @@ import {
 } from "../../../../../src/domain/email-template.ts";
 import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
-import { disclosureProblem } from "../../../../../src/domain/incentive-disclosure.ts";
+import {
+  disclosureProblem,
+  isDefaultIncentiveDisclosure,
+  safeIncentiveDisclosureForReward,
+} from "../../../../../src/domain/incentive-disclosure.ts";
 import { isSupportedCurrencyCode } from "../../../../../src/domain/incentive-program.ts";
 import type {
   ProfileExport,
@@ -275,7 +281,23 @@ const SENDER_OPTIONS = [
   readonly label: string;
 }[];
 
+/**
+ * Drops the Archway Campaigns option when Archway's own apps are off. A setting already saved as
+ * Campaigns stays listed so the select never shows a blank.
+ */
+function sendingOptions<T extends { readonly value: string }>(
+  options: readonly T[],
+  archwayIntegrations: boolean,
+  current: string,
+): readonly T[] {
+  return archwayIntegrations
+    ? options
+    : options.filter((option) => option.value !== "campaigns" || option.value === current);
+}
+
 export function RequestPolicyForm(props: {
+  /** False hides Archway-only sending methods. Defaults to true. */
+  readonly archwayIntegrations?: boolean;
   readonly products?: ReturnType<typeof useCatalogProducts>;
   readonly details?: React.ReactNode;
   readonly seeEmail?: () => void;
@@ -390,7 +412,11 @@ export function RequestPolicyForm(props: {
           <PolicySelect
             label="Sending method"
             value={draft.senderAdapter}
-            options={SENDER_OPTIONS}
+            options={sendingOptions(
+              SENDER_OPTIONS,
+              props.archwayIntegrations !== false,
+              draft.senderAdapter,
+            )}
             onChange={(value) => set("senderAdapter", value)}
           />
           <PolicySelect
@@ -518,7 +544,7 @@ function RequestPolicyEditor(props: {
   readonly details: React.ReactNode;
 }) {
   const products = useCatalogProducts();
-  const { client, setTab } = useStudio();
+  const { client, setTab, session } = useStudio();
   const program = useResource(INCENTIVE_PROGRAM_KEY, () => client.getIncentiveProgram());
   const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
   const saved = props.exported.profile.requestPolicy;
@@ -544,6 +570,7 @@ function RequestPolicyEditor(props: {
       ) : null}
       {props.health}
       <RequestPolicyForm
+        archwayIntegrations={session.archwayIntegrationsEnabled}
         details={props.details}
         products={products}
         seeEmail={() => setTab("email")}
@@ -613,6 +640,8 @@ function smsErrors(sms: SmsRequestSettings): Partial<Record<keyof SmsRequestSett
 }
 
 export function SmsPolicyForm(props: {
+  /** False hides Archway-only sending methods. Defaults to true. */
+  readonly archwayIntegrations?: boolean;
   readonly sms: SmsRequestSettings;
   readonly children?: ReactNode;
   readonly onChange: (next: SmsRequestSettings) => void;
@@ -655,7 +684,11 @@ export function SmsPolicyForm(props: {
           <PolicySelect
             label="Sending method"
             value={sms.provider}
-            options={SMS_PROVIDER_OPTIONS}
+            options={sendingOptions(
+              SMS_PROVIDER_OPTIONS,
+              props.archwayIntegrations !== false,
+              sms.provider,
+            )}
             onChange={(value) => set("provider", value)}
           />
           <Field
@@ -718,12 +751,17 @@ export function SmsPolicyForm(props: {
   );
 }
 function SmsPolicyEditor(props: { readonly exported: ProfileExport }) {
+  const { session } = useStudio();
   const saved = props.exported.profile.requestPolicy;
   const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
   const sms = draft.sms ?? DEFAULT_SMS_SETTINGS;
   const errors = smsErrors(sms);
   return (
-    <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })}>
+    <SmsPolicyForm
+      archwayIntegrations={session.archwayIntegrationsEnabled}
+      sms={sms}
+      onChange={(next) => setDraft({ ...draft, sms: next })}
+    >
       {" "}
       <ProfileApplyFlow
         exported={props.exported}
@@ -779,6 +817,7 @@ function RequestsTab() {
           />
         )}
       </ResourceView>
+      <OneOffRequestCard />
     </>
   );
 }
@@ -818,6 +857,9 @@ const COPY_FIELDS: readonly {
 
 export function validateEmailTemplate(
   template: EmailTemplateConfig,
+  senderName?: string | null,
+  incentiveDisclosure?: string | null,
+  postalAddress?: string | null,
 ): FieldErrors<EmailTemplateConfig> {
   const errors: { -readonly [K in keyof EmailTemplateConfig]?: string } = {};
   for (const { field } of COPY_FIELDS) {
@@ -825,6 +867,12 @@ export function validateEmailTemplate(
     if (problem === "length")
       errors[field] = `Write 1 to ${EMAIL_TEXT_FIELDS[field].max} characters.`;
     else if (problem) errors[field] = COPY_PROBLEM_COPY[problem];
+  }
+  if (
+    !errors.introBody &&
+    assembledEmailCopyIsRatingGated(template, senderName, null, incentiveDisclosure, postalAddress)
+  ) {
+    errors.introBody = COPY_PROBLEM_COPY.rating_gated;
   }
   if (template.logoUrl !== null && safeHttpsUrl(template.logoUrl) === null)
     errors.logoUrl = "Use an https:// link to an image, without a password or # part.";
@@ -1255,6 +1303,7 @@ function TestSendCard(props: {
 function EmailTemplateEditor(props: {
   readonly exported: ProfileExport;
   readonly incentiveDisclosure: string | null;
+  readonly incentiveRewardType?: string | null;
 }) {
   const { session } = useStudio();
   const policy = props.exported.profile.requestPolicy;
@@ -1264,7 +1313,12 @@ function EmailTemplateEditor(props: {
   const [override, setOverride] = useState<Locale | null>(null);
   const storeLocale = props.exported.profile.widgets.defaultLocale ?? DEFAULT_LOCALE;
   const locale = override ?? storeLocale;
-  const errors = validateEmailTemplate(draft);
+  const errors = validateEmailTemplate(
+    draft,
+    policy.senderName,
+    props.incentiveDisclosure,
+    policy.postalAddress,
+  );
   const invalid = hasErrors(errors);
   const email = renderReviewRequestEmail({
     template: draft,
@@ -1276,6 +1330,7 @@ function EmailTemplateEditor(props: {
       : previewCollectPath(locale),
     items: SAMPLE_EMAIL_ITEMS,
     incentiveDisclosure: props.incentiveDisclosure,
+    incentiveRewardType: props.incentiveRewardType ?? null,
     postalAddress: policy.postalAddress,
     unsubscribeUrl: null,
   });
@@ -1344,7 +1399,7 @@ function EmailTab() {
   );
   // The program can stay enabled after a downgrade. Match the sender's active-plan check.
   const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
-  const disclosure =
+  const activeProgram =
     program.status === "ready" &&
     !program.stale &&
     program.data.enabled &&
@@ -1352,12 +1407,19 @@ function EmailTab() {
     !billing.stale &&
     billing.data.entitlements.active &&
     billing.data.entitlements.capabilities.incentiveCoupons
-      ? program.data.disclosureText
+      ? program.data
       : null;
+  const disclosure = activeProgram ? activeProgram.disclosureText : null;
+  const rewardType = activeProgram ? activeProgram.rewardType : null;
   return (
     <ResourceView resource={exported} label="email template">
       {(data) => (
-        <EmailTemplateEditor key={data.version} exported={data} incentiveDisclosure={disclosure} />
+        <EmailTemplateEditor
+          key={data.version}
+          exported={data}
+          incentiveDisclosure={disclosure}
+          incentiveRewardType={rewardType}
+        />
       )}
     </ResourceView>
   );
@@ -1468,6 +1530,9 @@ export function IncentiveForm(props: {
       currencyCode: rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null,
       // A points reward has no order threshold, so the saved program must not keep one.
       minOrderCents: rewardType === "loyalty_points" ? null : draft.minOrderCents,
+      disclosureText: isDefaultIncentiveDisclosure(draft.disclosureText)
+        ? safeIncentiveDisclosureForReward(rewardType)
+        : draft.disclosureText,
     });
   return (
     <div className="min-w-0 space-y-4">
@@ -1483,7 +1548,11 @@ export function IncentiveForm(props: {
         onChange={changeType}
       />
       <p className="text-sm">
-        A coupon is issued after a review is submitted and passes checks, one per order.
+        {draft.rewardType === "loyalty_points"
+          ? "Loyalty points are awarded after a review is submitted and passes checks, one per order."
+          : draft.rewardType === "free_shipping"
+            ? "A free-shipping reward is issued after a review is submitted and passes checks, one per order."
+            : "A coupon is issued after a review is submitted and passes checks, one per order."}
       </p>
       <EqualRewardNotice />
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">

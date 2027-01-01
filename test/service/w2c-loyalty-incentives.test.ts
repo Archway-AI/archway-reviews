@@ -16,6 +16,7 @@ import { createIntegrationDeliveryService } from "../../src/service/integration-
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
 import type { DeliveryContext, ReviewSubject } from "../../src/service/integration-handlers.ts";
 import {
+  NATIVE_CREDENTIAL_PREFIX,
   buildLoyaltyAwardBody,
   prepareLoyaltyAward,
 } from "../../src/service/loyalty-incentives.ts";
@@ -58,6 +59,7 @@ describe("W2-C loyalty points incentive", () => {
   async function setup(
     connector: "enabled" | "disabled" | "no_credential" | "none" = "enabled",
     host: "shopify" | "commerce" = "shopify",
+    loyaltyCredential = SECRET,
   ) {
     const { id: tenantId } = await w.core.createTenant({
       host,
@@ -88,7 +90,12 @@ describe("W2-C loyalty points incentive", () => {
                 ? { action: "keep" }
                 : {
                     action: "replace",
-                    sealed: encryptTenantText(keyring, tenantId, "integration_credential", SECRET),
+                    sealed: encryptTenantText(
+                      keyring,
+                      tenantId,
+                      "integration_credential",
+                      loyaltyCredential,
+                    ),
                     secretRef: null,
                   },
           },
@@ -474,6 +481,41 @@ describe("W2-C loyalty points incentive", () => {
       expect(calls).toHaveLength(3);
     },
   );
+
+  it("sends a native Smile.io award over the pinned set and counts a 409 replay as delivered", async () => {
+    const apiKey = "smile-native-key-for-tests";
+    const t = await setup(
+      "enabled",
+      "shopify",
+      `${NATIVE_CREDENTIAL_PREFIX}${JSON.stringify({ apiKey })}`,
+    );
+    const calls: PinnedHttpsRequest[] = [];
+    const service = createIntegrationDeliveryService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: "loyalty-capture-only",
+      handlers: { "loyalty.award": prepareLoyaltyAward },
+      resolveHostIps: async () => ["2606:4700::6810:84e5", "93.184.216.34"],
+      transportImpl: async (request) => {
+        calls.push(request);
+        return { status: 409 };
+      },
+    });
+    const id = await t.review(1);
+    const award = await t.incentives.issueForReview(t.tenantId, id);
+    if (!award.issued) throw new Error("not issued");
+    w.clock.advance(5000);
+    expect(await service.dispatchDue(t.tenantId)).toMatchObject({ delivered: 1 });
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.url.href).toBe("https://api.smile.io/v1/points_transactions");
+    expect(call.pinnedIps).toEqual(["2606:4700::6810:84e5", "93.184.216.34"]);
+    expect(call.headers.authorization).toBe(`Bearer ${apiKey}`);
+    expect(call.headers["idempotency-key"]).toMatch(/^arw_[0-9a-f]{40}$/);
+    expect(JSON.parse(call.body).points_transaction.points_change).toBe(award.issuance.rewardValue);
+    expect(call.body).not.toMatch(/rating|"title"|"body"/i);
+  });
 
   it.runIf(process.env.REVIEWS_LOYALTY_BENCH === "1")(
     "measures one signed award at a time on a warm connection",

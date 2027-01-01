@@ -144,7 +144,7 @@ describe("Shopify Flow question trigger", () => {
       questionId: "q-1",
     });
     expect(payload).toEqual({
-      product_id: "gid://shopify/Product/123",
+      product_id: 123,
       "Question ID": "q-1",
     });
   });

@@ -25,7 +25,7 @@ block_progress = false
 key = "slot"
 type = "single_line_text_field"
 name = "Checkout slot"
-description = "Choose the slot that matches this block’s placement."
+description = "Checkout page only: pick the slot that matches where you placed this block. Thank you and order status blocks always render after the order details and ignore this setting."
 
 [[extensions.settings.fields.validations]]
 name = "choices"
@@ -35,4 +35,4 @@ value = '["before_express_checkout", "after_order_summary", "before_pay_button"]
 key = "api_base_url"
 type = "single_line_text_field"
 name = "Archway Reviews API base URL"
-description = "Enter the trusted HTTPS endpoint for your Archway Reviews installation."
+description = "Public HTTPS address of your Archway Reviews API, with its mount path if it has one (for example https://reviews.example.com). The block stays hidden until this is set."

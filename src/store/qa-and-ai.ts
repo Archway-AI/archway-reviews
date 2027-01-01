@@ -9,6 +9,7 @@ import type { EmailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
   MAX_SUMMARY_REVIEWS,
+  type AnswerAuthorKind,
   type ReviewAttribute,
   type SummaryReview,
   type SummaryOutput,
@@ -29,6 +30,14 @@ interface Question {
 const questionFields = `id, product_id as "productId", body, author_display_name as "authorDisplayName",
  state, submitted_at as "submittedAt", published_at as "publishedAt"`;
 
+/** The asker's address sealed with `encryptTenantText`, kept only to email them the answer. */
+export interface SealedAskerEmail {
+  readonly keyId: string;
+  /** `encryptTenantText` output, base64url. */
+  readonly ciphertext: string;
+  readonly expiresAt: Date;
+}
+
 export async function insertQuestion(
   db: Db,
   tenant: string,
@@ -38,16 +47,89 @@ export async function insertQuestion(
   body: string,
   now: Date,
   submissionDigest: string | null,
+  askerEmail: SealedAskerEmail | null = null,
 ) {
   const { rows } = await db.query<Question>(
     `insert into product_question
-     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at, submission_digest)
-     values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state,
+      submitted_at, submission_digest, asker_email_ciphertext, asker_email_key_id, asker_email_expires_at)
+     values ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11)
      on conflict (tenant_id, submission_digest) where submission_digest is not null do nothing
      returning ${questionFields}`,
-    [tenant, product, name, email?.hmac, email?.keyId, body, now, submissionDigest],
+    [
+      tenant,
+      product,
+      name,
+      email?.hmac,
+      email?.keyId,
+      body,
+      now,
+      submissionDigest,
+      askerEmail && Buffer.from(askerEmail.ciphertext, "base64url"),
+      askerEmail?.keyId ?? null,
+      askerEmail?.expiresAt ?? null,
+    ],
   );
   return rows[0];
+}
+
+/** What an answer notice needs about its question. Undefined when no sealed address is held. */
+export async function askerNotice(db: Db, tenant: string, id: string) {
+  const { rows } = await db.query<{
+    body: string;
+    productName: string | null;
+    emailHmac: string | null;
+    ciphertext: Buffer;
+    keyId: string;
+    expiresAt: Date | null;
+  }>(
+    `select q.body, n.name as "productName", q.author_email_hmac as "emailHmac",
+       q.asker_email_ciphertext as ciphertext, q.asker_email_key_id as "keyId",
+       q.asker_email_expires_at as "expiresAt"
+     from product_question q
+     left join product_name n on n.tenant_id = q.tenant_id and n.product_id = q.product_id
+     where q.tenant_id = $1 and q.id = $2 and q.state = 'published'
+       and q.asker_email_ciphertext is not null`,
+    [tenant, id],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  const { ciphertext, keyId, expiresAt, ...question } = row;
+  const sealed: SealedAskerEmail = {
+    keyId,
+    ciphertext: ciphertext.toString("base64url"),
+    // No expiry recorded: treat it as already expired.
+    expiresAt: expiresAt ?? new Date(0),
+  };
+  return { ...question, sealed };
+}
+
+/** Drops the sealed address only if it is still the one the caller read. */
+export async function clearAskerEmail(db: Db, tenant: string, id: string, ciphertext: string) {
+  await db.query(
+    `update product_question
+     set asker_email_ciphertext = null, asker_email_key_id = null, asker_email_expires_at = null
+     where tenant_id = $1 and id = $2 and asker_email_ciphertext = $3`,
+    [tenant, id, Buffer.from(ciphertext, "base64url")],
+  );
+}
+
+/** Clears at most `limit` expired asker addresses, oldest first. The worker runs it every tick. */
+export async function clearExpiredAskerEmails(db: Db, tenant: string, now: Date, limit = 500) {
+  const result = await db.query(
+    `with expired as (
+       select id from product_question
+       where tenant_id = $1 and asker_email_ciphertext is not null and asker_email_expires_at <= $2
+       order by asker_email_expires_at
+       limit $3
+     )
+     update product_question q
+     set asker_email_ciphertext = null, asker_email_key_id = null, asker_email_expires_at = null
+     from expired
+     where q.tenant_id = $1 and q.id = expired.id`,
+    [tenant, now, limit],
+  );
+  return result.rowCount ?? 0;
 }
 
 // Use a fresh statement snapshot after ON CONFLICT waits for a concurrent writer.
@@ -85,7 +167,7 @@ export async function moderate(
 
 interface Answer {
   id: string;
-  authorKind: "merchant" | "verified_buyer";
+  authorKind: AnswerAuthorKind;
   authorDisplayName: string | null;
   body: string;
   createdAt: Date;
@@ -310,7 +392,8 @@ export async function eraseQuestions(db: Db, tenant: string, hashes: string[], n
   const result = await db.query<{ id: string }>(
     `with erased as (
        update product_question set state = 'erased', body = '[erased]',
-         author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
+         author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null,
+         asker_email_ciphertext = null, asker_email_key_id = null, asker_email_expires_at = null
        where tenant_id = $1 and author_email_hmac = any($2::text[])
        returning id
      ), historical_replies as (
@@ -519,6 +602,52 @@ export async function saveSummary(db: Db, tenant: string, s: StoredSummary, gene
       generationSeq,
     ],
   );
+}
+
+/**
+ * The input hash of the reviews now published, and whether the refresh pass still owes the
+ * product a rebuild: it has 3+ published reviews, a review change the pass has not yet seen
+ * (the `refreshCandidates` rule), and no erased review whose text is not yet scrubbed. Only
+ * while one is owed may an older summary or topic set be served, marked stale. `lastTakedownAt`
+ * is the latest decision that took one of the product's reviews off the storefront.
+ */
+export async function insightReadState(
+  db: Db,
+  tenant: string,
+  product: string,
+  changedSince: Date,
+  minPublishedReviews: number,
+) {
+  const { rows } = await db.query<{
+    inputHash: string;
+    refreshPending: boolean;
+    lastTakedownAt: Date | null;
+  }>(
+    `with changes as (
+       select max(r.updated_at) as last_change,
+         count(*) filter (where r.state = 'published')::int as published
+       from review r
+       where r.tenant_id = $1 and r.product_id = $2 and r.subject_kind = 'product'
+     )
+     select (select ${inputHash} from (${publishedInputs}) published) as "inputHash",
+       coalesce(c.published >= $4
+         and (st.product_id is null
+              or (c.last_change > st.attempted_at and c.last_change > $3))
+         and not exists (
+           select 1 from review r
+           join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
+           where r.tenant_id = $1 and r.product_id = $2 and r.state = 'erased'
+             and v.erased_at is null
+         ), false) as "refreshPending",
+       (select max(d.at) from decision d
+          join review r on r.tenant_id = d.tenant_id and r.id = d.review_id
+         where d.tenant_id = $1 and r.product_id = $2
+           and d.state_before = 'published' and d.state_after <> 'published') as "lastTakedownAt"
+     from changes c
+     left join product_ai_refresh_state st on st.tenant_id = $1 and st.product_id = $2`,
+    [tenant, product, changedSince, minPublishedReviews],
+  );
+  return requiredRow(rows);
 }
 
 /** The stored AI summary. Undefined for an inactive tenant. */

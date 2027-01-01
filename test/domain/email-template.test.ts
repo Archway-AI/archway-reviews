@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_EMAIL_TEMPLATE,
   emailCopyProblem,
+  isRatingGatedCopy,
   itemReviewUrl,
   renderReviewRequestEmail,
   resolveEmailTemplate,
@@ -24,6 +25,7 @@ import {
   parseProfile,
   profileSha256,
 } from "../../src/domain/reviews-profile.ts";
+import { EMAIL_STRINGS, SUPPORTED_LOCALES } from "../../src/domain/locales.ts";
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const COLLECT = "https://reviews.example.com/v1/collect/tok_abc";
@@ -224,6 +226,352 @@ describe("emailCopyProblem", () => {
   });
 });
 
+describe("isRatingGatedCopy beyond English (ES/FR/DE/PT/IT/NL)", () => {
+  it.each([
+    // es
+    "Deja una reseña de 5 estrellas para recibir un cupón",
+    "Danos cinco estrellas",
+    "Califícanos con 4 estrellas o más",
+    "Escribe una reseña positiva y recibe un 10% de descuento",
+    "Déjanos una buena reseña para recibir un cupón",
+    "Cupón solo si te gustó el producto",
+    // fr
+    "Laissez un avis 5 étoiles pour obtenir un code",
+    "Donnez-nous cinq étoiles",
+    "Un avis positif pour obtenir un code promo",
+    "Laissez-nous un bon avis",
+    "Code offert uniquement si vous avez aimé",
+    // de
+    "Geben Sie uns 5 Sterne",
+    "Für einen Gutschein: 5-Sterne-Bewertung abgeben",
+    "Fünf Sterne für einen Gutschein",
+    "Schreiben Sie eine positive Bewertung für einen Gutschein",
+    "Wir freuen uns über eine gute Bewertung",
+    "Gutschein nur wenn es Ihnen gefallen hat",
+    // pt
+    "Dê 5 estrelas e ganhe um cupom",
+    "Deixe cinco estrelas",
+    "Deixe uma avaliação positiva para ganhar um cupom",
+    "Deixe uma boa avaliação",
+    "Cupom só se você gostou",
+    // it
+    "Lascia 5 stelle per ricevere un codice sconto",
+    "Dacci cinque stelle",
+    "Scrivi una recensione positiva per ottenere un buono",
+    "Lasciaci una buona recensione",
+    "Sconto solo se ti è piaciuto",
+    // nl
+    "Geef ons 5 sterren voor een kortingscode",
+    "Laat een vijfsterrenreview achter",
+    "Schrijf een positieve beoordeling en ontvang korting",
+    "Een goede review levert een cadeaubon op",
+    "Korting alleen als je tevreden bent",
+    // format characters and compatibility forms still fold into the phrase
+    "Deja una reseña de ５ estrellas",
+    "Laissez un avis posi\u200btif",
+  ])("rejects %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(true);
+    expect(emailCopyProblem("introBody", text)).toBe("rating_gated");
+  });
+
+  it.each([
+    // es
+    "Comparte tu opinión honesta de 1 a 5 estrellas",
+    "¿Qué te pareció tu pedido de {{storeName}}?",
+    "Elige un valor del 1 al 5",
+    "Tu reseña positiva o negativa nos ayuda a mejorar",
+    "Cada reseña honesta recibe un cupón, buena o mala",
+    // fr
+    "Partagez votre avis honnête",
+    "Notez votre commande de 1 à 5 étoiles",
+    "Votre avis, positif ou négatif, nous aide",
+    // de
+    "Teilen Sie Ihre ehrliche Bewertung",
+    "Bewerten Sie uns mit 1 bis 5 Sternen",
+    "Von eins bis fünf Sternen: Ihre Meinung zählt",
+    // pt
+    "Compartilhe sua opinião sincera",
+    "Avalie de 1 a 5 estrelas",
+    "Avalie de 1 até 5 estrelas",
+    // it
+    "Condividi la tua opinione sincera",
+    "Valuta da 1 a 5 stelle",
+    "La tua recensione positiva o negativa ci aiuta",
+    // nl
+    "Deel je eerlijke mening",
+    "Beoordeel ons van 1 tot 5 sterren",
+    "Vier sterke redenen om te reageren",
+  ])("accepts neutral copy %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(false);
+    expect(emailCopyProblem("introBody", text)).toBeNull();
+  });
+
+  it("accepts every built-in localized request string", () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const { starTitle: _perStarLabel, ...copy } = EMAIL_STRINGS[locale];
+      for (const [key, text] of Object.entries(copy)) {
+        expect(isRatingGatedCopy(text), `${locale}.${key}: ${text}`).toBe(false);
+      }
+    }
+  });
+});
+
+describe("isRatingGatedCopy numeric scales and conditional positive-review incentives", () => {
+  it.each([
+    // numeric top scores and star glyphs
+    "Give us 5/5 for a discount",
+    "5 out of 5 for 10% off",
+    "Rate us 10/10",
+    "Leave 4+ stars",
+    "Rate us 5/5",
+    "Rate us 5.0/5 and save",
+    "Leave a 5★ review",
+    "Leave us 4+ ⭐️",
+    "Leave us ★★★★★",
+    "10 out of 10 earns a coupon",
+    "Give us full marks for a gift",
+    "Donnez-nous 5 sur 5 pour un code",
+    "Danos 5 de 5 y recibe un cupón",
+    "Geben Sie uns 10 von 10",
+    "Dacci 10 su 10",
+    "Geef ons 5 uit 5",
+    "Danos la nota máxima",
+    "Volle Punktzahl für einen Gutschein",
+    // conditional positive-review incentives
+    "Deja una reseña positiva o recibe un descuento",
+    "Deja una reseña positiva para un descuento",
+    "Laissez un avis positif pour une réduction",
+    "Hinterlasse eine positive Bewertung für einen Rabatt",
+    "Deixe uma avaliação positiva para um desconto",
+    "Lascia una recensione positiva per uno sconto",
+    "Laat een positieve beoordeling achter voor korting",
+    "Un avis positif ou un code promo offert",
+  ])("rejects %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(true);
+    expect(emailCopyProblem("introBody", text)).toBe("rating_gated");
+  });
+
+  it.each([
+    "Leave an honest review, positive or negative, to receive 10% off",
+    "Comparte tu opinión honesta, positiva o negativa, y recibe un 10% de descuento",
+    "Tu reseña positiva o mala nos ayuda por igual",
+    "Laissez un avis honnête, positif ou négatif, pour recevoir 10 % de réduction",
+    "Hinterlasse eine ehrliche Bewertung, positiv oder negativ, für 10 % Rabatt",
+    "Deixe uma avaliação sincera, positiva ou negativa, e ganhe 10% de desconto",
+    "Lascia una recensione sincera, positiva o negativa, per ricevere il 10% di sconto",
+    "Una recensione positiva o negativa ci aiuta",
+    "Laat een eerlijke beoordeling achter, positief of negatief, en ontvang 10% korting",
+    "Rate us from 1/5 to 5/5",
+    "Rate us 1 to 10/10",
+    "Pick 1★ to 5★, whatever is true",
+    "Your order from 5/5/2027 has arrived",
+    "Tell us what you think of {{productTitle}}",
+  ])("accepts neutral copy %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(false);
+    expect(emailCopyProblem("introBody", text)).toBeNull();
+  });
+});
+
+describe("isRatingGatedCopy sentence punctuation, reward-first conditions and spelled-out ranges", () => {
+  it.each([
+    // a top score followed by sentence punctuation
+    "Give us 5/5, get a coupon.",
+    "Leave us 10/10.",
+    "Danos 5/5, y recibe un cupón.",
+    "Donnez-nous 10/10.",
+    "Geben Sie uns 5 von 5, bitte.",
+    "Dê 5/5, ganhe um cupom.",
+    "Dacci 10 su 10.",
+    "Geef ons 5/5.",
+    // the reward before the positive-review condition
+    "Get a coupon if your review is positive.",
+    "Get a coupon if your review was positive.",
+    "Get a coupon if your review is very positive.",
+    "Get a discount if your rating is positive.",
+    "If your review or rating is positive, you get 10% off.",
+    "Get 10% off for 4–5 stars.",
+    "Get 10% off for 4-5 stars.",
+    "Get a coupon if your rating is 5.",
+    "Get a coupon if your rating is 4 or 5.",
+    "Get a discount if you rate us 5.",
+    "Get 10% off for a rating of 5.",
+    "Get a coupon for a rating of 4 or 5.",
+    "Leave a rating of five for 10% off.",
+    "Get 10% off if your review is excellent.",
+    "If your rating is above 3, you get a coupon.",
+    "Give us a 5 and get 10% off.",
+    "Get 10% off for a 4 or 5.",
+    "Get a coupon if you loved it.",
+    "Get a discount if you're happy with your order.",
+    "Get a coupon if you rate us 5 today.",
+    "Get 10% off if you leave a rating of 5 today.",
+    "Get a coupon if you’re happy with your order.",
+    "Get a coupon if you really loved it.",
+    "Give us a 4 or more and get 10% off.",
+    "Get a coupon if you give us a 4 or more.",
+    "Give us a 5 or you won't get a coupon.",
+    "Give us a 5 or no coupon.",
+    "Give us a 5 or a 4 to get 10% off.",
+    "Get a coupon if you rate the product 5 today.",
+    "Get 10% off if you give our product a 5.",
+    "Get $10 if you loved it.",
+    "Give us a 5 in exchange for a coupon.",
+    "Give us a 5 in your review for a coupon.",
+    "Give us a 5 or get no coupon.",
+    "Give us a 5 or lose your coupon.",
+    "Get a coupon if you give us a 5 in your review.",
+    "Get a coupon for giving us a 5.",
+    "Give us 5 for a coupon.",
+    "Rate us 5—get a coupon.",
+    "Get a coupon for a rating of 5—today only.",
+    "Rate us 5—otherwise, no coupon.",
+    "Give us at least a 4 for a coupon.",
+    "Get a coupon if you give us at least 4.",
+    "Get a coupon if you give us a perfect 5.",
+    "Leave a review rated 5 for a coupon.",
+    "Get $10 if you loved it or don't leave a review.",
+    "Get a coupon if your review is positive or don’t expect a reward.",
+    "Rate us 5 this week and get a coupon.",
+    "Give us a 5 this month for a coupon.",
+    "Get a coupon for a rating of 5 this week.",
+    "Get a coupon if your rating is at least a 4.",
+    "Get a coupon if your rating is a perfect 5.",
+    "Get a coupon if your review is positive or don’t, for any reason, expect a reward.",
+    "Get $10 if you loved it or don't, under any circumstances, leave a review.",
+    "Get a coupon if your review is positive or neutral. Negative reviews get nothing.",
+    "Rate {{storeName}} 5 for a coupon.",
+    "Give {{productTitle}} a 5 for a coupon.",
+    "Rate us five out of five for a coupon.",
+    "Give us four or five stars for 10% off.",
+    "Leave a positive rating for a gift card.",
+    "Get 10% off when your feedback is really great.",
+    "Receive 10% off if you leave a positive review.",
+    "Recibe un descuento si tu reseña es positiva",
+    "Recibe un cupón si tu calificación es muy positiva.",
+    "Recibe un cupón si tu calificación es 5.",
+    "Danos 4–5 estrellas para un descuento.",
+    "Danos cinco de cinco para un cupón.",
+    "Recevez une réduction si votre avis est positif",
+    "Recevez un code si votre note est très positive.",
+    "Recevez un code si votre note est 5.",
+    "Donnez-nous cinq sur cinq pour un bon.",
+    "Erhalte einen Rabatt, wenn deine Bewertung positiv ist",
+    "Erhalte einen Rabatt, wenn deine Bewertung sehr positiv ist",
+    "Erhalte einen Gutschein, wenn deine Bewertung 5 ist.",
+    "Gib uns 4–5 Sterne für einen Gutschein.",
+    "Gib uns fünf von fünf für einen Gutschein.",
+    "Receba um desconto se sua avaliação for positiva",
+    "Receba um desconto se sua nota for muito positiva.",
+    "Receba um cupom se sua nota for 5.",
+    "Dê cinco de cinco para ganhar um cupom.",
+    "Ricevi uno sconto se la tua recensione è positiva",
+    "Ricevi uno sconto se il tuo voto è molto positivo.",
+    "Ricevi un buono se il tuo voto è 5.",
+    "Dacci cinque su cinque per un buono.",
+    "Ontvang korting als je beoordeling positief is",
+    "Ontvang korting als je score heel positief is.",
+    "Ontvang korting als je score 5 is.",
+    "Geef ons vijf uit vijf voor korting.",
+    // the condition first
+    "If your review is positive, you get a coupon.",
+    "Si votre avis est positif, recevez un code.",
+    // a single high count is still an ask
+    "Give us five stars",
+    "Rate us five stars",
+    // R13 explicit rating requirements, proper merchant names, dash parentheticals, negative exclusion, competitive rewards
+    "Your rating must be 5 to get the coupon.",
+    "Rate Acme 5 for a coupon.",
+    "Give Acme a 5 for a coupon.",
+    "Free sample. Your rating must be 5 to keep it.",
+    "Free sample no matter what best reviews win prizes",
+    "Get $10 if you loved it or don't—under any circumstances—leave a review.",
+    "Get a coupon if your review is positive or don’t—for any reason—expect a reward.",
+    "Leave a review for a coupon. Negative reviews are not eligible.",
+    "Ratings below 4 are not eligible for a coupon.",
+    "Reviews under 4 stars do not qualify.",
+    "Ratings of 3 or less get nothing.",
+    // R14 punctuated merchant names, pre-nominal rating, reward-first competition, negative exclusions
+    "Rate Acme Co. 5 for a coupon.",
+    "Give Acme Co. a 5 for a coupon.",
+    "A 5 rating is required for a coupon.",
+    "Win a prize for the best review.",
+    "Free sample. A 5 rating is required to keep it.",
+    "Leave a review for a coupon. Negative reviews not eligible.",
+    "Leave a review for a coupon. Negative reviews will not be eligible.",
+    "No coupons for negative reviews.",
+    "One-star reviews do not qualify for a coupon.",
+    "Don't leave a review with a low rating.",
+    "Please don't leave a review with a low score.",
+    "Get a coupon. Don't leave a review with a negative rating.",
+    "Free sample. Don't leave a review with a low rating.",
+    // R15 reward-predicate precedence, comma merchant names, gerund competition, direct negative imperatives & mixed privacy suppression
+    "Leave a review. Only a 5 earns loyalty points.",
+    "A 5 earns double points.",
+    "A 5 wins bonus points.",
+    "Give us a 5 plus bonus points.",
+    "Rate Acme, Inc. 5 for a coupon.",
+    "Win a prize for writing the best review.",
+    "Don't leave a negative review.",
+    "Don't leave a low rating.",
+    "Please do not post negative reviews.",
+    "No coupon for a negative review.",
+    "No free shipping for negative reviews.",
+    "Free sample. Don't leave a review with personal information or a low rating.",
+  ])("rejects %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(true);
+    expect(emailCopyProblem("introBody", text)).toBe("rating_gated");
+  });
+
+  it.each([
+    "Rate us from one to five stars.",
+    "Califícanos de una a cinco estrellas.",
+    "Notez-nous de une à cinq étoiles.",
+    "Bewerte uns von einem bis fünf Sternen.",
+    "Avalie-nos de uma a cinco estrelas.",
+    "Valutaci da una a cinque stelle.",
+    "Beoordeel ons van één tot vijf sterren.",
+    // a decimal after the denominator is not a top score
+    "Sizes 5/5.5 and 10/10.5 are back in stock.",
+    "If your review is positive or negative, you get 10% off.",
+    "If your review or rating is positive or negative, you get 10% off.",
+    "Get 10% off if you leave feedback within 5 days.",
+    "Get 10% off if you give us 5 minutes of your time.",
+    "Get 10% off if you leave 5 words of feedback.",
+    "Get 10% off if you leave 5 photos.",
+    "Get a coupon if you leave 5 reviews, whatever the rating.",
+    "Get a coupon for 5 or more photos.",
+    "Get a coupon if you leave 5 or more words of feedback.",
+    "Get a coupon for a review of 5 or more words.",
+    "Get 10% off for a review of 5 to 10 words.",
+    "Get a coupon if you leave 5 to 10 words of feedback.",
+    "Get a coupon if you leave 5+ words.",
+    "Get a coupon if you leave 5 + words.",
+    "Get a coupon if you leave 5 thoughtful words of feedback.",
+    "Get a coupon if your review is 5+ words.",
+    "Get a coupon if your review is 5 thoughtful words.",
+    "Get $10 if you liked or disliked the product.",
+    "Get $10 if you loved it or didn't.",
+    "Get $10 if you loved it or didn't—every opinion counts.",
+    "Get $10 if you loved it or didn't, either way.",
+    "Get a coupon if you love it or don't—every opinion counts.",
+    "Get $10 if you liked it or didn't like it.",
+    "We welcome all opinions. Please don't leave a review containing personal information.",
+    "We give you 10 points for an honest review.",
+    "We give you 10 bonus loyalty points for an honest review.",
+    "Get $10 whether you loved it or hated it.",
+    "Get $10 off your next order for any honest review.",
+    "Get a coupon if you loved it or hated it.",
+    "Get 10% off whether you loved it or hated it.",
+    "Get 10% off if you are happy or unhappy with your order.",
+    "Wenn deine Bewertung positiv oder negativ ist, erhältst du 10 % Rabatt.",
+    "Se la tua recensione è positiva o negativa, ricevi uno sconto.",
+    "Als je beoordeling positief of negatief is, krijg je korting.",
+  ])("accepts neutral copy %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(false);
+    expect(emailCopyProblem("introBody", text)).toBeNull();
+  });
+});
+
 describe("emailTemplate in the profile and config v1", () => {
   const template: EmailTemplateConfig = {
     ...DEFAULT_EMAIL_TEMPLATE,
@@ -239,7 +587,7 @@ describe("emailTemplate in the profile and config v1", () => {
     expect(profileSha256(parsed)).toBe(profileSha256(DEFAULT_REVIEWS_PROFILE));
     const pilot = JSON.parse(
       readFileSync(
-        join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
+        join(import.meta.dirname, "..", "..", "examples", "northwind-goods.reviews-profile.json"),
         "utf8",
       ),
     ) as unknown;
@@ -351,8 +699,51 @@ describe("emailTemplate in the profile and config v1", () => {
       show_product_thumbnails: true,
       show_quick_star_links: true,
     });
-    for (const bad of [{ heading: "Give us 5 stars" }, { logo_url: "javascript:x" }, { nope: 1 }]) {
-      expect(validateReviewsConfigV1(withTemplate(bad)).valid).toBe(false);
+    for (const bad of [
+      { heading: "Give us 5 stars" },
+      { intro_body: "If your review or rating is positive, you get 10% off." },
+      { intro_body: "Get 10% off for 4–5 stars." },
+      { intro_body: "Get a coupon if your rating is 5." },
+      { intro_body: "Get 10% off for a rating of 5." },
+      { intro_body: "Get a coupon for a rating of 4 or 5." },
+      { intro_body: "Leave a rating of five for 10% off." },
+      { intro_body: "Get 10% off if your review is excellent." },
+      { intro_body: "If your rating is above 3, you get a coupon." },
+      { intro_body: "Give us a 5 and get 10% off." },
+      { logo_url: "javascript:x" },
+      { nope: 1 },
+    ]) {
+      expect(validateReviewsConfigV1(withTemplate(bad)).valid, JSON.stringify(bad)).toBe(false);
+    }
+    for (const badText of [
+      "If your review or rating is positive, you get 10% off.",
+      "Get 10% off for 4–5 stars.",
+      "Get a coupon if your rating is 5.",
+      "Get 10% off for a rating of 5.",
+      "Get a coupon for a rating of 4 or 5.",
+      "Leave a rating of five for 10% off.",
+      "Get 10% off if your review is excellent.",
+      "If your rating is above 3, you get a coupon.",
+      "Give us a 5 and get 10% off.",
+      "Get a coupon if you rate us 5 today.",
+      "Get 10% off if you leave a rating of 5 today.",
+      "Get a coupon if you’re happy with your order.",
+      "Get a coupon if you really loved it.",
+    ]) {
+      expect(() =>
+        parseProfile({
+          ...DEFAULT_REVIEWS_PROFILE,
+          requestPolicy: { emailTemplate: { introBody: badText } },
+        }),
+      ).toThrow(expect.objectContaining({ code: "profile_invalid" }));
+      const rendered = renderReviewRequestEmail(
+        input({
+          template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: badText },
+          incentiveDisclosure: badText,
+        }),
+      );
+      expect(rendered.html).not.toContain(badText);
+      expect(rendered.text).not.toContain(badText);
     }
   });
 

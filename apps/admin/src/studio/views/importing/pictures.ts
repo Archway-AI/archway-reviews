@@ -1,6 +1,6 @@
 import type { ImportPicturesReport } from "../../../../../../src/service/importers.ts";
 import { ReviewsAdminApiError } from "../../../client.ts";
-import { pause, splitCsv, type FilePart } from "./parts.ts";
+import { csvParts, pause, type FilePart, type LargeCsv } from "./parts.ts";
 
 const PICTURE_PART_ROWS = 200;
 /** Quotes and line breaks can double in the request, which may hold 1 MiB. */
@@ -25,14 +25,14 @@ export interface PicturesResult {
  * reviews are in, and running the same file again gets the pictures that are missing.
  */
 export async function copyPictures(
-  text: string,
+  source: string | LargeCsv,
   send: (part: FilePart, from: number) => Promise<ImportPicturesReport>,
   onProgress: (rowsDone: number, added: number) => void,
   signal: AbortSignal,
 ): Promise<PicturesResult> {
   let sum: Omit<PicturesResult, "ended"> = { added: 0, refused: 0, failed: 0 };
   let done = 0;
-  for (const part of splitCsv(text, PICTURE_PART_ROWS, PICTURE_PART_BYTES)) {
+  for await (const part of csvParts(source, PICTURE_PART_ROWS, PICTURE_PART_BYTES)) {
     for (let from: number | null = 0, tries = 1; from !== null;) {
       signal.throwIfAborted();
       let report: ImportPicturesReport;

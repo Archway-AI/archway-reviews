@@ -116,6 +116,12 @@
               "minLength": 1,
               "maxLength": 320,
               "description": "May use {{storeName}} and {{link}}. {{link}} is required."
+            },
+            "smsDelayHoursAfterEmail": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 168,
+              "description": "Whole hours the first text waits after the order's first review request email. Omit for 0."
             }
           }
         }
@@ -223,13 +229,7 @@
               "name": { "type": "string", "minLength": 1, "maxLength": 120 },
               "slot": {
                 "type": "string",
-                "enum": [
-                  "before_express_checkout",
-                  "after_order_summary",
-                  "before_pay_button",
-                  "thank_you_after_details",
-                  "order_status_after_details"
-                ]
+                "enum": ["before_express_checkout", "after_order_summary", "before_pay_button"]
               },
               "status": { "type": "string", "enum": ["draft", "running", "paused", "concluded"] },
               "winnerVariantKey": { "type": ["string", "null"] },

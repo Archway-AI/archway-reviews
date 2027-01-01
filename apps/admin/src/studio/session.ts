@@ -1,4 +1,4 @@
-import { validateExtensionBaseUrl } from "../../../../extensions/shared/api-base-url.ts";
+import { validateApiBaseUrlSetting } from "../../../../extensions/shared/api-base-url.ts";
 
 export const PEER_APP_IDS = [
   "commerce",
@@ -33,6 +33,14 @@ export interface StudioStore {
 
 export type StudioMode = "sample" | "live";
 
+/**
+ * How standalone live Studio authenticates. `console` is Archway Console OIDC (or any standard OIDC
+ * provider), `local` is the built-in admin password, and `none` means an edge gateway or the sample.
+ */
+export type StudioAuthMode = "none" | "console" | "local";
+
+export const DEFAULT_BRAND_NAME = "Archway Reviews";
+
 /** Public OIDC settings for Archway Console sign-in (Authorization Code + PKCE). Never a secret. */
 export interface StudioOidcConfig {
   readonly issuer: string;
@@ -46,8 +54,8 @@ export interface StudioOidcConfig {
 /** Without `openid`: Console gives its shared menu only to a sign-in whose sole audience is Reviews. */
 export const DEFAULT_OIDC_SCOPES = "profile";
 
-/** Mirrors CANONICAL_API_ORIGIN in extensions/checkout-ui-extension (a test asserts equality). */
-export const CHECKOUT_CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+/** Shown in setup guides and snippets until `REVIEWS_PUBLIC_API_URL` names the deployment's own API. */
+export const PLACEHOLDER_API_ORIGIN = "https://reviews.your-store.com";
 
 /** Live standalone sessions do not know the tenant until the authenticated setup call answers. */
 export const CONNECTED_STORE_NAME = "Connected store";
@@ -82,10 +90,23 @@ export interface StudioSession {
   readonly publicApiUrl: string | null;
   /** Console sign-in for standalone live Studio, or null when an edge gateway authenticates. */
   readonly oidc: StudioOidcConfig | null;
-  /** API origins the deployed checkout extension accepts as its `api_base_url`. */
+  /**
+   * API origins the deployed checkout extension build pins for its `api_base_url`. Empty when the
+   * build pins none and accepts any public HTTPS address, as the stock extension does.
+   */
   readonly checkoutAllowedOrigins: readonly string[];
-  /** API origins the deployed Customer Account extension accepts. Never inherits the checkout list. */
+  /** The same for the Customer Account extension. Never inherits the checkout list. */
   readonly customerAccountAllowedOrigins: readonly string[];
+  readonly authMode: StudioAuthMode;
+  /** Local mode only: the request carried a valid signed session cookie. Always false otherwise. */
+  readonly signedIn: boolean;
+  /** False on self-hosted installs: no plans, no upgrade walls, every feature unlocked. */
+  readonly billingEnabled: boolean;
+  readonly brandName: string;
+  /** Where "Contact us" links go. Null hides them. */
+  readonly supportUrl: string | null;
+  /** Opt-in (`STUDIO_ENABLE_ARCHWAY_INTEGRATIONS=true`): shows integrations that only exist inside Archway's own suite. */
+  readonly archwayIntegrationsEnabled: boolean;
 }
 
 export const SAMPLE_STORE: StudioStore = {
@@ -298,6 +319,12 @@ export function parseStudioSession(raw: unknown): StudioSession {
   const operatorName = plainText(operatorRecord.name, 80) ?? DEFAULT_OPERATOR_NAME;
   const checkoutAllowedOrigins = parseOriginList(record.checkoutAllowedOrigins);
   const customerAccountAllowedOrigins = parseOriginList(record.customerAccountAllowedOrigins);
+  const authMode: StudioAuthMode =
+    mode === "live" &&
+    !shopifyEmbedded &&
+    (record.authMode === "local" || record.authMode === "console")
+      ? record.authMode
+      : "none";
   return {
     storeName: store.name,
     storeDomain: store.domain,
@@ -315,13 +342,30 @@ export function parseStudioSession(raw: unknown): StudioSession {
     publicKey: plainText(record.publicKey, 128),
     publicApiUrl: safeHttpsUrl(record.publicApiUrl),
     oidc: mode === "live" && !shopifyEmbedded ? parseOidcConfig(record.oidc) : null,
-    checkoutAllowedOrigins:
-      checkoutAllowedOrigins.length > 0 ? checkoutAllowedOrigins : [CHECKOUT_CANONICAL_API_ORIGIN],
-    customerAccountAllowedOrigins:
-      customerAccountAllowedOrigins.length > 0
-        ? customerAccountAllowedOrigins
-        : [CHECKOUT_CANONICAL_API_ORIGIN],
+    checkoutAllowedOrigins,
+    customerAccountAllowedOrigins,
+    authMode,
+    signedIn: authMode === "local" && record.signedIn === true,
+    billingEnabled: record.billingEnabled !== false,
+    brandName: plainText(record.brandName, 80) ?? DEFAULT_BRAND_NAME,
+    supportUrl: safeSupportUrl(record.supportUrl),
+    archwayIntegrationsEnabled: record.archwayIntegrationsEnabled === true,
   };
+}
+
+/** An HTTPS URL or a `mailto:` address, or null. */
+export function safeSupportUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (/^mailto:[^\s@<>"]+@[^\s@<>"]+$/i.test(value) && value.length <= 320) return value;
+  return safeHttpsUrl(value);
+}
+
+/**
+ * Checks a URL the way the extension checks its `api_base_url` setting: against the pinned
+ * origins, or any public HTTPS address when the build pins none.
+ */
+export function checkExtensionApiUrl(url: string, allowedOrigins: readonly string[]) {
+  return validateApiBaseUrlSetting(url, allowedOrigins.length > 0 ? allowedOrigins : undefined);
 }
 
 /**
@@ -334,7 +378,7 @@ export function extensionApiBase(
   { fallback = true }: { readonly fallback?: boolean } = {},
 ): { readonly value: string | null; readonly unsupportedOrigin: string | null } {
   const accepted = (url: string) => {
-    const result = validateExtensionBaseUrl(url, { allowedOrigins });
+    const result = checkExtensionApiUrl(url, allowedOrigins);
     return result.ok ? result.baseUrl : null;
   };
   const own = publicApiUrl ? accepted(publicApiUrl) : null;

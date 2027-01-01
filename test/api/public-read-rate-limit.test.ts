@@ -27,6 +27,7 @@ const env = {
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
+  BILLING_MODE: "shopify",
   ADMIN_HMAC_SECRET: adminSecret,
 };
 

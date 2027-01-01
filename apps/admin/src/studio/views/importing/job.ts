@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { AdminImportFormat, ReviewsAdminClient } from "../../../client.ts";
-import type { FileImportReport } from "./parts.ts";
+import type { FileImportReport, LargeCsv } from "./parts.ts";
 import type { PicturesResult } from "./pictures.ts";
 
 interface ImportFile {
@@ -27,7 +27,7 @@ export type ImportJob =
   | (ImportFile & {
       readonly status: "finished";
       readonly completedAt?: string;
-      readonly pictureSource?: string;
+      readonly pictureSource?: string | LargeCsv;
       readonly report: ImportOutcome;
     });
 

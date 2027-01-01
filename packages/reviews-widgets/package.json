@@ -4,13 +4,47 @@
   "license": "Apache-2.0",
   "description": "Headless storefront review widgets, SSR renderers, Shadow-DOM Web Components, and XSS-safe Product JSON-LD for Archway Commerce and Shopify Hydrogen",
   "type": "module",
+  "sideEffects": [
+    "./dist/archway-reviews.js",
+    "./dist/archway-reviews-forms.js",
+    "./dist/widgets.iife.js"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/types/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./elements": "./src/elements/index.ts"
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "source": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./elements": {
+      "types": "./dist/types/elements/index.d.ts",
+      "source": "./src/elements/index.ts",
+      "import": "./dist/elements.js",
+      "default": "./dist/elements.js"
+    },
+    "./jsx": {
+      "types": "./dist/jsx.d.ts"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts"
+    },
+    "./archway-reviews.js": {
+      "types": "./dist/archway-reviews.d.ts",
+      "default": "./dist/archway-reviews.js"
+    },
+    "./archway-reviews-forms.js": "./dist/archway-reviews-forms.js",
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "node scripts/build.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "prepack": "node scripts/build.ts"
   },
   "devDependencies": {
     "esbuild": "0.25.12",

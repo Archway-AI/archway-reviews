@@ -1,8 +1,13 @@
 {%- comment -%}
-  Archway Reviews: Product and FAQPage JSON-LD, rendered by blocks/reviews.liquid.
-  Takes payload, review_count, summary_average, show_product_jsonld, published_questions, show_qa and product.
-  `shop` is a global object. Every user-written field passes `| json` and the `<` / `>` guard.
-  Whitespace control is exact: the output has no text outside the script elements.
+  Archway Reviews: Product and FAQPage JSON-LD, rendered by blocks/reviews.liquid. A product page holds
+  many questions, so it is an FAQPage (a QAPage describes one question); each Question carries one
+  `acceptedAnswer` object, as Google requires.
+  Takes payload, review_count, summary_average, show_product_jsonld, published_questions, show_qa, product
+  and product_schema_id. `shop` is a global object. Every user-written field passes `| json` and the
+  `<` / `>` guard. Whitespace control is exact: the output has no text outside the script elements, and
+  `reviewBody` carries no leading or trailing whitespace.
+  The Product node's `@id` defaults to the shop URL + product URL + `#product`, the id OS 2.0 themes give
+  their own `structured_data` Product, so search engines merge the two instead of seeing a second product.
 {%- endcomment -%}
   {%- comment -%}json_lt and json_gt are the JSON escapes for "<" and ">", written as a backslash, "u", then the hex digits.{%- endcomment -%}
   {%- capture json_lt %}\u{{ '003c' }}{% endcapture -%}
@@ -21,20 +26,18 @@
         {%- capture disclosed_prefix -%}
           {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosure != blank %}[{{ rev.incentiveDisclosure }}] {% elsif rev.incentiveDisclosed %}[Incentivized review] {% endif %}
         {%- endcapture -%}
-        {%- capture ld_body -%}
-          {{ rev.body }}
-        {%- endcapture -%}
+        {%- assign ld_body = rev.body | strip -%}
         {%- if rev.isTranslated -%}
           {%- assign ld_title = rev.originalTitle -%}
-          {%- assign ld_body = rev.originalBody -%}
+          {%- assign ld_body = rev.originalBody | strip -%}
         {%- endif -%}
         {%- assign disclosed_body = disclosed_prefix | append: ld_body -%}
         {%- if ld_count > 0 -%},{%- endif -%}
         {
           "@type": "Review",
           "author": { "@type": "Person", "name": {{ rev.authorName | strip | default: 'Anonymous' | json | replace: '<', json_lt | replace: '>', json_gt }} },
-          "datePublished": {{ rev.submittedAt | slice: 0, 10 | json | replace: '<', json_lt | replace: '>', json_gt }},
-          {% if ld_title != blank %}"name": {{ ld_title | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
+          {% if rev.submittedAt != blank %}"datePublished": {{ rev.submittedAt | slice: 0, 10 | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
+          {% if ld_title != blank %}"name": {{ ld_title | strip | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
           "reviewBody": {{ disclosed_body | json | replace: '<', json_lt | replace: '>', json_gt }},
           "reviewRating": {
             "@type": "Rating",
@@ -46,12 +49,23 @@
         {%- assign ld_count = ld_count | plus: 1 -%}
       {%- endfor -%}
     {%- endcapture -%}
+    {%- assign ld_url = shop.url | append: product.url -%}
+    {%- assign ld_default_id = ld_url | append: '#product' -%}
+    {%- assign ld_id = product_schema_id | strip | default: ld_default_id -%}
+    {%- assign ld_sku = product.selected_or_first_available_variant.sku | strip -%}
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "Product",
+        "@id": {{ ld_id | json | replace: '<', json_lt | replace: '>', json_gt }},
         "name": {{ product.title | json | replace: '<', json_lt | replace: '>', json_gt }},
-        "url": {{ shop.url | append: product.url | json | replace: '<', json_lt | replace: '>', json_gt }}
+        "url": {{ ld_url | json | replace: '<', json_lt | replace: '>', json_gt }}
+        {%- if ld_sku != blank -%},
+        "sku": {{ ld_sku | json | replace: '<', json_lt | replace: '>', json_gt }}
+        {%- endif -%}
+        {%- if product.featured_image -%},
+        "image": {{ product.featured_image | image_url: width: 1200 | prepend: 'https:' | json | replace: '<', json_lt | replace: '>', json_gt }}
+        {%- endif -%}
         {%- if summary_average >= 1 -%},
         "aggregateRating": {
           "@type": "AggregateRating",
@@ -74,12 +88,10 @@
       {%- for question in published_questions -%}
         {%- if question.answers.size > 0 -%}
           {%- if faq_count > 0 -%},{%- endif -%}
-          { "@type": "Question", "name": {{ question.body | json | replace: '<', json_lt | replace: '>', json_gt }}, "acceptedAnswer": [
-            {%- for answer in question.answers -%}
-              {%- unless forloop.first -%},{%- endunless -%}
-              { "@type": "Answer", "text": {{ answer.body | json | replace: '<', json_lt | replace: '>', json_gt }} }
-            {%- endfor -%}
-          ] }
+          {%- comment -%}One acceptedAnswer object, never a list: the store's answer, else the first.{%- endcomment -%}
+          {%- assign faq_answer = question.answers | where: 'authorKind', 'merchant' | first -%}
+          {%- if faq_answer == blank -%}{%- assign faq_answer = question.answers | first -%}{%- endif -%}
+          { "@type": "Question", "name": {{ question.body | json | replace: '<', json_lt | replace: '>', json_gt }}, "answerCount": {{ question.answers.size }}, "acceptedAnswer": { "@type": "Answer", "text": {{ faq_answer.body | json | replace: '<', json_lt | replace: '>', json_gt }} } }
           {%- assign faq_count = faq_count | plus: 1 -%}
         {%- endif -%}
       {%- endfor -%}

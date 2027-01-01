@@ -22,6 +22,36 @@ export function isSyndicationChannel(value: string): value is SyndicationChannel
   return (SYNDICATION_CHANNELS as readonly string[]).includes(value);
 }
 
+/**
+ * How a channel's reviews reach it, so no surface can present a relay as a certified partner:
+ * - `first_party_feed`: a feed Archway hosts at a tokenized URL that the consumer pulls.
+ * - `partner_certified`: Archway calls the partner's own certified API. No channel is today.
+ * - `custom_webhook`: Archway pushes to an endpoint or SFTP host the merchant supplies.
+ */
+export const SYNDICATION_DELIVERY_MODELS = [
+  "first_party_feed",
+  "partner_certified",
+  "custom_webhook",
+] as const;
+export type SyndicationDeliveryModel = (typeof SYNDICATION_DELIVERY_MODELS)[number];
+
+export interface SyndicationChannelDescriptor {
+  readonly deliveryModel: SyndicationDeliveryModel;
+}
+
+/**
+ * Every channel is a hosted feed. `meta_commerce` and `tiktok_shop` render an Archway-defined
+ * JSON shape, so they are feeds the merchant points the platform at, not certified integrations.
+ */
+export const SYNDICATION_CHANNEL_DESCRIPTORS: {
+  readonly [C in SyndicationChannel]: SyndicationChannelDescriptor;
+} = {
+  google_v2_4: { deliveryModel: "first_party_feed" },
+  meta_commerce: { deliveryModel: "first_party_feed" },
+  tiktok_shop: { deliveryModel: "first_party_feed" },
+  retail_syndication: { deliveryModel: "first_party_feed" },
+};
+
 export interface SyndicationReviewRecord extends GoogleFeedReviewItem {
   readonly upc?: string | null;
   /** FTC material-connection disclosure (employee, affiliated), shown with the review. */

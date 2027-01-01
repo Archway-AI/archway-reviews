@@ -1,8 +1,32 @@
 {
   "name": "@archway-ai/reviews",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Archway Reviews: verified-buyer reviews platform & Checkout CRO social-proof engine for Shopify Plus and Archway Commerce",
+  "description": "Self-hostable, Apache-2.0 product reviews and Q&A for Shopify and headless storefronts: verified-buyer reviews, photo and video, Day-1 imports from Yotpo, Judge.me and Okendo, in your own PostgreSQL",
+  "keywords": [
+    "reviews",
+    "product-reviews",
+    "shopify",
+    "shopify-app",
+    "headless-commerce",
+    "hydrogen",
+    "web-components",
+    "postgresql",
+    "row-level-security",
+    "yotpo-alternative",
+    "judgeme-alternative",
+    "okendo-alternative",
+    "self-hosted"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Archway-AI/archway-reviews#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-reviews.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-reviews/issues"
+  },
   "type": "module",
   "bin": {
     "archway-reviews": "./src/cli/reviews-cli-main.ts"
@@ -15,7 +39,12 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/runtime/server.ts",
     "cli": "node src/cli/reviews-cli-main.ts",
+    "init:env": "node scripts/init-env.mjs",
+    "quickstart": "node scripts/quickstart.mjs",
+    "tenant:create": "docker compose exec api node src/cli/reviews-cli-main.ts tenant create",
+    "demo:playground": "node examples/playground/serve.mjs",
     "migrate": "node scripts/migrate.ts",
+    "migrate:preview": "node src/cli/reviews-cli-main.ts migrate preview",
     "pilot:smoke": "node scripts/pilot-smoke.ts",
     "loadtest": "node scripts/loadtest.ts",
     "test": "vitest run",
@@ -23,7 +52,7 @@
     "build:admin": "pnpm --filter @archway-ai/reviews-admin build",
     "build:widgets": "pnpm --filter @archwayai/reviews-widgets build",
     "start:admin": "pnpm --filter @archway-ai/reviews-admin start",
-    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck && pnpm --filter @archwayai/reviews-widgets typecheck",
+    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck && pnpm --filter @archwayai/reviews-widgets typecheck && tsc --noEmit -p extensions/checkout-ui-extension/tsconfig.json && tsc --noEmit -p extensions/customer-account-ui/tsconfig.json",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
     "boundaries:check": "node scripts/check-boundaries.ts",

@@ -11,8 +11,9 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { createInterface } from "node:readline";
+import { signAdminS2SRequest } from "../domain/s2s-auth.ts";
 import { CONFIG_SCHEMA_RESOURCE_URI, MCP_PROTOCOL_VERSION, REVIEWS_MCP_TOOLS } from "../api/mcp.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
@@ -32,6 +33,13 @@ import {
 import { parseApiBaseUrl } from "../domain/base-url.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { auditReviewsPermissions, verifyReviewsAgentPack } from "./agent-pack.ts";
+import {
+  MigrationPreviewError,
+  PREVIEW_FORMAT_NAMES,
+  formatMigrationPreview,
+  isPreviewFormat,
+  previewMigration,
+} from "./migrate-preview.ts";
 
 export const CLI_VERSION = "0.1.0" as const;
 export const CLI_SCHEMA_VERSION = "1" as const;
@@ -73,6 +81,7 @@ const BOOLEAN_FLAGS = new Set([
   "authorize-destructive",
   "dry-run",
   "confirm",
+  "seed-demo",
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -85,6 +94,10 @@ const VALUE_FLAGS = new Set([
   "out",
   "mcp",
   "manifest",
+  "host",
+  "shop",
+  "name",
+  "format",
 ]);
 
 const CANONICAL_CLI_COMMANDS = new Set([
@@ -98,6 +111,8 @@ const CANONICAL_CLI_COMMANDS = new Set([
   "config apply",
   "permissions audit",
   "pack verify",
+  "tenant create",
+  "migrate preview",
   "mcp",
 ]);
 
@@ -454,13 +469,67 @@ function remoteBaseUrl(
   return raw?.trim() ? parseApiBaseUrl(raw) : undefined;
 }
 
-function authHeaders(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
-  const headers: Record<string, string> = {};
+type CliEnv = Readonly<Record<string, string | undefined>>;
+
+class AdminAuthConfigError extends Error {}
+
+const HMAC_ADMIN_ROLES = ["lead", "moderator"] as const;
+
+/**
+ * Bearer wins when REVIEWS_ADMIN_TOKEN is set. Otherwise standalone HMAC admin mode signs each
+ * request (method, path+query, raw body, fresh timestamp and nonce) the way src/api/auth.ts verifies.
+ */
+function authHeaders(
+  env: CliEnv,
+  request: { readonly method: string; readonly url: string; readonly body?: string },
+  now: () => Date = () => new Date(),
+): Record<string, string> {
   const token = env.REVIEWS_ADMIN_TOKEN?.trim();
-  if (token) {
-    headers.authorization = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+  if (token) return { authorization: token.startsWith("Bearer ") ? token : `Bearer ${token}` };
+  const secret = env.REVIEWS_ADMIN_HMAC_SECRET?.trim();
+  const tenantId = env.REVIEWS_TENANT_ID?.trim();
+  if (!secret && !tenantId) return {};
+  if (!secret)
+    throw new AdminAuthConfigError("REVIEWS_ADMIN_HMAC_SECRET is required with REVIEWS_TENANT_ID");
+  if (!tenantId)
+    throw new AdminAuthConfigError("REVIEWS_TENANT_ID is required with REVIEWS_ADMIN_HMAC_SECRET");
+  const role = env.REVIEWS_ADMIN_ROLE?.trim() || "lead";
+  if (!(HMAC_ADMIN_ROLES as readonly string[]).includes(role))
+    throw new AdminAuthConfigError(
+      `REVIEWS_ADMIN_ROLE must be one of: ${HMAC_ADMIN_ROLES.join(", ")}`,
+    );
+  const actorId = env.REVIEWS_ADMIN_ACTOR_ID?.trim() || "cli";
+  const url = new URL(request.url);
+  const timestamp = Math.floor(now().getTime() / 1000);
+  const nonce = randomBytes(18).toString("base64url");
+  let signature: string;
+  try {
+    signature = signAdminS2SRequest({
+      secret,
+      tenantId,
+      actorId,
+      actorKind: "person",
+      role: role as (typeof HMAC_ADMIN_ROLES)[number],
+      timestamp,
+      method: request.method,
+      pathnameAndQuery: url.pathname + url.search,
+      rawBody: request.body ?? "",
+      nonce,
+    });
+  } catch {
+    throw new AdminAuthConfigError(
+      "Invalid HMAC admin identity: check REVIEWS_TENANT_ID (UUID) and REVIEWS_ADMIN_ACTOR_ID",
+    );
   }
-  return headers;
+  return {
+    "x-archway-tenant": tenantId,
+    "x-archway-actor": actorId,
+    "x-archway-actor-kind": "person",
+    "x-archway-role": role,
+    "x-archway-timestamp": String(timestamp),
+    "x-archway-nonce": nonce,
+    "x-archway-admin-signature": signature,
+  };
 }
 
 function mapHttpErrorToCli(status: number, body: unknown, compact: boolean): CliResult {
@@ -496,11 +565,27 @@ async function fetchJson(
   url: string,
   init: RequestInit,
   compact: boolean,
+  env: CliEnv,
 ): Promise<{ ok: true; body: unknown; response: Response } | { ok: false; result: CliResult }> {
+  let auth: Record<string, string>;
+  try {
+    auth = authHeaders(env, {
+      method: init.method ?? "GET",
+      url,
+      ...(typeof init.body === "string" ? { body: init.body } : {}),
+    });
+  } catch (error) {
+    if (!(error instanceof AdminAuthConfigError)) throw error;
+    return {
+      ok: false,
+      result: errorEnvelope(CLI_EXIT_CODES.AUTH, "AUTH_CONFIG", error.message, compact),
+    };
+  }
   let response: Response;
   try {
     response = await fetchImpl(url, {
       ...init,
+      headers: { ...(init.headers as Record<string, string> | undefined), ...auth },
       redirect: "error",
       signal: AbortSignal.timeout(CLI_FETCH_TIMEOUT_MS),
     });
@@ -602,6 +687,64 @@ function emitInvocationLog(
   return "";
 }
 
+const MIGRATE_PREVIEW_USAGE = `Usage: archway-reviews migrate preview <export.csv> [--format <${PREVIEW_FORMAT_NAMES.join("|")}>] [--json]`;
+
+/** Offline: reads one local CSV export and reports what an import would bring in. */
+async function migratePreview(
+  filePath: string | undefined,
+  flags: Readonly<Record<string, string | boolean>>,
+  compact: boolean,
+): Promise<CliResult> {
+  const json = flags.json === true;
+  const fail = (exitCode: number, code: string, message: string): CliResult =>
+    json
+      ? errorEnvelope(exitCode, code, message, compact)
+      : { exitCode, stdout: "", stderr: `${message}\n` };
+  const format = stringFlag(flags, "format");
+  if (!filePath)
+    return fail(CLI_EXIT_CODES.DRIFT_OR_USAGE, "INVALID_ARGUMENTS", MIGRATE_PREVIEW_USAGE);
+  if (format !== undefined && !isPreviewFormat(format)) {
+    return fail(
+      CLI_EXIT_CODES.DRIFT_OR_USAGE,
+      "INVALID_ARGUMENTS",
+      `Unknown --format ${format}. Use one of: ${PREVIEW_FORMAT_NAMES.join(", ")}.`,
+    );
+  }
+  let csvText: string;
+  try {
+    csvText = readRegularUtf8(filePath);
+  } catch (error) {
+    return error instanceof LocalFileNotFoundError
+      ? fail(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message)
+      : fail(
+          CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+          "UNSAFE_FILE",
+          error instanceof Error ? error.message : `Failed to read ${filePath}`,
+        );
+  }
+  try {
+    const preview = await previewMigration(csvText, {
+      file: basename(filePath),
+      ...(format !== undefined ? { format } : {}),
+    });
+    return {
+      exitCode: CLI_EXIT_CODES.OK,
+      stdout: json
+        ? formatJson({ schema_version: CLI_SCHEMA_VERSION, ...preview }, compact)
+        : formatMigrationPreview(preview),
+      stderr: "",
+    };
+  } catch (error) {
+    if (!(error instanceof MigrationPreviewError)) throw error;
+    const usage = error.code === "UNKNOWN_FORMAT" || error.code === "AMBIGUOUS_FORMAT";
+    return fail(
+      usage ? CLI_EXIT_CODES.DRIFT_OR_USAGE : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+      error.code,
+      error.message,
+    );
+  }
+}
+
 function usageText(): string {
   return (
     [
@@ -617,17 +760,39 @@ function usageText(): string {
       "  archway-reviews config apply <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--authorize-destructive] [--dry-run] [--confirm --expected-revision <rev> --plan-hash <hash>] [--idempotency-key <key>] [--json] [--compact]",
       "  archway-reviews permissions audit <permissions.json|pack-dir> [--mcp <mcp.json>] [--manifest <archway.manifest.json>] [--json] [--compact]",
       "  archway-reviews pack verify <dir> [--json] [--compact]",
+      "  archway-reviews tenant create --host <commerce|shopify> --shop <shopKey> [--name <displayName>] [--seed-demo] [--json] [--compact]",
+      "  archway-reviews migrate preview <export.csv> [--format <judgeme|okendo|yotpo|loox|junip|klaviyo|reviewsio|trustpilot|powerreviews_csv>] [--json] [--compact]",
       "  archway-reviews mcp",
+      "",
+      "Environment:",
+      "  REVIEWS_URL                 API base URL (or --url)",
+      "  REVIEWS_ADMIN_TOKEN         Bearer token; used when set",
+      "  REVIEWS_ADMIN_HMAC_SECRET   Standalone HMAC admin secret (needs REVIEWS_TENANT_ID; used when no Bearer token)",
+      "  REVIEWS_TENANT_ID           Tenant UUID for HMAC admin mode",
+      "  REVIEWS_ADMIN_ROLE          HMAC admin role: lead (default) or moderator",
+      "  REVIEWS_ADMIN_ACTOR_ID      HMAC admin actor id (default: cli)",
+      "  DATABASE_URL, KEYRING_JSON, KEYRING_PRIMARY_KEY_ID and the other server settings",
+      "                              are read by `tenant create`, which writes to the database directly",
       "",
       "Examples:",
       "  archway-reviews config validate agent-pack/reviews/config.example.json --overlay agent-pack/reviews/overlays/staging.example.json --json",
       "  archway-reviews config drift config.json --url https://reviews.example --json",
       "  archway-reviews config apply config.json --url https://reviews.example --dry-run --json",
+      "",
+      "Live `config apply --url` sends Idempotency-Key cli-plan-<first 32 hex of --plan-hash> unless",
+      "--idempotency-key is given, so retrying the same plan never applies it twice. With --current",
+      "the apply edits the local file in place and no key is used.",
       "  archway-reviews pack verify agent-pack --json",
+      "  archway-reviews migrate preview examples/sample-yotpo.csv",
       "",
       "Exit codes: 0=ok/in-sync, 1=validation/audit fail, 2=drift/usage, 3=auth, 4=not-found, 5=conflict, 7=upstream",
     ].join("\n") + "\n"
   );
+}
+
+/** Default Idempotency-Key for a live `config apply --url`: stable for one reviewed plan. */
+export function planIdempotencyKey(planHash: string): string {
+  return `cli-plan-${planHash.replace(/^sha256:/, "").slice(0, 32)}`;
 }
 
 export async function runReviewsCli(
@@ -702,6 +867,51 @@ export async function runReviewsCli(
         ),
       );
     }
+  }
+
+  if (cmd === "tenant" && sub === "create") {
+    const host = stringFlag(parsed.flags, "host");
+    const shop = stringFlag(parsed.flags, "shop");
+    const name = stringFlag(parsed.flags, "name");
+    if ((host !== "commerce" && host !== "shopify") || !shop || shop.trim() !== shop) {
+      return finish(
+        errorEnvelope(
+          CLI_EXIT_CODES.DRIFT_OR_USAGE,
+          "INVALID_ARGUMENTS",
+          "Usage: archway-reviews tenant create --host <commerce|shopify> --shop <shopKey> [--name <displayName>] [--seed-demo] [--json]",
+          compact,
+        ),
+      );
+    }
+    try {
+      const { createStandaloneTenant, formatTenantCreate } = await import("./tenant-create.ts");
+      const result = await createStandaloneTenant(env as NodeJS.ProcessEnv, {
+        host,
+        shopKey: shop,
+        ...(name !== undefined ? { name } : {}),
+        seedDemo: parsed.flags["seed-demo"] === true,
+      });
+      mutated = true;
+      return finish({
+        exitCode: CLI_EXIT_CODES.OK,
+        stdout:
+          parsed.flags.json === true ? formatJson(result, compact) : formatTenantCreate(result),
+        stderr: "",
+      });
+    } catch (error) {
+      return finish(
+        errorEnvelope(
+          CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+          "TENANT_CREATE_FAILED",
+          error instanceof Error ? error.message : "Could not create the tenant",
+          compact,
+        ),
+      );
+    }
+  }
+
+  if (cmd === "migrate" && sub === "preview") {
+    return finish(await migratePreview(arg1, parsed.flags, compact));
   }
 
   if (cmd === "permissions" && sub === "audit") {
@@ -780,8 +990,9 @@ export async function runReviewsCli(
         const res = await fetchJson(
           fetchImpl,
           `${baseUrl}/v1/config/export`,
-          { method: "GET", headers: authHeaders(env) },
+          { method: "GET" },
           compact,
+          env,
         );
         if (!res.ok) return finish(res.result);
         if (outPath !== undefined) {
@@ -932,7 +1143,6 @@ export async function runReviewsCli(
             method: "POST",
             headers: {
               "content-type": "application/json",
-              ...authHeaders(env),
             },
             body: JSON.stringify({
               config: docRead.value,
@@ -941,6 +1151,7 @@ export async function runReviewsCli(
             }),
           },
           compact,
+          env,
         );
         if (!res.ok) return finish(res.result);
         const hasChanges = isPlainObject(res.body) && res.body.has_changes === true;
@@ -1084,9 +1295,15 @@ export async function runReviewsCli(
       const currentPath = stringFlag(parsed.flags, "current");
 
       if (baseUrl && currentPath === undefined) {
+        // A retried live apply of the same reviewed plan replays the server's stored receipt
+        // instead of applying twice. --idempotency-key overrides the derived key.
+        const derivedKey =
+          !dryRun && idempotencyKey === undefined && planHash !== undefined
+            ? planIdempotencyKey(planHash)
+            : undefined;
+        idempotencyKey ??= derivedKey;
         const headers: Record<string, string> = {
           "content-type": "application/json",
-          ...authHeaders(env),
         };
         if (expectedRevision !== undefined) headers["if-match"] = `"${expectedRevision}"`;
         if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
@@ -1108,13 +1325,23 @@ export async function runReviewsCli(
             }),
           },
           compact,
+          env,
         );
         if (!res.ok) return finish(res.result);
         mutated = !dryRun && isPlainObject(res.body) && res.body.applied === true;
+        const replayedDerivedKey =
+          derivedKey !== undefined &&
+          isPlainObject(res.body) &&
+          res.body.idempotent_replay === true;
         return finish({
           exitCode: CLI_EXIT_CODES.OK,
           stdout: formatJson(res.body, compact),
-          stderr: "",
+          // Receipts are kept forever, so re-applying the same plan after a rollback replays too.
+          stderr: replayedDerivedKey
+            ? `This plan was already applied with idempotency key ${derivedKey}; the stored ` +
+              "result was returned and nothing changed. To apply it again, pass a new " +
+              "--idempotency-key.\n"
+            : "",
         });
       }
 
@@ -1300,7 +1527,7 @@ async function callRemoteMcpTool(
     `${baseUrl}/v1/mcp`,
     {
       method: "POST",
-      headers: { "content-type": "application/json", ...authHeaders(env) },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id,
@@ -1309,6 +1536,7 @@ async function callRemoteMcpTool(
       }),
     },
     false,
+    env,
   );
   if (!res.ok) {
     return {

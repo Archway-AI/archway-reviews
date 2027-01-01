@@ -10,8 +10,11 @@ import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
+  DEFAULT_PRODUCT_GID_PREFIX,
+  HostAdapterError,
   postAdminGraphql,
   toProductGid,
+  type HostShopSession,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
@@ -128,17 +131,9 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
   const cache = new Map<string, { value: CatalogProductMeta | null; expiresAt: number }>();
 
   function remember(key: string, value: CatalogProductMeta | null, requestedAt: number): void {
-    const at = now();
     cache.delete(key);
-    if (cache.size >= MAX_CATALOG_CACHE_ENTRIES) {
-      for (const [cached, entry] of cache) {
-        if (entry.expiresAt <= at) cache.delete(cached);
-      }
-      for (const oldest of cache.keys()) {
-        if (cache.size < MAX_CATALOG_CACHE_ENTRIES) break;
-        cache.delete(oldest);
-      }
-    }
+    // Map order is recency order, so the first key is the coldest entry.
+    if (cache.size >= MAX_CATALOG_CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
     cache.set(key, { value, expiresAt: requestedAt + ttlMs });
   }
 
@@ -321,6 +316,326 @@ export function catalogFeedFields(
     brand: meta?.brand ?? context.publisherName,
     ...(meta?.gtin ? { gtin: meta.gtin } : {}),
     ...(meta?.mpn ? { mpn: meta.mpn } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Throttle-aware Admin GraphQL calls and search-syntax quoting
+// ---------------------------------------------------------------------------------------------
+
+export const MAX_THROTTLE_RETRIES = 3;
+/** One wait never exceeds this, so a run that calls Shopify in a request stays bounded. */
+export const MAX_THROTTLE_WAIT_MS = 10_000;
+
+export type Sleep = (ms: number) => Promise<void>;
+
+const defaultSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export interface GraphqlBackoffOptions {
+  readonly sleep?: Sleep;
+  readonly maxRetries?: number;
+}
+
+/**
+ * `postAdminGraphql`, retried after HTTP 429 or a GraphQL `THROTTLED` error. Each wait follows
+ * Shopify's hint (Retry-After or the cost restore rate), capped at `MAX_THROTTLE_WAIT_MS`. After
+ * `maxRetries` throttled answers the last `HostAdapterError` (with `throttled: true`) is thrown.
+ */
+export async function postAdminGraphqlWithBackoff<T>(
+  fetchImpl: typeof fetch,
+  session: HostShopSession,
+  apiVersion: string,
+  query: string,
+  variables: Record<string, unknown>,
+  options: GraphqlBackoffOptions = {},
+): Promise<T> {
+  const sleep = options.sleep ?? defaultSleep;
+  const maxRetries = options.maxRetries ?? MAX_THROTTLE_RETRIES;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await postAdminGraphql<T>(fetchImpl, session, apiVersion, query, variables);
+    } catch (error) {
+      if (!(error instanceof HostAdapterError) || !error.throttled || attempt >= maxRetries) {
+        throw error;
+      }
+      await sleep(Math.min(error.retryAfterMs ?? MAX_THROTTLE_WAIT_MS, MAX_THROTTLE_WAIT_MS));
+    }
+  }
+}
+
+/** One value for Shopify search syntax (`sku:<value>`), quoted so no character can end the term. */
+export function shopifySearchValue(value: string): string {
+  return `"${value.replace(/["\\]/g, (c) => `\\${c}`)}"`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shopify product ID resolver for review imports
+// ---------------------------------------------------------------------------------------------
+
+/** What a vendor export names a product by. Any of the three may be missing. */
+export interface ProductRef {
+  readonly productId: string | null;
+  readonly handle: string | null;
+  readonly sku: string | null;
+}
+
+/** A product that exists in the shop, under the plain numeric ID reviews store. */
+export interface ResolvedProduct {
+  readonly productId: string;
+  readonly productTitle: string | null;
+  /** Storefront-relative, `/products/<handle>`. */
+  readonly productUrl: string | null;
+}
+
+/** Positional: entry `i` answers `refs[i]`, and `null` means the product is not in the shop. */
+export type ShopifyProductIdResolver = (
+  tenantId: string,
+  refs: readonly ProductRef[],
+) => Promise<readonly (ResolvedProduct | null)[]>;
+
+export interface ShopifyProductIdResolverDeps {
+  readonly resolveShopSession: ResolveShopSession;
+  readonly apiVersion?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly sleep?: Sleep;
+}
+
+/** Handles or SKUs per search query. Shopify caps a search string, so keep batches small. */
+export const PRODUCT_SEARCH_BATCH_SIZE = 25;
+export const MAX_PRODUCT_RESOLVER_CACHE_ENTRIES = 20_000;
+
+const PRODUCT_NODES_QUERY = `query ReviewsImportProductsById($ids: [ID!]!) {
+  nodes(ids: $ids) { ... on Product { id title handle } }
+}`;
+
+const PRODUCTS_BY_HANDLE_QUERY = `query ReviewsImportProductsByHandle($first: Int!, $query: String!) {
+  products(first: $first, query: $query) { nodes { id title handle } }
+}`;
+
+const VARIANTS_BY_SKU_QUERY = `query ReviewsImportVariantsBySku($first: Int!, $query: String!) {
+  productVariants(first: $first, query: $query) {
+    nodes { sku product { id title handle } }
+  }
+}`;
+
+interface ProductSummary {
+  readonly id?: string;
+  readonly title?: string | null;
+  readonly handle?: string | null;
+}
+
+/** `gid://shopify/Product/<n>`, Okendo's `shopify-<n>` and plain digits all become `<n>`. */
+function numericProductId(raw: string, prefix: string): string | null {
+  const trimmed = raw.trim();
+  const id = trimmed.startsWith(prefix)
+    ? trimmed.slice(prefix.length)
+    : trimmed.replace(/^shopify-/, "");
+  return /^[0-9]{1,20}$/.test(id) ? id : null;
+}
+
+function summaryToResolved(node: ProductSummary, prefix: string): ResolvedProduct | null {
+  const productId = node.id ? numericProductId(node.id, prefix) : null;
+  if (!productId) return null;
+  const handle = nonEmpty(node.handle);
+  return {
+    productId,
+    productTitle: nonEmpty(node.title),
+    productUrl: handle ? `/products/${encodeURIComponent(handle)}` : null,
+  };
+}
+
+function refKey(tenantId: string, kind: "id" | "handle" | "sku", value: string): string {
+  return `${tenantId}\0${kind}\0${value}`;
+}
+
+function inBatches<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/**
+ * Maps vendor product references (Yotpo, Judge.me, Okendo exports) to the shop's real products
+ * through Admin GraphQL. A product ID is looked up by ID, then a handle with a batched
+ * `products(query: "handle:… OR …")`, then a SKU with `productVariants(query: "sku:…")`; the first
+ * match wins. A SKU that names variants of two products is ambiguous and stays unresolved. A
+ * numeric ID Shopify does not return (a deleted product, or a failed lookup) still passes through
+ * with no title when nothing else resolves, since it already is a Shopify ID.
+ *
+ * Answers are cached for the life of the returned function, keyed by tenant, unresolved ones
+ * too. Create one resolver per import run; the cache is also bounded, so a long-lived resolver
+ * cannot grow without limit, but it never sees catalog changes made after a lookup.
+ */
+export function createShopifyProductIdResolver(
+  deps: ShopifyProductIdResolverDeps,
+): ShopifyProductIdResolver {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const backoff = deps.sleep ? { sleep: deps.sleep } : {};
+  const cache = new Map<string, ResolvedProduct | null>();
+
+  function remember(entry: string, value: ResolvedProduct | null): void {
+    if (cache.size >= MAX_PRODUCT_RESOLVER_CACHE_ENTRIES) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(entry, value);
+  }
+
+  async function lookUpIds(
+    tenantId: string,
+    session: HostShopSession,
+    prefix: string,
+    ids: readonly string[],
+  ): Promise<void> {
+    for (const batch of inBatches(ids, CATALOG_BATCH_SIZE)) {
+      const found = new Map<string, ResolvedProduct>();
+      try {
+        const data = await postAdminGraphqlWithBackoff<{
+          nodes?: readonly (ProductSummary | null)[];
+        }>(
+          fetchImpl,
+          session,
+          apiVersion,
+          PRODUCT_NODES_QUERY,
+          { ids: batch.map((id) => toProductGid(id, session.productGidPrefix)) },
+          backoff,
+        );
+        for (const node of data.nodes ?? []) {
+          const resolved = node ? summaryToResolved(node, prefix) : null;
+          if (resolved) found.set(resolved.productId, resolved);
+        }
+      } catch {
+        // The ID is a Shopify ID either way; without a title it still maps (see below).
+        continue;
+      }
+      for (const id of batch) remember(refKey(tenantId, "id", id), found.get(id) ?? null);
+    }
+  }
+
+  async function search(
+    tenantId: string,
+    session: HostShopSession,
+    prefix: string,
+    kind: "handle" | "sku",
+    values: readonly string[],
+  ): Promise<void> {
+    for (const batch of inBatches(values, PRODUCT_SEARCH_BATCH_SIZE)) {
+      const query = batch.map((value) => `${kind}:${shopifySearchValue(value)}`).join(" OR ");
+      const matches = new Map<string, Set<string>>();
+      const products = new Map<string, ResolvedProduct>();
+      if (kind === "handle") {
+        const data = await postAdminGraphqlWithBackoff<{
+          products?: { nodes?: readonly ProductSummary[] };
+        }>(
+          fetchImpl,
+          session,
+          apiVersion,
+          PRODUCTS_BY_HANDLE_QUERY,
+          { first: batch.length, query },
+          backoff,
+        );
+        for (const node of data.products?.nodes ?? []) {
+          const resolved = summaryToResolved(node, prefix);
+          const handle = nonEmpty(node.handle)?.toLowerCase();
+          if (!resolved || !handle) continue;
+          products.set(resolved.productId, resolved);
+          matches.set(handle, new Set([resolved.productId]));
+        }
+      } else {
+        const data = await postAdminGraphqlWithBackoff<{
+          productVariants?: {
+            nodes?: readonly { sku?: string | null; product?: ProductSummary | null }[];
+          };
+        }>(
+          fetchImpl,
+          session,
+          apiVersion,
+          VARIANTS_BY_SKU_QUERY,
+          // A product can carry several variants per SKU; leave room so a match is not cut off.
+          { first: Math.min(250, batch.length * 4), query },
+          backoff,
+        );
+        for (const node of data.productVariants?.nodes ?? []) {
+          const resolved = node.product ? summaryToResolved(node.product, prefix) : null;
+          const sku = nonEmpty(node.sku);
+          if (!resolved || !sku) continue;
+          products.set(resolved.productId, resolved);
+          const ids = matches.get(sku) ?? new Set<string>();
+          ids.add(resolved.productId);
+          matches.set(sku, ids);
+        }
+      }
+      for (const value of batch) {
+        const ids = matches.get(kind === "handle" ? value.toLowerCase() : value);
+        const only = ids?.size === 1 ? products.get([...ids][0]!) : undefined;
+        remember(refKey(tenantId, kind, value), only ?? null);
+      }
+    }
+  }
+
+  return async (tenantId, refs) => {
+    if (refs.length === 0) return [];
+    const session = await deps.resolveShopSession(tenantId);
+    if (!session) return refs.map(() => null);
+    const prefix = session.productGidPrefix ?? DEFAULT_PRODUCT_GID_PREFIX;
+
+    const normalized = refs.map((ref) => ({
+      id: ref.productId ? numericProductId(ref.productId, prefix) : null,
+      handle: nonEmpty(ref.handle),
+      sku: nonEmpty(ref.sku),
+    }));
+    const missing = (kind: "id" | "handle" | "sku", values: (string | null)[]) => [
+      ...new Set(
+        values.filter((v): v is string => v !== null && !cache.has(refKey(tenantId, kind, v))),
+      ),
+    ];
+
+    await lookUpIds(
+      tenantId,
+      session,
+      prefix,
+      missing(
+        "id",
+        normalized.map((ref) => ref.id),
+      ),
+    );
+    // Handles and SKUs are searched only for refs whose ID did not resolve.
+    const unresolvedById = normalized.filter(
+      (ref) => !ref.id || !cache.get(refKey(tenantId, "id", ref.id)),
+    );
+    await search(
+      tenantId,
+      session,
+      prefix,
+      "handle",
+      missing(
+        "handle",
+        unresolvedById.map((ref) => ref.handle),
+      ),
+    );
+    await search(
+      tenantId,
+      session,
+      prefix,
+      "sku",
+      missing(
+        "sku",
+        unresolvedById
+          .filter((ref) => !ref.handle || !cache.get(refKey(tenantId, "handle", ref.handle)))
+          .map((ref) => ref.sku),
+      ),
+    );
+
+    return normalized.map((ref) => {
+      const byId = ref.id ? cache.get(refKey(tenantId, "id", ref.id)) : undefined;
+      const byHandle = ref.handle ? cache.get(refKey(tenantId, "handle", ref.handle)) : undefined;
+      const bySku = ref.sku ? cache.get(refKey(tenantId, "sku", ref.sku)) : undefined;
+      const passThrough = ref.id
+        ? { productId: ref.id, productTitle: null, productUrl: null }
+        : null;
+      return byId ?? byHandle ?? bySku ?? passThrough;
+    });
   };
 }
 

@@ -96,6 +96,114 @@ function* filesMatching(dir: string, pattern: RegExp): Generator<string> {
   }
 }
 
+/**
+ * Comma-separated literal brand names from `FORBIDDEN_BRAND_PATTERNS`, matched case-insensitively.
+ * Unset or blank means no brand check. The names stay outside this public repository.
+ */
+export function parseForbiddenBrands(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+}
+
+/** Studio source never names a private `@archway-ai/` workspace package or a listed brand. */
+export function checkStudioCleanRoom(
+  repoRoot: string,
+  brands: readonly string[] = parseForbiddenBrands(process.env.FORBIDDEN_BRAND_PATTERNS),
+): Violation[] {
+  const violations: Violation[] = [];
+  const lowered = brands.map((brand) => brand.toLowerCase());
+  for (const file of filesMatching(join(repoRoot, "apps", "admin", "src"), /\.(tsx?|css)$/)) {
+    const shown = relative(repoRoot, file).split(sep).join("/");
+    const text = readFileSync(file, "utf8");
+    if (text.includes("@archway-ai/")) {
+      violations.push({
+        file: shown,
+        specifier: "@archway-ai/",
+        rule: "Studio source must not name private @archway-ai/ workspace packages",
+      });
+    }
+    const placeholder = /REPLACE_WITH_|CHANGE_ME/.exec(text);
+    if (placeholder) {
+      violations.push({
+        file: shown,
+        specifier: placeholder[0],
+        rule: "Studio source must stay clean-room without secret placeholders",
+      });
+    }
+    const lower = text.toLowerCase();
+    for (const [i, brand] of lowered.entries()) {
+      if (lower.includes(brand)) {
+        violations.push({
+          file: shown,
+          specifier: brands[i] as string,
+          rule: "Studio source must stay clean-room without private client names",
+        });
+      }
+    }
+  }
+  return violations;
+}
+
+const CLEAN_ROOM_DIRS = [
+  "src",
+  "apps",
+  "extensions",
+  "packages",
+  "docs",
+  "examples",
+  "scripts",
+  "test",
+] as const;
+
+const CLEAN_ROOM_TEXT_EXT =
+  /\.(?:tsx?|mjs|cjs|js|css|json|md|html|liquid|sql|csv|yml|yaml|toml|sh)$/i;
+
+function* textFilesForCleanRoom(dir: string): Generator<string> {
+  for (const name of readdirSync(dir)) {
+    if (name === "node_modules" || name === "dist" || name === ".git") continue;
+    const path = join(dir, name);
+    const st = statSync(path);
+    if (st.isDirectory()) yield* textFilesForCleanRoom(path);
+    else if (CLEAN_ROOM_TEXT_EXT.test(name)) yield path;
+  }
+}
+
+/** Repository-wide brand check when `FORBIDDEN_BRAND_PATTERNS` is configured. */
+export function checkRepoBrandCleanRoom(
+  repoRoot: string,
+  brands: readonly string[] = parseForbiddenBrands(process.env.FORBIDDEN_BRAND_PATTERNS),
+): Violation[] {
+  if (brands.length === 0) return [];
+  const violations: Violation[] = [];
+  const lowered = brands.map((brand) => brand.toLowerCase());
+  for (const topDir of CLEAN_ROOM_DIRS) {
+    const absDir = join(repoRoot, topDir);
+    let isDir = false;
+    try {
+      isDir = statSync(absDir).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) continue;
+    for (const file of textFilesForCleanRoom(absDir)) {
+      const shown = relative(repoRoot, file).split(sep).join("/");
+      const lower = readFileSync(file, "utf8").toLowerCase();
+      for (const [i, brand] of lowered.entries()) {
+        if (lower.includes(brand)) {
+          violations.push({
+            file: shown,
+            specifier: brands[i] as string,
+            rule: "repository files must stay clean-room without configured private client names",
+          });
+        }
+      }
+    }
+  }
+  return violations;
+}
+
 export function checkRepoHygiene(repoRoot: string): Violation[] {
   const violations: Violation[] = [];
 
@@ -175,20 +283,9 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
     }
   }
 
-  // 5. Clean-room Studio source: never leak internal package scopes or placeholder secrets.
-  const adminSrcRoot = join(repoRoot, "apps", "admin", "src");
-  for (const file of filesMatching(adminSrcRoot, /\.(tsx?|css)$/)) {
-    const shown = relative(repoRoot, file).split(sep).join("/");
-    const text = readFileSync(file, "utf8");
-    const match = /@archway-ai\/|REPLACE_WITH_|CHANGE_ME/.exec(text);
-    if (match) {
-      violations.push({
-        file: shown,
-        specifier: match[0],
-        rule: "Studio source must stay clean-room without internal scopes or secret placeholders",
-      });
-    }
-  }
+  // 5. Clean-room Studio source + repo-wide configured brand check.
+  violations.push(...checkStudioCleanRoom(repoRoot));
+  violations.push(...checkRepoBrandCleanRoom(repoRoot));
 
   // 6. Both CSV and canonical import pipelines must share src/domain/import-status.ts as the
   //    single source of truth for vendor moderation/visibility classification.

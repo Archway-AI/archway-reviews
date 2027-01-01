@@ -16,10 +16,14 @@ import {
 import {
   retailSyndicationExporter,
   safeJson,
+  SYNDICATION_DELIVERY_MODELS,
+  type SyndicationDeliveryModel,
   type SyndicationReviewRecord,
 } from "./syndication-feed.ts";
 
 export {
+  SYNDICATION_DELIVERY_MODELS,
+  type SyndicationDeliveryModel,
   RETAIL_SYNDICATION_PARTNERS,
   SYNDICATION_TRANSPORTS,
   isRetailSyndicationPartner,
@@ -30,6 +34,26 @@ export {
   type SyndicationTargetInput,
   type SyndicationTargetInputError,
   type SyndicationTransport,
+};
+
+export interface RetailSyndicationPartnerDescriptor {
+  readonly deliveryModel: SyndicationDeliveryModel;
+}
+
+/**
+ * Every partner target pushes this module's envelope to an HTTPS endpoint or SFTP host the
+ * merchant supplies (see `SyndicationTransport`). None calls a partner's own certified API, so
+ * none is `partner_certified`; a partner earns that label only with a real API integration.
+ */
+export const RETAIL_SYNDICATION_PARTNER_DESCRIPTORS: {
+  readonly [P in RetailSyndicationPartner]: RetailSyndicationPartnerDescriptor;
+} = {
+  walmart: { deliveryModel: "custom_webhook" },
+  target: { deliveryModel: "custom_webhook" },
+  bazaarvoice: { deliveryModel: "custom_webhook" },
+  powerreviews: { deliveryModel: "custom_webhook" },
+  google_seller_ratings: { deliveryModel: "custom_webhook" },
+  shop_app: { deliveryModel: "custom_webhook" },
 };
 
 /** A delivery is attempted at most this many times before it becomes `dead_letter`. */

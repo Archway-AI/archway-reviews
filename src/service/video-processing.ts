@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
@@ -10,21 +12,26 @@ import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
   isVideoAssetId,
+  muxMp4Url,
+  parseCloudflareStreamDownloads,
   parseCloudflareStreamWebhook,
+  parseMuxAssetMp4,
   parseMuxWebhook,
   parseVideoHttpsUrl,
   validateCloudflareStreamConfig,
   validateMuxConfig,
   verifyCloudflareStreamWebhookSignature,
   verifyMuxWebhookSignature,
+  type Mp4RenditionState,
   type VideoAssetStatus,
   type VideoProvider,
+  type VideoProviderEvent,
 } from "../domain/video-processing.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { enqueue } from "../store/outbox.ts";
 import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import { readBoundedJson } from "./bounded-response.ts";
-import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIps } from "./pinned-https.ts";
 import { recordShadowAction, type ShadowSinkOptions } from "./shadow-fence.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
@@ -53,6 +60,11 @@ export interface VideoProcessorAdapter {
   cancelOrDeleteUpload?(externalUploadId: string): Promise<void>;
   /** A provider's HTTP 404 counts as success. */
   deleteAsset(externalAssetId: string): Promise<void>;
+  /**
+   * The progressive MP4 rendition of a ready asset. Asks the provider to make one when none was
+   * requested yet, so a later call finds it `ready`.
+   */
+  mp4Rendition?(externalAssetId: string): Promise<Mp4RenditionState>;
 }
 
 /**
@@ -99,7 +111,10 @@ export function createShadowVideoAdapter(
   };
 }
 
-const PROVIDER_TIMEOUT_MS = 15_000;
+/** Provider API calls: create an upload, poll it, delete, look up a rendition. */
+const CONTROL_TIMEOUT_MS = 15_000;
+/** Sending up to `MAX_VIDEO_BYTES` of video to the provider. */
+const MEDIA_UPLOAD_TIMEOUT_MS = 180_000;
 const MAX_PROVIDER_JSON_BYTES = 256 * 1024;
 
 class VideoProviderError extends Error {
@@ -119,10 +134,11 @@ async function providerRequest(
   fetchImpl: typeof fetch,
   url: string | URL,
   init: RequestInit,
+  timeoutMs = CONTROL_TIMEOUT_MS,
 ): Promise<Response> {
   try {
     return await fetchImpl(url, {
-      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       ...init,
       redirect: "error",
     });
@@ -157,17 +173,16 @@ export function createPinnedUploadFetch(
     const url = new URL(input instanceof Request ? input.url : input);
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const ips = await resolveHostIps(hostname).catch(() => []);
-    const pinnedIp = selectPinnedIp(ips);
-    if (url.protocol !== "https:" || !pinnedIp) throw new VideoProviderError();
-    const body =
-      init?.body instanceof Blob ? Buffer.from(await init.body.arrayBuffer()) : Buffer.alloc(0);
+    const pinnedIps = selectPinnedIps(ips);
+    if (url.protocol !== "https:" || !pinnedIps?.length) throw new VideoProviderError();
+    // The Blob already holds the video once; stream it rather than copy it into a second buffer.
+    const body = init?.body instanceof Blob ? init.body : new Blob([]);
     const signal = init?.signal ?? undefined;
     const headers: Record<string, string> = {
       host: url.host,
-      "content-length": String(body.byteLength),
+      "content-length": String(body.size),
     };
-    const contentType = init?.body instanceof Blob ? init.body.type : "";
-    if (contentType) headers["content-type"] = contentType;
+    if (body.type) headers["content-type"] = body.type;
     return new Promise<Response>((resolve, reject) => {
       const outgoing = requestImpl(
         {
@@ -179,7 +194,7 @@ export function createPinnedUploadFetch(
           ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
           headers,
           agent: false,
-          lookup: pinnedLookup(pinnedIp),
+          lookup: pinnedLookup(pinnedIps),
           ...(signal ? { signal } : {}),
         },
         (response) => {
@@ -189,7 +204,7 @@ export function createPinnedUploadFetch(
         },
       );
       outgoing.on("error", reject);
-      outgoing.end(body);
+      pipeline(Readable.fromWeb(body.stream()), outgoing).catch(reject);
     });
   };
 }
@@ -200,7 +215,8 @@ function assetId(value: unknown): string {
 }
 
 function uploadFile({ bytes, mimeType }: VideoUpload): Blob {
-  return new Blob([new Uint8Array(bytes)], { type: mimeType });
+  // Blob copies the bytes once. A Uint8Array over a SharedArrayBuffer is copied the same way.
+  return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mimeType });
 }
 
 export function createCloudflareStreamAdapter(
@@ -217,10 +233,25 @@ export function createCloudflareStreamAdapter(
       const form = new FormData();
       form.set("file", uploadFile(input), "review-video");
       const payload = await providerJson(
-        await providerRequest(fetchImpl, assets, { method: "POST", headers, body: form }),
+        await providerRequest(
+          fetchImpl,
+          assets,
+          { method: "POST", headers, body: form },
+          MEDIA_UPLOAD_TIMEOUT_MS,
+        ),
       );
       if (payload.success !== true) throw new VideoProviderError();
       return { externalAssetId: assetId(object(payload.result)?.uid) };
+    },
+    async mp4Rendition(externalAssetId) {
+      const downloads = `${assets}/${assetId(externalAssetId)}/downloads`;
+      const found = await providerJson(await providerRequest(fetchImpl, downloads, { headers }));
+      const state = parseCloudflareStreamDownloads(found.result);
+      if (state.status !== "missing") return state;
+      const created = await providerJson(
+        await providerRequest(fetchImpl, downloads, { method: "POST", headers }),
+      );
+      return parseCloudflareStreamDownloads(created.result);
     },
     async deleteAsset(externalAssetId) {
       await discardResponse(
@@ -276,32 +307,37 @@ export function createMuxAdapter(
   }
 
   const uploadPut = (url: URL, init: RequestInit) =>
-    providerRequest(url.protocol === "https:" ? uploadFetch : fetchImpl, url, init);
+    providerRequest(
+      url.protocol === "https:" ? uploadFetch : fetchImpl,
+      url,
+      init,
+      MEDIA_UPLOAD_TIMEOUT_MS,
+    );
 
   const adapter: VideoProcessorAdapter = {
     provider: "mux",
     async submitUpload(input) {
-      const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
       const payload = await providerJson(
         await providerRequest(fetchImpl, uploads, {
           method: "POST",
           headers: { authorization, "content-type": "application/json" },
           body: JSON.stringify({
-            new_asset_settings: { playback_policies: ["public"], video_quality: "basic" },
+            new_asset_settings: {
+              playback_policies: ["public"],
+              video_quality: "basic",
+              // A progressive MP4 for browsers without native HLS (Chrome, Edge, Firefox).
+              static_renditions: [{ resolution: "highest" }],
+            },
           }),
-          signal,
         }),
       );
       const data = object(payload.data);
       const externalUploadId = assetId(data?.id);
       await input.onUploadCreated?.(externalUploadId);
       await discardResponse(
-        await uploadPut(muxUploadUrl(data?.url, api), {
-          method: "PUT",
-          body: uploadFile(input),
-          signal,
-        }),
+        await uploadPut(muxUploadUrl(data?.url, api), { method: "PUT", body: uploadFile(input) }),
       );
+      const signal = AbortSignal.timeout(CONTROL_TIMEOUT_MS);
       while (!signal.aborted) {
         const state = await reconcileUpload(externalUploadId, signal);
         if (state.status === "asset_created") return { externalAssetId: state.externalAssetId };
@@ -337,6 +373,23 @@ export function createMuxAdapter(
         true,
       );
     },
+    async mp4Rendition(externalAssetId) {
+      const asset = `${api}/assets/${assetId(externalAssetId)}`;
+      const found = await providerJson(
+        await providerRequest(fetchImpl, asset, { headers: { authorization } }),
+      );
+      const state = parseMuxAssetMp4(found.data);
+      if (state.status !== "missing") return state;
+      // Uploaded before MP4s were requested: ask for one now.
+      await providerJson(
+        await providerRequest(fetchImpl, `${asset}/static-renditions`, {
+          method: "POST",
+          headers: { authorization, "content-type": "application/json" },
+          body: JSON.stringify({ resolution: "highest" }),
+        }),
+      );
+      return { status: "preparing" };
+    },
   };
   return adapter;
 }
@@ -352,6 +405,7 @@ export interface ReadyVideoAsset {
   readonly playbackUrl: string;
   readonly posterUrl: string;
   readonly durationMs: number | null;
+  readonly mp4Url: string | null;
 }
 
 interface AssetOwner {
@@ -403,6 +457,11 @@ const WEBHOOKS = {
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
 const DELETE_ERROR = "provider-delete: failed";
 const CLEANUP_LEASE_MS = 60_000;
+/** A ready asset still without an MP4 is looked up again for this long after it turned ready. */
+const MP4_RECONCILE_WINDOW_MS = 24 * 3_600_000;
+/** A lookup that found no MP4 waits a quarter of the asset's age, within these bounds. */
+const MP4_RETRY_MIN_MS = 60_000;
+const MP4_RETRY_MAX_MS = 3_600_000;
 
 interface ExistingVideoAsset {
   readonly provider: VideoProvider;
@@ -621,6 +680,183 @@ export function createVideoProcessingService({
     } catch {}
   }
 
+  /**
+   * Stores the MP4 URL of a ready asset on its media row. `mp4UrlFor` gets the asset's stored HLS
+   * URL. A newly visible MP4 on a published video queues a publish, so cached pages refresh.
+   * Returns true when the row changed.
+   */
+  async function recordMp4Url(
+    owner: AssetOwner,
+    provider: VideoProvider,
+    externalAssetId: string,
+    mp4UrlFor: (playbackUrl: string) => string | null,
+  ): Promise<boolean> {
+    return withTenantTransaction(pool, owner.tenantId, async (db) => {
+      const state = await lockTenantState(db, owner.tenantId);
+      if (!state || state === "redacting") return false;
+      const review = await lockParentReview(db, owner.tenantId, owner.reviewId);
+      if (!review || review.state === "erased") return false;
+      const {
+        rows: [asset],
+      } = await db.query<{ playbackUrl: string }>(
+        `select playback_url as "playbackUrl" from public.review_media_video_asset
+         where tenant_id = $1 and media_id = $2 and provider = $3 and external_asset_id = $4
+           and status = 'ready' and playback_url is not null`,
+        [owner.tenantId, owner.mediaId, provider, externalAssetId],
+      );
+      const url = asset ? parseVideoHttpsUrl(mp4UrlFor(asset.playbackUrl)) : null;
+      if (!url) return false;
+      const {
+        rows: [updated],
+      } = await db.query<{ status: string }>(
+        `update public.review_media set mp4_url = $3
+         where tenant_id = $1 and id = $2 and kind = 'video' and mp4_url is distinct from $3
+         returning status`,
+        [owner.tenantId, owner.mediaId, url.href],
+      );
+      if (!updated) return false;
+      if (state === "active" && review.state === "published" && updated.status === "published") {
+        await enqueue(db, {
+          ...owner,
+          productId: review.productId,
+          cause: "publish",
+          decisionId: null,
+          now: clock.now(),
+        });
+      }
+      return true;
+    });
+  }
+
+  /** Asks this service's provider for the MP4 of a ready asset, and stores it once it is ready. */
+  async function settleMp4(owner: AssetOwner, provider: VideoProvider, externalAssetId: string) {
+    if (provider !== adapter.provider || !adapter.mp4Rendition) return false;
+    const state = await adapter.mp4Rendition(externalAssetId);
+    return state.status === "ready"
+      ? recordMp4Url(owner, provider, externalAssetId, () => state.url)
+      : false;
+  }
+
+  /**
+   * Looks up the MP4 of recently ready assets that still have none. Returns how many media rows
+   * got one; the first provider failure is rethrown after the rest were tried.
+   */
+  async function reconcileMp4Renditions(tenantId: string, limit: number): Promise<number> {
+    if (!adapter.mp4Rendition) return 0;
+    const provider = adapter.provider;
+    const now = clock.now();
+    const since = new Date(now.getTime() - MP4_RECONCILE_WINDOW_MS);
+    const { rows } = await withTenantTransaction(pool, tenantId, (db) =>
+      db.query<AssetOwner & { externalAssetId: string }>(
+        `select a.tenant_id as "tenantId", a.media_id as "mediaId", a.review_id as "reviewId",
+                true as live, a.external_asset_id as "externalAssetId"
+         from public.review_media_video_asset a
+         join public.review_media m on m.tenant_id = a.tenant_id and m.id = a.media_id
+         where a.tenant_id = $1 and a.provider = $2 and a.status = 'ready'
+           and a.external_asset_id is not null and m.mp4_url is null and a.updated_at >= $3
+           and (a.mp4_next_attempt_at is null or a.mp4_next_attempt_at <= $5)
+         order by a.mp4_next_attempt_at nulls first, a.updated_at limit $4`,
+        [tenantId, provider, since, limit, now],
+      ),
+    );
+    let changed = 0;
+    const failures: unknown[] = [];
+    const waiting: string[] = [];
+    for (const { externalAssetId, ...owner } of rows) {
+      try {
+        if (await settleMp4(owner, provider, externalAssetId)) changed++;
+        else waiting.push(owner.mediaId);
+      } catch (error) {
+        failures.push(error);
+        waiting.push(owner.mediaId);
+      }
+    }
+    // Pending or failed lookups move back, so older stuck assets cannot crowd out the rest.
+    if (waiting.length > 0) {
+      await withTenantTransaction(pool, tenantId, (db) =>
+        db.query(
+          `update public.review_media_video_asset
+           set mp4_next_attempt_at = $3::timestamptz + least(
+             greatest((($3::timestamptz - updated_at) / 4), $4 * interval '1 millisecond'),
+             $5 * interval '1 millisecond')
+           where tenant_id = $1 and media_id = any($2::uuid[])`,
+          [tenantId, waiting, now, MP4_RETRY_MIN_MS, MP4_RETRY_MAX_MS],
+        ),
+      );
+    }
+    if (failures.length > 0) throw failures[0];
+    return changed;
+  }
+
+  /** Settles queued uploads whose provider asset appeared after the submit request gave up. */
+  async function reconcileUploads(tenantId: string, limit: number): Promise<number> {
+    const { reconcileUpload } = adapter;
+    if (!reconcileUpload) return 0;
+    const provider = adapter.provider;
+
+    const { rows } = await withTenantTransaction(pool, tenantId, (db) =>
+      db.query<{ mediaId: string; reviewId: string; externalUploadId: string }>(
+        `select media_id as "mediaId", review_id as "reviewId",
+                external_upload_id as "externalUploadId"
+         from public.review_media_video_asset
+         where tenant_id = $1 and provider = $2 and status = 'queued'
+           and external_upload_id is not null and external_asset_id is null
+         order by updated_at asc limit $3`,
+        [tenantId, provider, limit],
+      ),
+    );
+    let changed = 0;
+    const failures: unknown[] = [];
+    for (const row of rows) {
+      let state: UploadReconciliation;
+      try {
+        state = await reconcileUpload(row.externalUploadId);
+      } catch (error) {
+        failures.push(error);
+        continue;
+      }
+      if (state.status === "waiting") continue;
+      const now = clock.now();
+      const orphan = await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        const review = await lockParentReview(db, tenantId, row.reviewId);
+        if (state.status !== "asset_created") {
+          const { rowCount } = await db.query(
+            `update public.review_media_video_asset
+             set status = 'failed', last_error = $3, updated_at = $4
+             where tenant_id = $1 and media_id = $2 and status = 'queued'
+               and external_asset_id is null`,
+            [tenantId, row.mediaId, `upload_${state.status}`, now],
+          );
+          changed += rowCount ?? 0;
+          return undefined;
+        }
+        const externalAssetId = assetId(state.externalAssetId);
+        if (!review || review.state === "erased") return externalAssetId;
+        const { rowCount } = await db.query(
+          `update public.review_media_video_asset
+           set external_asset_id = $3, status = 'processing', last_error = null, updated_at = $4
+           where tenant_id = $1 and media_id = $2 and status = 'queued'
+             and external_asset_id is null`,
+          [tenantId, row.mediaId, externalAssetId, now],
+        );
+        changed += rowCount ?? 0;
+        return undefined;
+      });
+      if (orphan !== undefined) {
+        await queueSubmissionCleanup(
+          { tenantId, reviewId: row.reviewId, mediaId: row.mediaId },
+          "asset",
+          orphan,
+          row.externalUploadId,
+        );
+        changed++;
+      }
+    }
+    if (failures.length > 0) throw failures[0];
+    return changed;
+  }
+
   return {
     /** Returns how many due cleanups this call claimed, whether or not each one succeeded. */
     drainPendingVideoCleanups(tenantId: string, limit = 10): Promise<number> {
@@ -628,72 +864,22 @@ export function createVideoProcessingService({
     },
 
     /**
-     * Settles queued uploads whose provider asset appeared after the submit request gave up.
-     * Returns how many rows changed.
+     * The tenant's periodic video reconcile: settles queued uploads whose provider asset appeared
+     * after the submit request gave up, then picks up MP4 renditions that became ready after
+     * their asset did. Returns how many rows changed; the first failure is rethrown after both
+     * passes ran.
      */
     async reconcileQueuedUploads(tenantId: string, limit = 10): Promise<number> {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      const { reconcileUpload } = adapter;
-      if (!reconcileUpload) return 0;
-      const provider = adapter.provider;
-      const { rows } = await withTenantTransaction(pool, tenantId, (db) =>
-        db.query<{ mediaId: string; reviewId: string; externalUploadId: string }>(
-          `select media_id as "mediaId", review_id as "reviewId",
-                  external_upload_id as "externalUploadId"
-           from public.review_media_video_asset
-           where tenant_id = $1 and provider = $2 and status = 'queued'
-             and external_upload_id is not null and external_asset_id is null
-           order by updated_at asc limit $3`,
-          [tenantId, provider, limit],
-        ),
-      );
-      let changed = 0;
       const failures: unknown[] = [];
-      for (const row of rows) {
-        let state: UploadReconciliation;
-        try {
-          state = await reconcileUpload(row.externalUploadId);
-        } catch (error) {
-          failures.push(error);
-          continue;
-        }
-        if (state.status === "waiting") continue;
-        const now = clock.now();
-        const orphan = await withTenantTransaction(pool, tenantId, async (db) => {
-          await lockTenantState(db, tenantId);
-          const review = await lockParentReview(db, tenantId, row.reviewId);
-          if (state.status !== "asset_created") {
-            const { rowCount } = await db.query(
-              `update public.review_media_video_asset
-               set status = 'failed', last_error = $3, updated_at = $4
-               where tenant_id = $1 and media_id = $2 and status = 'queued'
-                 and external_asset_id is null`,
-              [tenantId, row.mediaId, `upload_${state.status}`, now],
-            );
-            changed += rowCount ?? 0;
-            return undefined;
-          }
-          const externalAssetId = assetId(state.externalAssetId);
-          if (!review || review.state === "erased") return externalAssetId;
-          const { rowCount } = await db.query(
-            `update public.review_media_video_asset
-             set external_asset_id = $3, status = 'processing', last_error = null, updated_at = $4
-             where tenant_id = $1 and media_id = $2 and status = 'queued'
-               and external_asset_id is null`,
-            [tenantId, row.mediaId, externalAssetId, now],
-          );
-          changed += rowCount ?? 0;
-          return undefined;
-        });
-        if (orphan !== undefined) {
-          await queueSubmissionCleanup(
-            { tenantId, reviewId: row.reviewId, mediaId: row.mediaId },
-            "asset",
-            orphan,
-            row.externalUploadId,
-          );
-          changed++;
-        }
+      const passes = await Promise.allSettled([
+        reconcileUploads(tenantId, limit),
+        reconcileMp4Renditions(tenantId, limit),
+      ]);
+      let changed = 0;
+      for (const pass of passes) {
+        if (pass.status === "fulfilled") changed += pass.value;
+        else failures.push(pass.reason);
       }
       if (failures.length > 0) throw failures[0];
       return changed;
@@ -772,7 +958,11 @@ export function createVideoProcessingService({
     },
 
     async handleProviderWebhook(provider: VideoProvider, request: Request): Promise<Response> {
-      const webhook = WEBHOOKS[provider];
+      const webhook: {
+        readonly signature: string;
+        readonly verify: typeof verifyMuxWebhookSignature;
+        readonly parse: (body: unknown) => VideoProviderEvent | null;
+      } = WEBHOOKS[provider];
       const secret = webhookSecrets?.[provider];
       const signature = request.headers.get(webhook.signature);
       if (!secret || !signature)
@@ -803,6 +993,12 @@ export function createVideoProcessingService({
       if (!owner) {
         // Cloudflare Stream and Mux can deliver a ready event before the upload transaction commits.
         return Response.json({ error: "asset_not_resolved" }, { status: 503 });
+      }
+      if (event.status === "mp4_ready") {
+        await recordMp4Url(owner, provider, event.externalAssetId, (playbackUrl) =>
+          muxMp4Url(playbackUrl, event.fileName),
+        );
+        return Response.json({ outcome: "accepted" });
       }
 
       await withTenantTransaction(pool, owner.tenantId, async (db) => {
@@ -859,6 +1055,17 @@ export function createVideoProcessingService({
           });
         }
       });
+      if (event.status === "ready") {
+        const { mp4Url } = event;
+        try {
+          // Cloudflare makes the MP4 download only when asked, once the video is ready.
+          await (mp4Url
+            ? recordMp4Url(owner, provider, event.externalAssetId, () => mp4Url)
+            : settleMp4(owner, provider, event.externalAssetId));
+        } catch {
+          // The periodic reconcile asks again.
+        }
+      }
       return Response.json({ outcome: "accepted" });
     },
 
@@ -920,6 +1127,10 @@ export function createVideoProcessingService({
               remoteDeleted ? null : DELETE_ERROR,
             ],
           );
+          await db.query(
+            "update public.review_media set mp4_url = null where tenant_id = $1 and id = $2",
+            [tenantId, row.mediaId],
+          );
           if (remoteDeleted) {
             deleted++;
             continue;
@@ -945,9 +1156,10 @@ export function createVideoProcessingService({
       return withTenantTransaction(pool, tenantId, async (db) => {
         const { rows } = await db.query<ReadyVideoAsset & { mediaId: string }>(
           `select a.media_id as "mediaId", a.playback_url as "playbackUrl",
-                  a.poster_url as "posterUrl", a.duration_ms as "durationMs"
+                  a.poster_url as "posterUrl", a.duration_ms as "durationMs", m.mp4_url as "mp4Url"
            from public.review_media_video_asset a
            join public.review r on r.tenant_id = a.tenant_id and r.id = a.review_id
+           join public.review_media m on m.tenant_id = a.tenant_id and m.id = a.media_id
            where a.tenant_id = $1 and a.media_id = any($2::uuid[])
              and a.status = 'ready' and r.state <> 'erased'`,
           [tenantId, mediaIds],

@@ -178,10 +178,11 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
   out.write(bytes.subarray(0, 8));
   let chunkCount = 0;
   let pos = 8;
-  let width: number | null = null;
-  let height: number | null = null;
+  let width = 0;
+  let height = 0;
   let strippedMetadata = false;
   let sawIend = false;
+  let sawIdat = false;
 
   while (pos + 12 <= bytes.length) {
     if (++chunkCount > MAX_IMAGE_SEGMENTS) return { ok: false, error: "corrupt_image" };
@@ -195,10 +196,16 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
     const chunkTotal = 12 + length;
     if (pos + chunkTotal > bytes.length) return { ok: false, error: "corrupt_image" };
 
-    if (type === "IHDR" && length >= 8) {
+    if (chunkCount === 1) {
+      // IHDR must come first, be exactly 13 bytes, and carry non-zero dimensions.
+      if (type !== "IHDR" || length !== 13) return { ok: false, error: "corrupt_image" };
       width = view.getUint32(pos + 8, false);
       height = view.getUint32(pos + 12, false);
+      if (width === 0 || height === 0) return { ok: false, error: "corrupt_image" };
+    } else if (type === "IHDR") {
+      return { ok: false, error: "corrupt_image" };
     }
+    if (type === "IDAT") sawIdat = true;
 
     if (PNG_KEEP_CHUNKS.has(type)) {
       out.write(bytes.subarray(pos, pos + chunkTotal));
@@ -213,9 +220,7 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
     }
   }
 
-  if (!sawIend || width === null || height === null) {
-    return { ok: false, error: "corrupt_image" };
-  }
+  if (!sawIend || !sawIdat) return { ok: false, error: "corrupt_image" };
 
   const sanitized = out.finish();
 
@@ -358,22 +363,26 @@ function sniffVideo(bytes: Buffer): VideoContainer | "unsupported_media_type" | 
   return "unsupported_media_type";
 }
 
-// Overlap chunks so embedded signatures cannot straddle the scan boundary.
+// Polyglot payloads live in container headers and trailers. The compressed media payload in
+// between is high-entropy, so scanning it would reject valid video on chance byte runs.
+const FOREIGN_SCAN_WINDOW = 64 * 1024;
+const FOREIGN_MARKER_PATTERN =
+  /<(?:!doctype|html|head|body|script|style|svg|math|iframe|object|embed|img|link|\?xml)\b/i;
+const FOREIGN_MARKERS = ["PK\x03\x04", "PK\x05\x06", "PK\x07\x08", "\x7fELF", "%PDF-"];
+
+function windowHasForeignSignature(bytes: Buffer, start: number, end: number): boolean {
+  const text = bytes.toString("latin1", start, end);
+  return FOREIGN_MARKER_PATTERN.test(text) || FOREIGN_MARKERS.some((m) => text.includes(m));
+}
+
 function hasForeignSignature(bytes: Buffer): boolean {
-  const chunk = 64 * 1024;
-  for (let start = 0; start < bytes.length; start += chunk) {
-    const text = bytes.toString("latin1", start, start + chunk + 16);
-    if (
-      /<(?:!doctype|html|head|body|script|style|svg|math|iframe|object|embed|img|link|\?xml)\b/i.test(
-        text,
-      ) ||
-      ["PK\x03\x04", "PK\x05\x06", "PK\x07\x08", "\x7fELF", "%PDF-"].some((marker) =>
-        text.includes(marker),
-      )
-    )
-      return true;
-  }
-  return false;
+  // Small files: the two windows overlap, so scan the whole file once.
+  if (bytes.length <= FOREIGN_SCAN_WINDOW * 2)
+    return windowHasForeignSignature(bytes, 0, bytes.length);
+  return (
+    windowHasForeignSignature(bytes, 0, FOREIGN_SCAN_WINDOW) ||
+    windowHasForeignSignature(bytes, bytes.length - FOREIGN_SCAN_WINDOW, bytes.length)
+  );
 }
 
 export function inspectVideoUpload(

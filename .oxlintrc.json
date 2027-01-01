@@ -8,6 +8,7 @@
     "extensions/theme-app-extension/assets/archway-reviews.js",
     "extensions/theme-app-extension/assets/archway-reviews-forms.js",
     "examples/widgets-showcase.html",
+    "docs/demo/**",
     "scripts/check-source-grep-tests.mjs"
   ]
 }

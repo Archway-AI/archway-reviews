@@ -92,7 +92,9 @@ export function AuditTimeline(props: {
   const source =
     item.source === "request_email"
       ? "Review request email"
-      : item.source?.replaceAll("_", " ") || "Not known";
+      : item.source === "request_sms"
+        ? "Review request SMS"
+        : item.source?.replaceAll("_", " ") || "Not known";
   const { client } = useStudio();
   const formatTime = useStoreTime();
   const timeline = useResource(reviewTimelineKey(item.id), () => client.getReviewTimeline(item.id));

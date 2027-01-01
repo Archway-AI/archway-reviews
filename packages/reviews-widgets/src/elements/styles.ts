@@ -1,28 +1,30 @@
 // Keep the shadow styles together so gzip can reuse selectors and declarations across elements.
 // Each element still mounts just its own rules after BASE_CSS. Form styles stay in the lazy chunk.
 
-const DARK_TOKENS = `--_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212127);--_border:var(--ar-border,#34343d);
-  --_text:var(--ar-text,#f1f1f4);--_muted:var(--ar-muted,#a4a6b4);--_dim:var(--_muted);--_star-empty:var(--ar-star-empty,#4a4a55)`;
+export const DARK_TOKENS = `--_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212127);--_border:var(--ar-border,#34343d);
+  --_text:var(--ar-text,var(--ar-fg,#f1f1f4));--_muted:var(--ar-muted,#a4a6b4);--_dim:var(--_muted);--_star-empty:var(--ar-star-empty,#4a4a55)`;
 
 /**
  * Public theme tokens (`--ar-*`) feed private ones (`--_*`). Dark mode swaps only the defaults,
- * so a merchant value always wins. The W0 `--archway-star-color` and `--archway-accent-color`
- * block variables still apply as fallbacks.
+ * so a merchant value always wins. Both naming sets work: the embed and custom CSS write
+ * `--ar-star-color`, `--ar-text` and `--ar-font-family`; the Studio theme writes `--ar-star`,
+ * `--ar-fg` and `--ar-font`. The first name wins. The W0 `--archway-star-color` and
+ * `--archway-accent-color` block variables still apply as fallbacks.
  */
 export const BASE_CSS = `
 :host{
   --_accent:var(--ar-accent,var(--archway-accent-color,#44403c));
   --_accent-text:var(--ar-accent-text,#fff);
-  --_star:var(--ar-star-color,var(--archway-star-color,var(--_text)));
+  --_star:var(--ar-star-color,var(--ar-star,var(--archway-star-color,var(--_text))));
   --_star-empty:var(--ar-star-empty,#d6d3d1);
   --_bg:var(--ar-bg,#fff);
   --_surface:var(--ar-surface,#fafaf9);
   --_border:var(--ar-border,#e7e5e4);
-  --_text:var(--ar-text,#1c1917);
+  --_text:var(--ar-text,var(--ar-fg,#1c1917));
   --_muted:var(--ar-muted,#57534e);--_dim:var(--ar-muted,#78716c);
   --_radius:var(--ar-radius,10px);
   --_overlay:rgba(22,18,16,.32);
-  display:block;font-family:var(--ar-font-family,inherit);color:var(--_text);line-height:1.5;box-sizing:border-box
+  display:block;font-family:var(--ar-font-family,var(--ar-font,inherit));color:var(--_text);line-height:1.5;box-sizing:border-box
 }
 :host([hidden]){display:none!important}
 :host([theme=dark]){${DARK_TOKENS}}
@@ -123,7 +125,7 @@ export const CAROUSEL_CSS = `
 export const LIGHTBOX_CSS = `
 :host{display:contents}
 .ar-lb{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,32px);background:var(--_overlay)}
-.ar-lb-panel{display:grid;gap:.6rem;width:min(640px,100%);max-height:100%;overflow:auto;padding:1.5rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text)}
+.ar-lb-panel{display:grid;gap:.6rem;width:min(640px,100%);max-height:100%;overflow:auto;overscroll-behavior:contain;padding:1.5rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text)}
 .ar-lb-c a{color:inherit;text-decoration:none}
 .ar-lb-c{display:grid;gap:.4rem;min-width:0}
 .ar-lb-c img,.ar-lb-c video{margin:auto;max-width:100%;max-height:60vh;border-radius:8px}
@@ -148,7 +150,7 @@ export const FLOATING_TAB_CSS = `
 @keyframes ar-in{from{transform:translateX(var(--from,100%))}}
 .ar-dhead{display:flex;align-items:center;gap:.75rem;padding:1rem 1.1rem;border-bottom:1px solid var(--_border)}
 .ar-dhead h2{margin:0;font-size:1.15rem;flex:1}
-.ar-dbody{flex:1;overflow:auto;display:grid;align-content:start;gap:.75rem;padding:1rem}
+.ar-dbody{flex:1;overflow:auto;overscroll-behavior:contain;display:grid;align-content:start;gap:.75rem;padding:1rem}
 .ar-dlist{display:grid;gap:.75rem}
 .ar-more{display:flex}
 @media (max-width:599px){
@@ -168,7 +170,8 @@ export const REVIEWS_CSS = `
 .ar-write{border-top:1px solid var(--_border);padding-top:.75rem}
 .ar-box .ar-skeleton{height:.75rem;margin-top:.6rem}
 .ar-box .ar-skeleton:last-child{width:72%}
-.ar-attrs:empty{display:none}
+.ar-attrs:empty,.ar-hub>:empty{display:none}
+.ar-card[data-linked]{outline:2px solid var(--_accent);outline-offset:2px}
 .ar-box>.ar-btn,[part=load-more]{justify-self:start}
 .ar-empty:before{content:"⚠";color:#ba790a;margin-inline-end:.5rem}
 .ar-empty[role=alert]:before{color:#df3939}
@@ -176,11 +179,10 @@ export const REVIEWS_CSS = `
 .ar-cols aside{align-content:start;min-width:0}
 .ar-hist-head{font-size:12px;color:var(--_dim)}
 .ar-hrow .ar-muted{color:inherit}
-.ar-hist-head,.ar-cols .ar-hrow{display:flex;justify-content:space-between}
+.ar-hist-head{display:flex;justify-content:space-between}
 .ar-cols .ar-hrow{font-size:inherit;border-bottom:1px solid var(--_border)}
-.ar-hrow .ar-bar{display:none}
-
-.ar-hrow,.ar-orow{min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:start}
+.ar-hrow>:last-child{text-align:end}
+.ar-hrow,.ar-orow{width:100%;min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:start}
 .ar-orow:disabled{cursor:default;opacity:.6}
 .ar-hrow:hover,.ar-orow:hover{background:var(--_surface)}
 .ar-hrow[aria-pressed=true],.ar-orow[aria-pressed=true],.ar-chip[aria-pressed=true],.ar-chip-x{border-color:var(--_accent);background:var(--_surface)}
@@ -212,6 +214,8 @@ export const REVIEWS_CSS = `
 .ar-chips{display:contents}
 .ar-chip{display:inline-flex;align-items:center;gap:.35em;border:1px solid var(--_border);border-radius:99px;background:var(--_bg)}
 .ar-list{display:grid;gap:.8rem}
+.ar-list:is([data-layout=grid],[data-layout=cards]){grid-template-columns:repeat(auto-fill,minmax(min(16rem,100%),1fr))}
+[data-layout=cards] .ar-card{box-shadow:0 1px 3px rgba(0,0,0,.12)}
 .ar-chips [data-k=all]{color:var(--_muted);order:1;border:0;background:none}
 .ar-chips .ar-in{flex-basis:120px}
 `;
@@ -239,7 +243,7 @@ export const UGC_GALLERY_CSS = `
 .ar-masonry .ar-tile{margin-bottom:.5rem;break-inside:avoid}
 .ar-tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transition:transform .2s}
 .ar-tile:hover img{transform:scale(1.04)}
-.ar-play{position:absolute;top:.5rem;right:.5rem;display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--_overlay)}
+.ar-play{position:absolute;top:.5rem;inset-inline-end:.5rem;display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--_overlay)}
 .ar-ov{position:relative;display:grid;grid-area:1/1;gap:.2rem;margin-top:5rem;padding:3rem .6rem .5rem;background:linear-gradient(transparent,var(--_overlay) 3rem);font-size:.8rem}
 .ar-who{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ar-ov .ar-badge{background:var(--_bg);color:var(--_text);border-color:var(--_border);line-height:1.3}

@@ -22,8 +22,7 @@ import {
 } from "../../../../../src/domain/widget-theme.ts";
 import { DEFAULT_LOCALE, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS } from "../locale-options.ts";
-import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
-import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
+import { PLACEHOLDER_API_ORIGIN, checkExtensionApiUrl, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
 import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
@@ -1041,10 +1040,8 @@ export function CustomerAccountCard(props: {
   readonly allowedOrigins?: readonly string[];
 }) {
   const [open, setOpen] = useState(false);
-  const allowed = props.allowedOrigins ?? [CHECKOUT_CANONICAL_API_ORIGIN];
-  const checked = props.publicApiUrl
-    ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
-    : null;
+  const allowed = props.allowedOrigins ?? [];
+  const checked = props.publicApiUrl ? checkExtensionApiUrl(props.publicApiUrl, allowed) : null;
   const api = extensionApiBase(props.publicApiUrl, allowed, { fallback: false });
   const originMismatch =
     checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
@@ -1082,12 +1079,20 @@ export function CustomerAccountCard(props: {
           <p className="font-medium text-ds-foreground">API URL not accepted by this block</p>
           <p className="mt-0.5 text-xs text-ds-muted">
             {!originMismatch ? `${checked.reason} ` : ""}
-            Allowed: <span className="font-mono">{allowed.join(", ")}</span>. Current URL (
-            <span className="font-mono">{props.publicApiUrl}</span>) is blocked.
+            {allowed.length > 0 ? (
+              <>
+                Allowed: <span className="font-mono">{allowed.join(", ")}</span>.{" "}
+              </>
+            ) : null}
+            Current URL (<span className="font-mono">{props.publicApiUrl}</span>) is blocked.
           </p>
         </div>
       ) : (
-        <p className="text-xs text-ds-muted">Set your public API URL to copy it here.</p>
+        <p className="text-xs text-ds-muted">
+          Set <span className="font-mono">REVIEWS_PUBLIC_API_URL</span> to this deployment&apos;s
+          public HTTPS API address, for example{" "}
+          <span className="font-mono">{PLACEHOLDER_API_ORIGIN}</span>, to copy it here.
+        </p>
       )}
     </SectionCard>
   );
@@ -1113,7 +1118,7 @@ export function buildEmbedSnippet(publicKey: string | null, pageSize: number): s
 }
 
 export function buildHydrationSnippet(publicApiUrl: string | null): string {
-  const origin = (publicApiUrl ?? CHECKOUT_CANONICAL_API_ORIGIN).replace(/\/+$/, "");
+  const origin = (publicApiUrl ?? PLACEHOLDER_API_ORIGIN).replace(/\/+$/, "");
   return [
     'import { hydrateReviewsWidgets } from "@archwayai/reviews-widgets";',
     "",

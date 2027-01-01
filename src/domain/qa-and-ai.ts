@@ -54,14 +54,17 @@ export function validateQuestionBody(raw: unknown): string {
   return safeText(raw, 8, 1000);
 }
 
+/** `community` is a shopper answer imported from another app, with no verified purchase. */
+export type AnswerAuthorKind = "merchant" | "verified_buyer" | "community";
+
 export function validateAnswerBody(
   raw: unknown,
-  authorKind: "merchant" | "verified_buyer",
+  authorKind: AnswerAuthorKind,
   actor: Actor,
   options?: { readonly leadOverride?: boolean },
 ): string {
   const body = safeText(raw, 2, 2000, true);
-  if (authorKind === "verified_buyer") {
+  if (authorKind === "verified_buyer" || authorKind === "community") {
     rejectMarkupLinksAndPhones(body, true);
     return body;
   }

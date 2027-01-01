@@ -3,7 +3,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { beforeAll, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ELEMENT_TAGS, importAndDefine, importExports } from "./bare-node.ts";
 import {
   COMMITTED_OUTPUTS,
   IIFE_GZIP_BUDGET,
@@ -145,8 +149,39 @@ describe("widgets bundle", () => {
   });
 
   it("copies the hand-written types next to the bundle", () => {
-    const types = text("packages/reviews-widgets/dist/archway-reviews.d.ts");
-    expect(types).toContain("archway-star-badge");
-    expect(text("packages/reviews-widgets/dist/index.d.ts")).toBe(types);
+    const element = text("packages/reviews-widgets/dist/archway-reviews.d.ts");
+    const jsx = text("packages/reviews-widgets/dist/jsx.d.ts");
+    expect(element).toContain('"archway-star-badge": ArchwayStarBadgeElement;');
+    expect(element).toContain('export * from "./jsx.js";');
+    expect(jsx).toContain('"archway-star-badge": ArchwayJsxBase & ArchwayStarBadgeAttributes;');
+    expect(jsx).not.toContain("HTMLElementTagNameMap");
+    expect(text("packages/reviews-widgets/dist/react.d.ts")).toContain('from "./jsx.js"');
+  });
+
+  describe("server-side import of the built ESM entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "archway-widgets-dist-"));
+    afterAll(() => rmSync(dir, { recursive: true, force: true }));
+    /** Writes the build's `dist/<name>.js` to a scratch ES module folder and returns its URL. */
+    const built = (name: string) => {
+      writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+      const file = result.files.find((f) => f.path === `packages/reviews-widgets/dist/${name}.js`);
+      if (!file) throw new Error(`The build has no dist/${name}.js`);
+      writeFileSync(join(dir, `${name}.js`), file.contents);
+      return pathToFileURL(join(dir, `${name}.js`)).href;
+    };
+
+    it("imports dist/elements.js with no DOM, and defineArchwayElements() is a no-op", () => {
+      const run = importAndDefine(built("elements"));
+      expect(run.stderr).toBe("");
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual(ELEMENT_TAGS);
+    });
+
+    it("imports dist/index.js with no DOM", () => {
+      const run = importExports(built("index"));
+      expect(run.stderr).toBe("");
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(run.stdout)).toContain("renderReviewListHtml");
+    });
   });
 });

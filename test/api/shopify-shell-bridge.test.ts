@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import {
+  createShopifyShellBridgeHandler,
   REVIEWS_SHOPIFY_SHELL_PREFIX,
   signReviewsShopifyShellRequest,
 } from "../../src/api/shopify-shell-bridge.ts";
@@ -12,9 +13,10 @@ import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { reviewsAppPool } from "../support/db.ts";
+import { createPgReplayNonceStore } from "../../src/store/replay-nonces.ts";
+import { reviewsAppPool, TestPool } from "../support/db.ts";
 import { checkFulfillmentConsent } from "../support/fulfillment-consent.ts";
-import { createWorld, reviewInput } from "../support/world.ts";
+import { createWorld, reviewInput, TestClock } from "../support/world.ts";
 
 const shellSecret = randomSecret();
 const shopifyClientSecret = randomSecret();
@@ -66,20 +68,78 @@ function signedBridgeRequest(
 }
 
 describe("Reviews dedicated Shopify shell S2S bridge", () => {
-  it("stays unmounted when REVIEWS_SHOPIFY_SHELL_SECRET is unset and rejects weak/multi-worker production config", () => {
+  it("rejects a request that another process sharing the Postgres replay store accepted", async () => {
+    const w = await createWorld();
+    const otherPool = new TestPool({ connectionString: w.pool.options.connectionString, max: 1 });
+    try {
+      // An unknown shop needs only the pool, so the services stay unused.
+      const bridge = (pool: typeof w.pool) =>
+        createShopifyShellBridgeHandler({
+          secret: shellSecret,
+          pool,
+          clock: w.clock,
+          core: w.core,
+          requests: {} as never,
+          cro: {} as never,
+          replayNonceStore: createPgReplayNonceStore(pool, w.clock),
+        });
+      const first = bridge(w.pool);
+      const second = bridge(otherPool);
+      const request = () =>
+        signedBridgeRequest(
+          "uninstall",
+          { shopDomain: "never-installed.myshopify.com", shopId: "9999" },
+          { nowMs: w.clock.now().getTime(), nonce: "ab".repeat(16) },
+        );
+      const accepted = await first(request());
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({ status: "skipped_unknown_shop" });
+      const replay = await second(request());
+      expect(replay.status).toBe(401);
+      expect(await replay.json()).toEqual({ error: "replayed_request" });
+    } finally {
+      await otherPool.end();
+      await w.close();
+    }
+  });
+
+  it("answers 503 when the replay nonce store is down, before reading the shop", async () => {
+    const clock = new TestClock();
+    const bridge = createShopifyShellBridgeHandler({
+      secret: shellSecret,
+      pool: {} as never,
+      clock,
+      core: {} as never,
+      requests: {} as never,
+      cro: {} as never,
+      replayNonceStore: { claim: () => Promise.reject(new Error("database unavailable")) },
+    });
+    const response = await bridge(
+      signedBridgeRequest(
+        "uninstall",
+        { shopDomain: "never-installed.myshopify.com", shopId: "9999" },
+        { nowMs: clock.now().getTime() },
+      ),
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "nonce_store_unavailable" });
+  });
+
+  it("stays unmounted when REVIEWS_SHOPIFY_SHELL_SECRET is unset, rejects a weak secret and allows several workers", () => {
     const withoutSecret = { ...baseEnv, REVIEWS_SHOPIFY_SHELL_SECRET: undefined };
     expect(parseRuntimeConfig(withoutSecret).shopifyShellSecret).toBeUndefined();
     expect(() =>
       parseRuntimeConfig({ ...baseEnv, REVIEWS_SHOPIFY_SHELL_SECRET: "too-short" }),
     ).toThrow(/REVIEWS_SHOPIFY_SHELL_SECRET/);
-    expect(() =>
-      parseRuntimeConfig({
-        ...baseEnv,
-        NODE_ENV: "production",
-        ALLOW_IN_MEMORY_MEDIA: "true",
-        HTTP_WORKERS: "2",
-      }),
-    ).toThrow(/REVIEWS_SHOPIFY_SHELL_SECRET/);
+    // Replay nonces live in Postgres, so every worker shares one guard.
+    const clustered = parseRuntimeConfig({
+      ...baseEnv,
+      NODE_ENV: "production",
+      HTTP_WORKERS: "2",
+      MEDIA_STORAGE_DIR: "/srv/reviews-media",
+    });
+    expect(clustered.httpWorkers).toBe(2);
+    expect(clustered.shopifyShellSecret).toBe(shellSecret);
   });
 
   it("enforces dedicated secret, freshness, replay protection, domain-reuse safety, and strict RLS lifecycle + GDPR operations", async () => {

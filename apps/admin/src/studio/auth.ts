@@ -592,6 +592,94 @@ export function createStudioAuth(
   };
 }
 
+export type LocalSignInResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      /** `api_secret_mismatch`: the password was right, but the API refuses Studio's signature. */
+      readonly reason: "wrong_password" | "api_secret_mismatch" | "unavailable";
+    }
+  | { readonly ok: false; readonly reason: "rate_limited"; readonly retryAfterSec: number };
+
+/**
+ * The built-in admin password sign-in. The session is an HttpOnly cookie the browser holds, so this
+ * only tracks whether the server said it is valid.
+ */
+export interface LocalStudioAuth extends StudioAuth {
+  signInWithPassword(password: string): Promise<LocalSignInResult>;
+}
+
+export function isLocalAuth(auth: StudioAuth | null | undefined): auth is LocalStudioAuth {
+  return auth != null && "signInWithPassword" in auth;
+}
+
+export function createLocalStudioAuth(options: {
+  readonly signedIn: boolean;
+  readonly origin: string;
+  readonly basePath: string;
+  readonly fetchImpl: typeof fetch;
+}): LocalStudioAuth {
+  const prefix = `${options.origin}${options.basePath.replace(/\/+$/, "")}/api/auth/local`;
+  const listeners = new Set<() => void>();
+  let state: StudioAuthStatus = options.signedIn ? "signed-in" : "signed-out";
+  const set = (next: StudioAuthStatus) => {
+    if (state === next) return;
+    state = next;
+    for (const listener of listeners) listener();
+  };
+  const post = (path: string, body?: string) =>
+    options
+      .fetchImpl(`${prefix}${path}`, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        ...(body ? { body } : {}),
+        credentials: "same-origin",
+        redirect: "error",
+      })
+      .catch(() => null);
+  return {
+    oidc: null,
+    status: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getAccessToken: () => null,
+    markUnauthorized: () => set("unauthorized"),
+    signIn: async () => "unavailable",
+    completeSignIn: async () => ({ ok: false, returnTo: options.basePath || "/" }),
+    signOut() {
+      void post("/logout").then(() => set("signed-out"));
+    },
+    async signInWithPassword(password) {
+      const response = await post("/login", JSON.stringify({ password }));
+      if (response?.ok) {
+        set("signed-in");
+        return { ok: true };
+      }
+      if (response?.status === 401) return { ok: false, reason: "wrong_password" };
+      const failure = await response
+        ?.clone()
+        .json()
+        .catch(() => null);
+      if ((failure as { error?: unknown } | null)?.error === "api_secret_mismatch")
+        return { ok: false, reason: "api_secret_mismatch" };
+      if (response?.status === 429) {
+        const retryAfterSec = Number(response.headers.get("retry-after"));
+        return {
+          ok: false,
+          reason: "rate_limited",
+          retryAfterSec: Number.isInteger(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 60,
+        };
+      }
+      return { ok: false, reason: "unavailable" };
+    },
+  };
+}
+
 export function browserAuthEnv(): StudioAuthEnv {
   return {
     storage: safeSessionStorage(),

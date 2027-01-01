@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -9,6 +9,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -18,6 +20,7 @@ import {
   CLI_EXIT_CODES,
   handleStdioMcpRequest,
   runReviewsCli,
+  planIdempotencyKey,
   runStdioMcpServer,
 } from "../../src/cli/reviews-cli.ts";
 import {
@@ -25,8 +28,10 @@ import {
   REVIEWS_CONFIG_SCHEMA_VERSION,
   canonicalizeReviewsConfigV1,
   createDefaultReviewsConfigV1,
+  validateReviewsConfigV1,
 } from "../../src/domain/config-v1.ts";
 
+const CLI_MAIN = join(import.meta.dirname, "../../src/cli/reviews-cli-main.ts");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix = "archway-reviews-cli-"): string {
@@ -384,6 +389,93 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     // Missing file -> exit code 4
     const missing = await runReviewsCli(["config", "validate", join(dir, "nope.json"), "--json"]);
     expect(missing.exitCode).toBe(CLI_EXIT_CODES.NOT_FOUND);
+  });
+
+  it("ships an agent-pack config example that validates with no warnings", () => {
+    const examplePath = join(import.meta.dirname, "../../agent-pack/reviews/config.example.json");
+    const raw = JSON.parse(readFileSync(examplePath, "utf8")) as { content_sha256: string };
+    const result = validateReviewsConfigV1(raw);
+    expect(result.issues).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(result.valid).toBe(true);
+    expect(result.content_sha256).toBe(raw.content_sha256);
+  });
+
+  it("derives a deterministic Idempotency-Key for live remote config apply unless one is given", async () => {
+    const dir = makeTempDir();
+    const desiredPath = join(dir, "desired.json");
+    writeFileSync(desiredPath, JSON.stringify(createDefaultReviewsConfigV1("shopify")));
+    const planHash = `sha256:${"ab".repeat(32)}`;
+    const revision = "cfg_0123456789abcdef";
+    const sent: { header: string | undefined; body: Record<string, unknown> }[] = [];
+    let replay = false;
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => (raw += chunk.toString("utf8")));
+      req.on("end", () => {
+        sent.push({
+          header: req.headers["idempotency-key"] as string | undefined,
+          body: JSON.parse(raw) as Record<string, unknown>,
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ applied: !replay, idempotent_replay: replay, dry_run: false }));
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const { port } = server.address() as AddressInfo;
+    // The real CLI binary, so the header is what actually goes over the wire.
+    const cli = (...args: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((done) => {
+        execFile(
+          process.execPath,
+          [CLI_MAIN, "config", "apply", desiredPath, ...args, "--json"],
+          {
+            env: {
+              PATH: process.env.PATH,
+              REVIEWS_URL: `http://127.0.0.1:${port}`,
+              REVIEWS_ADMIN_TOKEN: "t",
+            },
+          },
+          (error, stdout, stderr) =>
+            done({ code: error ? Number(error.code ?? 1) : 0, stdout, stderr }),
+        );
+      });
+    const live = ["--confirm", "--expected-revision", revision, "--plan-hash"];
+    try {
+      const expectedKey = `cli-plan-${"ab".repeat(16)}`;
+      expect(planIdempotencyKey(planHash)).toBe(expectedKey);
+
+      const first = await cli(...live, planHash);
+      const retry = await cli(...live, planHash);
+      expect(first.code, first.stderr).toBe(CLI_EXIT_CODES.OK);
+      expect(retry.code, retry.stderr).toBe(CLI_EXIT_CODES.OK);
+      expect(first.stderr).toBe("");
+      expect(sent.map((s) => s.header)).toEqual([expectedKey, expectedKey]);
+      expect(sent.map((s) => s.body.idempotency_key)).toEqual([expectedKey, expectedKey]);
+
+      await cli(...live, `sha256:${"cd".repeat(32)}`);
+      expect(sent.at(-1)!.header).toBe(`cli-plan-${"cd".repeat(16)}`);
+
+      await cli(...live, planHash, "--idempotency-key", "my-run-7");
+      expect(sent.at(-1)!.header).toBe("my-run-7");
+      expect(sent.at(-1)!.body.idempotency_key).toBe("my-run-7");
+
+      await cli("--dry-run");
+      expect(sent.at(-1)!.header).toBeUndefined();
+      expect(sent.at(-1)!.body).not.toHaveProperty("idempotency_key");
+
+      replay = true;
+      const replayed = await cli(...live, planHash);
+      expect(replayed.code).toBe(CLI_EXIT_CODES.OK);
+      expect(JSON.parse(replayed.stdout)).toMatchObject({ idempotent_replay: true });
+      expect(replayed.stderr).toContain(expectedKey);
+      expect(replayed.stderr).toContain("--idempotency-key");
+      const explicitReplay = await cli(...live, planHash, "--idempotency-key", "k");
+      expect(explicitReplay.stderr).toBe("");
+      expect(sent).toHaveLength(7);
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
   });
 
   it("maps HTTP auth (401/403 -> exit 3), conflict (409 -> exit 5), and upstream (503 -> exit 7) without logging tokens", async () => {

@@ -71,8 +71,12 @@ export interface RatingBadge {
 export interface ReviewMedia {
   readonly id: string;
   readonly kind: "image" | "video";
+  /** The original upload. For a video it may be an `.m3u8` HLS playlist or a progressive file. */
   readonly url: string | null;
+  /** HLS playlist (`.m3u8`) for a video. */
   readonly playbackUrl: string | null;
+  /** Progressive MP4 rendition, which every browser plays without HLS support. */
+  readonly mp4Url?: string | null;
   readonly posterUrl: string | null;
   readonly width: number | null;
   readonly height: number | null;
@@ -114,11 +118,26 @@ export interface Review {
 }
 
 /** Merchant display toggles from the public page. Insider and incentive labels ignore them. */
+/**
+ * The merchant's Studio theme from `config.theme`, already validated. Element attributes and page
+ * CSS override every part of it.
+ */
+export interface StudioTheme {
+  /** `--ar-*` declarations, `name:value` joined by `;`. */
+  readonly vars: string;
+  /** Dark palette declarations for the `auto` scheme, or "". */
+  readonly darkVars: string;
+  readonly colorScheme: "light" | "dark" | "auto";
+  readonly layout: "list" | "grid" | "cards";
+  readonly starStyle: StarShape;
+}
+
 export interface DisplayConfig {
   readonly showVerifiedBadge: boolean;
   readonly showPhotos: boolean;
   readonly pageSize: number;
   readonly richSnippetsProductJsonLd: boolean;
+  readonly theme?: StudioTheme | null;
 }
 
 export const DEFAULT_DISPLAY: DisplayConfig = {
@@ -126,6 +145,7 @@ export const DEFAULT_DISPLAY: DisplayConfig = {
   showPhotos: true,
   pageSize: 10,
   richSnippetsProductJsonLd: true,
+  theme: null,
 };
 
 export interface ReviewPage {

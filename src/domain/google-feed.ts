@@ -17,6 +17,12 @@ export interface GoogleFeedReviewItem {
   readonly mpn?: string | null;
   readonly sku?: string | null;
   readonly brand?: string | null;
+  /** Every variant's identifiers. They merge with the single fields above, dedupe and sort. */
+  readonly gtins?: readonly (string | null | undefined)[];
+  readonly mpns?: readonly (string | null | undefined)[];
+  readonly skus?: readonly (string | null | undefined)[];
+  /** Published review photos. Only absolute https URLs are written. */
+  readonly reviewerImageUrls?: readonly string[];
   readonly isVerifiedPurchase: boolean;
   readonly collectionMethod: "post_fulfillment" | "unsolicited";
   readonly transactionId?: string | null;
@@ -60,6 +66,49 @@ export function escapeXml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
+const GTIN_LENGTHS = new Set([8, 12, 13, 14]);
+
+/** Digits of a GTIN-8/12/13/14 with a correct GS1 check digit, or null. Spaces and hyphens are ignored. */
+export function normalizeGtin(raw: string | null | undefined): string | null {
+  const digits = raw?.replace(/[\s-]/g, "") ?? "";
+  if (!/^\d+$/.test(digits) || !GTIN_LENGTHS.has(digits.length)) return null;
+  let sum = 0;
+  for (let i = digits.length - 2, weight = 3; i >= 0; i--, weight = 4 - weight) {
+    sum += Number(digits[i]) * weight;
+  }
+  return (10 - (sum % 10)) % 10 === Number(digits.at(-1)) ? digits : null;
+}
+
+function uniqueSorted(
+  values: readonly (string | null | undefined)[],
+  normalize: (value: string | null | undefined) => string | null = (v) => v?.trim() || null,
+): string[] {
+  const seen = new Set<string>();
+  for (const value of values) {
+    const normalized = normalize(value);
+    if (normalized) seen.add(normalized);
+  }
+  return [...seen].toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** The URL as written to the feed, or null unless it is an absolute https URL with a host. */
+export function reviewerImageHref(raw: string): string | null {
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === "https:" && url.hostname && !url.username && !url.password
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function container(name: string, itemTag: string, values: readonly string[]): string[] {
+  return values.length > 0
+    ? [`<${name}>${values.map((v) => tag(itemTag, v)).join("")}</${name}>`]
+    : [];
+}
+
 function tag(name: string, content: string): string {
   return `<${name}>${escapeXml(content)}</${name}>`;
 }
@@ -74,11 +123,15 @@ export function renderGoogleProductReviewsFeedV24(input: {
 }): string {
   const reviewNodes = input.reviews
     .map((r) => {
-      const idParts: string[] = [];
-      if (r.gtin) idParts.push(`<gtins>${tag("gtin", r.gtin)}</gtins>`);
-      if (r.mpn) idParts.push(`<mpns>${tag("mpn", r.mpn)}</mpns>`);
-      if (r.sku) idParts.push(`<skus>${tag("sku", r.sku)}</skus>`);
-      if (r.brand) idParts.push(`<brands>${tag("brand", r.brand)}</brands>`);
+      const idParts = [
+        ...container("gtins", "gtin", uniqueSorted([r.gtin, ...(r.gtins ?? [])], normalizeGtin)),
+        ...container("mpns", "mpn", uniqueSorted([r.mpn, ...(r.mpns ?? [])])),
+        ...container("skus", "sku", uniqueSorted([r.sku, ...(r.skus ?? [])])),
+        ...container("brands", "brand", uniqueSorted([r.brand])),
+      ];
+      const imageUrls = [
+        ...new Set((r.reviewerImageUrls ?? []).map(reviewerImageHref).filter((u) => u !== null)),
+      ];
 
       // The v2.4 schema has no disclosure element, so the visible text rides in the content, as the
       // insider disclosure does. A plain coupon review keeps its flag only.
@@ -97,6 +150,15 @@ export function renderGoogleProductReviewsFeedV24(input: {
         ...(r.title ? [`      ${tag("title", r.title)}`] : []),
         `      ${tag("content", content)}`,
         `      <review_url type="group">${escapeXml(reviewUrl(r))}</review_url>`,
+        ...(imageUrls.length > 0
+          ? [
+              "      <reviewer_images>",
+              ...imageUrls.map(
+                (url) => `        <reviewer_image>${tag("url", url)}</reviewer_image>`,
+              ),
+              "      </reviewer_images>",
+            ]
+          : []),
         `      <ratings><overall min="1" max="5">${r.rating}</overall></ratings>`,
         "      <products>",
         "        <product>",

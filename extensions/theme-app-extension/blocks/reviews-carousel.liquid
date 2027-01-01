@@ -17,13 +17,20 @@
   <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
     <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
 {%- endif %}
+{%- assign default_heading = 'reviews.heading' | t -%}
+{%- assign raw_heading = block.settings.heading | default: '' | strip -%}
+{%- if raw_heading == 'Customer reviews' or raw_heading == 'Reviews' or raw_heading == 'Verified reviews' or raw_heading == 'Product reviews' or raw_heading == 'What customers say' or raw_heading == 'Reviews & Q&A' -%}
+  {%- assign safe_heading = raw_heading -%}
+{%- else -%}
+  {%- assign safe_heading = default_heading -%}
+{%- endif -%}
 <archway-reviews-carousel
   {% if carousel_scope == 'product' %}product-id="{{ product.id | escape }}"{% endif %}
   scope="{{ carousel_scope | escape }}"
   per-view="{{ block.settings.per_view | default: 3 | escape }}"
   {% if block.settings.media_only == true %}media-only="true"{% endif %}
   limit="{{ block.settings.limit | default: 12 | escape }}"
-  {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
+  heading="{{ safe_heading | escape }}"
   theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
   star-style="{{ block.settings.star_style | default: 'star' | escape }}"
   locale="{{ request.locale.iso_code | escape }}"
@@ -39,10 +46,20 @@
   "target": "section",
   "settings": [
     {
-      "type": "text",
+      "type": "select",
       "id": "heading",
       "label": "t:settings.heading.label",
-      "info": "t:settings.heading.info"
+      "info": "t:settings.heading.info",
+      "default": "",
+      "options": [
+        { "value": "", "label": "t:settings.heading.options__1.label" },
+        { "value": "Customer reviews", "label": "t:settings.heading.options__2.label" },
+        { "value": "Reviews", "label": "t:settings.heading.options__3.label" },
+        { "value": "Verified reviews", "label": "t:settings.heading.options__4.label" },
+        { "value": "Product reviews", "label": "t:settings.heading.options__5.label" },
+        { "value": "What customers say", "label": "t:settings.heading.options__6.label" },
+        { "value": "Reviews & Q&A", "label": "t:settings.heading.options__7.label" }
+      ]
     },
     {
       "type": "select",

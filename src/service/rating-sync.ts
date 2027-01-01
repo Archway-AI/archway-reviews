@@ -12,6 +12,11 @@ import {
   type OutboxKind,
 } from "../store/outbox.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import {
+  claimNextWidgetRefreshBatch,
+  insertWidgetRewriteJobs,
+  reconcileWidgetRefreshJob,
+} from "../store/widget-refresh.ts";
 import { queryProductGroupRollup } from "../store/product-groups.ts";
 import { productSummary } from "../store/public.ts";
 import {
@@ -134,63 +139,47 @@ function shopifyRatingJson(average: number | null): string | null {
 }
 
 /**
- * Queues a `rewrite_widget_metafield` job for each product that has a published review, so the
- * widget metafield is rewritten after a change that is not a review decision (Q&A, attributes, AI
- * summary, widget settings). One statement.
- *
- * The outbox row needs a review, so the job hangs on the product's most recently published one,
- * with cause `publish`: a drain then runs only `writeWidgetMetafield`, not the Shop App rewrite.
- * For named products the job may hang on an unpublished or erased review when none is published,
- * so erasing or hiding Q&A on such a product still scrubs the metafield. Like any other job, it
- * closes when the drain confirms the write, so it never holds back an erasure for good. A product
- * with no such review gets no job, and neither does one that already has an open
- * `rewrite_widget_metafield` job. Two concurrent calls can both pass that check; the drain handles
- * the pair as one group. Returns the number of jobs queued.
- *
- * With `allReviewedProducts`, the `limit` products with the most recent publication come first.
+ * Queues a `rewrite_widget_metafield` job for each named product, so the widget metafield is
+ * rewritten after a change that is not a review decision (Q&A, attributes, AI summary). See
+ * `insertWidgetRewriteJobs`. An inactive tenant gets no job. Returns the number of jobs queued.
+ * A widget settings change refreshes every product through `reconcileWidgetRefreshJob` instead.
  */
 export async function enqueueWidgetRefresh(
   db: Db,
   tenantId: string,
-  target: readonly string[] | { readonly allReviewedProducts: true; readonly limit: number },
+  productIds: readonly string[],
   now: Date,
   reason: string,
 ): Promise<number> {
-  const productIds = Array.isArray(target) ? (target as readonly string[]) : null;
-  const limit = productIds ? null : (target as { limit: number }).limit;
-  if (productIds?.length === 0) return 0;
+  if (productIds.length === 0) return 0;
   // Tenant row first. An uninstalled, redacting or redacted shop gets no new job.
   if ((await lockTenantLifecycle(db, tenantId)) !== "active") return 0;
-  const result = await db.query(
-    `with latest as (
-       select distinct on (r.product_id) r.product_id, r.id as review_id, r.published_at
-       from review r
-       where r.tenant_id = $1::uuid and r.subject_kind = 'product' and r.product_id is not null
-         and (($2::text[] is null and r.state = 'published')
-           or ($2::text[] is not null and r.product_id = any($2::text[])
-             and r.state in ('published', 'unpublished', 'erased')))
-       order by r.product_id, (r.state = 'published') desc, r.published_at desc nulls last,
-         r.id desc
-     ), chosen as (
-       select l.product_id, l.review_id, l.published_at from latest l
-       where not exists (
-         select 1 from outbox o
-         where o.tenant_id = $1::uuid and o.kind = 'rewrite_widget_metafield'
-           and o.product_id = l.product_id and o.done_at is null
-       )
-       order by l.published_at desc nulls last, l.product_id
-       limit $5::int
-     )
-     insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
-     select $1::uuid, c.review_id, 'rewrite_widget_metafield', c.product_id, 'publish',
-       jsonb_build_object('reviewId', c.review_id, 'productId', c.product_id, 'cause', 'publish',
-         'decisionId', null, 'refresh', $3::text),
-       $4::timestamptz
-     from chosen c
-     order by c.published_at desc nulls last, c.product_id`,
-    [tenantId, productIds, reason, now, limit],
+  return (await insertWidgetRewriteJobs(db, tenantId, productIds, now, reason)).queued;
+}
+
+/**
+ * Queues the job a widget settings change is still missing (`reconcileWidgetRefreshJob`), then
+ * advances the tenant's pending widget refresh job one batch per transaction until it completes,
+ * `maxBatches` ran, or `shouldStop` says so. Returns the products covered.
+ */
+export async function drainWidgetRefreshJobs(
+  pool: pg.Pool,
+  clock: Clock,
+  tenantId: string,
+  options: { readonly maxBatches: number; readonly shouldStop?: () => boolean },
+): Promise<number> {
+  await withTenantTransaction(pool, tenantId, (db) =>
+    reconcileWidgetRefreshJob(db, tenantId, "widget_settings_changed", clock.now()),
   );
-  return result.rowCount ?? 0;
+  let products = 0;
+  for (let batch = 0; batch < options.maxBatches && !options.shouldStop?.(); batch++) {
+    const claimed = await withTenantTransaction(pool, tenantId, (db) =>
+      claimNextWidgetRefreshBatch(db, tenantId, clock.now()),
+    );
+    if (!claimed) break;
+    products += claimed.products;
+  }
+  return products;
 }
 
 /**

@@ -61,4 +61,32 @@ describe("publish policy", () => {
       expect(parsePublishPolicy({ ...valid, ...patch }).ok, JSON.stringify(patch)).toBe(false);
     }
   });
+
+  it("accepts the optional auto-publish and custom profanity fields and keeps them", () => {
+    const policy = {
+      ...valid,
+      auto_publish_verified_only: true,
+      auto_publish_clean_media: true,
+      custom_profanity_words: [" frak ", "gorram"],
+    };
+    expect(parsePublishPolicy(policy)).toEqual({
+      ok: true,
+      value: { ...policy, custom_profanity_words: ["frak", "gorram"] },
+    });
+  });
+
+  it("refuses bad optional fields", () => {
+    for (const patch of [
+      { auto_publish_verified_only: "yes" },
+      { auto_publish_clean_media: 1 },
+      { custom_profanity_words: "frak" },
+      { custom_profanity_words: [""] },
+      { custom_profanity_words: ["x".repeat(41)] },
+      { custom_profanity_words: Array.from({ length: 201 }, (_, i) => `w${i}`) },
+    ]) {
+      const result = parsePublishPolicy({ ...valid, ...patch });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe("policy_invalid");
+    }
+  });
 });

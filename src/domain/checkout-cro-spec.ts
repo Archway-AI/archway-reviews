@@ -19,6 +19,24 @@ export const CHECKOUT_BLOCK_SLOTS = [
   "order_status_after_details",
 ] as const satisfies readonly CheckoutBlockSlot[];
 
+/** Slots shown after the order exists. Static blocks may use them; experiments may not. */
+const POST_PURCHASE_CHECKOUT_SLOTS = [
+  "thank_you_after_details",
+  "order_status_after_details",
+] as const satisfies readonly CheckoutBlockSlot[];
+
+export type CheckoutExperimentSlot = Exclude<
+  CheckoutBlockSlot,
+  (typeof POST_PURCHASE_CHECKOUT_SLOTS)[number]
+>;
+
+/** The pre-purchase slots an experiment may run in. The one source for every experiment check. */
+export const CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS: readonly CheckoutExperimentSlot[] =
+  CHECKOUT_BLOCK_SLOTS.filter(
+    (slot): slot is CheckoutExperimentSlot =>
+      !(POST_PURCHASE_CHECKOUT_SLOTS as readonly string[]).includes(slot),
+  );
+
 export const BUILTIN_TRUST_ICONS = [
   "book",
   "shield-check",
@@ -160,6 +178,13 @@ export function isCheckoutBlockSlot(value: unknown): value is CheckoutBlockSlot 
   return typeof value === "string" && (CHECKOUT_BLOCK_SLOTS as readonly string[]).includes(value);
 }
 
+export function isCheckoutExperimentSlot(value: unknown): value is CheckoutExperimentSlot {
+  return (
+    typeof value === "string" &&
+    (CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS as readonly string[]).includes(value)
+  );
+}
+
 const SLUG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const isSlug: Check = (value) => typeof value === "string" && SLUG_ID.test(value);
 const unique = (values: readonly unknown[]): boolean => new Set(values).size === values.length;
@@ -197,7 +222,7 @@ export function isCheckoutExperiment(value: unknown): value is CheckoutCroExperi
     !fields(value, {
       experimentId: isSlug,
       name: plainText(1, 120),
-      slot: isCheckoutBlockSlot,
+      slot: isCheckoutExperimentSlot,
       status: oneOf("draft", "running", "paused", "concluded"),
       winnerVariantKey: (key) => key === null || typeof key === "string",
       variants: isVariants,

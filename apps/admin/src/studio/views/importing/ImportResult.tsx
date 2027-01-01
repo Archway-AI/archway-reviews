@@ -9,6 +9,7 @@ import {
 } from "@archwayai/ui";
 
 import { useEffect, useRef } from "react";
+import type { ImportRunReport } from "../../../../../../src/service/importers.ts";
 import type { AdminImportFormat } from "../../../client.ts";
 import type { ImportOutcome } from "./job.ts";
 import { SourceMark, sourceVendor } from "./SourceAppSelect.tsx";
@@ -127,7 +128,7 @@ export function describeImport(
       : null,
 
     counts.remoderationOpened > 0
-      ? `${count(counts.remoderationOpened, "review is", "reviews are")} live in one place and not in the other. Yours was kept.`
+      ? `${count(counts.remoderationOpened, "review differs", "reviews differ")} between this file and Archway. Archway kept its version until you resolve the overlap conflicts.`
       : null,
     counts.tombstoneSkipped > 0
       ? `${count(counts.tombstoneSkipped, "review was", "reviews were")} erased here before, so ${counts.tombstoneSkipped === 1 ? "it stays" : "they stay"} out.`
@@ -143,12 +144,137 @@ export function describeImport(
             ? "Check merged reviews"
             : previouslyCompletedRows > 0
               ? "Check the earlier import"
-              : counts.merged > 0
-                ? "Nothing new to import"
-                : "No reviews were imported",
+              : counts.remoderationOpened > 0
+                ? `${count(counts.remoderationOpened, "overlap conflict", "overlap conflicts")} to resolve`
+                : counts.merged > 0
+                  ? "Nothing new to import"
+                  : "No reviews were imported",
     summary,
     notes,
   };
+}
+
+/** Counts a newer server adds to the report. Older ones leave them out. */
+type RunCounts = Partial<
+  Pick<ImportRunReport["counts"], "conflictsOpened" | "videosNotImported" | "repliesDropped">
+>;
+
+/**
+ * The server's own reconciliation report, when the import carries a complete, verified report
+ * covering every source row in the uploaded file (no missing or uncovered earlier parts).
+ */
+function sentReconciliation(
+  report: ImportOutcome,
+  rowsInFile: number | null = null,
+): Record<string, unknown> | null {
+  if (report.reconciliationIncomplete) return null;
+  const sent = (report as { readonly reconciliationReport?: unknown }).reconciliationReport;
+  if (!sent || typeof sent !== "object" || Array.isArray(sent)) return null;
+  const rec = sent as Record<string, unknown>;
+  if (rec.incomplete === true) return null;
+  if (typeof rec.previouslyCompletedRows === "number" && rec.previouslyCompletedRows > 0) {
+    return null;
+  }
+  if (rowsInFile !== null) {
+    if (typeof rec.sourceRows !== "number" || rec.sourceRows !== rowsInFile) return null;
+  }
+  return rec;
+}
+
+/** True when an attached server report explicitly declares incomplete coverage or fails row parity. */
+function hasExplicitIncompleteReport(
+  report: ImportOutcome,
+  rowsInFile: number | null = null,
+): boolean {
+  if (report.reconciliationIncomplete) return true;
+  const sent = (report as { readonly reconciliationReport?: unknown }).reconciliationReport;
+  if (!sent || typeof sent !== "object" || Array.isArray(sent)) return false;
+  const rec = sent as Record<string, unknown>;
+  if (rec.incomplete === true) return true;
+  if (typeof rec.previouslyCompletedRows === "number" && rec.previouslyCompletedRows > 0) {
+    return true;
+  }
+  if (rowsInFile !== null) {
+    if (typeof rec.sourceRows !== "number" || rec.sourceRows !== rowsInFile) return true;
+  }
+  return false;
+}
+
+/**
+ * The audit record of one import. A complete server `reconciliationReport` covering all rows in
+ * `rowsInFile` is used as-is. Otherwise a fallback summary is built from counts and explicitly
+ * marked `incomplete: true` whenever earlier parts are uncovered, any server part report failed
+ * coverage or declared `incomplete: true`, or source rows are missing.
+ */
+export function reconciliationFor(
+  report: ImportOutcome,
+  format: AdminImportFormat,
+  rowsInFile: number | null,
+  now: Date = new Date(),
+): Record<string, unknown> {
+  const sent = sentReconciliation(report, rowsInFile);
+  if (sent) return sent;
+  const earlierRows = report.previouslyCompletedRows ?? 0;
+  const countGapRows = rowsInFile !== null ? Math.max(0, rowsInFile - report.counts.total) : 0;
+  const rawSent = (report as { readonly reconciliationReport?: unknown }).reconciliationReport;
+  const sentRecord =
+    rawSent && typeof rawSent === "object" && !Array.isArray(rawSent)
+      ? (rawSent as Record<string, unknown>)
+      : null;
+  const sentEarlierRows =
+    typeof sentRecord?.previouslyCompletedRows === "number" &&
+    sentRecord.previouslyCompletedRows > 0
+      ? sentRecord.previouslyCompletedRows
+      : 0;
+  const sentRowGap =
+    rowsInFile !== null && typeof sentRecord?.sourceRows === "number"
+      ? Math.max(0, rowsInFile - sentRecord.sourceRows)
+      : 0;
+  const explicitIncomplete = hasExplicitIncompleteReport(report, rowsInFile);
+  const incomplete =
+    explicitIncomplete ||
+    earlierRows > 0 ||
+    (rowsInFile !== null && report.counts.total !== rowsInFile);
+  const baseMissing =
+    report.reconciliationMissingRows !== undefined
+      ? report.reconciliationMissingRows
+      : Math.max(earlierRows, sentEarlierRows, sentRowGap, countGapRows);
+  const missingCoverageRows =
+    incomplete && baseMissing === 0 && rowsInFile !== null && rowsInFile > 0
+      ? rowsInFile
+      : baseMissing;
+  return {
+    batchId: report.batchId,
+    source: (report as { readonly source?: string }).source ?? format,
+    rowsInFile,
+    ...(earlierRows ? { previouslyCompletedRows: earlierRows } : {}),
+    ...(incomplete ? { incomplete: true, missingCoverageRows } : {}),
+    counts: report.counts,
+    unmapped: report.unmapped,
+    conflicts: report.conflicts,
+    rejectedMediaUrls: report.rejectedMediaUrls,
+    ...(report.pictures ? { pictures: report.pictures } : {}),
+    generatedAt: now.toISOString(),
+  };
+}
+
+/** Saves a reconciliation report as the file a person downloads. */
+export function downloadReconciliation(batchId: string | null, report: unknown): void {
+  saveJson(`reconciliation-${(batchId ?? "import").replace(/[^\w.-]+/g, "-")}.json`, report);
+}
+
+function saveJson(filename: string, value: unknown): void {
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }),
+  );
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
 
 export function ImportProgress(props: {
@@ -209,10 +335,26 @@ export function ImportResult(props: {
   readonly onSeeQueue: () => void;
   readonly date?: string | undefined;
   readonly onAgain: () => void;
+  /** Opens the overlap conflicts this import found. */
+  readonly onResolveConflicts?: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
   const { counts } = props.report;
+  const extra = counts as typeof counts & RunCounts;
+  const { batchId } = props.report;
+  const hasEarlierParts = (props.report.previouslyCompletedRows ?? 0) > 0;
+  const verifiedReport = sentReconciliation(props.report, props.rowsInFile);
+  const countsCoverFile =
+    props.rowsInFile === null || (counts.total === props.rowsInFile && !hasEarlierParts);
+  const canDownload =
+    verifiedReport !== null ||
+    (batchId !== null &&
+      countsCoverFile &&
+      !hasExplicitIncompleteReport(props.report, props.rowsInFile));
+  const picturesLeft = props.report.pictures
+    ? props.report.pictures.failed + props.report.pictures.refused
+    : (counts.mediaNotImported ?? 0);
   const copy = describeImport(
     props.report,
     sourceVendor(props.format),
@@ -221,9 +363,11 @@ export function ImportResult(props: {
   );
 
   const hasNewPictures = (props.report.pictures?.added ?? 0) > 0;
-  const hasEarlierParts = (props.report.previouslyCompletedRows ?? 0) > 0;
   const worked =
-    (counts.created > 0 || hasNewPictures) && counts.conflicts === 0 && !hasEarlierParts;
+    (counts.created > 0 || hasNewPictures) &&
+    counts.conflicts === 0 &&
+    counts.remoderationOpened === 0 &&
+    !hasEarlierParts;
   return (
     <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
@@ -245,6 +389,14 @@ export function ImportResult(props: {
             ["Published", counts.publishedOnImport],
             ["Waiting for a decision", counts.queuedForModeration],
             ["Already here", counts.merged],
+            ...(counts.remoderationOpened > 0
+              ? [["Overlap conflicts", counts.remoderationOpened] as const]
+              : []),
+            ...(extra.repliesDropped ? [["Replies dropped", extra.repliesDropped] as const] : []),
+            ...(picturesLeft > 0 ? [["Pictures not copied", picturesLeft] as const] : []),
+            ...(extra.videosNotImported
+              ? [["Videos not copied", extra.videosNotImported] as const]
+              : []),
             [
               "Left out",
               counts.unmapped +
@@ -273,6 +425,11 @@ export function ImportResult(props: {
           </ul>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
+          {counts.remoderationOpened > 0 && props.onResolveConflicts ? (
+            <Button variant="primary" onClick={props.onResolveConflicts}>
+              Resolve {count(counts.remoderationOpened, "overlap conflict", "overlap conflicts")}
+            </Button>
+          ) : null}
           {counts.queuedForModeration > 0 ? (
             <Button variant="secondary" onClick={props.onSeeQueue}>
               Decide on {count(counts.queuedForModeration, "review", "reviews")}
@@ -280,6 +437,23 @@ export function ImportResult(props: {
           ) : hasNewPictures ? (
             <Button variant="secondary" onClick={props.onSeeQueue}>
               Review pending media
+            </Button>
+          ) : null}
+          {canDownload ? (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                const payload = reconciliationFor(props.report, props.format, props.rowsInFile);
+                const reportBatchId =
+                  Array.isArray(payload.batchIds) &&
+                  payload.batchIds.every((id): id is string => typeof id === "string") &&
+                  payload.batchIds.length > 0
+                    ? payload.batchIds.join(", ")
+                    : batchId;
+                downloadReconciliation(reportBatchId, payload);
+              }}
+            >
+              Download reconciliation report (JSON)
             </Button>
           ) : null}
           {counts.publishedOnImport > 0 || counts.merged > 0 || hasEarlierParts ? (

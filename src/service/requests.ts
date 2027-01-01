@@ -34,6 +34,7 @@ import {
   isSingleEmailAddress,
 } from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
+import { isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
 import { invitationOffer } from "../domain/incentives.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
@@ -251,6 +252,8 @@ export interface RequestServiceDeps extends InvitationBilling {
   readonly bypassSmsProviderCheck?: boolean;
   /** `TWILIO_SENDER_BINDINGS_JSON`: which sender numbers each tenant may use on Twilio. */
   readonly twilioSenderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
 }
 
 export interface KeyedEmailHmac {
@@ -281,7 +284,17 @@ export type CustomerRedactionJobCompletionResult =
   | { readonly completed: true }
   | { readonly completed: false; readonly openJob: CustomerRedactionJobScope };
 
+/**
+ * The sender domain when neither the tenant's request policy nor `DEFAULT_SENDER_DOMAIN` names one.
+ * The reserved `.invalid` name (RFC 6761) can never deliver or impersonate a real sender. The
+ * runtime config refuses a live `MAIL_PROVIDER` without `DEFAULT_SENDER_DOMAIN`, so only shadow
+ * and test senders ever see it.
+ */
+export const UNCONFIGURED_SENDER_DOMAIN = "sender-domain-not-configured.invalid";
+
 export type RequestSender = UnifiedSenderService & {
+  /** `DEFAULT_SENDER_DOMAIN`, for tenants whose request policy names no `senderDomain`. */
+  readonly defaultSenderDomain: string;
   readonly forCouponDispatch: (expiresAt: Date) => UnifiedSenderService;
   readonly forSamplingDispatch: (fence: SamplingDispatchFence) => UnifiedSenderService;
 };
@@ -298,15 +311,33 @@ export interface RequestService {
     orderId: string,
     quantities?: ReadonlyMap<string, number>,
   ): Promise<void>;
+  /** `sendNow` skips the policy delay: the first request is due on the next worker tick. */
   handleOrderFulfilled(
     tenantId: string,
     orderId: string,
     expectedVersion?: string | null,
+    options?: { readonly sendNow?: boolean },
   ): Promise<void>;
+  /** The send workflow's sender check: `false` when the policy names a sender this server lacks. */
+  senderConfigured(policy: RequestPolicyConfig): boolean;
+  /**
+   * The send workflow's recipient suppression check, on the caller's transaction: every keyring
+   * HMAC of the address, the customer, and the sender's workspace hash `mail_suppression_v2` uses.
+   */
+  isRecipientSuppressed(
+    db: Db,
+    tenantId: string,
+    recipient: { readonly emailHmac: string | null; readonly customerId: string | null },
+    email: string,
+  ): Promise<boolean>;
+  /**
+   * `rememberIfMissing` records a verified cancellation for an order not yet recorded, at
+   * `cancelledAt` (default now), so a later `orders/create` for it schedules nothing.
+   */
   handleOrderCancelled(
     tenantId: string,
     orderId: string,
-    options?: { readonly rememberIfMissing: boolean },
+    options?: { readonly rememberIfMissing: boolean; readonly cancelledAt?: Date },
   ): Promise<void>;
   handleCustomerConsentUpdate(
     tenantId: string,
@@ -478,7 +509,7 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
   }
 }
 
-async function readPolicy(
+export async function readPolicy(
   db: Db,
   tenantId: string,
 ): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
@@ -538,6 +569,26 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   const transactionalMailProvider = shadowMail ?? deps.transactionalMailProvider ?? mailProvider;
   const expectedSenderAdapter = deps.expectedSenderAdapter ?? mailProvider.provider;
   const bypassSenderAdapterCheck = Boolean(deps.shadowMode || deps.bypassSenderAdapterCheck);
+  const senderConfigured = (policy: RequestPolicyConfig) =>
+    bypassSenderAdapterCheck || policy.senderAdapter === expectedSenderAdapter;
+  const isRecipientSuppressed: RequestService["isRecipientSuppressed"] = (
+    db,
+    tenantId,
+    recipient,
+    email,
+  ) =>
+    isSuppressedInDb(
+      db,
+      tenantId,
+      [
+        ...new Set([
+          ...(recipient.emailHmac ? [recipient.emailHmac] : []),
+          ...emailHmacsForAllKeys(keyring, tenantId, email).map((entry) => entry.hmac),
+        ]),
+      ],
+      recipient.customerId,
+      deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email),
+    );
   const suppressions = createPgSuppressionStore(pool);
   const deliverability = new RequestDeliverability({
     now: () => clock.now().getTime(),
@@ -554,7 +605,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
+  const defaultSenderDomain = deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN;
   const sender: RequestSender = Object.assign(new UnifiedSenderService(senderOptions), {
+    defaultSenderDomain,
     forCouponDispatch(expiresAt: Date) {
       return new UnifiedSenderService({
         ...senderOptions,
@@ -729,16 +782,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     orderId: string,
     trigger:
       | { basis: "delivered"; quantities: ReadonlyMap<string, number> | undefined }
-      | { basis: "fulfilled"; expectedVersion: string | null | undefined },
+      | { basis: "fulfilled"; expectedVersion: string | null | undefined; sendNow: boolean },
   ): Promise<void> {
     const { basis } = trigger;
     const now = clock.now();
     const { version, config } = await loadPolicy(tenantId);
-    const delayDays = requestDelay(config, basis);
+    const delayDays =
+      trigger.basis === "fulfilled" && trigger.sendNow ? 0 : requestDelay(config, basis);
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
-      // Strict global lock DAG (FINAL20-P1-01):
+      // Strict global lock DAG:
       // Level 0:   tenant (FOR SHARE)
       // Level 0.5: tenant_redaction_gate (SHARED)
       // Level 2:   review_request_order (FOR UPDATE — acquired BEFORE reading order identity and
@@ -885,8 +939,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
-        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
-          return failWith("paused");
+        if (!senderConfigured(policy)) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (order.revokedAt !== null) return failWith("suppressed");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
@@ -909,21 +962,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEncKeyId,
           order.recipientEmailEnc,
         );
-        const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, plainEmail);
-        const allKeyHmacs = [
-          ...new Set([
-            order.emailHmac,
-            ...emailHmacsForAllKeys(keyring, tenantId, plainEmail).map((entry) => entry.hmac),
-          ]),
-        ];
-        const suppressed = await isSuppressedInDb(
-          db,
-          tenantId,
-          allKeyHmacs,
-          order.customerId,
-          senderHash,
-        );
-        if (suppressed) return failWith("suppressed");
+        if (await isRecipientSuppressed(db, tenantId, order, plainEmail)) {
+          return failWith("suppressed");
+        }
 
         const alreadyReviewed = await hasExistingReviewForProducts(
           db,
@@ -1092,8 +1133,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           workspaceKey,
         );
 
-        const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
-        const fromName = policy.senderName ?? "Store Reviews";
+        const fromDomain = policy.senderDomain ?? defaultSenderDomain;
+        const rawFromName = policy.senderName ?? "Store Reviews";
+        const fromName = isRatingGatedCopy(rawFromName) ? "Store Reviews" : rawFromName;
         const email = renderReviewRequestEmail({
           template: policy.emailTemplate,
           step,
@@ -1101,6 +1143,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           collectUrl,
           items,
           incentiveDisclosure: offered?.disclosureText ?? null,
+          incentiveRewardType: offered?.rewardType ?? null,
           postalAddress: policy.postalAddress,
           unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
           ...(locale ? { locale } : {}),
@@ -2360,8 +2403,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     handleFulfillmentDelivered: (tenantId, orderId, quantities) =>
       scheduleOrderRequest(tenantId, orderId, { basis: "delivered", quantities }),
 
-    handleOrderFulfilled: (tenantId, orderId, expectedVersion) =>
-      scheduleOrderRequest(tenantId, orderId, { basis: "fulfilled", expectedVersion }),
+    handleOrderFulfilled: (tenantId, orderId, expectedVersion, options) =>
+      scheduleOrderRequest(tenantId, orderId, {
+        basis: "fulfilled",
+        expectedVersion,
+        sendNow: options?.sendNow === true,
+      }),
+
+    senderConfigured,
+    isRecipientSuppressed,
 
     async handleOrderCancelled(tenantId, orderId, options) {
       const now = clock.now();
@@ -2373,8 +2423,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (state === "active" && options?.rememberIfMissing) {
           await db.query(
             `insert into review_request_order (tenant_id, order_id, cancelled_at, created_at, updated_at)
-             values ($1, $2, $3, $3, $3) on conflict (tenant_id, order_id) do nothing`,
-            [tenantId, orderId, now],
+             values ($1, $2, $3, $4, $4) on conflict (tenant_id, order_id) do nothing`,
+            [tenantId, orderId, options.cancelledAt ?? now, now],
           );
         }
         await cancelOrderInTransaction(db, tenantId, orderId, now);

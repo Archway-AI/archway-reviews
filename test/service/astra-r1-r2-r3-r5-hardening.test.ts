@@ -11932,7 +11932,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         payload: csv,
         from: 0,
       });
-      expect(report).toEqual({ next: null, added: 0, refused: 0, failed: 1 });
+      expect(report).toEqual({ next: null, nextIndex: null, added: 0, refused: 0, failed: 1 });
       expect(await storage.getMediaBlob(uploadedKey)).toBeNull();
 
       const { rows } = await w.pool.query<{ n: number }>(

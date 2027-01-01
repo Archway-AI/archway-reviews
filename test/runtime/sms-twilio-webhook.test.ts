@@ -8,6 +8,7 @@ import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
 import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../../src/service/sms-inbound.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import { readTenantSmsCredential, upsertTenantSmsCredential } from "../../src/store/sms.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const secret = () => randomBytes(32).toString("base64");
@@ -20,6 +21,7 @@ const env = {
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: secret(),
   SENDER_HMAC_SECRET: secret(),
+  DEFAULT_SENDER_DOMAIN: "reviews.example.org",
 };
 const BOUND_TENANT = "11111111-1111-4111-8111-111111111111";
 const SENDER = "+15550001111";
@@ -497,5 +499,116 @@ describe.each(["shopify", "commerce"] as const)("POST /v1/webhooks/sms/twilio on
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: "sender_not_bound" });
     expect(await suppression("+15550100031")).toBeUndefined();
+  });
+
+  describe("a tenant with its own Twilio account", () => {
+    const OWN_SID = `AC${"c".repeat(32)}`;
+    const OWN_TOKEN = "c".repeat(32);
+    const OWN_NUMBER = "+15550003333";
+    /** Also on the shared account, bound to this tenant by a handler built below. */
+    const SHARED_NUMBER = "+15550004444";
+    let owner: { id: string; publicKey: string };
+
+    beforeAll(async () => {
+      owner = await world.core.createTenant({ host, shopKey: "own-account.example.org" });
+      await withTenantTransaction(world.pool, owner.id, (db) =>
+        upsertTenantSmsCredential(db, app.keyring, {
+          tenantId: owner.id,
+          provider: "twilio",
+          accountSid: OWN_SID,
+          authToken: OWN_TOKEN,
+          senderNumbers: [OWN_NUMBER],
+          at: world.clock.now(),
+        }),
+      );
+    });
+
+    const ownStop = {
+      AccountSid: OWN_SID,
+      MessageSid: "SMown",
+      From: "+15550100041",
+      To: OWN_NUMBER,
+      Body: "STOP",
+    };
+    const signedFor = (params: Record<string, string>, token: string) => {
+      const query = `?t=${owner.publicKey}`;
+      return post(query, params, sign(`${BASE}/v1/webhooks/sms/twilio${query}`, params, token));
+    };
+    async function ownerSuppression(phone: string) {
+      const hmac = phoneHmac(env.SENDER_HMAC_SECRET, owner.id, normalizePhoneE164(phone)!);
+      return withTenantTransaction(world.pool, owner.id, async (db) => {
+        const { rows } = await db.query(
+          "select reason from sms_suppression where tenant_id = $1 and phone_hmac = $2",
+          [owner.id, hmac],
+        );
+        return rows[0];
+      });
+    }
+
+    it("accepts a STOP to its own number signed with its own token", async () => {
+      expect((await signedFor(ownStop, OWN_TOKEN)).status).toBe(200);
+      expect(await ownerSuppression(ownStop.From)).toEqual({ reason: "stop" });
+      // Matched by the merchant number alone when AccountSid is missing.
+      const { AccountSid: _sid, ...byNumber } = { ...ownStop, From: "+15550100042" };
+      expect((await signedFor(byNumber, OWN_TOKEN)).status).toBe(200);
+      expect(await ownerSuppression(byNumber.From)).toEqual({ reason: "stop" });
+    });
+
+    it("refuses its account's events signed with the shared or any other token", async () => {
+      const params = { ...ownStop, From: "+15550100043" };
+      for (const token of [AUTH_TOKEN, "d".repeat(32)]) {
+        const result = await signedFor(params, token);
+        expect(result.status).toBe(403);
+        expect(JSON.parse(result.body)).toEqual({ error: "invalid_signature" });
+      }
+      expect(await ownerSuppression(params.From)).toBeUndefined();
+    });
+
+    it("refuses its account's event from a number the account does not list", async () => {
+      const params = { ...ownStop, From: "+15550100044", To: "+15550005555" };
+      const result = await signedFor(params, OWN_TOKEN);
+      expect(result.status).toBe(403);
+      expect(JSON.parse(result.body)).toEqual({ error: "sender_not_bound" });
+      expect(await ownerSuppression(params.From)).toBeUndefined();
+    });
+
+    it("still verifies the shared account's events with the shared token", async () => {
+      const handler = createWebhooksHandler({
+        requests: app.requests,
+        twilioSms: {
+          pool: world.pool,
+          appBaseUrl: BASE,
+          senderHmacSecret: env.SENDER_HMAC_SECRET,
+          authToken: AUTH_TOKEN,
+          senderBindings: new Map([[owner.id, new Set([SHARED_NUMBER])]]),
+          resolveTenantCredential: (tenantId) =>
+            withTenantTransaction(world.pool, tenantId, (db) =>
+              readTenantSmsCredential(db, app.keyring, tenantId),
+            ),
+        },
+      });
+      const query = `?t=${owner.publicKey}`;
+      const send = (params: Record<string, string>, token: string) =>
+        handler(
+          new Request(`${BASE}/v1/webhooks/sms/twilio${query}`, {
+            method: "POST",
+            body: new URLSearchParams(params).toString(),
+            headers: {
+              "content-type": "application/x-www-form-urlencoded",
+              "x-twilio-signature": sign(`${BASE}/v1/webhooks/sms/twilio${query}`, params, token),
+            },
+          }),
+        );
+      const shared = {
+        AccountSid: twilioEnv.TWILIO_ACCOUNT_SID,
+        MessageSid: "SMshared",
+        From: "+15550100045",
+        To: SHARED_NUMBER,
+        Body: "STOP",
+      };
+      expect((await send(shared, OWN_TOKEN)).status).toBe(403);
+      expect((await send(shared, AUTH_TOKEN)).status).toBe(200);
+      expect(await ownerSuppression(shared.From)).toEqual({ reason: "stop" });
+    });
   });
 });

@@ -26,7 +26,7 @@ import {
 
 const pilotProfile = JSON.parse(
   readFileSync(
-    join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
+    join(import.meta.dirname, "..", "..", "examples", "northwind-goods.reviews-profile.json"),
     "utf8",
   ),
 ) as Record<string, unknown>;
@@ -153,7 +153,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     });
     expect(warmGridResp.meta.renderMs).toBeLessThan(50);
 
-    // Verify rating_plus_trust_grid matches pilot parity fixture with LIVE verified score (4.5 from 5 & 4)
+    // Verify rating_plus_trust_grid matches the Northwind Goods example profile with LIVE verified score (4.5 from 5 & 4)
     expect(gridResp!.blocks).toHaveLength(2);
     expect(gridResp!.blocks[0]).toMatchObject({
       type: "rating_banner",

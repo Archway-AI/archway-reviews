@@ -4,7 +4,13 @@
  *
  * FTC 16 CFR 465: every star links to the same hosted form. Nothing here branches on a rating.
  */
-import { CONDITIONAL_DISCLOSURE } from "./incentive-disclosure.ts";
+import {
+  isRatingGatedCopy,
+  normalizeIncentiveDisclosureForReward,
+  safeIncentiveDisclosureForReward,
+  safeProductDisplayTitle,
+} from "./incentive-disclosure.ts";
+export { isRatingGatedCopy } from "./incentive-disclosure.ts";
 import {
   DEFAULT_LOCALE,
   EMAIL_STRINGS,
@@ -85,10 +91,6 @@ const PLACEHOLDER = /\{\{\s*(\w+)\s*\}\}/g;
 const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
 const MAX_LOGO_URL = 2048;
 
-/** Asks for a high rating or ties a reward to one. Copy may invite honest reviews only. */
-const SOLICITS_POSITIVE =
-  /(?<!\d\s*(?:[-–—]|to)\s*)\b(?:four|five|[45])\s*\+?\s*[-–—]?\s*stars?\b|\b(?:good|great|positive|glowing|favou?rable|happy)\s+reviews?\b|\bonly\s+(?:if|when)\s+you\s+(?:love|loved|like|liked|enjoy|enjoyed)\b/i;
-
 export type EmailCopyProblem = "length" | "control" | "markup" | "placeholder" | "rating_gated";
 
 export function emailCopyProblem(field: EmailTextField, text: string): EmailCopyProblem | null {
@@ -102,16 +104,6 @@ export function emailCopyProblem(field: EmailTextField, text: string): EmailCopy
   }
   if (isRatingGatedCopy(text)) return "rating_gated";
   return null;
-}
-
-/**
- * True when copy asks for a particular rating or ties a reward to one (FTC 16 CFR 465). Format
- * characters (zero-width spaces and joiners, soft hyphens, bidi marks) are dropped first, so
- * "five stars" with a zero-width space inside a word is still caught.
- */
-export function isRatingGatedCopy(text: string): boolean {
-  const folded = text.replace(/\p{Cf}/gu, "").normalize("NFKC");
-  return CONDITIONAL_DISCLOSURE.test(folded) || SOLICITS_POSITIVE.test(folded);
 }
 
 export const EMAIL_COPY_PROBLEM_MESSAGES: Readonly<Record<EmailCopyProblem, string>> = {
@@ -203,7 +195,7 @@ export function parseEmailTemplate(
   if (isEmailAccentColor(rawAccent)) accentColor = rawAccent.toUpperCase() as EmailAccentColor;
   else issues.push(`${label}.accentColor must be a #RRGGBB hex color`);
 
-  return {
+  const parsed: EmailTemplateConfig = {
     subjectTemplate: text("subjectTemplate"),
     reminderSubjectTemplate: text("reminderSubjectTemplate"),
     heading: text("heading"),
@@ -214,6 +206,138 @@ export function parseEmailTemplate(
     showProductThumbnails: flag("showProductThumbnails"),
     showQuickStarLinks: flag("showQuickStarLinks"),
   };
+  if (assembledEmailCopyIsRatingGated(parsed)) {
+    issues.push(`${label} combines across fields to ask for or reward a particular rating`);
+  }
+  return parsed;
+}
+
+export interface VisibleEmailFields {
+  readonly storeName?: string | null;
+  readonly subject: string;
+  readonly reminderSubject?: string | null;
+  readonly heading: string;
+  readonly introBody: string;
+  readonly ctaLabel: string;
+  readonly itemTitles?: readonly string[];
+  readonly incentiveDisclosure?: string | null;
+  readonly postalAddress?: string | null;
+}
+
+/**
+ * Canonical customer-visible reading sequences for a review request email after placeholder
+ * substitution. Every surface (profile parse, Config v1 validation, stored normalization, Studio
+ * editor, email preview/test-send, and final HTML/text rendering) checks these exact sequences
+ * instead of maintaining separate hand-picked field pairs.
+ */
+export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly string[] {
+  const clean = (value: string | null | undefined): string =>
+    value ? value.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+
+  const store = clean(fields.storeName);
+  const subject = clean(fields.subject);
+  const reminder = clean(fields.reminderSubject);
+  const heading = clean(fields.heading);
+  const intro = clean(fields.introBody);
+  const cta = clean(fields.ctaLabel);
+  const disclosure = clean(fields.incentiveDisclosure);
+  const postal = clean(fields.postalAddress);
+  const itemTitles = (fields.itemTitles ?? []).map(clean).filter(Boolean);
+
+  // Reading tracks matching actual customer visibility:
+  // 1. Inbox preview lines (From -> Subject -> Preheader, and Subject -> Preheader)
+  // 2. Full header -> subject -> body transition (From -> Subject -> Heading -> Intro -> CTA -> Disclosure)
+  // 3. Rendered email body top-to-bottom (Header -> Heading -> Intro -> [Items] -> CTA -> Disclosure)
+  // 4. Direct sender-to-body/CTA/disclosure scan (when logo or short neutral heading separates them)
+  // Postal address is checked individually (footer boilerplate sits between CTA/disclosure and postal).
+  const tracks: readonly (readonly string[])[] = [
+    [store, subject, intro],
+    [subject, intro],
+    [store, subject, heading, intro, cta, disclosure],
+    ...(reminder
+      ? [
+          [store, reminder, intro],
+          [reminder, intro],
+          [store, reminder, heading, intro, cta, disclosure],
+        ]
+      : []),
+    [store, heading, intro, cta, disclosure],
+    [subject, heading, intro, cta, disclosure],
+    ...(reminder ? [[reminder, heading, intro, cta, disclosure]] : []),
+    [store, intro],
+    [store, cta],
+    [store, disclosure],
+    [subject, cta],
+    ...(reminder ? [[reminder, cta]] : []),
+    [heading, cta],
+    // Direct authored-field + disclosure pairs (even when CTA sits between them in the layout)
+    ...(disclosure
+      ? [
+          [subject, disclosure],
+          ...(reminder ? [[reminder, disclosure]] : []),
+          [heading, disclosure],
+          [intro, disclosure],
+        ]
+      : []),
+    ...(itemTitles.length > 0 ? [[store, heading, intro, ...itemTitles, cta, disclosure]] : []),
+    ...(postal ? [[postal]] : []),
+  ];
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (text: string) => {
+    if (text && !seen.has(text)) {
+      seen.add(text);
+      out.push(text);
+    }
+  };
+  for (const track of tracks) {
+    const nonEmpty = track.filter(Boolean);
+    for (let start = 0; start < nonEmpty.length; start++) {
+      let joined = nonEmpty[start]!;
+      add(joined);
+      for (let end = start + 1; end < nonEmpty.length; end++) {
+        joined = `${joined} ${nonEmpty[end]!}`;
+        add(joined);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Checks whether the assembled merchant-authored email copy (every contiguous slice along each
+ * customer-visible reading track, with actual `storeName`/`productTitle` substituted when supplied)
+ * asks for or rewards a particular rating.
+ */
+export function assembledEmailCopyIsRatingGated(
+  template: Pick<
+    EmailTemplateConfig,
+    "subjectTemplate" | "reminderSubjectTemplate" | "heading" | "introBody" | "ctaLabel"
+  >,
+  storeName?: string | null,
+  productTitle?: string | null,
+  incentiveDisclosure?: string | null,
+  postalAddress?: string | null,
+  itemTitles?: readonly string[],
+): boolean {
+  const cleanStore = storeName?.trim() || "";
+  const vars = {
+    storeName: cleanStore || "our store",
+    productTitle: productTitle?.trim() || "the product",
+  };
+  const sequences = visibleEmailCopySequences({
+    storeName: cleanStore || null,
+    subject: fillPlaceholders(template.subjectTemplate, vars),
+    reminderSubject: fillPlaceholders(template.reminderSubjectTemplate, vars),
+    heading: fillPlaceholders(template.heading, vars),
+    introBody: fillPlaceholders(template.introBody, vars),
+    ctaLabel: fillPlaceholders(template.ctaLabel, vars),
+    ...(itemTitles && itemTitles.length > 0 ? { itemTitles } : {}),
+    incentiveDisclosure: incentiveDisclosure?.trim() || null,
+    postalAddress: postalAddress?.trim() || null,
+  });
+  return sequences.some((candidate) => isRatingGatedCopy(candidate));
 }
 
 /**
@@ -232,7 +356,7 @@ export function resolveEmailTemplate(raw: unknown): EmailTemplateConfig {
   };
   const flag = (field: "showProductThumbnails" | "showQuickStarLinks"): boolean =>
     typeof raw[field] === "boolean" ? (raw[field] as boolean) : DEFAULT_EMAIL_TEMPLATE[field];
-  return {
+  const resolved: EmailTemplateConfig = {
     subjectTemplate: text("subjectTemplate"),
     reminderSubjectTemplate: text("reminderSubjectTemplate"),
     heading: text("heading"),
@@ -245,6 +369,17 @@ export function resolveEmailTemplate(raw: unknown): EmailTemplateConfig {
     showProductThumbnails: flag("showProductThumbnails"),
     showQuickStarLinks: flag("showQuickStarLinks"),
   };
+  if (assembledEmailCopyIsRatingGated(resolved)) {
+    return {
+      ...resolved,
+      subjectTemplate: DEFAULT_EMAIL_TEMPLATE.subjectTemplate,
+      reminderSubjectTemplate: DEFAULT_EMAIL_TEMPLATE.reminderSubjectTemplate,
+      heading: DEFAULT_EMAIL_TEMPLATE.heading,
+      introBody: DEFAULT_EMAIL_TEMPLATE.introBody,
+      ctaLabel: DEFAULT_EMAIL_TEMPLATE.ctaLabel,
+    };
+  }
+  return resolved;
 }
 
 const HTML_ESCAPES: Readonly<Record<string, string>> = {
@@ -322,6 +457,8 @@ export interface ReviewRequestEmailInput {
   readonly items: readonly EmailItem[];
   /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
   readonly incentiveDisclosure: string | null;
+  /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
+  readonly incentiveRewardType?: string | null;
   readonly postalAddress: string | null;
   /** A page where the recipient can unsubscribe. Null renders an inert link (previews). */
   readonly unsubscribeUrl: string | null;
@@ -466,35 +603,96 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
   const locale = input.locale ?? DEFAULT_LOCALE;
   const dir = localeDirection(locale);
   const s = EMAIL_STRINGS[locale];
-  const storeName = oneLine(input.storeName) || s.fallbackStore;
+  const rawStoreName = oneLine(input.storeName);
+  let storeName = rawStoreName && !isRatingGatedCopy(rawStoreName) ? rawStoreName : s.fallbackStore;
+  let safeItems: readonly EmailItem[] = input.items.map((item) => ({
+    ...item,
+    title: safeProductDisplayTitle(item.title, s.fallbackProduct),
+  }));
   const values = {
     storeName,
-    productTitle: oneLine(input.items[0]?.title ?? "") || s.fallbackProduct,
+    productTitle: safeItems[0]?.title || s.fallbackProduct,
+  };
+  const safeValues = {
+    storeName: s.fallbackStore,
+    productTitle: s.fallbackProduct,
+  };
+  const safeRendered = (rendered: string, fallbackTemplate: string): string => {
+    if (!isRatingGatedCopy(rendered)) return rendered;
+    const withValues = fillPlaceholders(fallbackTemplate, values);
+    return isRatingGatedCopy(withValues)
+      ? fillPlaceholders(fallbackTemplate, safeValues)
+      : withValues;
   };
   // The second reminder says "Last reminder" while the merchant keeps the default reminder subject.
+  const defaultSubjectTemplate =
+    input.step === "first"
+      ? s.subject
+      : input.step === "reminder_2"
+        ? s.lastReminderSubject
+        : s.reminderSubject;
   const subjectTemplate =
     input.step === "first"
       ? copy(t.subjectTemplate, DEFAULT_EMAIL_TEMPLATE.subjectTemplate, s.subject)
-      : copy(
-          t.reminderSubjectTemplate,
-          DEFAULT_REMINDER_SUBJECT,
-          input.step === "reminder_2" ? s.lastReminderSubject : s.reminderSubject,
-        );
-  const subject = oneLine(fillPlaceholders(subjectTemplate, values)).slice(0, 200);
-  const heading = fillPlaceholders(
-    copy(t.heading, DEFAULT_EMAIL_TEMPLATE.heading, s.heading),
-    values,
+      : copy(t.reminderSubjectTemplate, DEFAULT_REMINDER_SUBJECT, defaultSubjectTemplate);
+  let subject = oneLine(
+    safeRendered(fillPlaceholders(subjectTemplate, values), defaultSubjectTemplate),
+  ).slice(0, 200);
+  let heading = safeRendered(
+    fillPlaceholders(copy(t.heading, DEFAULT_EMAIL_TEMPLATE.heading, s.heading), values),
+    s.heading,
   );
-  const intro = fillPlaceholders(
-    copy(t.introBody, DEFAULT_EMAIL_TEMPLATE.introBody, s.intro),
-    values,
+  let intro = safeRendered(
+    fillPlaceholders(copy(t.introBody, DEFAULT_EMAIL_TEMPLATE.introBody, s.intro), values),
+    s.intro,
   );
-  const cta = fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values);
+  let cta = safeRendered(
+    fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values),
+    s.cta,
+  );
+  const rawDisclosure = input.incentiveDisclosure?.trim() || null;
+  let disclosure = rawDisclosure
+    ? normalizeIncentiveDisclosureForReward(rawDisclosure, input.incentiveRewardType)
+    : null;
+  const rawPostal = input.postalAddress?.trim() || "";
+  const postal = rawPostal && !isRatingGatedCopy(rawPostal) ? rawPostal : s.postalMissing;
+  const checkVisible = () =>
+    visibleEmailCopySequences({
+      storeName,
+      subject,
+      heading,
+      introBody: intro,
+      ctaLabel: cta,
+      itemTitles: safeItems.map((item) => item.title),
+      incentiveDisclosure: disclosure,
+      postalAddress: postal,
+    }).some((part) => isRatingGatedCopy(part));
+  if (checkVisible()) {
+    const fallbackWith = (tpl: string) => {
+      const rendered = fillPlaceholders(tpl, values);
+      return isRatingGatedCopy(rendered) ? fillPlaceholders(tpl, safeValues) : rendered;
+    };
+    subject = oneLine(fallbackWith(defaultSubjectTemplate)).slice(0, 200);
+    heading = fallbackWith(s.heading);
+    intro = fallbackWith(s.intro);
+    cta = fallbackWith(s.cta);
+    if (disclosure && checkVisible()) {
+      disclosure = safeIncentiveDisclosureForReward(input.incentiveRewardType);
+    }
+    if (checkVisible()) {
+      safeItems = safeItems.map((item) => ({ ...item, title: s.fallbackProduct }));
+    }
+    if (checkVisible()) {
+      storeName = s.fallbackStore;
+      subject = oneLine(fillPlaceholders(defaultSubjectTemplate, safeValues)).slice(0, 200);
+      heading = fillPlaceholders(s.heading, safeValues);
+      intro = fillPlaceholders(s.intro, safeValues);
+      cta = fillPlaceholders(s.cta, safeValues);
+    }
+  }
   const filled: EmailTemplateConfig = { ...t, ctaLabel: cta };
   const collectHref = safeHref(input.collectUrl);
   const unsubscribeHref = safeHref(input.unsubscribeUrl);
-  const postal = input.postalAddress?.trim() || s.postalMissing;
-  const disclosure = input.incentiveDisclosure?.trim() || null;
 
   const html = `<!doctype html>
 <html lang="${locale}" dir="${dir}">
@@ -512,7 +710,7 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
 ${headerRow(t, storeName)}
 <tr><td align="center" style="padding:20px 32px 8px;font-family:${FONT};"><h1 style="margin:0;font-size:24px;line-height:32px;font-weight:700;color:${INK};">${escapeHtml(heading)}</h1></td></tr>
 <tr><td align="center" style="padding:0 32px 8px;font-family:${FONT};font-size:16px;line-height:24px;color:${BODY_INK};">${paragraphsHtml(intro)}</td></tr>
-${input.items.map((item) => itemRow(t, s, dir, input.collectUrl, item)).join("\n")}
+${safeItems.map((item) => itemRow(t, s, dir, input.collectUrl, item)).join("\n")}
 ${ctaRow(filled, collectHref)}
 ${disclosure ? disclosureRow(s.rewardTitle, disclosure) : ""}
 <tr><td style="padding:16px 0 0;"></td></tr>
@@ -528,7 +726,7 @@ ${footerRow(s, storeName, unsubscribeHref, postal)}
     "",
     intro.trim(),
     "",
-    ...input.items.flatMap((item) => [
+    ...safeItems.flatMap((item) => [
       "",
       `${oneLine(item.title)}: ${safeHref(itemReviewUrl(input.collectUrl, item.productId))}`,
     ]),

@@ -139,20 +139,30 @@ API_URL="${API_URL%/}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/reviews-demo-live.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
+COMPOSE_FILE="${REPO_ROOT}/compose.yaml"
+DEFAULT_POSTGRES_USER="reviews_owner"
+if [[ ! -f "$COMPOSE_FILE" && -f "${REPO_ROOT}/docker-compose.yml" ]]; then
+  COMPOSE_FILE="${REPO_ROOT}/docker-compose.yml"
+  DEFAULT_POSTGRES_USER="postgres"
+fi
+
 compose_postgres_running() {
   if ! command -v docker >/dev/null 2>&1; then
     return 1
   fi
+  if [[ ! -f "$COMPOSE_FILE" ]]; then
+    return 1
+  fi
   local services
-  services="$(docker compose -f "${REPO_ROOT}/docker-compose.yml" ps --status running --services 2>/dev/null || true)"
+  services="$(docker compose -f "${COMPOSE_FILE}" ps --status running --services 2>/dev/null || true)"
   printf '%s\n' "$services" | grep -qx 'postgres'
 }
 
 run_psql() {
   if compose_postgres_running; then
-    docker compose -f "${REPO_ROOT}/docker-compose.yml" exec -T postgres \
+    docker compose -f "${COMPOSE_FILE}" exec -T postgres \
       psql -v ON_ERROR_STOP=1 -Atq \
-      -U "${POSTGRES_USER:-postgres}" \
+      -U "${POSTGRES_USER:-${DEFAULT_POSTGRES_USER}}" \
       -d "${POSTGRES_DB:-reviews}"
     return $?
   fi

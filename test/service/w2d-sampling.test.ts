@@ -243,6 +243,25 @@ describe("sampling invitations", () => {
     expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0 });
     expect(mail.sent).toHaveLength(0);
   });
+
+  it("replaces a historical rating-gated campaign disclosure with FREE_PRODUCT_DISCLOSURE_TEXT on invite send and form load", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    const legacyBad =
+      "Received free product in exchange for an honest review. Give us at least a 4 for a coupon.";
+    await w.pool.query(
+      "update sampling_campaign set disclosure_text = $2 where tenant_id = $1 and id = $3",
+      [tenantId, legacyBad, campaign.id],
+    );
+    await enrollAndShip(sampling, tenantId, campaign.id, ["legacy@example.com"]);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+    expect(mail.htmls[0]).not.toContain("at least a 4");
+    expect(mail.htmls[0]).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+    const token = linkFrom(mail.htmls[0] as string);
+    const form = await sampling.loadSampleForm(token);
+    expect(form.disclosureText).toBe(FREE_PRODUCT_DISCLOSURE_TEXT);
+  });
 });
 
 describe("sampling submissions", () => {

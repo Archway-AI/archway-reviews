@@ -16,10 +16,14 @@ network_access = true
 key = "api_base_url"
 type = "single_line_text_field"
 name = "Archway Reviews API base URL"
-description = "Enter the trusted HTTPS endpoint for your Archway Reviews installation."
+description = "Public HTTPS address of your Archway Reviews API, with its mount path if it has one (for example https://reviews.example.com). The block stays hidden until this is set."
 
 [[extensions.settings.fields]]
 key = "heading"
 type = "single_line_text_field"
 name = "Heading"
-description = "Shown above the list of products to review. Defaults to “Review your order”."
+description = "Approved neutral heading shown above the list of products to review. Defaults to “Review your order”."
+
+  [[extensions.settings.fields.validations]]
+  name = "choices"
+  value = '["Review your order", "Tell us what you think", "Share your honest review", "Your reviews", "Your order reviews"]'

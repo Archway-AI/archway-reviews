@@ -40,17 +40,61 @@ export function createDispatchLookup(
   };
 }
 
-export function pinnedLookup(pinnedIp: string): LookupFunction {
-  const family = pinnedIp.includes(":") ? 6 : 4;
-  return (_host, opts, cb) => {
-    if (opts?.all) cb(null, [{ address: pinnedIp, family }]);
-    else cb(null, pinnedIp, family);
+/**
+ * The validated resolved set, first address first. Callers keep passing `selectPinnedIp`'s
+ * single address, or pass this list so Happy Eyeballs can fall back from an unreachable
+ * IPv6 address to IPv4. Undefined when any resolved address is private or reserved.
+ */
+export function selectPinnedIps(ips: readonly string[]): readonly string[] | undefined {
+  return allResolvedIpsArePublic(ips) ? ips : undefined;
+}
+
+function wantedFamily(family: unknown): 4 | 6 | undefined {
+  if (family === 4 || family === "IPv4") return 4;
+  if (family === 6 || family === "IPv6") return 6;
+  return undefined;
+}
+
+/**
+ * Lookup over a fixed, pre-validated address set. It never touches DNS and re-checks every
+ * address, so a blocked address cannot be returned even from a bad pin set. With `all`
+ * (autoSelectFamily) it returns every allowed address; otherwise the first.
+ */
+export function pinnedLookup(pinned: string | readonly string[]): LookupFunction {
+  const entries: { address: string; family: 4 | 6 }[] = [];
+  for (const address of typeof pinned === "string" ? [pinned] : pinned) {
+    if (!allResolvedIpsArePublic([address]) || entries.some((e) => e.address === address)) continue;
+    entries.push({ address, family: isIP(address) === 6 ? 6 : 4 });
+  }
+  return (host, opts, cb) => {
+    const family = wantedFamily(opts?.family);
+    const matches = family ? entries.filter((e) => e.family === family) : entries;
+    const first = matches[0];
+    if (!first) {
+      cb(
+        Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), {
+          code: "ENOTFOUND",
+          errno: -3008,
+          syscall: "getaddrinfo",
+          hostname: host,
+        }),
+        "",
+        0,
+      );
+    } else if (opts?.all)
+      cb(
+        null,
+        matches.map((e) => ({ ...e })),
+      );
+    else cb(null, first.address, first.family);
   };
 }
 
 export interface PinnedHttpsRequest {
   readonly url: URL;
   readonly pinnedIp: string;
+  /** Optional full validated set (from `selectPinnedIps`), enabling IPv4 fallback. Defaults to `[pinnedIp]`. */
+  readonly pinnedIps?: readonly string[];
   /** Defaults to POST. A GET sends no body and no content-length. */
   readonly method?: "GET" | "POST";
   readonly headers: Readonly<Record<string, string>>;
@@ -64,7 +108,7 @@ export type PinnedHttpsTransport = (
 export function createPinnedHttpsTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
 ): PinnedHttpsTransport {
-  return ({ url, pinnedIp, method = "POST", headers, body, timeoutMs }) => {
+  return ({ url, pinnedIp, pinnedIps, method = "POST", headers, body, timeoutMs }) => {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const sendsBody = method === "POST";
     return new Promise((resolve, reject) => {
@@ -84,7 +128,7 @@ export function createPinnedHttpsTransport(
           agent: false,
           timeout: timeoutMs,
           signal: AbortSignal.timeout(timeoutMs),
-          lookup: pinnedLookup(pinnedIp),
+          lookup: pinnedLookup(pinnedIps?.length ? pinnedIps : pinnedIp),
         },
         (res) => {
           const status = res.statusCode ?? 0;

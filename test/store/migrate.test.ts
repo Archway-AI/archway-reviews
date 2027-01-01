@@ -1,7 +1,7 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { migrate } from "../../src/store/migrate.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
 
@@ -9,6 +9,10 @@ describe("migrate", () => {
   let db: TestDb;
   beforeAll(async () => {
     db = await createTestDb();
+  });
+  // Each test's scratch directory is this database's whole migration history.
+  beforeEach(async () => {
+    await db.pool.query("truncate schema_migrations");
   });
   afterAll(async () => {
     await db.drop();

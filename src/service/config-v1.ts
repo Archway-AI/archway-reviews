@@ -53,6 +53,7 @@ import { canonicalJson } from "../domain/reviews-profile.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import * as configStore from "../store/config-v1.ts";
+import { reconcileWidgetRefreshJob } from "../store/widget-refresh.ts";
 import {
   withRepeatableReadTenantTransaction,
   withTenantTransaction,
@@ -60,7 +61,7 @@ import {
 } from "../store/db.ts";
 import * as integrationStore from "../store/ecosystem-integrations.ts";
 import * as incentiveStore from "../store/incentives.ts";
-import { enqueueWidgetThemeRefresh } from "../store/outbox.ts";
+import { enqueueRatingSyncForRatedProducts, enqueueWidgetThemeRefresh } from "../store/outbox.ts";
 import { insertRequestPolicy } from "../store/profiles.ts";
 import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
@@ -866,10 +867,11 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             });
           }
 
-          if (
+          const requestPolicyChanged =
+            state.requestPolicyRepaired ||
             canonicalJson(current.resources.request_policy) !==
-            canonicalJson(target.resources.request_policy)
-          ) {
+              canonicalJson(target.resources.request_policy);
+          if (requestPolicyChanged) {
             const targetProfile = toReviewsProfileV1(target);
             await insertRequestPolicy(db, {
               tenantId,
@@ -882,11 +884,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
           const profileSectionChanged =
             !state.hasProfileRevision ||
+            requestPolicyChanged ||
             canonicalJson(current.resources.host) !== canonicalJson(target.resources.host) ||
             canonicalJson(current.resources.publish_policy) !==
               canonicalJson(target.resources.publish_policy) ||
-            canonicalJson(current.resources.request_policy) !==
-              canonicalJson(target.resources.request_policy) ||
             canonicalJson(current.resources.widgets) !== canonicalJson(target.resources.widgets) ||
             canonicalJson(current.resources.checkout_cro) !==
               canonicalJson(target.resources.checkout_cro);
@@ -902,6 +903,11 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               now,
             });
             if (
+              canonicalJson(current.resources.widgets) !== canonicalJson(target.resources.widgets)
+            ) {
+              await reconcileWidgetRefreshJob(db, tenantId, "widget_settings_changed", now);
+            }
+            if (
               !sameWidgetTheme(
                 toReviewsProfileV1(current).widgets.theme,
                 targetProfile.widgets.theme,
@@ -909,11 +915,18 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             ) {
               await enqueueWidgetThemeRefresh(db, tenantId, now);
             }
+            if (
+              !toReviewsProfileV1(current).widgets.metafieldSyncEnabled &&
+              targetProfile.widgets.metafieldSyncEnabled
+            ) {
+              await enqueueRatingSyncForRatedProducts(db, tenantId, now);
+            }
           }
 
           if (
+            state.incentiveProgramRepaired ||
             canonicalJson(current.resources.incentive_program) !==
-            canonicalJson(target.resources.incentive_program)
+              canonicalJson(target.resources.incentive_program)
           ) {
             await incentiveStore.upsertProgram(
               db,
@@ -1219,6 +1232,13 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           });
         }
         const afterRevision = revisionForConfigDocument(afterState.doc);
+        if (plan.has_changes && afterRevision !== plan.desired_revision) {
+          throw new ConfigV1Error(
+            "CONFIG_INVALID",
+            `Applied configuration revision (${afterRevision}) did not converge to desired revision (${plan.desired_revision}).`,
+            409,
+          );
+        }
         const receipt: ReviewsConfigApplyReceipt = {
           schema: REVIEWS_CONFIG_SCHEMA_ID,
           schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,

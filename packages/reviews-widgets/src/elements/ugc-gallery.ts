@@ -2,12 +2,13 @@
 // disclosure badges at all times (never only on hover), and opens the shared lightbox.
 
 import { UGC_GALLERY_CSS } from "./styles.ts";
-import { ArchwayElement, intAttr, starShape } from "./base.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { intAttr, starShape } from "./base.ts";
 import { authorName, disclosureBadges, moreButton, thumbnailUrl } from "./card.ts";
 import { activeIn, h, icon, ICONS, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { appendNew, loadPage, once, resolveScope } from "./all-reviews.ts";
-import { openLightbox } from "./lightbox.ts";
+import { showLightbox } from "./lazy-forms.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
@@ -18,11 +19,11 @@ import {
   type Scope,
   type StarShape,
 } from "./types.ts";
-import type { ReviewsApi } from "./api.ts";
+import type { StorefrontApi } from "./api.ts";
 
 export const UGC_GALLERY_TAG = "archway-ugc-gallery";
 
-export class ArchwayUgcGallery extends ArchwayElement {
+export class ArchwayUgcGallery extends ArchwayApiElement {
   static readonly observedAttributes = [
     "product-id",
     "scope",
@@ -49,7 +50,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
     if (this.isConnected) this.reload();
   }
 
-  #fetch(api: ReviewsApi, scope: Scope, cursor: string | null) {
+  #fetch(api: StorefrontApi, scope: Scope, cursor: string | null) {
     return loadPage(api, scope, this.getAttribute("product-id"), {
       query: { ...DEFAULT_QUERY, withMedia: true },
       limit: intAttr(this, "limit", 24, 1, 50),
@@ -69,13 +70,14 @@ export class ArchwayUgcGallery extends ArchwayElement {
       this.#reviews = [...page.reviews];
       this.#cursor = page.nextCursor;
       this.#config = page.config;
+      this.studio(page.config.theme);
       this.#build(api);
     } catch {
       // The slot keeps any server-rendered content visible.
     }
   }
 
-  #build(api: ReviewsApi): void {
+  #build(api: StorefrontApi): void {
     const items = mediaItems(this.#reviews);
     if (!this.#config.showPhotos || items.length === 0) {
       this.hidden = true;
@@ -117,7 +119,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
         class: "ar-tile",
         part: "tile",
         onClick: () =>
-          openLightbox(mediaItems(this.#reviews), index, {
+          showLightbox(mediaItems(this.#reviews), index, {
             showVerified: this.#config.showVerifiedBadge,
           }),
       },
@@ -143,7 +145,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
     return tile;
   }
 
-  async #loadMore(api: ReviewsApi): Promise<void> {
+  async #loadMore(api: StorefrontApi): Promise<void> {
     const more = this.#more;
     const wall = this.#wall;
     const cursor = this.#cursor;

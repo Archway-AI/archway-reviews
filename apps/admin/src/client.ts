@@ -103,6 +103,7 @@ import {
   INTEGRATION_ACTIONS,
   INTEGRATION_DELIVERY_STATUSES,
   INTEGRATION_KINDS,
+  LOW_RATING_MAX_CHOICES,
   LOYALTY_PROVIDERS,
   type FlowActionHandle,
   type IntegrationAction,
@@ -132,6 +133,7 @@ import {
   HELD_BACK_AS,
   PUBLICATION_STATES,
   type DecidedState,
+  type HeldBackAs,
 } from "../../../src/domain/publication.ts";
 import {
   isDisplayEvidence,
@@ -156,6 +158,7 @@ import type {
   ImportPart,
   ImportPicturesReport,
   ImportReport,
+  ReconciliationReport,
 } from "../../../src/service/importers.ts";
 import type { ReplyRecord } from "../../../src/service/replies.ts";
 import type {
@@ -200,6 +203,14 @@ export const ADMIN_IMPORT_FORMATS = [
 ] as const;
 export type AdminImportFormat = (typeof ADMIN_IMPORT_FORMATS)[number];
 
+/** One import batch in the history, with the reconciliation report the server stored for it. */
+export type AdminImportHistoryEntry = ImportHistoryEntry & {
+  /** Matches the server's batch hash so a resumed multipart upload binds to the exact same part. */
+  readonly fileHash?: string;
+  /** Null while running, after a failure, and for runs before 0076. Absent from older servers. */
+  readonly reconciliationReport?: ReconciliationReport | null;
+};
+
 export interface ReviewsAdminClientConfig {
   /** Origin (and optional path prefix) of the Reviews API or the BFF proxy in front of it. */
   readonly baseUrl: string;
@@ -231,6 +242,72 @@ export interface RequestEmailPreview {
 
 export interface RequestEmailTestSendInput extends RequestEmailPreviewInput {
   readonly to: string;
+}
+
+/**
+ * One review request sent outside the schedule. `to` is the buyer's email and `productId` the
+ * product to ask about. `orderId` links the request to an order when there is one.
+ */
+export interface ManualReviewRequestInput {
+  readonly to: string;
+  readonly productId: string;
+  readonly orderId?: string;
+}
+
+export interface ManualReviewRequestResult {
+  readonly requestId: string;
+  /** `queued` when the request will go out, otherwise why it did not (for example `suppressed`). */
+  readonly status: string;
+  readonly queued: boolean;
+}
+
+/** One unexpired `customers/data_request` export the API holds for the merchant. */
+export interface AdminDataRequestExportSummary {
+  readonly id: string;
+  readonly shopifyDataRequestId: string | null;
+  readonly reviewCount: number;
+  readonly questionCount: number;
+  readonly samplingCount: number;
+  readonly createdAt: Date;
+  readonly expiresAt: Date;
+}
+
+export interface AdminDataRequestExportPage {
+  readonly exports: readonly AdminDataRequestExportSummary[];
+  /** Pass back as `cursor` for the next page. Null on the last page, and from an API that does not page. */
+  readonly nextCursor: string | null;
+}
+
+export type OrderBackfillMode = "evidence_only" | "schedule_requests";
+
+export interface OrderBackfillInput {
+  readonly mode: OrderBackfillMode;
+  /** `schedule_requests` only: how many days back to invite buyers, 1 to 365. */
+  readonly lookbackDays?: number;
+  /** The previous run's `nextCursor`, to continue the same window. */
+  readonly cursor?: string;
+  /** Most orders this one request reads, 1 to 1000. The API picks 250 when absent. */
+  readonly maxOrders?: number;
+}
+
+export interface OrderBackfillResult {
+  readonly ordersScanned: number;
+  readonly ordersStored: number;
+  readonly requestsScheduled: number;
+  /** Null when the window is done. */
+  readonly nextCursor: string | null;
+  /** True when the API shortened the requested window. */
+  readonly windowTruncated?: boolean;
+  /** Orders in the window the API could not read, when it counts them. */
+  readonly truncatedOrders?: number;
+}
+
+export interface SmsCredentialsInput {
+  readonly provider: "twilio";
+  readonly accountSid: string;
+  /** Omit or send null to keep the stored token. */
+  readonly authToken?: string | null;
+  readonly senderNumbers: readonly string[];
 }
 
 export interface RequestEmailTestSendResult {
@@ -294,15 +371,20 @@ export interface AdminQaQuestion {
   readonly answerCount?: number;
 }
 
+/** Who wrote an answer. `community` is a shopper answer imported from another platform. */
+export type AdminAnswerAuthorKind = "merchant" | "verified_buyer" | "community";
+
 export interface AdminQaAnswer {
   readonly id: string;
-  readonly authorKind: "merchant" | "verified_buyer";
+  readonly authorKind: AdminAnswerAuthorKind;
   readonly authorDisplayName: string | null;
   readonly body: string;
   readonly createdAt: Date;
 }
 
-export type AdminQaListedAnswer = AdminAnswer;
+export type AdminQaListedAnswer = Omit<AdminAnswer, "authorKind"> & {
+  readonly authorKind: AdminAnswerAuthorKind;
+};
 
 /** A review reply after a change, as `PATCH /v1/admin/reviews/:reviewId/replies/:replyId` returns it. */
 export type AdminReply = ReplyRecord;
@@ -551,6 +633,34 @@ export interface AdminFlowActionRun {
   readonly createdAt: Date;
 }
 
+export const FLOW_DELIVERY_STATUSES = [
+  "pending",
+  "delivered",
+  "failed",
+  "skipped_missing_fields",
+  "dead_letter",
+] as const;
+export type AdminFlowDeliveryStatus = (typeof FLOW_DELIVERY_STATUSES)[number];
+
+/** One Shopify Flow trigger the app sent, or tried to send, to the store. */
+export interface AdminFlowDelivery {
+  readonly id: string;
+  /** The Flow trigger handle, such as `review-published`. */
+  readonly trigger: string;
+  readonly status: AdminFlowDeliveryStatus;
+  readonly attempts: number;
+  readonly lastError: string | null;
+  readonly reviewId: string | null;
+  readonly createdAt: Date;
+  readonly deliveredAt: Date | null;
+}
+
+export interface AdminFlowDeliveryReplayResult {
+  readonly ok: true;
+  readonly id: string;
+  readonly status: AdminFlowDeliveryStatus;
+}
+
 export interface AdminBillingSubscription {
   readonly planTier: "free" | "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
@@ -562,6 +672,8 @@ export interface AdminBillingSubscription {
 }
 
 export interface AdminBillingSnapshot {
+  /** `disabled` on a self-hosted deployment, where every tenant has full entitlements. */
+  readonly billingMode?: "shopify" | "disabled";
   readonly subscription: AdminBillingSubscription;
   readonly entitlements: {
     readonly planTier: AdminBillingSubscription["planTier"];
@@ -586,8 +698,13 @@ export type AdminDecidedState = DecidedState;
 export type AdminAffiliation = ReviewAffiliation;
 /** An API older than product names leaves the field out. */
 type WithProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
+/**
+ * An import held this review back for its source status. Publishing it releases the hold. Absent
+ * from an API older than the release, and null when no hold applies.
+ */
+type WithSourceHold<T> = T & { readonly heldBackAs?: HeldBackAs | null };
 export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
-  readonly items: readonly WithProductName<DecidedReviewPage["items"][number]>[];
+  readonly items: readonly WithSourceHold<WithProductName<DecidedReviewPage["items"][number]>>[];
 };
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
 export type AdminDecidedReview = WithProductName<DecidedReviewView>;
@@ -599,7 +716,143 @@ export interface AdminProduct {
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
-export type AdminSetupStatus = SetupStatus;
+/** Who is signed in. Only a store lead may import, backfill or switch a store to live. */
+export type ActorRole = "lead" | "moderator";
+/**
+ * Setup status as Studio reads it. The host authorization fields, the operator role and the open
+ * overlap-conflict count are optional so an API older than this Studio still loads.
+ */
+export type AdminSetupStatus = Omit<SetupStatus, "host" | "metafieldSync" | "counts"> & {
+  readonly actorRole?: ActorRole;
+  readonly host: SetupStatus["host"] & {
+    /** The app is installed on the store. */
+    readonly installed?: boolean;
+    /** The API holds a working access token for the store. */
+    readonly authorized?: boolean;
+    readonly scopesGranted?: readonly string[];
+    /** Why the last token exchange failed, when it did. */
+    readonly tokenExchangeError?: string | null;
+    /** Shopify scopes the app asks for that the store has not granted. */
+    readonly missingScopes?: readonly string[];
+    /** Which scope-gated capabilities the granted scopes allow. */
+    readonly capabilityScopes?: {
+      readonly orders?: boolean;
+      readonly metafields?: boolean;
+      readonly discounts?: boolean;
+    };
+  };
+  readonly metafieldSync: SetupStatus["metafieldSync"] & {
+    /** Storefront metafield refresh jobs still queued after a cutover or a bulk change. */
+    readonly refreshProgress?: {
+      readonly pendingJobs: number;
+      readonly processedProducts: number;
+      readonly failedProducts: number;
+    };
+  };
+  readonly counts: SetupStatus["counts"] & { readonly openRemoderationItems?: number };
+};
+
+export interface HostReconnectResult {
+  readonly ok: true;
+  readonly setup: AdminSetupStatus;
+}
+
+export interface CutoverInput {
+  /** The merchant confirmed the previous reviews app no longer writes product ratings. */
+  readonly confirmIncumbentDisabled: true;
+  readonly enableMetafieldSync?: boolean;
+  readonly enableRequests?: boolean;
+}
+
+export interface CutoverResult {
+  readonly ok: true;
+  readonly metafieldSyncEnabled: boolean;
+  readonly requestsEnabled: boolean;
+  readonly productsQueued: number;
+}
+
+export const REMODERATION_CONFLICT_KINDS = [
+  "status",
+  "content",
+  "rating",
+  "reply",
+  "multiple",
+] as const;
+export type RemoderationConflictKind = (typeof REMODERATION_CONFLICT_KINDS)[number];
+
+export const REMODERATION_RESOLUTIONS = [
+  "keep_existing",
+  "accept_incoming",
+  "hold_offline",
+] as const;
+export type RemoderationResolution = (typeof REMODERATION_RESOLUTIONS)[number];
+
+/**
+ * A review a later import disagrees with. It carries no star rating: the open queue stays
+ * rating-blind (FTC 16 CFR 465), so only whether the rating changed is known here.
+ */
+export interface RemoderationItem {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly importBatchId: string;
+  readonly productId: string;
+  readonly authorName: string | null;
+  readonly conflictKind: RemoderationConflictKind;
+  readonly currentState: string;
+  readonly sourceStatusBefore: string;
+  readonly sourceStatusAfter: string;
+  readonly currentTitle: string | null;
+  readonly currentBody: string | null;
+  readonly incomingTitle: string | null;
+  readonly incomingBody: string | null;
+  readonly incomingRatingChanged: boolean;
+  readonly currentReplyBody: string | null;
+  readonly incomingReplyBody: string | null;
+  readonly incomingReplyPublic: boolean | null;
+  readonly createdAt: Date;
+  /** The review revision the conflict was opened against. Accepting the export is pinned to it. */
+  readonly expectedReviewRevision?: number | null;
+  /** The review's live revision when the list was read. Keeping or holding offline is pinned to it. */
+  readonly currentReviewRevision?: number;
+  /** True when an undecided buyer edit waits in moderation (`current > published`). */
+  readonly pendingEditAwaitingModeration?: boolean;
+  readonly incomingReplyPermission?: RemoderationReplyPermission | null;
+  /** The export changed the incentive or affiliation disclosure. */
+  readonly incomingDisclosureChanged?: boolean;
+  readonly currentIncentiveDisclosed?: boolean;
+  readonly incomingIncentiveDisclosed?: boolean | null;
+  readonly incomingIncentiveKind?: string | null;
+  readonly currentAffiliation?: RemoderationAffiliation;
+  readonly incomingAffiliation?: RemoderationAffiliation | null;
+}
+
+export const REMODERATION_REPLY_PERMISSIONS = [
+  "public",
+  "private",
+  "email_only",
+  "unspecified",
+] as const;
+export type RemoderationReplyPermission = (typeof REMODERATION_REPLY_PERMISSIONS)[number];
+export const REMODERATION_AFFILIATIONS = ["none", "employee", "affiliated"] as const;
+export type RemoderationAffiliation = (typeof REMODERATION_AFFILIATIONS)[number];
+
+export interface RemoderationPage {
+  readonly items: readonly RemoderationItem[];
+  readonly totalOpen: number;
+}
+
+export interface RemoderationResolveResult {
+  readonly ok: true;
+  readonly id: string;
+  readonly reviewId: string;
+  readonly resolution: RemoderationResolution;
+  readonly reviewState: string;
+}
+
+export interface RemoderationBulkResult {
+  readonly ok: true;
+  readonly resolved: number;
+}
 export type AdminIncentiveIssueResult = IssuedCouponResult;
 export type AdminOutboundWebhookDelivery = OutboundWebhookDelivery;
 export type AdminProductGroupShare = ProductGroupShare;
@@ -813,6 +1066,8 @@ export interface AdminConfigDiffOptions extends AdminConfigDocumentOptions {
 export interface AdminConfigApplyInput extends AdminConfigDiffOptions {
   /** The backend dry-runs unless this is exactly `false`. */
   readonly dryRun?: boolean;
+  /** Required to apply a plan that removes settings. Without it the API answers DESTRUCTIVE_NOT_AUTHORIZED. */
+  readonly authorizeDestructive?: boolean;
   readonly config: unknown;
   readonly expectedRevision?: string;
   readonly planHash?: string;
@@ -855,6 +1110,12 @@ export interface ReviewsAdminClient {
   exportReviewRatings(
     options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
   ): Promise<RatingSnapshot[]>;
+  /** The matching reviews as CSV text, in the API's own column order. No size cap: a large store's file can pass 16 MiB. */
+  exportReviewsCsv(
+    options?: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+  ): Promise<string>;
+  /** Asks one buyer for a review now, outside the order schedule. */
+  sendManualReviewRequest(input: ManualReviewRequestInput): Promise<ManualReviewRequestResult>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
   /** Most published reviews first. An API older than this route answers 404. */
@@ -890,6 +1151,10 @@ export interface ReviewsAdminClient {
     groupKey: string,
     productId: string,
   ): Promise<{ readonly removed: boolean }>;
+  /** Deletes the group with its members and shares. The products themselves stay. */
+  deleteGroup(
+    groupKey: string,
+  ): Promise<{ readonly deleted: true; readonly productIds: readonly string[] }>;
   createProductGroupShare(
     groupKey: string,
     input: AdminProductGroupShareInput,
@@ -1069,6 +1334,13 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
   }): Promise<readonly AdminIntegrationDelivery[]>;
   listFlowActionRuns(options?: { readonly limit?: number }): Promise<readonly AdminFlowActionRun[]>;
+  /** Recent Shopify Flow trigger deliveries, newest first. */
+  listFlowDeliveries(options?: {
+    readonly limit?: number;
+    readonly status?: string;
+  }): Promise<readonly AdminFlowDelivery[]>;
+  /** Lead only. Queues a failed or dead-lettered Flow trigger delivery to send again. */
+  replayFlowDelivery(id: string): Promise<AdminFlowDeliveryReplayResult>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
     readonly planTier: AdminBillingSubscription["planTier"];
@@ -1105,11 +1377,14 @@ export interface ReviewsAdminClient {
     format: AdminImportFormat;
     payload: string;
     part?: ImportPart;
+    /** Replies without a visibility column are public only when the merchant confirms it. */
+    confirmPublicReplies?: boolean;
   }): Promise<ImportPreview>;
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
     readonly part?: ImportPart;
+    readonly confirmPublicReplies?: boolean;
   }): Promise<ImportReport>;
   /** Copies the pictures of reviews that `runImport` brought in. Goes on at `next`. */
   copyImportPictures(input: {
@@ -1117,7 +1392,7 @@ export interface ReviewsAdminClient {
     readonly payload: string;
     readonly from: number;
   }): Promise<ImportPicturesReport>;
-  listImports(): Promise<readonly ImportHistoryEntry[]>;
+  listImports(options?: { readonly fileId?: string }): Promise<readonly AdminImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
   upsertProductGroup(input: UpsertProductGroupInput): Promise<ProductGroup>;
   rotateFeedToken(channel: SyndicationChannel): Promise<FeedTokenRotation>;
@@ -1128,6 +1403,42 @@ export interface ReviewsAdminClient {
     readonly expectedVersion: number;
     readonly planHash: string;
   }): Promise<ProfileApplyResult>;
+  /** Lead only. Unexpired GDPR `customers/data_request` exports, newest first, without payloads. */
+  listDataRequestExports(options?: {
+    readonly limit?: number;
+    readonly cursor?: string;
+  }): Promise<AdminDataRequestExportPage>;
+  /** Lead only. One export's JSON payload, as the exact text the API sent, ready to save as a file. */
+  getDataRequestExport(exportId: string): Promise<string>;
+  /** Lead only. Reads past orders from the store, one batch per call. */
+  runOrderBackfill(input: OrderBackfillInput): Promise<OrderBackfillResult>;
+  /** Lead only. Asks the store for a fresh access token, then returns the new setup status. */
+  reconnectHost(): Promise<HostReconnectResult>;
+  /** Lead only. Ends migration mode: product rating sync (and optionally requests) goes live. */
+  activateCutover(input: CutoverInput): Promise<CutoverResult>;
+  /** Open overlap conflicts from imports, oldest first. */
+  listRemoderation(page?: {
+    readonly limit?: number;
+    readonly offset?: number;
+  }): Promise<RemoderationPage>;
+  /**
+   * Lead only. With `expectedReviewRevision`, a newer import or review edit answers 409
+   * `stale_revision`, or `command_conflict` with reason `remoderation_superseded`, instead of
+   * overwriting it.
+   */
+  resolveRemoderation(
+    id: string,
+    resolution: RemoderationResolution,
+    options?: { readonly expectedReviewRevision?: number },
+  ): Promise<RemoderationResolveResult>;
+  /** Lead only. `expectedReviewRevisions` maps conflict id to the review revision it was opened against. */
+  bulkResolveRemoderation(
+    ids: readonly string[],
+    resolution: RemoderationResolution,
+    options?: { readonly expectedReviewRevisions?: Readonly<Record<string, number>> },
+  ): Promise<RemoderationBulkResult>;
+  /** Lead only. Stores the store's own Twilio account for SMS review requests. */
+  saveSmsCredentials(input: SmsCredentialsInput): Promise<Readonly<Record<string, unknown>> | null>;
 }
 
 /** Revives `*At`, `at` and `currentPeriodEnd` ISO instants to `Date`; an impossible calendar date stays a string, so `isDate` rejects it. */
@@ -1203,6 +1514,15 @@ const listOf =
   (key: string, item: Shape): Shape =>
   (value) =>
     isRecord(value) && arrayOf(item)(value[key]);
+const isDataRequestExportSummary = shape<AdminDataRequestExportSummary>({
+  id: isId,
+  shopifyDataRequestId: optional(isNullableString),
+  reviewCount: isCount,
+  questionCount: isCount,
+  samplingCount: isCount,
+  createdAt: isDate,
+  expiresAt: isDate,
+});
 const isQrCode = shape<AdminQrCode>({
   targetUrl: isId,
   svg: (value) => isString(value) && value.startsWith("<svg "),
@@ -1243,7 +1563,25 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
     hasSetupTenant(value) &&
     hasFields(value, {
       publicKey: isString,
-      host: (host) => hasFields(host, { deployment: isNullableString, connected: isBoolean }),
+      // The next five are missing from an API older than this Studio.
+      actorRole: optional(oneOf("lead", "moderator")),
+      host: (host) =>
+        hasFields(host, {
+          deployment: isNullableString,
+          connected: isBoolean,
+          installed: optional(isBoolean),
+          authorized: optional(isBoolean),
+          scopesGranted: optional(arrayOf(isString)),
+          tokenExchangeError: optional(isNullableString),
+          missingScopes: optional(arrayOf(isString)),
+          capabilityScopes: optional((scopes) =>
+            hasFields(scopes, {
+              orders: optional(isBoolean),
+              metafields: optional(isBoolean),
+              discounts: optional(isBoolean),
+            }),
+          ),
+        }),
       metafieldSync: (sync) =>
         hasFields(sync, {
           enabled: isBoolean,
@@ -1251,6 +1589,13 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           pendingProducts: isCount,
           failedProducts: isCount,
           lastSyncedAt: nullable(isDate),
+          refreshProgress: optional((progress) =>
+            hasFields(progress, {
+              pendingJobs: isCount,
+              processedProducts: isCount,
+              failedProducts: isCount,
+            }),
+          ),
         }),
       requests: (requests) =>
         hasFields(requests, {
@@ -1275,6 +1620,7 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           hiddenReviews: optional(isCount),
           publishedQuestions: optional(isCount),
           hiddenQuestions: optional(isCount),
+          openRemoderationItems: optional(isCount),
         }),
       shopifyExtensions: (extensions) =>
         hasFields(
@@ -1443,6 +1789,7 @@ const isDecidedListItem = shape<DecidedListItem>({
     ),
   ),
   source: optional(isString),
+  heldBackAs: optional(nullable(oneOf(...HELD_BACK_AS))),
   mediaCount: isCount,
   attributes: arrayOf(
     shape<DecidedListItem["attributes"][number]>({
@@ -1787,25 +2134,30 @@ const isCustomQuestion = (() => {
 })();
 const isIntegrationKind = oneOf(...INTEGRATION_KINDS);
 const isHelpdeskTrigger = oneOf(...HELPDESK_TRIGGERS);
+const HELPDESK_ROUTING_SHAPES = {
+  triggerOn: isHelpdeskTrigger,
+  triggers: optional(arrayOf(isHelpdeskTrigger)),
+  lowRatingMax: optional((value) => (LOW_RATING_MAX_CHOICES as readonly unknown[]).includes(value)),
+};
 const INTEGRATION_SETTINGS_SHAPES: Readonly<Record<IntegrationKind, Shape>> = {
   klaviyo: shape<IntegrationSettingsByKind["klaviyo"]>({ syncProfileAttributes: isBoolean }),
   archway_helpdesk: shape<IntegrationSettingsByKind["archway_helpdesk"]>({
-    triggerOn: isHelpdeskTrigger,
+    ...HELPDESK_ROUTING_SHAPES,
     endpointUrl: isString,
   }),
   gorgias: shape<IntegrationSettingsByKind["gorgias"]>({
-    triggerOn: isHelpdeskTrigger,
+    ...HELPDESK_ROUTING_SHAPES,
     account: isString,
     apiUserEmail: isString,
   }),
   zendesk: shape<IntegrationSettingsByKind["zendesk"]>({
-    triggerOn: isHelpdeskTrigger,
+    ...HELPDESK_ROUTING_SHAPES,
     subdomain: isString,
     apiUserEmail: isString,
   }),
   loyalty: shape<IntegrationSettingsByKind["loyalty"]>({
     provider: oneOf(...LOYALTY_PROVIDERS),
-    endpointUrl: isString,
+    endpointUrl: isNullableString,
   }),
 };
 const isIntegrationConnector: Shape = (value) =>
@@ -1838,6 +2190,17 @@ const isFlowActionRun = shape<AdminFlowActionRun>({
   result: isRecord,
   createdAt: isDate,
 });
+const isFlowDeliveryStatus = oneOf(...FLOW_DELIVERY_STATUSES);
+const isFlowDelivery = shape<AdminFlowDelivery>({
+  id: isId,
+  trigger: isString,
+  status: isFlowDeliveryStatus,
+  attempts: isCount,
+  lastError: isNullableString,
+  reviewId: nullable(isId),
+  createdAt: isDate,
+  deliveredAt: nullable(isDate),
+});
 const subscriptionShape = (status: Shape) =>
   shape<AdminBillingSubscription>({
     planTier: oneOf(...PLAN_TIERS),
@@ -1851,6 +2214,7 @@ const subscriptionShape = (status: Shape) =>
 type Entitlements = AdminBillingSnapshot["entitlements"];
 const isStatusName: Shape = (value) => isString(value) && value.trim() !== "";
 const isBillingSnapshot = shape<AdminBillingSnapshot>({
+  billingMode: optional(oneOf("shopify", "disabled")),
   subscription: subscriptionShape(isStatusName),
   entitlements: shape<Entitlements>({
     planTier: oneOf(...PLAN_TIERS),
@@ -2250,6 +2614,37 @@ const isAttributionSummary = shape<AdminAttributionSummary>({
   attributionWindowDays: oneOf(7),
   method: oneOf("interaction_within_7_days_engaged_line_items"),
 });
+const isRemoderationResolution = oneOf(...REMODERATION_RESOLUTIONS);
+const isRemoderationItem = shape<RemoderationItem>({
+  id: isId,
+  reviewId: isId,
+  importBatchId: isId,
+  productId: isId,
+  authorName: isNullableString,
+  conflictKind: oneOf(...REMODERATION_CONFLICT_KINDS),
+  currentState: isString,
+  sourceStatusBefore: isString,
+  sourceStatusAfter: isString,
+  currentTitle: isNullableString,
+  currentBody: isNullableString,
+  incomingTitle: isNullableString,
+  incomingBody: isNullableString,
+  incomingRatingChanged: isBoolean,
+  currentReplyBody: isNullableString,
+  incomingReplyBody: isNullableString,
+  incomingReplyPublic: nullable(isBoolean),
+  createdAt: isDate,
+  expectedReviewRevision: optional(nullable(isCount)),
+  currentReviewRevision: optional(isCount),
+  pendingEditAwaitingModeration: optional(isBoolean),
+  incomingReplyPermission: optional(nullable(oneOf(...REMODERATION_REPLY_PERMISSIONS))),
+  incomingDisclosureChanged: optional(isBoolean),
+  currentIncentiveDisclosed: optional(isBoolean),
+  incomingIncentiveDisclosed: optional(nullable(isBoolean)),
+  incomingIncentiveKind: optional(isNullableString),
+  currentAffiliation: optional(oneOf(...REMODERATION_AFFILIATIONS)),
+  incomingAffiliation: optional(nullable(oneOf(...REMODERATION_AFFILIATIONS))),
+});
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
 const isImportCounts = shape<ImportReport["counts"]>({
   total: isCount,
@@ -2310,7 +2705,7 @@ const isImportPicturesReport = shape<ImportPicturesReport>({
   refused: isCount,
   failed: isCount,
 });
-const isImportHistoryEntry = shape<ImportHistoryEntry>({
+const isImportHistoryEntry = shape<AdminImportHistoryEntry>({
   batchId: isId,
   source: memberOf<ImportHistoryEntry["source"]>({
     import_judgeme: true,
@@ -2324,14 +2719,26 @@ const isImportHistoryEntry = shape<ImportHistoryEntry>({
     import_reviewsio: true,
   }),
   status: memberOf<ImportHistoryEntry["status"]>({ running: true, failed: true, completed: true }),
+  fileHash: optional(isString),
   counts: nullable(isImportCounts),
-  part: optional(nullable(shape<ImportPart>({ offset: isCount, rows: isCount, of: isCount }))),
+  part: optional(
+    nullable(
+      shape<ImportPart>({
+        offset: isCount,
+        rows: isCount,
+        of: isCount,
+        fileId: optional(isString),
+      }),
+    ),
+  ),
   startedAt: isDate,
   finishedAt: nullable(isDate),
+  reconciliationReport: optional(nullable(isRecord)),
 });
-const isAnswerAuthorKind = memberOf<AdminQaAnswer["authorKind"]>({
+const isAnswerAuthorKind = memberOf<AdminAnswerAuthorKind>({
   merchant: true,
   verified_buyer: true,
+  community: true,
 });
 const isListedAnswer = shape<AdminQaListedAnswer>({
   id: isId,
@@ -2354,6 +2761,7 @@ const isQuestion = shape<AdminQaQuestion>({
   answers: optional(arrayOf(isListedAnswer)),
   answerCount: optional(isCount),
 });
+const isFitDomain = (value: unknown): value is "footwear" => value === "footwear";
 const isFitWindow = shape<FitEvidence["current"]>({
   from: isId,
   untilExclusive: isId,
@@ -2371,6 +2779,7 @@ const isFitWindow = shape<FitEvidence["current"]>({
       revision: isCount,
       quote: isString,
       signal: oneOf("narrow", "wide", "standard"),
+      domain: isFitDomain,
     }),
   ),
 });
@@ -2386,6 +2795,7 @@ const isRecurringVariant = shape<RecurringFitVariant>({
 });
 const isFitEvidenceShape = shape<MerchantFitEvidence>({
   topic: (x) => x === "width",
+  domain: isFitDomain,
   language: oneOf("en", "es"),
   current: isFitWindow,
   previous: isFitWindow,
@@ -2658,10 +3068,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       readonly allowNoContent?: boolean;
       readonly byteLimit?: number;
       readonly signal?: AbortSignal;
+      /** Resolves the body text as is, for a success that is not JSON. `valid` then checks the text. */
+      readonly text?: { readonly accept: string };
     } = {},
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
-    const headers: Record<string, string> = { accept: "application/json", ...extra };
+    const headers: Record<string, string> = {
+      accept: options.text?.accept ?? "application/json",
+      ...extra,
+    };
     const init: RequestInit = { method, headers, redirect: "error" };
     if (options.signal) init.signal = options.signal;
     if (body !== undefined) {
@@ -2683,6 +3098,10 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       const invalid = (message: string) =>
         new ReviewsAdminApiError(res.status, "invalid_response", message);
       if (!text) throw invalid("The API returned an empty response.");
+      if (options.text) {
+        if (!valid(text)) throw invalid("The API returned an unexpected response.");
+        return text as T;
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(text, reviveDates);
@@ -2812,6 +3231,21 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         undefined,
         { byteLimit: MAX_DECIDED_RESPONSE_BYTES },
       ),
+    exportReviewsCsv: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({ export: "csv", ...decidedQuery(options) })}`,
+        isString,
+        undefined,
+        { text: { accept: "text/csv" } },
+      ),
+    sendManualReviewRequest: (input) =>
+      call(
+        "POST",
+        "/v1/admin/requests/manual",
+        shape<ManualReviewRequestResult>({ requestId: isId, status: isId, queued: isBoolean }),
+        input,
+      ),
     listDecidedReviews: (options = {}) =>
       call(
         "GET",
@@ -2898,6 +3332,15 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         "DELETE",
         `/v1/admin/product-groups/members${query({ groupKey, productId })}`,
         shape<Result<"removeProductGroupMember">>({ removed: isBoolean }),
+      ),
+    deleteGroup: (groupKey) =>
+      call(
+        "DELETE",
+        `/v1/admin/product-groups/${seg(groupKey)}`,
+        shape<Result<"deleteGroup">>({
+          deleted: (value) => value === true,
+          productIds: arrayOf(isString),
+        }),
       ),
     createProductGroupShare: (groupKey, input) =>
       call("POST", "/v1/admin/product-groups/shares", isShare, { groupKey, ...input }),
@@ -3136,6 +3579,9 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           ...(input.overlay === undefined ? {} : { overlay: input.overlay }),
           ...(input.dryRun === undefined ? {} : { dry_run: input.dryRun }),
           ...(input.prune === undefined ? {} : { prune: input.prune }),
+          ...(input.authorizeDestructive === undefined
+            ? {}
+            : { authorize_destructive: input.authorizeDestructive }),
           ...(input.expectedRevision === undefined
             ? {}
             : { expected_revision: input.expectedRevision }),
@@ -3457,13 +3903,30 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       );
       return res.runs;
     },
+    async listFlowDeliveries(options = {}) {
+      const res = await call<{ readonly deliveries: readonly AdminFlowDelivery[] }>(
+        "GET",
+        `/v1/admin/integrations/flow-deliveries${query({ limit: options.limit, status: options.status })}`,
+        listOf("deliveries", isFlowDelivery),
+      );
+      return res.deliveries;
+    },
+    replayFlowDelivery: (id) =>
+      call(
+        "POST",
+        `/v1/admin/integrations/flow-deliveries/${seg(id)}/replay`,
+        (value) =>
+          hasFields(value, { ok: oneOf(true), id: isId, status: isFlowDeliveryStatus }) &&
+          sameId((value as { readonly id: string }).id, id),
+      ),
     async getBillingSubscription() {
-      const { subscription, entitlements } = await call<AdminBillingSnapshot>(
+      const { billingMode, subscription, entitlements } = await call<AdminBillingSnapshot>(
         "GET",
         "/v1/admin/billing/subscription",
         isBillingSnapshot,
       );
       return {
+        ...(billingMode === undefined ? {} : { billingMode }),
         subscription: {
           ...subscription,
           status: isSubscriptionStatus(subscription.status) ? subscription.status : "unknown",
@@ -3548,10 +4011,11 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     copyImportPictures: (input) =>
       call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),
-    async listImports() {
-      const res = await call<{ readonly imports: readonly ImportHistoryEntry[] }>(
+    async listImports(options) {
+      const path = `/v1/admin/imports${query({ fileId: options?.fileId })}`;
+      const res = await call<{ readonly imports: readonly AdminImportHistoryEntry[] }>(
         "GET",
-        "/v1/admin/imports",
+        path,
         listOf("imports", isImportHistoryEntry),
       );
       return res.imports;
@@ -3613,5 +4077,128 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           planHash: input.planHash,
         },
       ),
+    async listDataRequestExports(options = {}) {
+      const page = await call<{
+        readonly exports: readonly AdminDataRequestExportSummary[];
+        readonly nextCursor?: string | null;
+      }>(
+        "GET",
+        `/v1/admin/privacy/data-requests${query({ limit: options.limit, cursor: options.cursor })}`,
+        (value) =>
+          listOf("exports", isDataRequestExportSummary)(value) &&
+          optional(isNullableString)((value as { nextCursor?: unknown }).nextCursor),
+      );
+      return {
+        exports: page.exports.map((item) => ({
+          id: item.id,
+          shopifyDataRequestId: item.shopifyDataRequestId ?? null,
+          reviewCount: item.reviewCount,
+          questionCount: item.questionCount,
+          samplingCount: item.samplingCount,
+          createdAt: item.createdAt,
+          expiresAt: item.expiresAt,
+        })),
+        nextCursor: page.nextCursor || null,
+      };
+    },
+    getDataRequestExport: (exportId) =>
+      call(
+        "GET",
+        `/v1/admin/privacy/data-requests/${seg(exportId)}`,
+        (text) => {
+          try {
+            return isRecord(JSON.parse(text as string));
+          } catch {
+            return false;
+          }
+        },
+        undefined,
+        { text: { accept: "application/json" } },
+      ),
+    runOrderBackfill: (input) =>
+      call(
+        "POST",
+        "/v1/admin/orders/backfill",
+        shape<OrderBackfillResult>({
+          ordersScanned: isCount,
+          ordersStored: isCount,
+          requestsScheduled: isCount,
+          nextCursor: isNullableString,
+          windowTruncated: optional(isBoolean),
+          truncatedOrders: optional(isCount),
+        }),
+        {
+          mode: input.mode,
+          ...(input.mode === "schedule_requests" && input.lookbackDays !== undefined
+            ? { lookbackDays: input.lookbackDays }
+            : {}),
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+          ...(input.maxOrders === undefined ? {} : { maxOrders: input.maxOrders }),
+        },
+      ),
+    reconnectHost: () =>
+      call(
+        "POST",
+        "/v1/admin/setup/reconnect",
+        shape<HostReconnectResult>({ ok: oneOf(true), setup: isAdminSetupStatus }),
+        {},
+      ),
+    activateCutover: (input) =>
+      call(
+        "POST",
+        "/v1/admin/setup/activate-cutover",
+        shape<CutoverResult>({
+          ok: oneOf(true),
+          metafieldSyncEnabled: isBoolean,
+          requestsEnabled: isBoolean,
+          productsQueued: isCount,
+        }),
+        input,
+      ),
+    listRemoderation: (page = {}) => {
+      const params = new URLSearchParams({
+        limit: String(page.limit ?? 50),
+        offset: String(page.offset ?? 0),
+      });
+      return call(
+        "GET",
+        `/v1/admin/remoderation?${params}`,
+        shape<RemoderationPage>({ items: arrayOf(isRemoderationItem), totalOpen: isCount }),
+      );
+    },
+    resolveRemoderation: (id, resolution, options = {}) =>
+      call(
+        "POST",
+        `/v1/admin/remoderation/${seg(id)}/resolve`,
+        (value) =>
+          hasFields(value, {
+            ok: oneOf(true),
+            id: isId,
+            reviewId: isId,
+            resolution: isRemoderationResolution,
+            reviewState: isString,
+          }) && sameId((value as { readonly id: string }).id, id),
+        {
+          resolution,
+          ...(options.expectedReviewRevision != null
+            ? { expectedReviewRevision: options.expectedReviewRevision }
+            : {}),
+        },
+      ),
+    bulkResolveRemoderation: (ids, resolution, options = {}) =>
+      call(
+        "POST",
+        "/v1/admin/remoderation/bulk-resolve",
+        shape<RemoderationBulkResult>({ ok: oneOf(true), resolved: isCount }),
+        {
+          ids,
+          resolution,
+          ...(options.expectedReviewRevisions
+            ? { expectedReviewRevisions: options.expectedReviewRevisions }
+            : {}),
+        },
+      ),
+    saveSmsCredentials: (input) =>
+      call("PUT", "/v1/admin/sms/credentials", isRecord, input, { allowNoContent: true }),
   };
 }

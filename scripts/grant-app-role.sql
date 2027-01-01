@@ -102,6 +102,35 @@ begin
   grant select, insert, update, delete on public.attribution_rollup_state to reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
+  -- Migration 0071: GDPR export, on-site verification and SMS credential rows are deleted by
+  -- expiry sweeps and `shop/redact`. Replay nonces have no policy, so the app reaches them only
+  -- through their SECURITY DEFINER helpers. Before 0071 has run (an upgrade rehearsal grants
+  -- first), 0071 grants these itself.
+  if to_regclass('public.api_replay_nonce') is not null then
+    grant select, insert, update, delete on
+      public.customer_data_request_export, public.review_onsite_verification,
+      public.tenant_sms_credential
+      to reviews_app;
+    grant execute on function
+      public.claim_api_replay_nonce(text, bytea, timestamptz, timestamptz),
+      public.prune_api_replay_nonces(timestamptz, integer),
+      public.lookup_onsite_verification_tenant(bytea)
+      to reviews_app;
+  end if;
+  -- Migration 0074: the out-of-order host order webhook buffer is a working queue, granted in
+  -- full so `shop/redact` can clear it. Before 0074 has run, 0074 grants this itself.
+  if to_regclass('public.pending_host_order_event') is not null then
+    grant select, insert, update, delete on public.pending_host_order_event to reviews_app;
+  end if;
+  -- Migration 0075: the widget-config refresh job and the Shopify Flow delivery outbox are working
+  -- queues, granted in full so `shop/redact` can clear them. Before 0075 has run, 0075 grants these
+  -- itself.
+  if to_regclass('public.widget_refresh_job') is not null then
+    grant select, insert, update, delete on public.widget_refresh_job to reviews_app;
+  end if;
+  if to_regclass('public.shopify_flow_delivery') is not null then
+    grant select, insert, update, delete on public.shopify_flow_delivery to reviews_app;
+  end if;
   -- The tenant lookups that run before a tenant is known, and the share lookup that the review
   -- read policy calls.
   grant execute on function

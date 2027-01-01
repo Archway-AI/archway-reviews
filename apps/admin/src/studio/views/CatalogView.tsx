@@ -5,7 +5,7 @@ import { OneTimeDialog } from "./OneTimeDialog.tsx";
 import { Disclosure, Checkbox } from "@archwayai/ui";
 import { CHANNEL_LABELS, PARTNER_OPTIONS, partnerLabel } from "./catalog/channels.ts";
 import { catalogName, useCatalogProducts } from "./catalog/products.ts";
-import { IMPORT_VENDORS } from "./importing/vendors.ts";
+import { IMPORT_SOURCE, IMPORT_VENDORS } from "./importing/vendors.ts";
 import { ProductPicker } from "./reviews/ProductPicker.tsx";
 import { ConfirmAction } from "./ConfirmAction.tsx";
 import { Card, DataTable, SidePanel } from "@archwayai/ui";
@@ -48,6 +48,7 @@ import type {
 } from "../../../../../src/service/retail-syndication-delivery.ts";
 import {
   type AdminImportFormat,
+  type AdminImportHistoryEntry,
   type AdminSyndicationAnalytics,
   type AdminSyndicationTargetInput,
   type AdminProductGroupShare,
@@ -56,7 +57,14 @@ import {
 } from "../../client.ts";
 import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
 import { activeTab } from "../routes.ts";
-import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import {
+  describeError,
+  useAction,
+  useLeadOnly,
+  useResource,
+  useSetupCounts,
+  useStudio,
+} from "../runtime.tsx";
 import { syndicationStatusBadge } from "./syndication-status.ts";
 import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import { ShopAppCard } from "./catalog/ShopAppCard.tsx";
@@ -86,7 +94,22 @@ import {
   type ImportOutcome,
   type ImportJob,
 } from "./importing/job.ts";
-import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
+import {
+  countCsvRows,
+  countCsvRowsInBlob,
+  csvParts,
+  findCompletedPart,
+  hashCsvFile,
+  importedBefore,
+  importParts,
+  IN_MEMORY_CSV_BYTES,
+  type LargeCsv,
+  PART_ROWS,
+  partBatchHash,
+  readCsvHead,
+} from "./importing/parts.ts";
+import { REMODERATION_ANCHOR, RemoderationPanel } from "./importing/RemoderationPanel.tsx";
+import { LeadOnlyNotice, RoleBadge } from "./LeadOnlyNotice.tsx";
 import { FileCheck } from "./importing/FileCheck.tsx";
 import { canCheck } from "./importing/file-check.ts";
 import { copyPictures } from "./importing/pictures.ts";
@@ -102,8 +125,9 @@ export const CATALOG_RESOURCE_KEYS = {
   syndicationAnalytics: "getSyndicationAnalytics",
 } as const;
 
-/** XML goes up in one piece, a CSV in parts. */
-const maxImportMegabytes = (name: string): number => (/\.xml$/i.test(name) ? 5 : 20);
+/** XML goes up in one piece. A CSV goes up in parts, and above 20 MB it is read in slices. */
+const isXmlName = (name: string): boolean => /\.xml$/i.test(name);
+const maxImportMegabytes = (name: string): number => (isXmlName(name) ? 5 : 150);
 const GSR_MIN_REVIEWS = 100;
 
 export { CHANNEL_LABELS };
@@ -427,11 +451,20 @@ const allCompleted = (rows: number): Omit<ImportOutcome, "pictures"> => ({
   rejectedMediaUrls: [],
 });
 
+/** The conflicts panel sits below the import form; the import result links to it. */
+function showConflicts() {
+  const panel = document.getElementById(REMODERATION_ANCHOR);
+  panel?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  panel?.focus();
+}
+
 /** The rest of a file goes up from this tab, so closing it would stop the import halfway. */
 const askBeforeLeaving = (event: BeforeUnloadEvent) => event.preventDefault();
 
 function ImportersTab() {
   const { client, navigate, notify } = useStudio();
+  const { role, locked } = useLeadOnly();
+  const openConflicts = useSetupCounts()?.openRemoderationItems ?? 0;
   const history = useResource("listImports", () => client.listImports());
   const time = useStoreTime();
   const store = importJobStore(client);
@@ -456,6 +489,11 @@ function ImportersTab() {
   const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
   const [formatSource, setFormatSource] = useState<"manual" | "detected" | null>(null);
   const [payload, setPayload] = useState("");
+  /** Set for a CSV over 20 MB; `payload` then holds only its first records. */
+  const [large, setLarge] = useState<LargeCsv | null>(null);
+  /** Original file Blob when chosen from disk, so BOM/raw bytes hash identically at any size. */
+  const [sourceFile, setSourceFile] = useState<Blob | null>(null);
+  const [confirmPublicReplies, setConfirmPublicReplies] = useState(false);
   const [fileInfo, setFileInfo] = useState<{ readonly name: string; readonly size: number } | null>(
     null,
   );
@@ -473,9 +511,14 @@ function ImportersTab() {
   const [keptFormat, setKeptFormat] = useState<AdminImportFormat | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const run = useAction(
-    async (source: AdminImportFormat, text: string) => {
-      const isXml = source === "powerreviews_xml";
-      const total = isXml ? 0 : countCsvRows(text);
+    async (
+      source: AdminImportFormat,
+      text: string | LargeCsv,
+      publicReplies: boolean,
+      rawFile?: Blob | null,
+    ) => {
+      const isXml = source === "powerreviews_xml" && typeof text === "string";
+      const total = isXml ? 0 : typeof text === "string" ? countCsvRows(text) : text.rows;
       const file = { format: source, rowsInFile: isXml ? null : total };
       let rowsDone = 0;
       const before = store.get();
@@ -488,16 +531,33 @@ function ImportersTab() {
       try {
         let imported: Omit<ImportOutcome, "pictures">;
         let ranBefore: unknown = null;
+        /** Read once, when a part turns out to be done already. A failed read only costs its report. */
+        let earlierRuns: Promise<readonly AdminImportHistoryEntry[]> | null = null;
+        const fileId = isXml ? undefined : await hashCsvFile(rawFile ?? text, signal);
         try {
           imported = await importParts(
-            isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
+            isXml ? [{ payload: text, rows: 0 }] : csvParts(text, PART_ROWS, undefined, fileId),
             ({ payload: rows, part }) =>
-              client.runImport({ format: source, payload: rows, ...(part ? { part } : {}) }),
+              client.runImport({
+                format: source,
+                payload: rows,
+                ...(part ? { part } : {}),
+                ...(publicReplies ? { confirmPublicReplies: true } : {}),
+              }),
             (done) => {
               rowsDone = done;
               store.set({ status: "running", ...file, rowsDone });
             },
             signal,
+            async (part, partPayload) => {
+              earlierRuns ??= client.listImports(fileId ? { fileId } : undefined).catch(() => []);
+              const earlierHistory = await earlierRuns;
+              const needsHash =
+                source !== "powerreviews_xml" &&
+                earlierHistory.some((entry) => entry.fileHash !== undefined);
+              const batchHash = needsHash ? await partBatchHash(source, partPayload, part) : null;
+              return findCompletedPart(earlierHistory, IMPORT_SOURCE[source], part, batchHash);
+            },
           );
         } catch (error) {
           if (isXml || !importedBefore(error)) throw error;
@@ -608,6 +668,8 @@ function ImportersTab() {
     forget();
     setKeptFormat(null);
     setPayload("");
+    setLarge(null);
+    setSourceFile(null);
     setFileInfo(null);
     const megabytes = maxImportMegabytes(file.name);
     if (file.size > megabytes * 1024 * 1024) {
@@ -620,9 +682,14 @@ function ImportersTab() {
     setFileError(null);
     setReading(true);
     try {
-      const text = await file.text();
+      // A large CSV is never one string: keep the file, its row count and its first records.
+      const big = !isXmlName(file.name) && file.size > IN_MEMORY_CSV_BYTES;
+      const text = big ? await readCsvHead(file) : await file.text();
+      const rows = big ? await countCsvRowsInBlob(file) : 0;
       if (!gate.isCurrent(generation)) return;
       setFileInfo({ name: file.name, size: file.size });
+      setSourceFile(isXmlName(file.name) ? null : file);
+      setLarge(big ? { file, rows, head: text } : null);
       setPayload(text);
       if (formatSource !== "manual") {
         const detected = detectImportFormat(text, file.name);
@@ -658,6 +725,8 @@ function ImportersTab() {
     setFileError(null);
     setKeptFormat(null);
     setPayload("");
+    setLarge(null);
+    setSourceFile(null);
     if (formatSource === "detected") {
       setFormat(undefined);
       setFormatSource(null);
@@ -670,17 +739,25 @@ function ImportersTab() {
     setFormat(undefined);
     setFormatSource(null);
     setPasteOpen(false);
+    setConfirmPublicReplies(false);
   };
 
   const detected = useMemo(() => detectImportFormat(payload, fileInfo?.name), [payload, fileInfo]);
   const rowsInFile = useMemo(
-    () => (payload === "" || detected === "powerreviews_xml" ? null : countCsvRows(payload)),
-    [payload, detected],
+    () =>
+      large
+        ? large.rows
+        : payload === "" || detected === "powerreviews_xml"
+          ? null
+          : countCsvRows(payload),
+    [payload, detected, large],
   );
+  const headRows = useMemo(() => (large ? countCsvRows(large.head) : 0), [large]);
   const otherApp = format && detected && detected !== format && keptFormat !== format && detected;
 
   if (job.status === "running") return <ImportProgress {...job} />;
   const last = job.status === "finished" ? job : job.status === "idle" ? previousReport : null;
+  const conflictsOpen = openConflicts > 0 || (last?.report.counts.remoderationOpened ?? 0) > 0;
   const result =
     last && (last.report.counts.total > 0 || (last.report.previouslyCompletedRows ?? 0) > 0) ? (
       <ImportResult
@@ -689,6 +766,7 @@ function ImportersTab() {
         {...last}
         onSeePublished={() => navigate("reviews", { tab: "published" })}
         onSeeQueue={() => navigate("reviews", { tab: "queue" })}
+        onResolveConflicts={showConflicts}
         onAgain={() => {
           backToForm.current = true;
           startOver();
@@ -724,7 +802,9 @@ function ImportersTab() {
         <SectionCard
           title="Import reviews from another app"
           description="Importing the same file twice does not create duplicates."
+          badge={<RoleBadge role={role} />}
         >
+          {locked ? <LeadOnlyNotice /> : null}
           <div ref={formRef} className="min-w-0" data-import-format-select="">
             <Field label="Source app" hint={formatHint}>
               {(id) => (
@@ -814,7 +894,7 @@ function ImportersTab() {
                       Drop a CSV or XML file, or browse
                     </span>
                     <span className="text-xs text-ds-muted">
-                      Up to 20 MB, or 5 MB for XML. Stays in your browser until you check against
+                      Up to 150 MB, or 5 MB for XML. Stays in your browser until you check against
                       the store or run the import.
                     </span>
                   </label>
@@ -843,6 +923,8 @@ function ImportersTab() {
                         setReading(false);
                         setFileError(null);
                         setFileInfo(null);
+                        setLarge(null);
+                        setSourceFile(null);
                         setPayload(next);
                         if (formatSource !== "manual") {
                           const pasted = detectImportFormat(next);
@@ -987,8 +1069,22 @@ function ImportersTab() {
         {" "}
         {!otherApp && payload.trim() && canCheck(format) ? (
           <>
+            {large ? (
+              <p className="text-xs text-ds-muted" data-import-large="">
+                This file is large, so the file check below covers its first{" "}
+                {headRows.toLocaleString("en-US")} of {large.rows.toLocaleString("en-US")} rows.
+                Check against store and Run import read every row.
+              </p>
+            ) : null}
             <FileCheck source={format} text={payload} />
-            {ready && <ServerPreview client={client} format={format} payload={payload} />}
+            {ready && (
+              <ServerPreview
+                client={client}
+                format={format}
+                payload={large ?? payload}
+                confirmPublicReplies={confirmPublicReplies}
+              />
+            )}
           </>
         ) : (
           <p className="text-xs text-ds-muted">
@@ -999,16 +1095,34 @@ function ImportersTab() {
           Star ratings and dates stay as they are in the file. Reviews that were not live in the
           other app wait for your decision.
         </p>
+        {format !== "powerreviews_xml" ? (
+          <label className="flex min-w-0 items-start gap-2 text-[0.8125rem] leading-[1.125rem] text-ds-foreground">
+            <Checkbox
+              checked={confirmPublicReplies}
+              data-confirm-public-replies=""
+              onCheckedChange={(checked) => setConfirmPublicReplies(checked === true)}
+            />
+            <span>
+              Publish merchant replies from this file on the storefront (confirm replies without an
+              explicit visibility column are public)
+            </span>
+          </label>
+        ) : null}
         <Button
           variant="secondary"
-          disabled={!ready || run.disabled}
+          disabled={!ready || run.disabled || locked}
           onClick={() => {
-            if (format) void run.run(format, payload);
+            if (format) void run.run(format, large ?? payload, confirmPublicReplies, sourceFile);
           }}
         >
           Run import
         </Button>
       </div>
+      {conflictsOpen ? (
+        <div className="min-w-0 lg:col-span-2">
+          <RemoderationPanel />
+        </div>
+      ) : null}
       {job.status === "finished" &&
       job.report.pictures?.ended !== "unsupported" &&
       (job.report.pictures || job.pictureSource) ? (
@@ -1032,7 +1146,11 @@ function ImportersTab() {
               </dl>
             ) : null}
             {job.pictureSource ? (
-              <Button variant="secondary" disabled={copy.disabled} onClick={() => void copy.run()}>
+              <Button
+                variant="secondary"
+                disabled={copy.disabled || locked}
+                onClick={() => void copy.run()}
+              >
                 Copy pictures
               </Button>
             ) : null}
@@ -1120,6 +1238,7 @@ export function GroupCard(props: {
   readonly shares: readonly AdminProductGroupShare[];
   readonly onShare: (share: AdminProductGroupShare) => void;
   readonly onRevoked: (shareId: string) => void;
+  readonly onDeleted?: () => void;
 }) {
   const { client, notify } = useStudio();
   const { group } = props;
@@ -1150,6 +1269,10 @@ export function GroupCard(props: {
   });
   const revoke = useAction(client.revokeProductGroupShare.bind(client), {
     success: "Sharing revoked",
+  });
+  const deleteGroup = useAction(client.deleteGroup.bind(client), {
+    success: "Group deleted",
+    onSuccess: () => props.onDeleted?.(),
   });
   const formatTime = useStoreTime();
 
@@ -1258,7 +1381,17 @@ export function GroupCard(props: {
             </form>
           )}
           {!props.onClose ? saveButton : null}{" "}
-          <InlineError error={add.error ?? remove.error ?? save.error} />
+          <InlineError error={add.error ?? remove.error ?? save.error ?? deleteGroup.error} />
+          <div className="border-t border-ds-line pt-3">
+            <ConfirmAction
+              label="Delete group"
+              title={"Delete " + group.title + "?"}
+              description="The group and its shares with other stores are removed. The products and their reviews stay. This cannot be undone."
+              facts={{ Products: group.productIds.length }}
+              disabled={deleteGroup.disabled}
+              onConfirm={() => void deleteGroup.run(group.groupKey)}
+            />
+          </div>
         </>
       ) : null}
       {props.mode !== "details" ? (
@@ -1775,6 +1908,10 @@ function GroupsTab() {
               {group ? (
                 <GroupCard
                   onClose={() => setSelected(null)}
+                  onDeleted={() => {
+                    setSelected(null);
+                    setSharing(null);
+                  }}
                   mode="details"
                   key={group.id}
                   group={group}

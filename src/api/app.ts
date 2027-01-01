@@ -1,6 +1,7 @@
 import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import type { Clock } from "../domain/deadline.ts";
 import type { AttributionService } from "../service/attribution.ts";
 import type { CanonicalImportService } from "../service/canonical-import.ts";
@@ -10,6 +11,11 @@ import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { HelpfulnessService } from "../service/helpfulness.ts";
+import {
+  createManualReviewRequester,
+  type HistoricalOrderBackfill,
+  type ManualReviewRequester,
+} from "../service/historical-order-backfill.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
 import type { IntegrationDeliveryService } from "../service/integration-delivery.ts";
 import type { ImportService } from "../service/importers.ts";
@@ -19,6 +25,7 @@ import type { ProductGroupService } from "../service/product-groups.ts";
 import { createPublicReads } from "../service/public-reads.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
+import type { RemoderationService } from "../service/remoderation.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
@@ -32,6 +39,7 @@ import type { VideoProcessingService } from "../service/video-processing.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
+import { ADMIN_REMODERATION_ROUTE, createAdminRemoderationHandler } from "./admin-remoderation.ts";
 import { createCanonicalImportHandler } from "./canonical-import.ts";
 import {
   createAdminExperimentsHandler,
@@ -108,8 +116,16 @@ export interface ReviewsAppRouterDeps {
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
+  /** `POST /v1/admin/requests/manual`. Default: `createManualReviewRequester` on `pool` and `keyring`. */
+  readonly manualRequests?: ManualReviewRequester;
+  /** Keys the default manual requester's synthetic order IDs. Without one it refuses each request. */
+  readonly keyring?: Keyring;
+  /** Enables `POST /v1/admin/orders/backfill`. It needs the host session only the server has. */
+  readonly orderBackfill?: HistoricalOrderBackfill;
   /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `/v1/admin/remoderation` overlap conflict review and resolution. */
+  readonly remoderation?: RemoderationService;
   /** Enables `/v1/admin/imports/pictures`. */
   readonly importPictures?: ImportPictures;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
@@ -415,19 +431,41 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     listMcpTools: () => deps.mcp.listTools(),
   });
+  let defaultManualRequests: ManualReviewRequester | undefined;
   const adminModeration = createAdminModerationHandler({
     pool: deps.pool,
+    ...(deps.keyring ? { keyring: deps.keyring } : {}),
     clock: deps.clock,
     core: deps.core,
     requests: deps.requests,
     authenticate: authenticateAdmin,
+    // Built on first use, so a requester that cannot be built fails that request, not the app.
+    manualRequests: deps.manualRequests ?? {
+      request: (...args) =>
+        (defaultManualRequests ??= createManualReviewRequester({
+          pool: deps.pool,
+          clock: deps.clock,
+          requests: deps.requests,
+          ...(deps.keyring ? { keyring: deps.keyring } : {}),
+        })).request(...args),
+    },
+    ...(deps.orderBackfill ? { orderBackfill: deps.orderBackfill } : {}),
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
     ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.getMediaBlobStream ? { getMediaBlobStream: deps.getMediaBlobStream } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
     ...(deps.analytics ? { analytics: deps.analytics } : {}),
   });
+  const adminRemoderation = deps.remoderation
+    ? createAdminRemoderationHandler({
+        remoderation: deps.remoderation,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const canonicalImport = deps.canonicalImporter
     ? createCanonicalImportHandler({
         canonicalImporter: deps.canonicalImporter,
@@ -717,6 +755,9 @@ export function createReviewsAppHandler(
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);
     }
+    if (adminRemoderation && ADMIN_REMODERATION_ROUTE.test(path)) {
+      return adminRemoderation(request);
+    }
     if (
       path === "/v1/admin/integrity" ||
       path.startsWith("/v1/admin/moderation/") ||
@@ -724,14 +765,20 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
+      path.startsWith("/v1/admin/setup/") ||
       path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
+      path === "/v1/admin/requests/manual" ||
+      path === "/v1/admin/orders/backfill" ||
       path === "/v1/admin/reply-templates" ||
       path === "/v1/admin/review-views" ||
       path === "/v1/admin/imports/preview" ||
       path === "/v1/admin/imports/opt-outs" ||
       path === "/v1/admin/imports" ||
-      path === "/v1/admin/imports/pictures"
+      path === "/v1/admin/imports/pictures" ||
+      path === "/v1/admin/privacy/data-requests" ||
+      path === "/v1/admin/sms/credentials" ||
+      path.startsWith("/v1/admin/privacy/data-requests/")
     ) {
       return adminModeration(request);
     }
@@ -773,6 +820,7 @@ export function createReviewsAppHandler(
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||
+      path.startsWith("/v1/verify-review/") ||
       (request.method === "POST" &&
         /^\/v1\/(?!admin\/)[^/]+\/reviews(?:\/[^/]+\/media)?$/.test(path))
     ) {

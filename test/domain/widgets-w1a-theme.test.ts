@@ -129,7 +129,9 @@ describe("widgets W1A theme extension: app embed", () => {
 
   it("escapes every setting written outside the JSON scripts", () => {
     // The config and widget-string scripts use `| json` with the < and > escapes instead.
-    const head = core.replace(/<script type="application\/json"[\s\S]*?<\/script>/g, "");
+    const head = core
+      .replace(/<script type="application\/json"[\s\S]*?<\/script>/g, "")
+      .replace(/\{%- capture archway_i18n -%\}[\s\S]*?\{%- endcapture -%\}/, "");
     for (const out of outputs(head)) {
       if (out.includes("asset_url") || out.includes("'003")) continue;
       expect(out, out).toContain("| escape");

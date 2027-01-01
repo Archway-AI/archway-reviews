@@ -65,13 +65,14 @@ describe("closed reasons (§5.2)", () => {
   });
 
   it("asks for the kind of evidence each reason allows", () => {
-    // 4 spam_or_advertising: a flag only. 3, 6, 7: a quoted span only.
+    // 4 spam_or_advertising: a flag or a quoted span (bare domains and handles have no link flag).
+    // 3, 6, 7: a quoted span only.
     expect(checkEvidence("spam_or_advertising", { kind: "span", quote: "www.deals" }, ctx)).toEqual(
-      {
-        ok: false,
-        error: "evidence_kind_not_allowed",
-      },
+      { ok: true },
     );
+    expect(
+      checkEvidence("spam_or_advertising", { kind: "span", quote: "not in the review" }, ctx),
+    ).toEqual({ ok: false, error: "quote_not_in_review" });
     expect(checkEvidence("spam_or_advertising", { kind: "flag", flagId: "f-spam" }, ctx).ok).toBe(
       true,
     );

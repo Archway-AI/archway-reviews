@@ -163,10 +163,13 @@ async function rehearse(host: "shopify" | "commerce", source: typeof small) {
         publishedOnImport: of - merged - held,
         queuedForModeration: held,
         remoderationOpened: 0,
+        conflictsOpened: 0,
         tombstoneSkipped: 0,
         unmapped: 0,
         conflicts: 0,
         mediaNotImported: 0,
+        videosNotImported: 0,
+        repliesDropped: 0,
       });
       batches += parts.length;
       for (const part of parts) {

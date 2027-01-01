@@ -65,6 +65,11 @@ export interface MockFixtures {
   readonly groupRollups?: Readonly<Record<string, unknown>>;
   /** W1-C `PublicQuestion` lists, by product id. */
   readonly customQuestions?: Readonly<Record<string, readonly unknown[]>>;
+  /**
+   * `/group-reviews` rows by product id, served as given: the real handler's
+   * `SharedProductReviewItem` shape (`publishedAt`, `authorDisplayName`, `sourceProductId`).
+   */
+  readonly groupReviews?: Readonly<Record<string, readonly unknown[]>>;
   /** W2-B topic chips for `/topics`, by product id. A product without an entry is a 404. */
   readonly topics?: Readonly<Record<string, readonly unknown[]>>;
   /** Product ratings served by ratings-batch for products with no fixture reviews. */
@@ -322,6 +327,14 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
       const scoped = scope === "all" ? reviews : reviews.filter((r) => r.subjectKind === scope);
       return page(scoped, url.searchParams, config, true);
     }
+    // /v1/:pk/reviews/:id (one published review, as `reads.review` in src/api/public-read.ts)
+    if (!isPublic && method === "GET" && rest[0] === "reviews" && rest.length === 2) {
+      const found = reviews.find((r) => r.id === rest[1]);
+      if (!found) return json(404, { error: "not_found" });
+      const { topics: _topics, ...review } = found;
+      const translate = url.searchParams.has("translateTo");
+      return json(200, { review: review.isTranslated && !translate ? original(review) : review });
+    }
     // /v1/:pk/reviews (submit)
     if (!isPublic && method === "POST" && rest[0] === "reviews" && rest.length === 1) {
       if (typeof form.website === "string" && form.website) return json(202, { accepted: true });
@@ -413,6 +426,12 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
         }
         if (view === "custom-questions") {
           return json(200, { productId, questions: fixtures.customQuestions?.[productId] ?? [] });
+        }
+        if (view === "group-reviews") {
+          const rows = fixtures.groupReviews?.[productId];
+          if (!rows) return json(404, { error: "not_found" });
+          const limit = Number(url.searchParams.get("limit") ?? 20);
+          return json(200, { productId, limit, offset: 0, reviews: rows.slice(0, limit) });
         }
         if (view === "topics") {
           const topics = fixtures.topics?.[productId];

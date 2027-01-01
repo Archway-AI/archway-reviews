@@ -161,7 +161,7 @@ describe("ensureManagedShopifyTenant (Managed Installs first-visit provisioning)
           world.pool,
           {
             ...config,
-            shopifyAdminSession: { role },
+            shopifyAdminSession: { role, leadUserIds: [] },
           },
           world.clock,
         ),

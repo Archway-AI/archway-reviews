@@ -164,7 +164,9 @@ describe("Review migrations and operator views", () => {
       await app.end();
     }
   });
-  const verifyOrderMatch = vi.fn(async () => false);
+  const verifyOrderMatch = vi.fn(
+    async (_input: { claims: readonly { productId: string }[] }) => false,
+  );
   const importer = () =>
     createImportService({
       pool: w.pool,
@@ -476,17 +478,21 @@ describe("Review migrations and operator views", () => {
     const svc = importer();
     verifyOrderMatch.mockClear();
     const header =
-      "Review ID,Product ID,Review Score,Review Content,Published,Comment Content,Comment Public,Reviewer Email";
+      "Review ID,Product ID,Review Score,Review Content,Review Creation Date,Published,Comment Content,Comment Public,Reviewer Email";
     const csv = [
       header,
-      "1,42,5,Great,true,,,buyer@example.org",
-      "1,42,5,Great,true,Thanks,true,BUYER@example.org",
-      "1,42,5,Great,true,Thanks,false,buyer@example.org",
-      "2,43,4,Good,true,Hello,true,buyer@example.org",
+      "1,42,5,Great,2025-01-01,true,,,buyer@example.org",
+      "1,42,5,Great,2025-01-01,true,Thanks,true,BUYER@example.org",
+      "1,42,5,Great,2025-01-01,true,Thanks,false,buyer@example.org",
+      "2,43,4,Good,2025-01-02,true,Hello,true,buyer@example.org",
     ].join("\n");
     const result = await svc.importYotpoCsv(id, csv);
     expect(result.counts).toMatchObject({ created: 2, merged: 2 });
-    expect(verifyOrderMatch).toHaveBeenCalledTimes(2);
+    // One lookup for the address, answering each product's claim.
+    expect(verifyOrderMatch).toHaveBeenCalledTimes(1);
+    expect(
+      new Set(verifyOrderMatch.mock.calls[0]![0].claims.map((claim) => claim.productId)),
+    ).toEqual(new Set(["42", "43"]));
     const replies = await w.pool.query(
       "select body,shown_on_site from reply where tenant_id=$1 order by body",
       [id],

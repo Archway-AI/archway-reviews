@@ -83,9 +83,11 @@ describe("importer reply normalization", () => {
     expect(await replies()).toEqual([]);
   });
 
-  it("still rejects a reply over the limit once trimmed", async () => {
-    const { run } = await setup();
+  it("drops a reply over the limit once trimmed and still imports the review", async () => {
+    const { run, replies } = await setup();
     const report = await run([row({ replyBody: ` ${reply}x ` })], "too-long");
-    expect(report.unmapped).toEqual([{ rowIndex: 0, reason: "invalid_content" }]);
+    expect(report.counts).toMatchObject({ created: 1, repliesDropped: 1 });
+    expect(report.unmapped).toEqual([]);
+    expect(await replies()).toEqual([]);
   });
 });

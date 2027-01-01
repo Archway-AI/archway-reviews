@@ -53,7 +53,7 @@ import {
   enqueueShopRedactionRemovals,
 } from "../store/retail-syndication.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
-import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIps } from "./pinned-https.ts";
 import {
   SftpTransportError,
   createOpenSshSftpAdapter,
@@ -74,6 +74,8 @@ export interface SyndicationHttpRequest {
   readonly url: URL;
   /** The validated public IP the socket must connect to (DNS-rebinding guard). */
   readonly pinnedIp: string;
+  /** The full validated set, so an unreachable IPv6 address falls back to IPv4. */
+  readonly pinnedIps?: readonly string[];
   readonly method: "POST" | "PUT";
   readonly headers: Readonly<Record<string, string>>;
   readonly body: string;
@@ -92,7 +94,7 @@ export type SyndicationHttpTransport = (request: SyndicationHttpRequest) => Prom
 export function createPinnedSyndicationTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
 ): SyndicationHttpTransport {
-  return ({ url, pinnedIp, method, headers, body, timeoutMs }) => {
+  return ({ url, pinnedIp, pinnedIps, method, headers, body, timeoutMs }) => {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     return new Promise((resolve, reject) => {
       const req = requestImpl(
@@ -111,7 +113,7 @@ export function createPinnedSyndicationTransport(
           agent: false,
           timeout: timeoutMs,
           signal: AbortSignal.timeout(timeoutMs),
-          lookup: pinnedLookup(pinnedIp),
+          lookup: pinnedLookup(pinnedIps?.length ? pinnedIps : pinnedIp),
         },
         (res) => {
           const status = res.statusCode ?? 0;
@@ -665,8 +667,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     } catch {
       return fail("ssrf_rejected:dns_error");
     }
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+    const pinnedIps = selectPinnedIps(ips);
+    const pinnedIp = pinnedIps?.[0];
+    if (!pinnedIps || !pinnedIp) return fail("ssrf_rejected:private_ip");
 
     let privateKey: string;
     if (
@@ -743,8 +746,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     } catch {
       return fail("ssrf_rejected:dns_error");
     }
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+    const pinnedIps = selectPinnedIps(ips);
+    const pinnedIp = pinnedIps?.[0];
+    if (!pinnedIps || !pinnedIp) return fail("ssrf_rejected:private_ip");
 
     let credential: string | null = null;
     if (
@@ -800,6 +804,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const { status } = await transport({
         url: checked.url,
         pinnedIp,
+        pinnedIps,
         method: target.transport === "signed_put" ? "PUT" : "POST",
         headers,
         body,

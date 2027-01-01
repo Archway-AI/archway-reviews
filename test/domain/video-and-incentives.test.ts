@@ -193,6 +193,89 @@ describe("incentive programs", () => {
   ])("rejects invalid terms %j", (input) => {
     expect(() => validateIncentiveProgramInput({ ...program, ...input })).toThrowError(ReviewError);
   });
+  it.each([
+    "Get 10% off for a rating of 5.",
+    "Get a coupon for a rating of 4 or 5.",
+    "Leave a rating of five for 10% off.",
+    "Get 10% off if your review is excellent.",
+    "If your rating is above 3, you get a coupon.",
+    "Give us a 5 and get 10% off.",
+    "Get 10% off for a 4 or 5.",
+    "Get a coupon if you loved it.",
+    "Get a discount if you're happy with your order.",
+    "Get a coupon if you rate us 5 today.",
+    "Get 10% off if you leave a rating of 5 today.",
+    "Get a coupon if you’re happy with your order.",
+    "Get a coupon if you really loved it.",
+    "Give us a 4 or more and get 10% off.",
+    "Get a coupon if you give us a 4 or more.",
+    "Give us a 5 or you won't get a coupon.",
+    "Give us a 5 or no coupon.",
+    "Give us a 5 or a 4 to get 10% off.",
+    "Get a coupon if you rate the product 5 today.",
+    "Get 10% off if you give our product a 5.",
+    "Get $10 if you loved it.",
+    "Give us a 5 in exchange for a coupon.",
+    "Give us a 5 in your review for a coupon.",
+    "Give us a 5 or get no coupon.",
+    "Give us a 5 or lose your coupon.",
+    "Get a coupon if you give us a 5 in your review.",
+    "Rate us 5—get a coupon.",
+    "Get a coupon for a rating of 5—today only.",
+    "Give us at least a 4 for a coupon.",
+    "Get a coupon if you give us at least 4.",
+    "Get a coupon if you give us a perfect 5.",
+    "Leave a review rated 5 for a coupon.",
+    "Get $10 if you loved it or don't leave a review.",
+    "Get a coupon if your review is positive or don’t expect a reward.",
+    "Rate us 5 this week and get a coupon.",
+    "Give us a 5 this month for a coupon.",
+    "Get a coupon for a rating of 5 this week.",
+    "Get a coupon if your rating is at least a 4.",
+    "Get a coupon if your rating is a perfect 5.",
+    "Get a coupon if your review is positive or don’t, for any reason, expect a reward.",
+    "Get $10 if you loved it or don't, under any circumstances, leave a review.",
+    "Get a coupon if your review is positive or neutral. Negative reviews get nothing.",
+    "Your rating must be 5 to get the coupon.",
+    "Rate Acme 5 for a coupon.",
+    "Free sample no matter what best reviews win prizes.",
+    "Get $10 if you loved it or don't—under any circumstances—leave a review.",
+    "Get a coupon if your review is positive or don’t—for any reason—expect a reward.",
+    "Leave a review for a coupon. Negative reviews are not eligible.",
+  ])(
+    "rejects rating-conditioned incentive disclosure %j with shared copy guard",
+    (disclosureText) => {
+      expect(() => validateIncentiveProgramInput({ ...program, disclosureText })).toThrow(
+        expect.objectContaining({
+          code: "invalid_command",
+          detail: { reason: "rating_gated_incentive_forbidden" },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    "Get a coupon for a review of 5 or more words.",
+    "Get 10% off for a review of 5 to 10 words.",
+    "Get a coupon if you leave 5 to 10 words of feedback.",
+    "Get a coupon if you leave 5+ words.",
+    "Get a coupon if you leave 5 + words.",
+    "Get a coupon if you leave 5 thoughtful words of feedback.",
+    "Get a coupon if your review is 5+ words.",
+    "Get a coupon if your review is 5 thoughtful words.",
+    "Get $10 if you liked or disliked the product.",
+    "Get $10 if you loved it or didn't.",
+    "Get $10 if you loved it or didn't—every opinion counts.",
+    "Get $10 if you loved it or didn't, either way.",
+    "We welcome all opinions. Please don't leave a review containing personal information.",
+    "Get a coupon for 5 or more photos.",
+    "Get $10 whether you loved it or hated it.",
+  ])("accepts neutral quantity or balanced incentive disclosure %j", (disclosureText) => {
+    expect(validateIncentiveProgramInput({ ...program, disclosureText }).disclosureText).toBe(
+      disclosureText,
+    );
+  });
+
   it("generates independent coupon codes with an unambiguous suffix", () => {
     const codes = Array.from({ length: 8 }, () => generateCouponCode("SAVE10"));
     for (const code of codes)

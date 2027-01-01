@@ -22,6 +22,12 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
 } from "./config-preconditions.ts";
+import { DEFAULT_EMAIL_TEMPLATE, assembledEmailCopyIsRatingGated } from "./email-template.ts";
+import {
+  isDefaultIncentiveDisclosure,
+  safeIncentiveDisclosureForReward,
+} from "./incentive-disclosure.ts";
+import { assembledSmsCopyIsRatingGated } from "./sms-settings.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   MAX_FIXED_AMOUNT_OFF_CENTS,
@@ -41,8 +47,11 @@ import {
   DEFAULT_PUBLISH_POLICY,
   findForbiddenSignals,
   isRecord,
+  MAX_CUSTOM_PROFANITY_WORD_CHARS,
+  MAX_CUSTOM_PROFANITY_WORDS,
   parsePublishPolicy,
   type PublishPolicyConfig,
+  type PublishPolicyOptions,
 } from "./policy.ts";
 import {
   PRODUCT_GROUP_MEMBER_ROLES,
@@ -78,12 +87,14 @@ import {
   type ReviewsProfileV1,
   type WidgetsConfig,
 } from "./reviews-profile.ts";
+import { CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS } from "./checkout-cro-spec.ts";
 import { EMAIL_TEXT_FIELDS, type EmailTemplateConfig } from "./email-template.ts";
 import {
+  SMS_DELAY_HOURS_MAX,
   SMS_PROVIDERS,
   SMS_TEMPLATE_MAX,
   SMS_TIME_ZONE_MAX,
-  type SmsRequestSettings,
+  type StoredSmsSettings,
 } from "./sms-settings.ts";
 import {
   FLOATING_TAB_POSITIONS,
@@ -98,7 +109,10 @@ import {
   HELPDESK_TRIGGERS,
   INTEGRATION_KINDS,
   INTEGRATION_SETTINGS_V1_KEYS,
+  LOW_RATING_MAX_CHOICES,
   LOYALTY_PROVIDERS,
+  NATIVE_API_LOYALTY_PROVIDERS,
+  OPTIONAL_INTEGRATION_SETTINGS_V1,
   integrationSettingsFromV1,
   integrationSettingsToV1,
   isIntegrationKind,
@@ -381,12 +395,13 @@ function v1KeysToProfile(
 
 export interface SmsSettingsConfigV1 {
   readonly enabled: boolean;
-  readonly provider: SmsRequestSettings["provider"];
+  readonly provider: StoredSmsSettings["provider"];
   readonly sender_number: string | null;
   readonly quiet_hours_start: string;
   readonly quiet_hours_end: string;
   readonly time_zone: string;
   readonly message_template: string;
+  readonly sms_delay_hours_after_email?: number;
 }
 
 /** Profile (camelCase) key to config (snake_case) key for `request_policy.sms`. */
@@ -398,9 +413,10 @@ const SMS_SETTINGS_V1_KEYS = {
   quietHoursEnd: "quiet_hours_end",
   timeZone: "time_zone",
   messageTemplate: "message_template",
-} as const satisfies Record<keyof SmsRequestSettings, keyof SmsSettingsConfigV1>;
+  smsDelayHoursAfterEmail: "sms_delay_hours_after_email",
+} as const satisfies Record<keyof StoredSmsSettings, keyof SmsSettingsConfigV1>;
 
-export function smsSettingsToV1(s: SmsRequestSettings): SmsSettingsConfigV1 {
+export function smsSettingsToV1(s: StoredSmsSettings): SmsSettingsConfigV1 {
   return {
     enabled: s.enabled,
     provider: s.provider,
@@ -409,10 +425,13 @@ export function smsSettingsToV1(s: SmsRequestSettings): SmsSettingsConfigV1 {
     quiet_hours_end: s.quietHoursEnd,
     time_zone: s.timeZone,
     message_template: s.messageTemplate,
+    ...(s.smsDelayHoursAfterEmail === undefined
+      ? {}
+      : { sms_delay_hours_after_email: s.smsDelayHoursAfterEmail }),
   };
 }
 
-export function smsSettingsFromV1(s: SmsSettingsConfigV1): SmsRequestSettings {
+export function smsSettingsFromV1(s: SmsSettingsConfigV1): StoredSmsSettings {
   return {
     enabled: s.enabled,
     provider: s.provider,
@@ -421,6 +440,9 @@ export function smsSettingsFromV1(s: SmsSettingsConfigV1): SmsRequestSettings {
     quietHoursEnd: s.quiet_hours_end,
     timeZone: s.time_zone,
     messageTemplate: s.message_template,
+    ...(s.sms_delay_hours_after_email === undefined
+      ? {}
+      : { smsDelayHoursAfterEmail: s.sms_delay_hours_after_email }),
   };
 }
 
@@ -563,7 +585,7 @@ export interface EcosystemIntegrationConfigV1 {
 
 export interface ReviewsConfigResourcesV1 {
   readonly host: HostConfigV1;
-  readonly publish_policy: PublishPolicyConfig;
+  readonly publish_policy: PublishPolicyConfig & PublishPolicyOptions;
   readonly request_policy: RequestPolicyConfigV1;
   readonly widgets: WidgetsConfigV1;
   readonly checkout_cro: CheckoutCroConfig;
@@ -1478,9 +1500,9 @@ function parseHostV1(
 
 function parsePublishPolicyV1(
   raw: unknown,
-  base: PublishPolicyConfig,
+  base: PublishPolicyConfig & PublishPolicyOptions,
   issues: ConfigValidationIssue[],
-): PublishPolicyConfig {
+): PublishPolicyConfig & PublishPolicyOptions {
   if (raw === undefined) return base;
   if (!isPlainObject(raw)) {
     issues.push({
@@ -1503,7 +1525,15 @@ function parsePublishPolicyV1(
   }
   checkAllowedKeys(
     raw,
-    new Set(["checks", "auto_publish_clean", "decision_sla_hours", "deadline_days"]),
+    new Set([
+      "checks",
+      "auto_publish_clean",
+      "auto_publish_verified_only",
+      "auto_publish_clean_media",
+      "custom_profanity_words",
+      "decision_sla_hours",
+      "deadline_days",
+    ]),
     "resources.publish_policy",
     issues,
   );
@@ -1879,6 +1909,13 @@ function parseIncentiveProgramV1(
     ...base,
     ...raw,
   };
+  if (
+    raw.disclosure_text === undefined &&
+    typeof mergedSnake.reward_type === "string" &&
+    isDefaultIncentiveDisclosure(base.disclosure_text)
+  ) {
+    mergedSnake.disclosure_text = safeIncentiveDisclosureForReward(mergedSnake.reward_type);
+  }
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(INCENTIVE_SNAKE_TO_CAMEL)) {
     camel[camelKey] = mergedSnake[snake];
@@ -2696,6 +2733,37 @@ export function validateReviewsConfigV1(
     ),
   };
 
+  if (resources.incentive_program.enabled) {
+    const disclosure = resources.incentive_program.disclosure_text;
+    const reqProfile = requestPolicyToProfile(resources.request_policy);
+    const emailTpl = reqProfile.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+    if (
+      assembledEmailCopyIsRatingGated(
+        emailTpl,
+        reqProfile.senderName,
+        null,
+        disclosure,
+        reqProfile.postalAddress,
+      )
+    ) {
+      issues.push({
+        path: "resources.request_policy",
+        code: "FORBIDDEN_SIGNAL",
+        message:
+          "Request email copy combines with incentive_program.disclosure_text to ask for or reward a particular rating",
+      });
+    }
+    const smsTpl = reqProfile.sms?.messageTemplate;
+    if (smsTpl && assembledSmsCopyIsRatingGated(smsTpl, reqProfile.senderName, disclosure)) {
+      issues.push({
+        path: "resources.request_policy.sms.message_template",
+        code: "FORBIDDEN_SIGNAL",
+        message:
+          "SMS template combines with incentive_program.disclosure_text to ask for or reward a particular rating",
+      });
+    }
+  }
+
   // Parsing trims, lowercases and drops control characters, which can join the parts of a key.
   if (issues.length === 0) {
     const sent = Object.fromEntries(specifiedSections.map((key) => [key, resources[key]]));
@@ -2852,6 +2920,14 @@ function buildEffectiveDesired(
   });
 }
 
+/** Who the `auto_publish` rule publishes for, as an index into `AUTO_PUBLISH_REACH`. */
+const AUTO_PUBLISH_REACH = ["no buyer", "verified buyers", "every buyer"] as const;
+
+function autoPublishReach(policy: PublishPolicyConfig & PublishPolicyOptions): 0 | 1 | 2 {
+  if (policy.auto_publish_verified_only) return 1;
+  return policy.auto_publish_clean ? 2 : 0;
+}
+
 /** A points award above this needs a second look; points have no currency to compare. */
 const LARGE_LOYALTY_POINTS_REWARD = 10_000;
 
@@ -2882,11 +2958,23 @@ function assessDiffRisk(
       elevate("high", `publish_policy disables moderation screening check "${check}"`);
     }
   }
-  if (!curPolicy.auto_publish_clean && nextPolicy.auto_publish_clean) {
+  const curReach = autoPublishReach(curPolicy);
+  const nextReach = autoPublishReach(nextPolicy);
+  if (nextReach > curReach) {
     elevate(
       "high",
-      "publish_policy enables auto_publish_clean (bypasses human queue on clean reviews)",
+      `publish_policy widens auto-publishing from ${AUTO_PUBLISH_REACH[curReach]} to ${AUTO_PUBLISH_REACH[nextReach]} (clean reviews skip the human queue)`,
     );
+  }
+  if (!curPolicy.auto_publish_clean_media && nextPolicy.auto_publish_clean_media) {
+    elevate(
+      "high",
+      "publish_policy enables auto_publish_clean_media (media on auto-published reviews skips the human queue)",
+    );
+  }
+  const nextWords = new Set(nextPolicy.custom_profanity_words ?? []);
+  if ((curPolicy.custom_profanity_words ?? []).some((word) => !nextWords.has(word))) {
+    elevate("medium", "publish_policy removes custom_profanity_words from screening");
   }
   if (nextPolicy.deadline_days > curPolicy.deadline_days) {
     elevate(
@@ -3184,12 +3272,31 @@ const INTEGRATION_SETTING_V1_SCHEMAS: Readonly<Record<string, Readonly<Record<st
   {
     sync_profile_attributes: { type: "boolean" },
     trigger_on: { type: "string", enum: [...HELPDESK_TRIGGERS] },
+    triggers: {
+      type: "array",
+      minItems: 1,
+      uniqueItems: true,
+      items: { type: "string", enum: [...HELPDESK_TRIGGERS] },
+      description: "More triggers on top of trigger_on; a ticket opens when any of them matches.",
+    },
+    low_rating_max: {
+      type: "integer",
+      enum: [...LOW_RATING_MAX_CHOICES],
+      description: "The top rating low_rating_published opens a ticket for. Omit for 2.",
+    },
     endpoint_url: { type: "string", format: "uri", pattern: "^https://", maxLength: 2048 },
     account: SUBDOMAIN_SCHEMA,
     subdomain: SUBDOMAIN_SCHEMA,
     api_user_email: { type: "string", format: "email", maxLength: 254 },
     provider: { type: "string", enum: [...LOYALTY_PROVIDERS] },
   };
+
+/** A loyalty connector for a provider with a native API may leave its webhook endpoint null. */
+const NATIVE_LOYALTY_ENDPOINT_URL_SCHEMA = {
+  ...INTEGRATION_SETTING_V1_SCHEMAS.endpoint_url,
+  type: ["string", "null"],
+  description: `May be null or left out only for providers ${NATIVE_API_LOYALTY_PROVIDERS.join(", ")}, whose native credential sends awards to the provider's own API.`,
+};
 
 export function getReviewsConfigJsonSchema() {
   return {
@@ -3243,6 +3350,26 @@ export function getReviewsConfigJsonSchema() {
                 },
               },
               auto_publish_clean: { type: "boolean" },
+              auto_publish_verified_only: {
+                type: "boolean",
+                description:
+                  "Auto-publish clean reviews from verified buyers only; other reviews wait for a person.",
+              },
+              auto_publish_clean_media: {
+                type: "boolean",
+                description:
+                  "Media waiting on an auto-published review publishes with it unless it needs approval.",
+              },
+              custom_profanity_words: {
+                type: "array",
+                maxItems: MAX_CUSTOM_PROFANITY_WORDS,
+                items: {
+                  type: "string",
+                  minLength: 1,
+                  maxLength: MAX_CUSTOM_PROFANITY_WORD_CHARS,
+                  pattern: "\\S",
+                },
+              },
               decision_sla_hours: { type: "integer", minimum: 1, maximum: 336 },
               deadline_days: { type: "integer", minimum: 1, maximum: 14 },
             },
@@ -3338,6 +3465,13 @@ export function getReviewsConfigJsonSchema() {
                     maxLength: SMS_TEMPLATE_MAX,
                     description: "May use {{storeName}} and {{link}}. {{link}} is required.",
                   },
+                  sms_delay_hours_after_email: {
+                    type: "integer",
+                    minimum: 0,
+                    maximum: SMS_DELAY_HOURS_MAX,
+                    description:
+                      "Whole hours the first text waits after the order's first review request email. Omit for 0.",
+                  },
                 },
               },
             },
@@ -3412,7 +3546,7 @@ export function getReviewsConfigJsonSchema() {
                   properties: {
                     experimentId: { type: "string", pattern: DEPLOYMENT_SLUG_PATTERN.source },
                     name: { type: "string", minLength: 1, maxLength: 120 },
-                    slot: { type: "string", enum: [...CHECKOUT_BLOCK_SLOTS] },
+                    slot: { type: "string", enum: [...CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS] },
                     status: { type: "string", enum: ["draft", "running", "paused", "concluded"] },
                     winnerVariantKey: { type: ["string", "null"] },
                     variants: {
@@ -3584,6 +3718,7 @@ export function getReviewsConfigJsonSchema() {
               },
               allOf: INTEGRATION_KINDS.map((kind) => {
                 const keys: readonly string[] = Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]);
+                const optional = OPTIONAL_INTEGRATION_SETTINGS_V1[kind];
                 return {
                   if: { required: ["kind"], properties: { kind: { const: kind } } },
                   // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
@@ -3592,9 +3727,14 @@ export function getReviewsConfigJsonSchema() {
                       settings: {
                         type: "object",
                         additionalProperties: false,
-                        required: [...keys],
+                        required: keys.filter((key) => !optional.includes(key)),
                         properties: Object.fromEntries(
-                          keys.map((key) => [key, INTEGRATION_SETTING_V1_SCHEMAS[key]]),
+                          keys.map((key) => [
+                            key,
+                            kind === "loyalty" && key === "endpoint_url"
+                              ? NATIVE_LOYALTY_ENDPOINT_URL_SCHEMA
+                              : INTEGRATION_SETTING_V1_SCHEMAS[key],
+                          ]),
                         ),
                       },
                     },

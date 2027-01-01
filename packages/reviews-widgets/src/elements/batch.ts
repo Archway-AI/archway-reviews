@@ -2,14 +2,14 @@
 // requests made in one task are merged into one `ratings-batch` call per shop, so a 48-product
 // grid makes one HTTP request instead of 48.
 
-import type { ReviewsApi } from "./api.ts";
+import type { StorefrontApi } from "./api.ts";
 import type { RatingBadge } from "./types.ts";
 
 /** Largest id list sent in one call. Bigger grids split into ceil(n / MAX) calls. */
 export const MAX_BATCH = 100;
 
 interface Pending {
-  readonly api: ReviewsApi;
+  readonly api: StorefrontApi;
   readonly waiters: Map<string, ((badge: RatingBadge | null) => void)[]>;
 }
 
@@ -35,7 +35,7 @@ async function flush(key: string): Promise<void> {
 }
 
 /** Resolves to the product's rating, or null when the API has none or the call failed. */
-export function requestRating(api: ReviewsApi, productId: string): Promise<RatingBadge | null> {
+export function requestRating(api: StorefrontApi, productId: string): Promise<RatingBadge | null> {
   const key = `${api.config.apiOrigin}\n${api.config.publicKey}`;
   let pending = queues.get(key);
   if (!pending) {

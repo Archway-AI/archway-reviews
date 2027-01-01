@@ -7,17 +7,18 @@ import {
   parseTenantKey,
   type HostAdapter,
   type HostId,
-  type OAuthStateRecord,
 } from "@archwayai/host-kit";
 import { signedWebhook } from "@archwayai/host-kit/testing";
 import { createHmac } from "node:crypto";
 import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
-import { createBoundedOAuthStateStore, createHostOAuthHandler } from "../../src/api/host-oauth.ts";
+import { createHostOAuthHandler, createStorefrontConfigSync } from "../../src/api/host-oauth.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createPgReplayNonceStore, type ReplayNonceStore } from "../../src/store/replay-nonces.ts";
+import { createTestDb, TestPool } from "../support/db.ts";
 
 const appBaseUrl = "https://reviews.example.test";
 const shop = "test-shop.myshopify.com";
@@ -41,6 +42,9 @@ function fixture({
   commerceDeployment = "commerce.example.test",
   state = "initial",
   appRedirectUrl,
+  replayNonceStore,
+  database,
+  storefrontFetch,
 }: {
   host?: HostId;
   origin?: string;
@@ -52,6 +56,11 @@ function fixture({
   commerceDeployment?: string;
   state?: string;
   appRedirectUrl?: string;
+  replayNonceStore?: ReplayNonceStore;
+  /** A real database in place of the scripted pool. */
+  database?: pg.Pool;
+  /** Admin API stand-in for the storefront config metafield write. */
+  storefrontFetch?: typeof fetch;
 } = {}) {
   const deployment = parseDeployment(host, host === "shopify" ? "shopify" : commerceDeployment);
   if (!deployment.ok) throw new Error("invalid test deployment");
@@ -112,7 +121,14 @@ function fixture({
     tenantKey: () => parsed,
   };
 
-  const queryTenant = vi.fn(async (sql: string) => {
+  const claimedNonces = new Set<string>();
+  const queryTenant = vi.fn(async (sql: string, params?: readonly unknown[]) => {
+    if (sql.includes("claim_api_replay_nonce")) {
+      const key = `${params?.[0]}:${Buffer.from(params?.[1] as Uint8Array).toString("hex")}`;
+      const claimed = !claimedNonces.has(key);
+      claimedNonces.add(key);
+      return { rows: [{ claimed }] };
+    }
     if (sql.includes("where host = 'commerce' and id = $1")) {
       return { rows: priorState && orgId ? [{ id: orgId }] : [] };
     }
@@ -144,10 +160,12 @@ function fixture({
     rows: rowsFor(sql),
   }));
   const release = vi.fn();
-  const pool = Object.assign(new pg.Pool(), {
-    query: queryTenant,
-    connect: vi.fn(async () => ({ query, release })),
-  });
+  const pool =
+    database ??
+    Object.assign(new pg.Pool(), {
+      query: queryTenant,
+      connect: vi.fn(async () => ({ query, release })),
+    });
   const custody = createMemoryTokenCustody();
   const handler = createHostOAuthHandler({
     pool,
@@ -156,8 +174,21 @@ function fixture({
     clock: { now },
     appBaseUrl: origin,
     hosts: { [host]: adapter },
+    ...(storefrontFetch
+      ? {
+          syncStorefrontConfig: createStorefrontConfigSync({
+            pool,
+            clock: { now },
+            custody,
+            apiOrigin: origin,
+            fetchImpl: storefrontFetch,
+            log: () => {},
+          }),
+        }
+      : {}),
     ...(orgId ? { commerceOrgId: orgId } : {}),
     ...(appRedirectUrl ? { appRedirectUrl } : {}),
+    ...(replayNonceStore ? { replayNonceStore } : {}),
   });
   const path = `${origin}/v1/auth/${host}`;
   const install = (shopInput = shop) => handler(new Request(`${path}/install?shop=${shopInput}`));
@@ -233,6 +264,41 @@ describe("post-install redirect", () => {
     expect(dropped.headers.get("location")).toBe(
       `${appRedirectUrl}?shop=${encodeURIComponent(shop)}&installed=1`,
     );
+  });
+
+  it("writes the storefront config metafield after the callback and stores its digest", async () => {
+    const db = await createTestDb();
+    try {
+      const metafields: Record<string, unknown>[] = [];
+      const storefrontFetch = vi.fn<typeof fetch>(async (input, init) => {
+        const { query, variables } = JSON.parse(await new Request(input, init).text()) as {
+          query: string;
+          variables: { metafields: Record<string, unknown>[] };
+        };
+        if (query.includes("metafieldsSet")) metafields.push(...variables.metafields);
+        return Response.json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } });
+      });
+      const { install, finish } = fixture({ appRedirectUrl, database: db.pool, storefrontFetch });
+      const result = await finish(`${cookieFor(await install())}; shopify_app_state=initial`);
+      expect(result.status).toBe(302);
+      const { rows } = await db.pool.query<{ publicKey: string; digest: string | null }>(
+        `select t.public_key as "publicKey", h.storefront_config_digest as digest
+         from host_install h join tenant t on t.id = h.tenant_id where h.shop_domain = $1`,
+        [shop],
+      );
+      expect(metafields).toEqual([
+        {
+          ownerId: "gid://shopify/Shop/123456789",
+          namespace: "$app:archway_reviews",
+          key: "storefront_config",
+          type: "json",
+          value: JSON.stringify({ publicKey: rows[0]?.publicKey, apiOrigin: appBaseUrl }),
+        },
+      ]);
+      expect(rows[0]?.digest).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      await db.drop();
+    }
   });
 
   it("keeps the JSON response for Commerce installs", async () => {
@@ -400,6 +466,35 @@ describe("standalone host OAuth", () => {
     expect(replay.status).toBe(401);
     expect(await replay.json()).toEqual({ error: "unknown_state" });
     expect(second.callback).toHaveBeenCalledTimes(1);
+  });
+
+  it("completes the callback once across instances that share a Postgres replay store", async () => {
+    const db = await createTestDb();
+    const otherPool = new TestPool({ connectionString: db.pool.options.connectionString, max: 1 });
+    try {
+      const clock = { now: () => grantedAt };
+      const first = fixture({ replayNonceStore: createPgReplayNonceStore(db.pool, clock) });
+      const second = fixture({ replayNonceStore: createPgReplayNonceStore(otherPool, clock) });
+      const cookie = cookieFor(await first.install());
+      expect((await second.finish(cookie)).status).toBe(200);
+      const replay = await first.finish(cookie);
+      expect(replay.status).toBe(401);
+      expect(await replay.json()).toEqual({ error: "unknown_state" });
+      expect(first.callback).not.toHaveBeenCalled();
+    } finally {
+      await otherPool.end();
+      await db.drop();
+    }
+  });
+
+  it("answers 503 and exchanges no code when the replay store is down", async () => {
+    const down = fixture({
+      replayNonceStore: { claim: () => Promise.reject(new Error("database unavailable")) },
+    });
+    const response = await down.finish(cookieFor(await down.install()));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "nonce_store_unavailable" });
+    expect(down.callback).not.toHaveBeenCalled();
   });
 
   it("accepts a cookie sealed under a retired key and refuses one whose key is gone", async () => {
@@ -700,33 +795,6 @@ it.each(["shopify", "commerce"] as const)(
     }
   },
 );
-
-it("evicts expired and excess OAuth states and consumes each state only once", async () => {
-  let now = grantedAt.getTime();
-  const store = createBoundedOAuthStateStore({ now: () => new Date(now), capacity: 2 });
-  const domain = parseShopDomain(shop);
-  if (!domain.ok) throw new Error("invalid test shop");
-  const record = (state: string, expiresAt: number): OAuthStateRecord => ({
-    state,
-    expiresAt: new Date(expiresAt),
-    sessionId: "test-session",
-    host: "shopify",
-    deployment: SHOPIFY_DEPLOYMENT,
-    shop: domain.value,
-    app: "reviews",
-    tokenMode: "expiring",
-  });
-  await store.put(record("first", now + 100));
-  await store.put(record("second", now + 100));
-  await store.put(record("third", now + 10));
-  expect(await store.take("first")).toBeUndefined();
-  now += 10;
-  await store.put(record("fourth", now + 100));
-  expect(await store.take("third")).toBeUndefined();
-  expect((await store.take("second"))?.state).toBe("second");
-  expect(await store.take("second")).toBeUndefined();
-  expect((await store.take("fourth"))?.state).toBe("fourth");
-});
 
 it("refreshes expiring Shopify grants via custody CAS and shares the canonical OAuth grant key with webhooks", async () => {
   const { custody } = fixture({ host: "shopify" });

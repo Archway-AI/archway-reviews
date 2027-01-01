@@ -99,11 +99,12 @@ function authenticator(
 describe("Shopify Admin session token auth", () => {
   it("authenticates an installed shop's staff member as a moderator by default", async () => {
     const { authenticate, resolveTenant } = authenticator();
-    expect(await authenticate.detailed(request(`Bearer ${shopifyToken()}`))).toEqual({
+    const token = shopifyToken();
+    expect(await authenticate.detailed(request(`Bearer ${token}`))).toEqual({
       ok: true,
       context: { tenantId, actor: { kind: "person", id: "shopify:8675309", role: "moderator" } },
     });
-    expect(resolveTenant).toHaveBeenCalledWith(SHOP);
+    expect(resolveTenant).toHaveBeenCalledWith(SHOP, { sessionToken: token, userId: "8675309" });
   });
 
   it("uses the configured role for every staff session", async () => {
@@ -112,6 +113,33 @@ describe("Shopify Admin session token auth", () => {
       ok: true,
       context: { tenantId, actor: { kind: "person", id: "shopify:8675309", role: "lead" } },
     });
+  });
+
+  it("lets resolveShopifyRole pick each staff member's role or refuse them", async () => {
+    const resolveShopifyRole = vi.fn(async ({ userId }: { userId: string }) =>
+      userId === "8675309" ? ("lead" as const) : userId === "1" ? null : undefined,
+    );
+    const authenticate = createAdminAuthenticator({
+      clock,
+      shopifyAdmin: {
+        clientId: SHOPIFY_CLIENT_ID,
+        clientSecret: SHOPIFY_SECRET,
+        resolveTenant: async () => tenantId.toUpperCase(),
+        resolveShopifyRole,
+      },
+    });
+    const roleOf = async (sub: string) => {
+      const result = await authenticate.detailed(request(`Bearer ${shopifyToken({ sub })}`));
+      return result.ok ? result.context.actor : result;
+    };
+    expect(await roleOf("8675309")).toEqual({
+      kind: "person",
+      id: "shopify:8675309",
+      role: "lead",
+    });
+    expect(await roleOf("2")).toEqual({ kind: "person", id: "shopify:2", role: "moderator" });
+    expect(await roleOf("1")).toEqual({ ok: false, status: 401, error: "unauthorized" });
+    expect(resolveShopifyRole).toHaveBeenCalledWith({ tenantId, shopDomain: SHOP, userId: "1" });
   });
 
   it("canonicalizes the resolved tenant id", async () => {

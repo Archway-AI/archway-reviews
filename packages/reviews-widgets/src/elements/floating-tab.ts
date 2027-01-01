@@ -3,12 +3,13 @@
 // overlay close it, Tab stays inside, and focus returns to the tab.
 
 import { CARD_CSS, FLOATING_TAB_CSS, SUMMARY_CSS } from "./styles.ts";
-import { ArchwayElement, starShape } from "./base.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { starShape } from "./base.ts";
 import { moreButton, reviewCard } from "./card.ts";
-import { h, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
+import { h, lockScroll, ratingLabel, reviewCount, wrapTab } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { appendNew, cardActions, loadPage, once, ratingHead, resolveScope } from "./all-reviews.ts";
-import type { ReviewsApi } from "./api.ts";
+import type { StorefrontApi } from "./api.ts";
 import type { ArchwayMediaLightbox } from "./lightbox.ts";
 import { DEFAULT_QUERY, type Review, type ReviewPage } from "./types.ts";
 
@@ -16,7 +17,7 @@ export const FLOATING_TAB_TAG = "archway-floating-tab";
 
 const PAGE = 10;
 
-export class ArchwayFloatingTab extends ArchwayElement {
+export class ArchwayFloatingTab extends ArchwayApiElement {
   static readonly observedAttributes = ["position", "product-id", "label"];
   protected readonly css = CARD_CSS + SUMMARY_CSS + FLOATING_TAB_CSS;
 
@@ -42,6 +43,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
 
   disconnectedCallback(): void {
     this.ownerDocument.removeEventListener("keydown", this.#onKey);
+    if (this.#opened) lockScroll(false);
     this.#opened = false;
   }
 
@@ -54,6 +56,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
   show(): void {
     if (this.#opened || this.#failed) return;
     this.#opened = true;
+    lockScroll(true);
     this.ownerDocument.addEventListener("keydown", this.#onKey);
     this.#render();
     this.root.querySelector<HTMLElement>(".ar-close")?.focus();
@@ -62,12 +65,13 @@ export class ArchwayFloatingTab extends ArchwayElement {
   close(): void {
     if (!this.#opened) return;
     this.#opened = false;
+    lockScroll(false);
     this.ownerDocument.removeEventListener("keydown", this.#onKey);
     this.#render();
     this.#tab?.focus();
   }
 
-  #fetchPage(api: ReviewsApi, cursor: string | null): Promise<ReviewPage> {
+  #fetchPage(api: StorefrontApi, cursor: string | null): Promise<ReviewPage> {
     return loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
       query: DEFAULT_QUERY,
       limit: cursor === null ? 2 : PAGE,
@@ -125,7 +129,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     }
   }
 
-  #card(api: ReviewsApi, page: ReviewPage, review: Review) {
+  #card(api: StorefrontApi, page: ReviewPage, review: Review) {
     const shape = starShape(this);
     return reviewCard(review, {
       locale: this.widgetLocale,
@@ -166,7 +170,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
     this.mount(this.#tab, this.#opened ? this.#drawer(api, side, label) : null);
   }
 
-  #drawer(api: ReviewsApi, side: string, label: string) {
+  #drawer(api: StorefrontApi, side: string, label: string) {
     const page = this.#page;
     this.#more = moreButton(
       t("show_more", "Show more"),
@@ -204,17 +208,25 @@ export class ArchwayFloatingTab extends ArchwayElement {
         h(
           "div",
           { class: "ar-dhead" },
-          h("h2", null, label === "Reviews" ? "Store reviews" : label),
+          h(
+            "h2",
+            null,
+            // The default label names the drawer by what it lists.
+            label !== "Reviews" && label !== t("reviews", "Reviews")
+              ? label
+              : this.hasAttribute("product-id")
+                ? t("product_reviews", "Product reviews")
+                : t("store_reviews", "Store reviews"),
+          ),
           h(
             "button",
             {
               type: "button",
               class: "ar-btn ar-close",
               part: "close",
-              "aria-label": "Close",
               onClick: () => this.close(),
             },
-            "Close",
+            t("close", "Close"),
           ),
         ),
         h(

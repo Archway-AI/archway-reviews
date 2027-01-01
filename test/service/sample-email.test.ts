@@ -9,5 +9,13 @@ it("separates the invitation from the disclosure and preserves merchant wording"
   expect(text).toContain(disclosure);
   expect(html).toContain("welcome.</p><p><a href=");
   expect(text).toContain("Write your review\n" + link);
-  expect(sampleInvitationEmail("Free <sample>", link, "").html).toContain("Free &lt;sample&gt;");
+  expect(
+    sampleInvitationEmail("Free sample from A & B for an honest review", link, "").html,
+  ).toContain("Free sample from A &amp; B for an honest review");
+  expect(sampleInvitationEmail("Free <sample>", link, "").html).toContain(
+    FREE_PRODUCT_DISCLOSURE_TEXT,
+  );
+  expect(
+    sampleInvitationEmail("Free sample. A 5 rating is required to keep it.", link, "").html,
+  ).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
 });

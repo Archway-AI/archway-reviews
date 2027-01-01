@@ -260,3 +260,56 @@ it("saves group details without replacing members or changing the key", async ()
     title: "After",
   });
 });
+
+describe("deleting a product group", () => {
+  async function openGroup(client: ReviewsAdminClient, groupId: string) {
+    const runtime = runtimeFor(client);
+    const view = show(<CatalogView />, {
+      runtime: { ...runtime, location: { ...runtime.location, route: "catalog", tab: "groups" } },
+    });
+    await settle();
+    click(view.container.querySelector(`[data-row-id="${groupId}"] button`)!);
+    await settle();
+    return { ...view, runtime };
+  }
+
+  it("asks first, then deletes the group by key and drops it from the list", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => NOW });
+    const [group] = await client.listProductGroups();
+    const deleteGroup = vi.spyOn(client, "deleteGroup");
+    const { runtime } = await openGroup(client, group!.id);
+
+    click(byText(document.body, "button", "Delete group"));
+    await settle();
+    const confirm = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      d.textContent?.includes(`Delete ${group!.title}?`),
+    ) as HTMLElement;
+    expect(confirm.textContent).toContain("The products and their reviews stay.");
+    expect(deleteGroup).not.toHaveBeenCalled();
+
+    click(byText(confirm, "button", "Delete group"));
+    await settle();
+    expect(deleteGroup).toHaveBeenCalledWith(group!.groupKey);
+    expect(runtime.notify).toHaveBeenCalledWith({ tone: "ok", title: "Group deleted" });
+    expect(runtime.invalidate).toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("Delete group");
+    expect((await client.listProductGroups()).map((g) => g.id)).not.toContain(group!.id);
+  });
+
+  it("keeps the group when the merchant cancels", async () => {
+    const client = createSampleReviewsAdminClient({ now: () => NOW });
+    const [group] = await client.listProductGroups();
+    const deleteGroup = vi.spyOn(client, "deleteGroup");
+    await openGroup(client, group!.id);
+
+    click(byText(document.body, "button", "Delete group"));
+    await settle();
+    const confirm = [...document.querySelectorAll('[role="dialog"]')].find((d) =>
+      d.textContent?.includes(`Delete ${group!.title}?`),
+    ) as HTMLElement;
+    click(byText(confirm, "button", "Cancel"));
+    await settle();
+    expect(deleteGroup).not.toHaveBeenCalled();
+    expect((await client.listProductGroups()).map((g) => g.id)).toContain(group!.id);
+  });
+});

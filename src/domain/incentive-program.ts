@@ -1,5 +1,8 @@
 import { ReviewError } from "./errors.ts";
-import { disclosureProblem } from "./incentive-disclosure.ts";
+import {
+  disclosureProblem,
+  normalizeIncentiveDisclosureForReward,
+} from "./incentive-disclosure.ts";
 import { isRecord } from "./policy.ts";
 
 export const DEFAULT_INCENTIVE_DISCLOSURE_TEXT =
@@ -244,6 +247,6 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     codePrefix,
     expiresInDays,
     requireMedia,
-    disclosureText: disclosureText.trim(),
+    disclosureText: normalizeIncentiveDisclosureForReward(disclosureText.trim(), rewardType),
   };
 }

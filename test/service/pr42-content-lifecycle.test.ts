@@ -321,7 +321,7 @@ describe("importer hardening", () => {
   });
   afterAll(() => w.close());
 
-  it("rejects over-long or control-char names and replies and lint-blocked replies, and trims names", async () => {
+  it("rejects over-long or control-char names, drops bad replies but keeps their reviews, and trims names", async () => {
     const { id } = await w.tenant();
     const importer = createImportService({
       pool: w.pool,
@@ -346,13 +346,18 @@ describe("importer hardening", () => {
       fileHash: "pr42-hash",
       rows,
     });
-    expect(report.counts.created).toBe(1);
-    expect(report.unmapped.map((u) => u.rowIndex)).toEqual([1, 2, 3, 4, 5]);
+    expect(report.counts).toMatchObject({ created: 4, repliesDropped: 3 });
+    expect(report.unmapped.map((u) => u.rowIndex)).toEqual([1, 2]);
     const { rows: stored } = await w.pool.query<{ n: string }>(
       "select author_display_name as n from review where tenant_id = $1",
       [id],
     );
-    expect(stored).toEqual([{ n: "Rae" }]);
+    expect(stored).toEqual(Array.from({ length: 4 }, () => ({ n: "Rae" })));
+    const { rows: replies } = await w.pool.query<{ body: string }>(
+      "select body from reply where tenant_id = $1",
+      [id],
+    );
+    expect(replies).toEqual([{ body: "Thanks for the feedback!" }]);
   });
 
   it("enforces maxTotalBytes in csvRecords", () => {

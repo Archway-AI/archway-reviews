@@ -1,12 +1,15 @@
 {%- comment -%}
   Archway Reviews: the photos and videos of one review, rendered by blocks/reviews.liquid.
   Takes rev, media_fields and show_photos. A URL is used only when it is https:// or a single-slash path.
+  A video offers its HLS playlist (Safari plays it natively) and a progressive MP4 (`mp4Url`, or `url`
+  when it is not an `.m3u8` playlist), so Chrome, Edge and Firefox skip the playlist by type and play the MP4.
 {%- endcomment -%}
 {% if show_photos %}
         {% for media in rev.media %}
           {% assign media_src = '' %}
           {% assign playback = '' %}
           {% assign poster = '' %}
+          {% assign mp4 = '' %}
           {% for field in media_fields %}
             {% assign candidate = media[field] %}
             {% if candidate == blank %}{% continue %}{% endif %}
@@ -22,12 +25,23 @@
                 {% assign poster = candidate %}
               {% elsif field == 'playbackUrl' %}
                 {% assign playback = candidate %}
+              {% elsif field == 'mp4Url' %}
+                {% assign mp4 = candidate %}
               {% else %}
                 {% assign media_src = candidate %}
               {% endif %}
             {% endif %}
           {% endfor %}
           {% if media.kind == 'video' %}
+            {%- comment -%}An `.m3u8` url is a playlist, never the progressive source: it moves to playback and
+            media_src becomes the MP4 (`mp4Url`) or nothing, so no untyped playlist source is left for Chrome.{%- endcomment -%}
+            {%- assign src_tail = media_src | split: '?' | first | split: '#' | first | downcase | slice: -5, 5 -%}
+            {%- if src_tail == '.m3u8' -%}
+              {%- if playback == blank -%}{%- assign playback = media_src -%}{%- endif -%}
+              {%- assign media_src = mp4 -%}
+            {%- elsif mp4 != blank -%}
+              {%- assign media_src = mp4 -%}
+            {%- endif -%}
             <span class="archway-badge-video">{{ 'reviews.video' | t }}</span>
             {% if playback != blank or media_src != blank %}
               <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>

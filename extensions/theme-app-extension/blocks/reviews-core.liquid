@@ -9,7 +9,12 @@
   applies under prefers-color-scheme: dark; `!important` lets it win over the inline light vars.
   Colors for the upgraded widgets come from the `--ar-*` tokens in the second style tag.
   The script upgrades the blocks into shadow-DOM custom elements. Without it, the server-rendered HTML
-  stays. Merchant values go into the JSON config through `| json` plus the `<` / `>` guard, as in
+  stays. The public key and API origin come from the app-owned shop metafield
+  `$app:archway_reviews.storefront_config` ({"publicKey","apiOrigin"}), written at install, so the embed
+  works with no settings; the `public_key` and `api_origin` settings only override it. There is no
+  default origin: with either value missing the page gets no config, so the widgets stay plain HTML and
+  shopper data goes nowhere, and only the Theme Editor shows a setup note. `formsUrl` is the
+  forms chunk's asset URL, so the script finds it on any CDN host. Merchant values go into the JSON config through `| json` plus the `<` / `>` guard, as in
   reviews.liquid.
 {% endcomment %}
 <style>
@@ -18,7 +23,13 @@
   .archway-star-rating .archway-rating-value { font-weight: 600; font-variant-numeric: tabular-nums; }
   .archway-star-rating .archway-rating-count { opacity: 0.7; }
 
-  .archway-reviews-section { display: grid; gap: 1rem; margin: 1.5rem 0; }
+  .archway-reviews-section {
+    display: grid; gap: 1rem; margin: 1.5rem 0; padding: 1rem;
+    font-family: var(--ar-font, inherit);
+    color: var(--ar-fg, #111827); background: var(--ar-bg, #FFFFFF);
+    border-radius: var(--ar-radius, 8px);
+  }
+  .archway-reviews-section a { color: var(--ar-accent, #111827); }
   .archway-reviews-section .tabular-nums { font-variant-numeric: tabular-nums; }
   .archway-reviews-section .archway-reviews-heading { margin: 0; }
   .archway-reviews-section .archway-reviews-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -34,26 +45,36 @@
   .archway-reviews-section .archway-reviews-histogram-label { white-space: nowrap; }
   .archway-reviews-section .archway-reviews-histogram-bar { display: block; height: 0.6rem; border-radius: 999px; background: rgba(127, 127, 127, 0.2); overflow: hidden; }
   .archway-reviews-section .archway-reviews-histogram-fill { display: block; height: 100%; border-radius: 999px; background: var(--archway-star-color, var(--ar-star, #f5a623)); }
-  .archway-reviews-section .archway-reviews-histogram-count { text-align: right; opacity: 0.7; }
+  .archway-reviews-section .archway-reviews-histogram-count { text-align: end; opacity: 0.7; }
 
-  .archway-reviews-section .archway-review-card { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; padding: 1rem; display: grid; gap: 0.5rem; }
+  .archway-reviews-section .archway-review-list { display: grid; gap: 1rem; }
+  .archway-reviews-section[data-layout="grid"] .archway-review-list,
+  .archway-reviews-section[data-layout="cards"] .archway-review-list { grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); }
+  .archway-reviews-section .archway-review-card { display: grid; gap: 0.5rem; padding: 1rem; border: 1px solid var(--ar-border, #E5E7EB); border-radius: var(--ar-radius, 8px); }
+  .archway-reviews-section[data-layout="list"] .archway-review-card { border: 0; border-top: 1px solid var(--ar-border, #E5E7EB); border-radius: 0; padding: 1rem 0 0; }
+  .archway-reviews-section[data-layout="cards"] .archway-review-card { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
   .archway-reviews-section .archway-review-card header { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
   .archway-reviews-section .archway-review-card h3,
   .archway-reviews-section .archway-review-card p { margin: 0; }
   .archway-reviews-section .archway-review-card img,
   .archway-reviews-section .archway-review-card video { max-width: 100%; height: auto; border-radius: 6px; }
-  .archway-reviews-section .archway-reviews-date { opacity: 0.6; font-size: 0.85rem; margin-left: auto; }
-  .archway-reviews-section .archway-reply { border-left: 3px solid var(--archway-accent-color, var(--ar-accent, #2c6ecb)); padding-left: 0.75rem; opacity: 0.9; }
+  .archway-reviews-section .archway-reviews-date { opacity: 0.6; font-size: 0.85rem; margin-inline-start: auto; }
+  .archway-reviews-section .archway-reply,
+  .archway-reviews-section .archway-answer { border-inline-start: 3px solid var(--archway-accent-color, var(--ar-accent, #2c6ecb)); padding-inline-start: 0.75rem; }
+  .archway-reviews-section .archway-reply { opacity: 0.9; }
 
   .archway-reviews-section .archway-verified,
   .archway-reviews-section .archway-insider,
   .archway-reviews-section .archway-incentive,
-  .archway-reviews-section .archway-badge,
-  .archway-reviews-section .archway-badge-video { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.75rem; line-height: 1.5; border: 1px solid currentColor; }
-  .archway-reviews-section .archway-verified,
-  .archway-reviews-section .archway-badge { color: var(--archway-accent-color, var(--ar-accent, #2c6ecb)); }
+  .archway-reviews-section .archway-badge {
+    display: inline-block; margin-inline-start: 0.35rem; padding: 0 0.4rem; font-size: 0.8em; line-height: 1.5;
+    color: var(--ar-muted, #6B7280); border: 1px solid var(--ar-border, #E5E7EB);
+    border-radius: var(--ar-radius, 8px);
+  }
+  .archway-reviews-section .archway-verified { color: var(--ar-accent, #111827); }
   .archway-reviews-section .archway-insider,
   .archway-reviews-section .archway-incentive { font-weight: 600; }
+  .archway-reviews-section .archway-badge-video { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.75rem; line-height: 1.5; border: 1px solid currentColor; }
 
   .archway-reviews-section .archway-ai-summary,
   .archway-reviews-section .archway-attributes,
@@ -62,42 +83,10 @@
   .archway-reviews-section .archway-attributes h3,
   .archway-reviews-section .archway-qa h3 { margin-top: 0; }
   .archway-reviews-section .archway-theme { display: inline-block; margin: 0 0.35rem 0.35rem 0; padding: 0.1rem 0.6rem; border-radius: 999px; font-size: 0.85rem; border: 1px solid var(--archway-accent-color, var(--ar-accent, #2c6ecb)); color: var(--archway-accent-color, var(--ar-accent, #2c6ecb)); }
-  .archway-reviews-section .archway-attributes ul { margin: 0.25rem 0 1rem; padding-left: 1.25rem; }
+  .archway-reviews-section .archway-attributes ul { margin: 0.25rem 0 1rem; padding-inline-start: 1.25rem; }
   .archway-reviews-section .archway-attributes meter { width: 8rem; vertical-align: middle; }
-  .archway-reviews-section .archway-answer { margin-top: 0.5rem; padding-left: 0.75rem; border-left: 3px solid var(--archway-accent-color, var(--ar-accent, #2c6ecb)); }
+  .archway-reviews-section .archway-answer { margin-top: 0.5rem; }
   .archway-reviews-section .archway-answer p { margin: 0.25rem 0 0; }
-
-  .archway-star-rating { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.9rem; }
-  .archway-reviews-section {
-    display: grid; gap: 1rem; margin: 1.5rem 0; padding: 1rem;
-    font-family: var(--ar-font, inherit);
-    color: var(--ar-fg, #111827); background: var(--ar-bg, #FFFFFF);
-    border-radius: var(--ar-radius, 8px);
-  }
-  .archway-reviews-section a { color: var(--ar-accent, #111827); }
-  .archway-reviews-section .archway-review-list { display: grid; gap: 1rem; }
-  .archway-reviews-section[data-layout="list"] .archway-review-card {
-    border: 0; border-top: 1px solid var(--ar-border, #E5E7EB); border-radius: 0; padding: 1rem 0 0;
-  }
-  .archway-reviews-section[data-layout="grid"] .archway-review-list,
-  .archway-reviews-section[data-layout="cards"] .archway-review-list {
-    grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
-  }
-  .archway-reviews-section .archway-review-card {
-    border: 1px solid var(--ar-border, #E5E7EB); border-radius: var(--ar-radius, 8px); padding: 1rem;
-  }
-  .archway-reviews-section[data-layout="cards"] .archway-review-card {
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
-  }
-  .archway-reviews-section .archway-verified,
-  .archway-reviews-section .archway-insider,
-  .archway-reviews-section .archway-incentive,
-  .archway-reviews-section .archway-badge {
-    display: inline-block; margin-inline-start: 0.35rem; padding: 0 0.4rem; font-size: 0.8em;
-    color: var(--ar-muted, #6B7280); border: 1px solid var(--ar-border, #E5E7EB);
-    border-radius: var(--ar-radius, 8px);
-  }
-  .archway-reviews-section .archway-verified { color: var(--ar-accent, #111827); }
 
   .archway-reviews-section .archway-stars { display: inline-flex; gap: 0.15rem; vertical-align: middle; }
   .archway-reviews-section .archway-star { color: var(--ar-border, #E5E7EB); line-height: 1; }
@@ -113,20 +102,8 @@
   .archway-reviews-section[data-star-style="rounded"] .archway-star.is-filled,
   .archway-reviews-section[data-star-style="trustpilot"] .archway-star.is-filled { background: var(--ar-star, #F59E0B); }
 
-  .archway-reviews-section .archway-histogram { display: grid; gap: 0.25rem; max-width: 24rem; font-size: 0.9em; }
-  .archway-reviews-section .archway-histogram-row { display: grid; grid-template-columns: 2.5rem 1fr 2.5rem; align-items: center; gap: 0.5rem; }
-  .archway-reviews-section .archway-histogram-bar {
-    height: 0.5rem; overflow: hidden; background: var(--ar-border, #E5E7EB);
-    border-radius: var(--ar-radius, 8px);
-  }
-  .archway-reviews-section .archway-histogram-bar > span { display: block; height: 100%; background: var(--ar-star, #F59E0B); }
-  .archway-reviews-section .archway-histogram-row > span:last-child { color: var(--ar-muted, #6B7280); text-align: end; }
-
   .archway-reviews-section .archway-media-strip { display: flex; gap: 0.5rem; overflow-x: auto; }
-  .archway-reviews-section .archway-media-strip img {
-    width: 4.5rem; height: 4.5rem; object-fit: cover; flex: none;
-    border-radius: var(--ar-radius, 8px);
-  }
+  .archway-reviews-section .archway-media-strip img { width: 4.5rem; height: 4.5rem; object-fit: cover; flex: none; border-radius: var(--ar-radius, 8px); }
 
   .archway-reviews-design-block { display: block; }
   .archway-reviews-design-note {
@@ -135,33 +112,24 @@
     border: 1px dashed var(--ar-border, #E5E7EB); border-radius: var(--ar-radius, 8px);
   }
 
-  .archway-reviews-tab {
-    position: fixed; top: 50%; z-index: 2147483000; padding: 0.6rem 0.9rem;
-    font-family: var(--ar-font, inherit); font-weight: 600; text-decoration: none;
-    color: var(--ar-bg, #FFFFFF) !important; background: var(--ar-accent, #111827);
-    writing-mode: vertical-rl;
-  }
-  .archway-reviews-tab[data-position="right"] {
-    right: 0; border-radius: var(--ar-radius, 8px) 0 0 var(--ar-radius, 8px); transform: translateY(-50%);
-  }
-  .archway-reviews-tab[data-position="left"] {
-    left: 0; border-radius: 0 var(--ar-radius, 8px) var(--ar-radius, 8px) 0; transform: translateY(-50%);
-  }
-
   archway-reviews:not(:defined),
   archway-reviews-carousel:not(:defined),
   archway-ugc-gallery:not(:defined),
   archway-all-reviews:not(:defined) { display: block; }
 </style>
-{%- assign public_key = block.settings.public_key | strip -%}
-{%- if request.design_mode and public_key == blank -%}
+{%- assign storefront_config = shop.metafields['$app:archway_reviews'].storefront_config.value -%}
+{%- assign public_key = block.settings.public_key | strip | default: storefront_config.publicKey | strip -%}
+{%- assign api_origin = block.settings.api_origin | strip | default: storefront_config.apiOrigin | strip -%}
+{%- assign archway_connected = true -%}
+{%- if public_key == blank or api_origin == blank -%}{%- assign archway_connected = false -%}{%- endif -%}
+{%- if request.design_mode and archway_connected == false -%}
   {%- comment -%}
     Theme Editor only. An app embed in <head> has no visible box, so a note on the body is the one
-    place a merchant sees that the key is missing. It is never written on the live storefront.
+    place a merchant sees that the key or origin is missing. It is never written on the live storefront.
   {%- endcomment -%}
   <style>
     body::before {
-      content: "Archway Reviews: add your public key in this app embed's settings. Until then the widgets stay as plain HTML.";
+      content: "Archway Reviews: add your public key and your Archway Reviews API origin in this app embed's settings. Until then the widgets stay as plain HTML and send no shopper data anywhere.";
       display: block; padding: 0.6rem 0.9rem; font: 600 0.85rem/1.4 system-ui, sans-serif;
       color: var(--ar-bg, #FFFFFF); background: var(--ar-accent, #111827);
     }
@@ -192,8 +160,12 @@
 {%- comment -%}json_lt and json_gt are the JSON escapes for "<" and ">", written as a backslash, "u", then the hex digits.{%- endcomment -%}
 {%- capture json_lt %}\u{{ '003c' }}{% endcapture -%}
 {%- capture json_gt %}\u{{ '003e' }}{% endcapture -%}
-{%- assign api_origin = block.settings.api_origin | strip | default: 'https://api.reviews.archwayai.com' -%}
-{%- assign tab_label = block.settings.floating_tab_label | strip | default: 'Reviews' -%}
+{%- assign raw_tab_label = block.settings.floating_tab_label | default: '' | strip -%}
+{%- if raw_tab_label == 'Reviews' or raw_tab_label == 'Customer reviews' or raw_tab_label == 'Verified reviews' or raw_tab_label == 'Product reviews' -%}
+  {%- assign tab_label = raw_tab_label -%}
+{%- else -%}
+  {%- assign tab_label = '' -%}
+{%- endif -%}
 {%- comment -%}
   font_family goes into a <style> tag, where HTML entities are not decoded and a stray ; { } < > ends
   the declaration, the rule or the tag. Drop those, quotes, parentheses, backslashes and slashes first.
@@ -253,18 +225,14 @@
   .archway-reviews-section .archway-review-original > div { margin-top: 0.5rem; padding-inline-start: 0.75rem; border-inline-start: 3px solid rgba(127, 127, 127, 0.4); display: grid; gap: 0.35rem; }
 
   .archway-reviews-section[dir="rtl"] { direction: rtl; }
-  .archway-reviews-section[dir="rtl"] .archway-reviews-date { margin-left: 0; margin-right: auto; }
-  .archway-reviews-section[dir="rtl"] .archway-reviews-histogram-count { text-align: left; }
-  .archway-reviews-section[dir="rtl"] .archway-reply,
-  .archway-reviews-section[dir="rtl"] .archway-answer { border-left: 0; padding-left: 0; border-right: 3px solid var(--archway-accent-color, #2c6ecb); padding-right: 0.75rem; }
-  .archway-reviews-section[dir="rtl"] .archway-attributes ul { padding-left: 0; padding-right: 1.25rem; }
 </style>
 
-{%- if block.settings.public_key != blank -%}
+{%- if archway_connected -%}
 <script type="application/json" id="archway-reviews-config">
   {
-    "publicKey": {{ block.settings.public_key | strip | json | replace: '<', json_lt | replace: '>', json_gt }},
+    "publicKey": {{ public_key | json | replace: '<', json_lt | replace: '>', json_gt }},
     "apiOrigin": {{ api_origin | json | replace: '<', json_lt | replace: '>', json_gt }},
+    "formsUrl": {{ 'archway-reviews-forms.js' | asset_url | json | replace: '<', json_lt | replace: '>', json_gt }},
     "theme": {{ block.settings.theme_mode | json | replace: '<', json_lt | replace: '>', json_gt }}
     {%- if block.settings.floating_tab_enabled -%},
     "floatingTab": {
@@ -275,99 +243,150 @@
   }
 </script>
 {%- endif -%}
-{%- comment -%}Widget chrome strings in the storefront locale. The elements read them with t().{%- endcomment -%}
-<script type="application/json" data-archway-i18n>
+{%- comment -%}
+  Widget chrome strings in the storefront locale. The elements read them with t(). Every value passes
+  `| json`; the one `<` / `>` guard on the whole capture covers them all, since keys hold neither.
+{%- endcomment -%}
+{%- capture archway_i18n -%}
 {
-  "reviews": {{ 'archway_reviews.widget.reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "stars_label": {{ 'archway_reviews.widget.stars_label' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "rating_breakdown": {{ 'archway_reviews.widget.rating_breakdown' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "star_one": {{ 'archway_reviews.widget.star_one' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "star_two": {{ 'archway_reviews.widget.star_two' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "star_three": {{ 'archway_reviews.widget.star_three' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "star_four": {{ 'archway_reviews.widget.star_four' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "star_five": {{ 'archway_reviews.widget.star_five' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "recent_reviews": {{ 'archway_reviews.widget.recent_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "recent_media": {{ 'archway_reviews.widget.recent_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_previous": {{ 'archway_reviews.widget.carousel_previous' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_next": {{ 'archway_reviews.widget.carousel_next' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_label": {{ 'archway_reviews.widget.carousel_label' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_role": {{ 'archway_reviews.widget.carousel_role' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_slide": {{ 'archway_reviews.widget.carousel_slide' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "carousel_position": {{ 'archway_reviews.widget.carousel_position' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "questions": {{ 'archway_reviews.widget.questions' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "write_review": {{ 'archway_reviews.widget.write_review' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "ask_question": {{ 'archway_reviews.widget.ask_question' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_asked": {{ 'archway_reviews.widget.qa_asked' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_date": {{ 'archway_reviews.widget.qa_date' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_anonymous": {{ 'archway_reviews.widget.qa_anonymous' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_store": {{ 'archway_reviews.widget.qa_store' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_none": {{ 'archway_reviews.widget.qa_none' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_unanswered": {{ 'archway_reviews.widget.qa_unanswered' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_load_error": {{ 'archway_reviews.widget.qa_load_error' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_body": {{ 'archway_reviews.widget.qa_body' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_public_hint": {{ 'archway_reviews.widget.qa_public_hint' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_name": {{ 'archway_reviews.widget.qa_name' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_name_hint": {{ 'archway_reviews.widget.qa_name_hint' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_email": {{ 'archway_reviews.widget.qa_email' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_email_hint": {{ 'archway_reviews.widget.qa_email_hint' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_submit": {{ 'archway_reviews.widget.qa_submit' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_cancel": {{ 'archway_reviews.widget.qa_cancel' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_required": {{ 'archway_reviews.widget.qa_required' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_short": {{ 'archway_reviews.widget.qa_short' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_email_error": {{ 'archway_reviews.widget.qa_email_error' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_conflict": {{ 'archway_reviews.widget.qa_conflict' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_invalid": {{ 'archway_reviews.widget.qa_invalid' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_retry": {{ 'archway_reviews.widget.qa_retry' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "qa_received": {{ 'archway_reviews.widget.qa_received' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "verified_buyer": {{ 'archway_reviews.widget.verified_buyer' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "note_verified": {{ 'archway_reviews.widget.note_verified' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "note_insider": {{ 'archway_reviews.widget.note_insider' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "note_incentive": {{ 'archway_reviews.widget.note_incentive' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "employee": {{ 'archway_reviews.widget.employee' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "affiliate": {{ 'archway_reviews.widget.affiliate' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sample": {{ 'archway_reviews.widget.sample' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "helpful": {{ 'archway_reviews.widget.helpful' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report": {{ 'archway_reviews.widget.report' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_load_error": {{ 'archway_reviews.widget.report_load_error' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_prompt": {{ 'archway_reviews.widget.report_prompt' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_submit": {{ 'archway_reviews.widget.report_submit' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_group": {{ 'archway_reviews.widget.report_group' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_sent": {{ 'archway_reviews.widget.report_sent' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_error": {{ 'archway_reviews.widget.report_error' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_spam": {{ 'archway_reviews.widget.report_spam' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_abusive": {{ 'archway_reviews.widget.report_abusive' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_personal_info": {{ 'archway_reviews.widget.report_personal_info' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_fake": {{ 'archway_reviews.widget.report_fake' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "report_unrelated": {{ 'archway_reviews.widget.report_unrelated' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "show_original": {{ 'archway_reviews.widget.show_original' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "translate": {{ 'archway_reviews.widget.translate' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "ai_topics": {{ 'archway_reviews.widget.ai_topics' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "ai_summary": {{ 'archway_reviews.widget.ai_summary' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "show_more": {{ 'archway_reviews.widget.show_more' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "search_placeholder": {{ 'archway_reviews.widget.search_placeholder' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "customer_reviews": {{ 'archway_reviews.widget.customer_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "search_hint": {{ 'archway_reviews.widget.search_hint' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "filter_reviews": {{ 'archway_reviews.widget.filter_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_reviews": {{ 'archway_reviews.widget.sort_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_most_recent": {{ 'archway_reviews.widget.sort_most_recent' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_most_helpful": {{ 'archway_reviews.widget.sort_most_helpful' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_highest_rating": {{ 'archway_reviews.widget.sort_highest_rating' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_lowest_rating": {{ 'archway_reviews.widget.sort_lowest_rating' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "sort_with_media": {{ 'archway_reviews.widget.sort_with_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "with_media": {{ 'archway_reviews.widget.with_media' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "verified_only": {{ 'archway_reviews.widget.verified_only' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "all_variants": {{ 'archway_reviews.widget.all_variants' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "all": {{ 'archway_reviews.widget.all' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "clear_filters": {{ 'archway_reviews.widget.clear_filters' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "no_matches": {{ 'archway_reviews.widget.no_matches' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "attribute_limit": {{ 'archway_reviews.widget.attribute_limit' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "remove_filter": {{ 'archway_reviews.widget.remove_filter' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "filter_by": {{ 'archway_reviews.widget.filter_by' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "free_product": {{ 'archway_reviews.widget.free_product' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "store_response": {{ 'archway_reviews.widget.store_response' | t | json | replace: '<', json_lt | replace: '>', json_gt }},
-  "no_reviews": {{ 'archway_reviews.widget.no_reviews' | t | json | replace: '<', json_lt | replace: '>', json_gt }}
+  "reviews": {{ 'archway_reviews.widget.reviews' | t | json }},
+  "stars_label": {{ 'archway_reviews.widget.stars_label' | t | json }},
+  "rating_breakdown": {{ 'archway_reviews.widget.rating_breakdown' | t | json }},
+  "star_one": {{ 'archway_reviews.widget.star_one' | t | json }},
+  "star_two": {{ 'archway_reviews.widget.star_two' | t | json }},
+  "star_three": {{ 'archway_reviews.widget.star_three' | t | json }},
+  "star_four": {{ 'archway_reviews.widget.star_four' | t | json }},
+  "star_five": {{ 'archway_reviews.widget.star_five' | t | json }},
+  "recent_reviews": {{ 'archway_reviews.widget.recent_reviews' | t | json }},
+  "recent_media": {{ 'archway_reviews.widget.recent_media' | t | json }},
+  "carousel_previous": {{ 'archway_reviews.widget.carousel_previous' | t | json }},
+  "carousel_next": {{ 'archway_reviews.widget.carousel_next' | t | json }},
+  "carousel_label": {{ 'archway_reviews.widget.carousel_label' | t | json }},
+  "carousel_role": {{ 'archway_reviews.widget.carousel_role' | t | json }},
+  "carousel_slide": {{ 'archway_reviews.widget.carousel_slide' | t | json }},
+  "carousel_position": {{ 'archway_reviews.widget.carousel_position' | t | json }},
+  "questions": {{ 'archway_reviews.widget.questions' | t | json }},
+  "write_review": {{ 'archway_reviews.widget.write_review' | t | json }},
+  "ask_question": {{ 'archway_reviews.widget.ask_question' | t | json }},
+  "qa_asked": {{ 'archway_reviews.widget.qa_asked' | t | json }},
+  "qa_date": {{ 'archway_reviews.widget.qa_date' | t | json }},
+  "qa_anonymous": {{ 'archway_reviews.widget.qa_anonymous' | t | json }},
+  "qa_store": {{ 'archway_reviews.widget.qa_store' | t | json }},
+  "qa_none": {{ 'archway_reviews.widget.qa_none' | t | json }},
+  "qa_unanswered": {{ 'archway_reviews.widget.qa_unanswered' | t | json }},
+  "qa_load_error": {{ 'archway_reviews.widget.qa_load_error' | t | json }},
+  "qa_body": {{ 'archway_reviews.widget.qa_body' | t | json }},
+  "qa_public_hint": {{ 'archway_reviews.widget.qa_public_hint' | t | json }},
+  "qa_name": {{ 'archway_reviews.widget.qa_name' | t | json }},
+  "qa_name_hint": {{ 'archway_reviews.widget.qa_name_hint' | t | json }},
+  "qa_email": {{ 'archway_reviews.widget.qa_email' | t | json }},
+  "qa_email_hint": {{ 'archway_reviews.widget.qa_email_hint' | t | json }},
+  "qa_submit": {{ 'archway_reviews.widget.qa_submit' | t | json }},
+  "qa_cancel": {{ 'archway_reviews.widget.qa_cancel' | t | json }},
+  "qa_required": {{ 'archway_reviews.widget.qa_required' | t | json }},
+  "qa_short": {{ 'archway_reviews.widget.qa_short' | t | json }},
+  "qa_email_error": {{ 'archway_reviews.widget.qa_email_error' | t | json }},
+  "qa_conflict": {{ 'archway_reviews.widget.qa_conflict' | t | json }},
+  "qa_invalid": {{ 'archway_reviews.widget.qa_invalid' | t | json }},
+  "qa_retry": {{ 'archway_reviews.widget.qa_retry' | t | json }},
+  "qa_received": {{ 'archway_reviews.widget.qa_received' | t | json }},
+  "verified_buyer": {{ 'archway_reviews.widget.verified_buyer' | t | json }},
+  "note_verified": {{ 'archway_reviews.widget.note_verified' | t | json }},
+  "note_insider": {{ 'archway_reviews.widget.note_insider' | t | json }},
+  "note_incentive": {{ 'archway_reviews.widget.note_incentive' | t | json }},
+  "employee": {{ 'archway_reviews.widget.employee' | t | json }},
+  "affiliate": {{ 'archway_reviews.widget.affiliate' | t | json }},
+  "sample": {{ 'archway_reviews.widget.sample' | t | json }},
+  "helpful": {{ 'archway_reviews.widget.helpful' | t | json }},
+  "report": {{ 'archway_reviews.widget.report' | t | json }},
+  "report_load_error": {{ 'archway_reviews.widget.report_load_error' | t | json }},
+  "report_prompt": {{ 'archway_reviews.widget.report_prompt' | t | json }},
+  "report_submit": {{ 'archway_reviews.widget.report_submit' | t | json }},
+  "report_group": {{ 'archway_reviews.widget.report_group' | t | json }},
+  "report_sent": {{ 'archway_reviews.widget.report_sent' | t | json }},
+  "report_error": {{ 'archway_reviews.widget.report_error' | t | json }},
+  "report_spam": {{ 'archway_reviews.widget.report_spam' | t | json }},
+  "report_abusive": {{ 'archway_reviews.widget.report_abusive' | t | json }},
+  "report_personal_info": {{ 'archway_reviews.widget.report_personal_info' | t | json }},
+  "report_fake": {{ 'archway_reviews.widget.report_fake' | t | json }},
+  "report_unrelated": {{ 'archway_reviews.widget.report_unrelated' | t | json }},
+  "show_original": {{ 'archway_reviews.widget.show_original' | t | json }},
+  "translate": {{ 'archway_reviews.widget.translate' | t | json }},
+  "ai_topics": {{ 'archway_reviews.widget.ai_topics' | t | json }},
+  "ai_summary": {{ 'archway_reviews.widget.ai_summary' | t | json }},
+  "show_more": {{ 'archway_reviews.widget.show_more' | t | json }},
+  "search_placeholder": {{ 'archway_reviews.widget.search_placeholder' | t | json }},
+  "customer_reviews": {{ 'archway_reviews.widget.customer_reviews' | t | json }},
+  "search_hint": {{ 'archway_reviews.widget.search_hint' | t | json }},
+  "filter_reviews": {{ 'archway_reviews.widget.filter_reviews' | t | json }},
+  "sort_reviews": {{ 'archway_reviews.widget.sort_reviews' | t | json }},
+  "sort_most_recent": {{ 'archway_reviews.widget.sort_most_recent' | t | json }},
+  "sort_most_helpful": {{ 'archway_reviews.widget.sort_most_helpful' | t | json }},
+  "sort_highest_rating": {{ 'archway_reviews.widget.sort_highest_rating' | t | json }},
+  "sort_lowest_rating": {{ 'archway_reviews.widget.sort_lowest_rating' | t | json }},
+  "sort_with_media": {{ 'archway_reviews.widget.sort_with_media' | t | json }},
+  "with_media": {{ 'archway_reviews.widget.with_media' | t | json }},
+  "verified_only": {{ 'archway_reviews.widget.verified_only' | t | json }},
+  "all_variants": {{ 'archway_reviews.widget.all_variants' | t | json }},
+  "all": {{ 'archway_reviews.widget.all' | t | json }},
+  "clear_filters": {{ 'archway_reviews.widget.clear_filters' | t | json }},
+  "no_matches": {{ 'archway_reviews.widget.no_matches' | t | json }},
+  "attribute_limit": {{ 'archway_reviews.widget.attribute_limit' | t | json }},
+  "remove_filter": {{ 'archway_reviews.widget.remove_filter' | t | json }},
+  "filter_by": {{ 'archway_reviews.widget.filter_by' | t | json }},
+  "free_product": {{ 'archway_reviews.widget.free_product' | t | json }},
+  "store_response": {{ 'archway_reviews.widget.store_response' | t | json }},
+  "no_reviews": {{ 'archway_reviews.widget.no_reviews' | t | json }},
+  "product_reviews": {{ 'archway_reviews.widget.product_reviews' | t | json }},
+  "store_reviews": {{ 'archway_reviews.widget.store_reviews' | t | json }},
+  "loading_reviews": {{ 'archway_reviews.widget.loading_reviews' | t | json }},
+  "load_error": {{ 'archway_reviews.widget.load_error' | t | json }},
+  "try_again": {{ 'archway_reviews.widget.try_again' | t | json }},
+  "close": {{ 'archway_reviews.widget.close' | t | json }},
+  "previous": {{ 'archway_reviews.widget.previous' | t | json }},
+  "next": {{ 'archway_reviews.widget.next' | t | json }},
+  "helpful_yes": {{ 'archway_reviews.widget.helpful_yes' | t | json }},
+  "helpful_no": {{ 'archway_reviews.widget.helpful_no' | t | json }},
+  "video_unsupported": {{ 'archway_reviews.widget.video_unsupported' | t | json }},
+  "open_video": {{ 'archway_reviews.widget.open_video' | t | json }},
+  "family_reviews": {{ 'archway_reviews.widget.family_reviews' | t | json }},
+  "wr_rating": {{ 'archway_reviews.widget.wr_rating' | t | json }},
+  "wr_headline": {{ 'archway_reviews.widget.wr_headline' | t | json }},
+  "wr_body": {{ 'archway_reviews.widget.wr_body' | t | json }},
+  "wr_name": {{ 'archway_reviews.widget.wr_name' | t | json }},
+  "wr_email": {{ 'archway_reviews.widget.wr_email' | t | json }},
+  "wr_email_hint": {{ 'archway_reviews.widget.wr_email_hint' | t | json }},
+  "wr_media": {{ 'archway_reviews.widget.wr_media' | t | json }},
+  "wr_choose": {{ 'archway_reviews.widget.wr_choose' | t | json }},
+  "wr_submit": {{ 'archway_reviews.widget.wr_submit' | t | json }},
+  "wr_thanks": {{ 'archway_reviews.widget.wr_thanks' | t | json }},
+  "wr_live": {{ 'archway_reviews.widget.wr_live' | t | json }},
+  "wr_pending": {{ 'archway_reviews.widget.wr_pending' | t | json }},
+  "wr_error": {{ 'archway_reviews.widget.wr_error' | t | json }},
+  "ai_none": {{ 'archway_reviews.widget.ai_none' | t | json }},
+  "ai_likes": {{ 'archway_reviews.widget.ai_likes' | t | json }},
+  "ai_consider": {{ 'archway_reviews.widget.ai_consider' | t | json }},
+  "wr_load_error": {{ 'archway_reviews.widget.wr_load_error' | t | json }},
+  "family_error": {{ 'archway_reviews.widget.family_error' | t | json }},
+  "topic_positive": {{ 'archway_reviews.widget.topic_positive' | t | json }},
+  "topic_mixed": {{ 'archway_reviews.widget.topic_mixed' | t | json }},
+  "topic_negative": {{ 'archway_reviews.widget.topic_negative' | t | json }},
+  "vote_yes_label": {{ 'archway_reviews.widget.vote_yes_label' | t | json }},
+  "vote_no_label": {{ 'archway_reviews.widget.vote_no_label' | t | json }},
+  "translated_from": {{ 'archway_reviews.widget.translated_from' | t | json }},
+  "lightbox_label": {{ 'archway_reviews.widget.lightbox_label' | t | json }},
+  "photo_from": {{ 'archway_reviews.widget.photo_from' | t | json }},
+  "video_from": {{ 'archway_reviews.widget.video_from' | t | json }},
+  "photo_unavailable": {{ 'archway_reviews.widget.photo_unavailable' | t | json }},
+  "wr_need_rating": {{ 'archway_reviews.widget.wr_need_rating' | t | json }},
+  "wr_need_body": {{ 'archway_reviews.widget.wr_need_body' | t | json }},
+  "wr_need_name": {{ 'archway_reviews.widget.wr_need_name' | t | json }},
+  "wr_need_email": {{ 'archway_reviews.widget.wr_need_email' | t | json }},
+  "wr_need_answer": {{ 'archway_reviews.widget.wr_need_answer' | t | json }},
+  "wr_remove": {{ 'archway_reviews.widget.wr_remove' | t | json }}
 }
-</script>
+{%- endcapture -%}
+<script type="application/json" data-archway-i18n>{{ archway_i18n | replace: '<', json_lt | replace: '>', json_gt }}</script>
 <script src="{{ 'archway-reviews.js' | asset_url }}" defer></script>
 
 {% schema %}
@@ -386,8 +405,7 @@
       "type": "text",
       "id": "api_origin",
       "label": "t:settings.api_origin.label",
-      "info": "t:settings.api_origin.info",
-      "default": "https://api.reviews.archwayai.com"
+      "info": "t:settings.api_origin.info"
     },
     { "type": "header", "content": "t:settings.header_appearance.content" },
     {
@@ -490,10 +508,17 @@
       "default": "right"
     },
     {
-      "type": "text",
+      "type": "select",
       "id": "floating_tab_label",
       "label": "t:settings.floating_tab_label.label",
-      "default": "Reviews"
+      "default": "",
+      "options": [
+        { "value": "", "label": "t:settings.floating_tab_label.options__1.label" },
+        { "value": "Reviews", "label": "t:settings.floating_tab_label.options__2.label" },
+        { "value": "Customer reviews", "label": "t:settings.floating_tab_label.options__3.label" },
+        { "value": "Verified reviews", "label": "t:settings.floating_tab_label.options__4.label" },
+        { "value": "Product reviews", "label": "t:settings.floating_tab_label.options__5.label" }
+      ]
     }
   ]
 }

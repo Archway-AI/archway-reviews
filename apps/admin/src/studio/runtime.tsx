@@ -13,6 +13,7 @@ import {
 import { Button } from "@archwayai/ui";
 import { canonicalId } from "../../../../src/domain/uuid.ts";
 import {
+  type ActorRole,
   type AdminSetupStatus,
   hasSetupTenant,
   isAdminSetupStatus,
@@ -308,6 +309,17 @@ export function useStudio(): StudioState {
 export function useSetupCounts(): AdminSetupStatus["counts"] | null {
   const { setup } = useStudio();
   return setup.status === "ready" ? setup.data.counts : null;
+}
+
+/**
+ * The signed-in operator's role from setup status. `locked` is true only when the API says the
+ * operator is a moderator: an older API that sends no role keeps lead controls on, and the API
+ * still refuses what the role may not do.
+ */
+export function useLeadOnly(): { readonly role: ActorRole | null; readonly locked: boolean } {
+  const { setup } = useStudio();
+  const role = setup.status === "ready" ? (setup.data.actorRole ?? null) : null;
+  return { role, locked: role === "moderator" };
 }
 
 export function StudioProvider(props: {
@@ -675,6 +687,11 @@ export function describeError(error: unknown): ErrorCopy {
       return {
         title: "Choose a store first",
         description: "Pick the store for this workspace in Archway Console, then reload.",
+      };
+    if (error.code === "DESTRUCTIVE_NOT_AUTHORIZED")
+      return {
+        title: "Confirm the removals first",
+        description: "This change removes settings. Tick the confirmation and apply again.",
       };
     if (error.code === "actor_not_allowed" || error.status === 403)
       return {

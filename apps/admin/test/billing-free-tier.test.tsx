@@ -145,7 +145,10 @@ it.each(cases)(
         period === "monthly" ? "Monthly" : "Annual",
       );
       if (planTier === "enterprise") {
-        expect(panel.querySelector("a")?.textContent).toContain("Contact sales");
+        expect(panel.querySelector("[data-billing-contact-sales]")?.textContent).toContain(
+          "custom contract",
+        );
+        expect(panel.querySelector("a")).toBeNull();
         expect(panel.querySelector('button[type="submit"]')).toBeNull();
       } else {
         const submit = byText(

@@ -213,8 +213,8 @@ describe("WidgetsView", () => {
 
   it("escapes single quotes in the embed snippet and strips trailing slashes in the loader snippet", () => {
     expect(buildEmbedSnippet("pk_'<test>", 10)).toContain("&#39;&lt;test&gt;");
-    expect(buildHydrationSnippet("https://ms-pilot-reviews-api.archwayai.com/")).toContain(
-      'apiOrigin: "https://ms-pilot-reviews-api.archwayai.com"',
+    expect(buildHydrationSnippet("https://reviews-api.example.com/")).toContain(
+      'apiOrigin: "https://reviews-api.example.com"',
     );
   });
 

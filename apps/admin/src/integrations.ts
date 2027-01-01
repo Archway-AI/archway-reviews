@@ -79,18 +79,31 @@ export type FlowActionHandle = (typeof FLOW_ACTION_HANDLES)[number];
 export const FLOW_ACTION_RUN_STATUSES = ["running", "completed", "accepted", "rejected"] as const;
 
 export const LOW_RATING_MAX = 2;
+export const LOW_RATING_MAX_CHOICES = [1, 2, 3] as const;
 
 export const HELPDESK_FTC_REMINDER =
   "FTC 16 CFR 465 reminder: Do not offer incentives to alter or remove reviews. Help the customer; the review stays as written.";
 
+const HELPDESK_ROUTING_V1_KEYS = {
+  triggerOn: "trigger_on",
+  triggers: "triggers",
+  lowRatingMax: "low_rating_max",
+} as const;
+
 /** Config v1 (snake_case) key of each settings field. */
 export const INTEGRATION_SETTINGS_V1_KEYS = {
   klaviyo: { syncProfileAttributes: "sync_profile_attributes" },
-  archway_helpdesk: { triggerOn: "trigger_on", endpointUrl: "endpoint_url" },
-  gorgias: { triggerOn: "trigger_on", account: "account", apiUserEmail: "api_user_email" },
-  zendesk: { triggerOn: "trigger_on", subdomain: "subdomain", apiUserEmail: "api_user_email" },
+  archway_helpdesk: { ...HELPDESK_ROUTING_V1_KEYS, endpointUrl: "endpoint_url" },
+  gorgias: { ...HELPDESK_ROUTING_V1_KEYS, account: "account", apiUserEmail: "api_user_email" },
+  zendesk: { ...HELPDESK_ROUTING_V1_KEYS, subdomain: "subdomain", apiUserEmail: "api_user_email" },
   loyalty: { provider: "provider", endpointUrl: "endpoint_url" },
 } as const;
+
+/** Loyalty providers with a native award API: their connector may leave the address empty. */
+export const NATIVE_API_LOYALTY_PROVIDERS = [
+  "smile",
+  "loyaltylion",
+] as const satisfies readonly LoyaltyProvider[];
 
 export const INTEGRATION_CREDENTIAL_LABELS: Readonly<Record<IntegrationKind, string>> = {
   klaviyo: "Klaviyo private API key",
@@ -160,10 +173,28 @@ export function validateIntegrationSettings<K extends IntegrationKind>(
   const check = (key: string, message: string | null) => {
     if (message !== null) errors[key] = message;
   };
-  const trigger = () => {
-    if (!(HELPDESK_TRIGGERS as readonly unknown[]).includes(raw.triggerOn)) {
-      errors.triggerOn = "Choose when tickets are created.";
-    }
+  const isTrigger = (value: unknown) => (HELPDESK_TRIGGERS as readonly unknown[]).includes(value);
+  // `triggers` and `lowRatingMax` have no form field yet; they pass through so a save keeps them.
+  const routing = () => {
+    if (!isTrigger(raw.triggerOn)) errors.triggerOn = "Choose when tickets are created.";
+    const { triggers, lowRatingMax } = raw;
+    if (
+      triggers !== undefined &&
+      !(Array.isArray(triggers) && triggers.length > 0 && triggers.every(isTrigger))
+    )
+      errors.triggers = "Choose when tickets are created.";
+    if (
+      lowRatingMax !== undefined &&
+      !(LOW_RATING_MAX_CHOICES as readonly unknown[]).includes(lowRatingMax)
+    )
+      errors.lowRatingMax = "Choose 1, 2 or 3.";
+    return {
+      triggerOn: raw.triggerOn,
+      ...(Array.isArray(triggers)
+        ? { triggers: HELPDESK_TRIGGERS.filter((trigger) => triggers.includes(trigger)) }
+        : {}),
+      ...(lowRatingMax !== undefined ? { lowRatingMax } : {}),
+    };
   };
   let settings: unknown;
   switch (kind) {
@@ -174,26 +205,23 @@ export function validateIntegrationSettings<K extends IntegrationKind>(
       settings = { syncProfileAttributes: raw.syncProfileAttributes };
       break;
     case "archway_helpdesk":
-      trigger();
+      settings = { ...routing(), endpointUrl: text("endpointUrl") };
       check("endpointUrl", httpsUrlError(text("endpointUrl")));
-      settings = { triggerOn: raw.triggerOn, endpointUrl: text("endpointUrl") };
       break;
     case "gorgias":
-      trigger();
       check("account", subdomainError(text("account"), "Gorgias account name"));
       check("apiUserEmail", emailError(text("apiUserEmail")));
       settings = {
-        triggerOn: raw.triggerOn,
+        ...routing(),
         account: text("account").toLowerCase(),
         apiUserEmail: text("apiUserEmail").trim(),
       };
       break;
     case "zendesk":
-      trigger();
       check("subdomain", subdomainError(text("subdomain"), "Zendesk subdomain"));
       check("apiUserEmail", emailError(text("apiUserEmail")));
       settings = {
-        triggerOn: raw.triggerOn,
+        ...routing(),
         subdomain: text("subdomain").toLowerCase(),
         apiUserEmail: text("apiUserEmail").trim(),
       };
@@ -201,6 +229,13 @@ export function validateIntegrationSettings<K extends IntegrationKind>(
     case "loyalty":
       if (!(LOYALTY_PROVIDERS as readonly unknown[]).includes(raw.provider)) {
         errors.provider = "Choose your loyalty provider.";
+      }
+      if (
+        text("endpointUrl") === "" &&
+        (NATIVE_API_LOYALTY_PROVIDERS as readonly unknown[]).includes(raw.provider)
+      ) {
+        settings = { provider: raw.provider, endpointUrl: null };
+        break;
       }
       check("endpointUrl", httpsUrlError(text("endpointUrl")));
       settings = { provider: raw.provider, endpointUrl: text("endpointUrl") };

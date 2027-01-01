@@ -9,7 +9,7 @@ import {
 } from "../domain/qa-and-ai.ts";
 import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
-import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIps } from "./pinned-https.ts";
 import { normalizeLanguageTag } from "../domain/locales.ts";
 import type { DraftProvider, DraftReview, SummarizeProvider } from "./qa-and-ai.ts";
 import type { TranslateProvider, TranslationRequest } from "./translation.ts";
@@ -165,8 +165,8 @@ export function createPinnedAiFetch(
       ? await untilAborted(() => resolveHostIps(hostname), signal)
       : await resolveHostIps(hostname);
     if (signal?.aborted) throw new AiProviderError("transport_failed");
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) throw new AiProviderError("transport_failed");
+    const pinnedIps = selectPinnedIps(ips);
+    if (!pinnedIps?.length) throw new AiProviderError("transport_failed");
     const body = typeof init.body === "string" ? init.body : "";
     return new Promise<Response>((resolve, reject) => {
       const outgoing = request(
@@ -183,7 +183,7 @@ export function createPinnedAiFetch(
             "content-length": String(Buffer.byteLength(body, "utf8")),
           },
           agent: false,
-          lookup: pinnedLookup(pinnedIp),
+          lookup: pinnedLookup(pinnedIps),
           ...(signal ? { signal } : {}),
         },
         (response) => {

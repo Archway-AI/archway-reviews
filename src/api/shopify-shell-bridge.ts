@@ -1,6 +1,6 @@
 /**
- * Dedicated server-to-server lifecycle and GDPR bridge for the flagship Shopify App
- * (`https://growthkit.archwayai.com`). Uses its own shared secret (`REVIEWS_SHOPIFY_SHELL_SECRET`),
+ * Dedicated server-to-server lifecycle and GDPR bridge for the flagship Shopify App.
+ * Uses its own shared secret (`REVIEWS_SHOPIFY_SHELL_SECRET`),
  * never sharing the flagship app's `SHOPIFY_API_SECRET`.
  *
  * Signature format matches the Estate shell bridge transport:
@@ -12,8 +12,10 @@ import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { executeCustomerRedaction } from "../service/customer-redaction.ts";
+import { compileCustomerDataExport } from "../service/host-bridge.ts";
 import type { AttributionService } from "../service/attribution.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -35,6 +37,8 @@ import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import type { ReplayNonceStore } from "../store/replay-nonces.ts";
+import { createMemoryReplayNonceStore } from "./console-auth.ts";
 
 export const REVIEWS_SHOPIFY_SHELL_CONTEXT = "reviews-shopify-shell-v1";
 export const REVIEWS_SHOPIFY_SHELL_PREFIX = "/v1/host/shopify/shell";
@@ -51,7 +55,6 @@ export type ReviewsShopifyShellOrderTopic = (typeof REVIEWS_SHOPIFY_SHELL_ORDER_
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_ORDER_EVENT_BODY_BYTES = 256 * 1024;
 const TOLERANCE_SECONDS = 300;
-const MAX_NONCES = 50_000;
 const MAX_ORDERS = 10_000;
 const TIMESTAMP_RE = /^\d{1,12}$/;
 const NONCE_RE = /^[a-f0-9]{32,128}$/;
@@ -108,6 +111,12 @@ export interface ShopifyShellBridgeHandlerDeps {
   >;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly deleteHostGrant?: (tenantId: string) => Promise<boolean>;
+  /** Rejects a replayed signature across processes. Defaults to this process's memory. */
+  readonly replayNonceStore?: ReplayNonceStore;
+  /** Matches a customer by email HMAC in data requests and redactions. */
+  readonly keyring?: Keyring;
+  /** Matches a customer's mail and SMS opt-outs, which are keyed by sender hashes. */
+  readonly senderHmacSecret?: string;
 }
 
 function respond(status: number, body: unknown): Response {
@@ -238,7 +247,7 @@ async function bindShopIdIfDefault(
 export function createShopifyShellBridgeHandler(
   deps: ShopifyShellBridgeHandlerDeps,
 ): (request: Request) => Promise<Response> {
-  const usedSignatures = new Map<string, number>();
+  const replayNonces = deps.replayNonceStore ?? createMemoryReplayNonceStore(deps.clock);
 
   return async (request) => {
     if (request.method !== "POST") return respond(405, { error: "method_not_allowed" });
@@ -290,14 +299,14 @@ export function createShopifyShellBridgeHandler(
       return respond(401, { error: "invalid_signature" });
     }
 
-    for (const [seenSig, expiresAt] of usedSignatures) {
-      if (expiresAt > nowSec && usedSignatures.size < MAX_NONCES) break;
-      usedSignatures.delete(seenSig);
+    const replayExpiresAt = new Date((nowSec + 2 * TOLERANCE_SECONDS) * 1000);
+    let first: boolean;
+    try {
+      first = await replayNonces.claim("shopify-shell", signature, replayExpiresAt);
+    } catch {
+      return respond(503, { error: "nonce_store_unavailable" });
     }
-    if (usedSignatures.has(signature)) {
-      return respond(401, { error: "replayed_request" });
-    }
-    usedSignatures.set(signature, nowSec + 2 * TOLERANCE_SECONDS);
+    if (!first) return respond(401, { error: "replayed_request" });
 
     let parsed: unknown;
     try {
@@ -480,35 +489,21 @@ export function createShopifyShellBridgeHandler(
 
     // action === "data-request"
     const customerId = parseCustomerId(parsed.customerId);
-    if (!customerId) return respond(400, { error: "invalid_request" });
+    const email = parseOptionalEmail(parsed.email);
+    const ordersRequested =
+      parsed.ordersRequested === undefined ? [] : parseOrdersToRedact(parsed.ordersRequested);
+    if (!customerId || email === null || !ordersRequested) {
+      return respond(400, { error: "invalid_request" });
+    }
     const tenantId = await resolveTenantId(deps.pool, identity.shopId, identity.shopDomain);
     if (!tenantId) return respond(200, { status: "skipped_unknown_shop", reviews: [] });
     await bindShopIdIfDefault(deps.pool, tenantId, identity.shopId, deps.clock.now());
-    const reviews = await withTenantTransaction(deps.pool, tenantId, async (db) => {
-      const res = await db.query(
-        `select
-           r.id,
-           r.product_id as "productId",
-           r.order_id as "orderId",
-           r.state,
-           r.author_display_name as "authorDisplayName",
-           r.submitted_at as "submittedAt",
-           v.rating,
-           v.title,
-           v.body
-         from review r
-         join review_revision v
-           on v.tenant_id = r.tenant_id
-          and v.review_id = r.id
-          and v.n = r.current_revision
-         where r.tenant_id = $1
-           and r.author_customer_id = $2
-           and r.state <> 'erased'
-         order by r.submitted_at asc, r.id asc`,
-        [tenantId, customerId],
-      );
-      return res.rows;
+    const dataExport = await compileCustomerDataExport(deps, {
+      tenantId,
+      customerId,
+      ordersRequested,
+      email: email ?? null,
     });
-    return respond(200, { status: "ok", tenantId, reviews });
+    return respond(200, { status: "ok", ...dataExport });
   };
 }

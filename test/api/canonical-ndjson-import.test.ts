@@ -751,7 +751,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       // 4: invalid source_system for review
       JSON.stringify({
         ...reviewRecord({ external_id: "rev_bad_src", reviewer_email: secretEmail }),
-        source_system: "judgeme",
+        source_system: "trustpilot",
       }),
       // 5: nullableJsonObject rejecting array
       JSON.stringify({

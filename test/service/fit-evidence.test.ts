@@ -14,6 +14,8 @@ const sample = (n: number) =>
     body: i < n ? "Runs narrow. The toe box is narrow." : "Love the color.",
   }));
 
+const domainOf = (value: object) => (value as { domain?: string }).domain;
+
 describe("Width evidence", () => {
   it.each(["shopify", "commerce"] as const)(
     "cites only the accessible published revision through edits, removal and uninstall on %s",
@@ -108,6 +110,25 @@ describe("Width evidence", () => {
       }
     },
   );
+  it("labels width evidence as footwear and cites only samples that show footwear evidence", () => {
+    const end = Date.UTC(2026, 10, 11);
+    const shoes = compareFit(fitWindow(sample(12), end), fitWindow(sample(3), end - FIT_PERIOD));
+    expect(domainOf(shoes)).toBe("footwear");
+    expect(shoes.current.citations.every((c) => domainOf(c) === "footwear")).toBe(true);
+
+    const rugs = Array.from({ length: 10 }, (_, i) => ({
+      id: String(i),
+      revision: 1,
+      body: "The runner is narrow and the hallway is wide.",
+    }));
+    const generic = compareFit(fitWindow(rugs, end), fitWindow(rugs, end - FIT_PERIOD));
+    expect(domainOf(generic)).toBe("footwear");
+    expect(generic.current).toMatchObject({ sampled: 10, matched: 0, citations: [] });
+    expect(generic.previous).toMatchObject({ matched: 0, citations: [] });
+
+    const withFit = fitWindow([...rugs, { id: "s", revision: 1, body: "Runs narrow." }], end);
+    expect(withFit).toMatchObject({ matched: 1, citations: [{ reviewId: "s", signal: "narrow" }] });
+  });
   it("compares equal periods with distinct reviews and no assumptions from star ratings", () => {
     const end = Date.UTC(2026, 10, 11);
     const result = compareFit(fitWindow(sample(12), end), fitWindow(sample(3), end - FIT_PERIOD));

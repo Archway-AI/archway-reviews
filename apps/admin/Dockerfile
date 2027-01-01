@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
-FROM node:24-slim AS workspace
+FROM node:24.11-slim AS workspace
 WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@10.34.7 --activate
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
+RUN npm install --global --ignore-scripts pnpm@10.34.7
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc tsconfig.json ./
 COPY apps/admin/package.json apps/admin/package.json
 COPY packages/reviews-widgets/package.json packages/reviews-widgets/package.json
 
@@ -18,7 +18,7 @@ FROM workspace AS prod-deps
 RUN --mount=type=cache,id=pnpm-reviews,target=/pnpm/store \
   pnpm --store-dir=/pnpm/store install --frozen-lockfile --ignore-scripts --prod --filter @archway-ai/reviews-admin...
 
-FROM node:24-slim AS runtime
+FROM node:24.11-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production PORT=4420
 COPY package.json pnpm-workspace.yaml console-app.manifest.json ./

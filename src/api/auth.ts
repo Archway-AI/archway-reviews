@@ -14,12 +14,13 @@ import {
   verifyAdminS2SRequest,
   type ProtectedResourceConfig,
 } from "../domain/s2s-auth.ts";
+import type { ReplayNonceStore } from "../store/replay-nonces.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import {
   authFailure,
   createConsoleOidcVerifier,
   createConsoleS2sAuthenticator,
-  createMemoryNonceStore,
+  createMemoryReplayNonceStore,
   extractBearerToken,
   hasConsoleS2sCredential,
   JWKS_MAX_BYTES,
@@ -32,7 +33,6 @@ import {
   type ConsoleOidcConfig,
   type ConsoleOidcVerifierOptions,
   type ConsoleS2sOptions,
-  type S2sNonceStore,
 } from "./console-auth.ts";
 
 interface OAuthOptions {
@@ -48,7 +48,8 @@ interface AdminOptions {
   readonly clock: Clock;
   readonly adminHmacSecret?: string;
   readonly maxSkewSeconds?: number;
-  readonly adminNonceStore?: S2sNonceStore;
+  /** Shared by admin HMAC and Console S2S nonces. Defaults to this process's memory. */
+  readonly replayNonceStore?: ReplayNonceStore;
   readonly oauth?: OAuthOptions;
   readonly consoleOidc?: ConsoleOidcConfig;
   readonly consoleOidcOptions?: Omit<ConsoleOidcVerifierOptions, "clock">;
@@ -57,15 +58,36 @@ interface AdminOptions {
   readonly shopifyAdmin?: ShopifyAdminOptions;
 }
 
+type ShopifyStaffRole = "moderator" | "lead";
+
 interface ShopifyAdminOptions {
   readonly clientId: string;
   readonly clientSecret: string;
-  readonly resolveTenant: (shopDomain: string) => Promise<string | null>;
+  /**
+   * Gets the verified session token as well, so a Managed Install can exchange it for an offline
+   * token (`createManagedShopifyProvisioner`).
+   */
+  readonly resolveTenant: (
+    shopDomain: string,
+    session: { readonly sessionToken: string; readonly userId: string },
+  ) => Promise<string | null>;
   /** Shop operations require an existing installation, even on the first embedded visit. */
   readonly resolveInstalledTenant?: (shopDomain: string) => Promise<string | null>;
   readonly maxLifetimeSec?: number;
-  /** Every Shopify staff session gets this role; defaults to `moderator`. */
-  readonly role?: "moderator" | "lead";
+  /**
+   * Every Shopify staff session gets this role unless `resolveShopifyRole` decides; defaults to
+   * `moderator`, so no staff member is a lead without being named one.
+   */
+  readonly role?: ShopifyStaffRole;
+  /**
+   * Picks the role of one staff member, `userId` being the session token's `sub`. `null` refuses
+   * the session; `undefined` falls back to `role`.
+   */
+  readonly resolveShopifyRole?: (staff: {
+    readonly tenantId: string;
+    readonly shopDomain: string;
+    readonly userId: string;
+  }) => Promise<ShopifyStaffRole | null | undefined>;
 }
 
 const MAX_JWKS_KEYS = 100;
@@ -311,16 +333,29 @@ async function verifyShopifyAdmin(
     maxLifetimeSec: options.maxLifetimeSec ?? 600,
   });
   if (!verified.ok || !verified.sub) return UNAUTHORIZED;
-  const resolve = new URL(request.url).pathname.startsWith("/v1/admin/shop-app/")
-    ? options.resolveInstalledTenant
-    : options.resolveTenant;
-  const tenantId = await resolve?.(verified.shopDomain);
+  const tenantId = new URL(request.url).pathname.startsWith("/v1/admin/shop-app/")
+    ? await options.resolveInstalledTenant?.(verified.shopDomain)
+    : await options.resolveTenant(verified.shopDomain, {
+        sessionToken: token,
+        userId: verified.sub,
+      });
   if (!tenantId || !isUuid(tenantId)) return UNAUTHORIZED;
+  const tenant = canonicalUuid(tenantId);
+  const resolved = await options.resolveShopifyRole?.({
+    tenantId: tenant,
+    shopDomain: verified.shopDomain,
+    userId: verified.sub,
+  });
+  if (resolved === null) return UNAUTHORIZED;
   return {
     ok: true,
     context: {
-      tenantId: canonicalUuid(tenantId),
-      actor: { kind: "person", id: `shopify:${verified.sub}`, role: options.role ?? "moderator" },
+      tenantId: tenant,
+      actor: {
+        kind: "person",
+        id: `shopify:${verified.sub}`,
+        role: resolved ?? options.role ?? "moderator",
+      },
     },
   };
 }
@@ -337,11 +372,10 @@ export function createDetailedAdminAuthenticator(options: AdminOptions) {
       ...options.consoleOidcOptions,
       clock: options.clock,
     });
+  const replayNonces = options.replayNonceStore ?? createMemoryReplayNonceStore(options.clock);
   const consoleS2s =
-    options.consoleS2s && createConsoleS2sAuthenticator(options.consoleS2s, options.clock);
-  const adminNonces =
-    options.adminNonceStore ??
-    createMemoryNonceStore({ nowMs: () => options.clock.now().getTime() });
+    options.consoleS2s &&
+    createConsoleS2sAuthenticator(options.consoleS2s, options.clock, replayNonces);
 
   return async (request: Request): Promise<AdminAuthResult> => {
     try {
@@ -408,11 +442,20 @@ export function createDetailedAdminAuthenticator(options: AdminOptions) {
         maxSkewSeconds,
       });
       if (!identity) return UNAUTHORIZED;
-      if (
-        nonce !== undefined &&
-        !(await adminNonces.consume(nonce, (maxSkewSeconds + MAX_FUTURE_SKEW_SECONDS + 30) * 1000))
-      )
-        return authFailure(401, "nonce_replayed");
+      const nonceTtlMs = (maxSkewSeconds + MAX_FUTURE_SKEW_SECONDS + 30) * 1000;
+      if (nonce !== undefined) {
+        let first: boolean;
+        try {
+          first = await replayNonces.claim(
+            "admin-hmac",
+            nonce,
+            new Date(now.getTime() + nonceTtlMs),
+          );
+        } catch {
+          return authFailure(503, "nonce_store_unavailable");
+        }
+        if (!first) return authFailure(401, "nonce_replayed");
+      }
       return { ok: true, context: identity };
     } catch (error) {
       if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;

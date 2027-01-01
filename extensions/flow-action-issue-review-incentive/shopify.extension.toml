@@ -1,0 +1,26 @@
+# Shopify Flow action served by Archway Reviews. One extension per directory: Shopify CLI applies
+# the top-level [settings] to every [[extensions]] entry in a file. The relative runtime_url
+# resolves against application_url in shopify.app.toml at deploy time.
+#
+# FTC 16 CFR 465.7: no action takes a rating, score or sentiment, so a merchant cannot build
+# "request or reward only happy reviewers" workflows.
+#
+# Issues whatever the merchant offered a verified buyer, while those terms still apply, for
+# any honest review, positive or negative.
+api_version = "2026-10"
+
+[[extensions]]
+name = "Issue review incentive"
+type = "flow_action"
+handle = "issue-review-incentive"
+description = "Issue a verified buyer's original review incentive if the offer still matches the store's program."
+runtime_url = "/v1/shopify/flow/actions/issue-review-incentive"
+
+[settings]
+
+  [[settings.fields]]
+  type = "single_line_text_field"
+  key = "Review ID"
+  name = "Review ID"
+  description = "Archway Reviews review ID."
+  required = true

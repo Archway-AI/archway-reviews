@@ -1,9 +1,15 @@
+import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ReviewError } from "../../src/domain/errors.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createRequestService } from "../../src/service/requests.ts";
 import { createShopifyFlowActionService } from "../../src/service/shopify-flow-actions.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, reviewInput, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(3) }, "k1");
+const senderHmacSecret = "flow-action-sender-hmac-secret-32-bytes";
 
 describe("Shopify Flow action service", () => {
   let w: World;
@@ -19,6 +25,8 @@ describe("Shopify Flow action service", () => {
     createShopifyFlowActionService({
       pool: w.pool,
       clock: w.clock,
+      keyring,
+      senderHmacSecret,
       requests: { handleOrderFulfilled },
       incentives: { issueForReview },
       qaAndAi: { generateProductSummary },
@@ -58,16 +66,108 @@ describe("Shopify Flow action service", () => {
     return reviewId;
   }
 
-  it("send-review-request normalizes the order id and schedules through the request service", async () => {
+  it("send-review-request normalizes the order id and asks the request service", async () => {
     handleOrderFulfilled.mockClear();
     for (const id of ["42", "gid://shopify/Order/42", 42]) {
       expect(await service().run(tenantId, "send-review-request", { order_id: id })).toEqual({
         status: "completed",
-        result: { orderId: "42", scheduled: true },
+        result: { orderId: "42", scheduled: false, reason: "not_scheduled" },
       });
     }
     expect(handleOrderFulfilled).toHaveBeenCalledTimes(3);
     expect(handleOrderFulfilled).toHaveBeenCalledWith(tenantId, "42");
+  });
+
+  describe("send-review-request reports what the request service did", () => {
+    let shopId: string;
+    const requests = () =>
+      createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+      });
+    const flow = () =>
+      createShopifyFlowActionService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret,
+        requests: requests(),
+        incentives: { issueForReview },
+        qaAndAi: { generateProductSummary },
+      });
+    const send = (orderId: string) =>
+      flow().run(shopId, "send-review-request", { order_id: orderId });
+    async function order(orderId: string, email: string, customerId: string) {
+      await requests().recordOrderCreated(shopId, {
+        orderId,
+        customerId,
+        email,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: `li-${orderId}`, productId: "p1", title: "Mug", imageUrl: null }],
+      });
+    }
+    const requestRows = (orderId: string) =>
+      withTenantTransaction(w.pool, shopId, async (db) => {
+        const { rows } = await db.query<{ state: string }>(
+          "select state from request where tenant_id = $1 and order_id = $2",
+          [shopId, orderId],
+        );
+        return rows.map((row) => row.state);
+      });
+
+    beforeAll(async () => {
+      shopId = (await w.tenant()).id;
+    });
+
+    it("schedules a new order once and answers a repeat as a duplicate", async () => {
+      await order("501", "fresh@example.com", "c-501");
+      expect(await send("501")).toEqual({
+        status: "completed",
+        result: { orderId: "501", scheduled: true },
+      });
+      expect(await send("gid://shopify/Order/501")).toEqual({
+        status: "completed",
+        result: { orderId: "501", scheduled: false, reason: "duplicate" },
+      });
+      expect(await requestRows("501")).toEqual(["scheduled"]);
+    });
+
+    it("schedules nothing for a suppressed buyer", async () => {
+      await order("502", "bounced@example.com", "c-502");
+      await withTenantTransaction(w.pool, shopId, (db) =>
+        db.query(
+          `insert into suppression (tenant_id, customer_id, reason, at) values ($1, $2, 'complaint', $3)`,
+          [shopId, "c-502", w.clock.now()],
+        ),
+      );
+      expect(await send("502")).toEqual({
+        status: "completed",
+        result: { orderId: "502", scheduled: false, reason: "suppressed" },
+      });
+      expect(await requestRows("502")).toEqual([]);
+    });
+
+    it("schedules nothing for a buyer who unsubscribed", async () => {
+      const email = "left@example.com";
+      await order("503", email, "c-503");
+      await withTenantTransaction(w.pool, shopId, (db) =>
+        db.query(
+          `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
+           values ($1, $2, 'unsubscribe', 1, 'rfc8058_one_click', $3)`,
+          [shopId, deriveWorkspaceEmailHmac(senderHmacSecret, shopId, email), w.clock.now()],
+        ),
+      );
+      expect(await send("503")).toEqual({
+        status: "completed",
+        result: { orderId: "503", scheduled: false, reason: "opted_out" },
+      });
+      expect(await requestRows("503")).toEqual([]);
+    });
   });
 
   it("send-review-request rejects a bad or unknown order without scheduling", async () => {

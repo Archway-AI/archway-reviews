@@ -2,6 +2,10 @@ import { unavailableReviewLink } from "./unavailable-review-link.ts";
 import { createHash } from "node:crypto";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
+import {
+  isRatingGatedCopy,
+  safeIncentiveDisclosureForReward,
+} from "../domain/incentive-disclosure.ts";
 import { hasControlChars } from "../domain/content.ts";
 import {
   FORM_STRINGS,
@@ -37,6 +41,7 @@ import type {
   CollectionFormQuestion,
   CollectionFormView,
   CollectionService,
+  OnsiteVerificationOutcome,
 } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -1065,8 +1070,13 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
     requested.length === 0 || (requested.length === 1 && requested[0] === selected)
       ? pickRating(query.get("rating"))
       : null;
-  const storeName = view.storeName?.trim() || null;
-  const reward = view.incentiveDisclosure?.trim() || null;
+  const rawStoreName = view.storeName?.trim() || null;
+  const storeName = rawStoreName && !isRatingGatedCopy(rawStoreName) ? rawStoreName : null;
+  const rawReward = view.incentiveDisclosure?.trim() || null;
+  const reward =
+    rawReward && isRatingGatedCopy(rawReward)
+      ? safeIncentiveDisclosureForReward(view.incentiveRewardType)
+      : rawReward;
   const version =
     reward && view.incentiveVersion
       ? ` data-incentive-version="${escapeHtml(view.incentiveVersion)}"`
@@ -1263,17 +1273,7 @@ const UNSUBSCRIBE_CSP = [
 
 type UnsubscribeState = "confirm" | "done" | "invalid";
 
-/** No script. `confirm` posts back to `action`, so only a deliberate click unsubscribes. */
-function unsubscribePage(state: UnsubscribeState, action: string, locale: Locale): HtmlPage {
-  const strings = FORM_STRINGS[locale].unsubscribe;
-  const copy = {
-    title: escapeHtml(strings[`${state}Title`]),
-    body: escapeHtml(strings[`${state}Body`]),
-  };
-  const form =
-    state === "confirm"
-      ? `<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit">${escapeHtml(strings.button)}</button></form>`
-      : "";
+function messagePage(locale: Locale, title: string, body: string, extra = ""): HtmlPage {
   const html = `<!doctype html>
 <html lang="${locale}" dir="${localeDirection(locale)}">
 <head>
@@ -1281,15 +1281,325 @@ function unsubscribePage(state: UnsubscribeState, action: string, locale: Locale
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
-<title>${copy.title}</title>
+<title>${escapeHtml(title)}</title>
 <style>${UNSUBSCRIBE_STYLE}</style>
 </head>
 <body>
-<main><div class="panel"><h1>${copy.title}</h1><p>${copy.body}</p>${form}</div></main>
+<main><div class="panel"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>${extra}</div></main>
 </body>
 </html>`;
   return { html, csp: UNSUBSCRIBE_CSP };
 }
+
+/** No script. `confirm` posts back to `action`, so only a deliberate click unsubscribes. */
+function unsubscribePage(state: UnsubscribeState, action: string, locale: Locale): HtmlPage {
+  const strings = FORM_STRINGS[locale].unsubscribe;
+  const form =
+    state === "confirm"
+      ? `<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit">${escapeHtml(strings.button)}</button></form>`
+      : "";
+  return messagePage(locale, strings[`${state}Title`], strings[`${state}Body`], form);
+}
+
+/** The GET page: mail scanners prefetch links, so only its button verifies. */
+const VERIFY_REVIEW_CONFIRM: Readonly<Record<Locale, readonly [string, string, string]>> = {
+  en: [
+    "Confirm your review",
+    "Press the button to confirm that you wrote this review with this email address.",
+    "Confirm my review",
+  ],
+  es: [
+    "Confirma tu reseña",
+    "Pulsa el botón para confirmar que escribiste esta reseña con este correo.",
+    "Confirmar mi reseña",
+  ],
+  fr: [
+    "Confirmez votre avis",
+    "Appuyez sur le bouton pour confirmer que vous avez écrit cet avis avec cette adresse e-mail.",
+    "Confirmer mon avis",
+  ],
+  de: [
+    "Bestätigen Sie Ihre Bewertung",
+    "Klicken Sie auf die Schaltfläche, um zu bestätigen, dass Sie diese Bewertung mit dieser E-Mail-Adresse geschrieben haben.",
+    "Bewertung bestätigen",
+  ],
+  it: [
+    "Conferma la tua recensione",
+    "Premi il pulsante per confermare di aver scritto questa recensione con questo indirizzo email.",
+    "Conferma la mia recensione",
+  ],
+  pt: [
+    "Confirme a sua avaliação",
+    "Prima o botão para confirmar que escreveu esta avaliação com este e-mail.",
+    "Confirmar a minha avaliação",
+  ],
+  nl: [
+    "Bevestig je review",
+    "Klik op de knop om te bevestigen dat je deze review met dit e-mailadres hebt geschreven.",
+    "Mijn review bevestigen",
+  ],
+  sv: [
+    "Bekräfta ditt omdöme",
+    "Tryck på knappen för att bekräfta att du skrev omdömet med den här e-postadressen.",
+    "Bekräfta mitt omdöme",
+  ],
+  da: [
+    "Bekræft din anmeldelse",
+    "Tryk på knappen for at bekræfte, at du skrev anmeldelsen med denne e-mailadresse.",
+    "Bekræft min anmeldelse",
+  ],
+  no: [
+    "Bekreft vurderingen din",
+    "Trykk på knappen for å bekrefte at du skrev vurderingen med denne e-postadressen.",
+    "Bekreft vurderingen min",
+  ],
+  fi: [
+    "Vahvista arvostelusi",
+    "Vahvista painikkeella, että kirjoitit arvostelun tällä sähköpostiosoitteella.",
+    "Vahvista arvosteluni",
+  ],
+  pl: [
+    "Potwierdź swoją opinię",
+    "Naciśnij przycisk, aby potwierdzić, że ta opinia została napisana z tego adresu e-mail.",
+    "Potwierdź moją opinię",
+  ],
+  ja: [
+    "レビューの確認",
+    "このメールアドレスでこのレビューを書いたことを確認するには、ボタンを押してください。",
+    "レビューを確認する",
+  ],
+  ko: [
+    "리뷰 확인",
+    "이 이메일 주소로 이 리뷰를 작성했음을 확인하려면 버튼을 누르세요.",
+    "내 리뷰 확인",
+  ],
+  zh: ["确认您的评价", "请点击按钮，确认这条评价是您用此邮箱撰写的。", "确认我的评价"],
+  ar: [
+    "أكّد مراجعتك",
+    "اضغط على الزر لتأكيد أنك كتبت هذه المراجعة باستخدام عنوان البريد الإلكتروني هذا.",
+    "تأكيد مراجعتي",
+  ],
+  he: [
+    "אשרו את הביקורת",
+    "לחצו על הכפתור כדי לאשר שכתבתם את הביקורת עם כתובת האימייל הזו.",
+    "אישור הביקורת שלי",
+  ],
+  tr: [
+    "Yorumunuzu onaylayın",
+    "Bu yorumu bu e-posta adresiyle yazdığınızı onaylamak için düğmeye basın.",
+    "Yorumumu onayla",
+  ],
+};
+
+function verifyReviewConfirmPage(action: string, locale: Locale): HtmlPage {
+  const [title, body, button] = VERIFY_REVIEW_CONFIRM[locale];
+  const form = `<form method="post" action="${escapeHtml(action)}"><button type="submit">${escapeHtml(button)}</button></form>`;
+  return messagePage(locale, title, body, form);
+}
+
+type VerifyCopy = Readonly<Record<OnsiteVerificationOutcome, readonly [string, string]>>;
+
+/** Title and body per outcome of `POST /v1/verify-review/:token`. */
+const VERIFY_REVIEW_STRINGS: Readonly<Record<Locale, VerifyCopy>> = {
+  en: {
+    verified_buyer: [
+      "Your review is verified",
+      "Your email matches an order for this product. Your review now shows that you bought it.",
+    ],
+    email_confirmed: [
+      "Your email is confirmed",
+      "We could not find an order for this product with this email, so your review stays as it is.",
+    ],
+    invalid: ["This link does not work", "The link is not valid or has expired."],
+  },
+  es: {
+    verified_buyer: [
+      "Tu reseña está verificada",
+      "Tu correo coincide con un pedido de este producto. Tu reseña ahora muestra que lo compraste.",
+    ],
+    email_confirmed: [
+      "Tu correo está confirmado",
+      "No encontramos un pedido de este producto con este correo, así que tu reseña no cambia.",
+    ],
+    invalid: ["Este enlace no funciona", "El enlace no es válido o ha caducado."],
+  },
+  fr: {
+    verified_buyer: [
+      "Votre avis est vérifié",
+      "Votre adresse e-mail correspond à une commande de ce produit. Votre avis indique désormais que vous l’avez acheté.",
+    ],
+    email_confirmed: [
+      "Votre adresse e-mail est confirmée",
+      "Nous n’avons trouvé aucune commande de ce produit avec cette adresse, votre avis reste donc inchangé.",
+    ],
+    invalid: ["Ce lien ne fonctionne pas", "Le lien n’est pas valide ou a expiré."],
+  },
+  de: {
+    verified_buyer: [
+      "Ihre Bewertung ist verifiziert",
+      "Ihre E-Mail-Adresse passt zu einer Bestellung dieses Produkts. Ihre Bewertung zeigt jetzt, dass Sie es gekauft haben.",
+    ],
+    email_confirmed: [
+      "Ihre E-Mail-Adresse ist bestätigt",
+      "Wir haben keine Bestellung dieses Produkts mit dieser E-Mail-Adresse gefunden. Ihre Bewertung bleibt unverändert.",
+    ],
+    invalid: ["Dieser Link funktioniert nicht", "Der Link ist ungültig oder abgelaufen."],
+  },
+  it: {
+    verified_buyer: [
+      "La tua recensione è verificata",
+      "La tua email corrisponde a un ordine di questo prodotto. La tua recensione ora mostra che l’hai acquistato.",
+    ],
+    email_confirmed: [
+      "La tua email è confermata",
+      "Non abbiamo trovato un ordine di questo prodotto con questa email, quindi la tua recensione resta invariata.",
+    ],
+    invalid: ["Questo link non funziona", "Il link non è valido o è scaduto."],
+  },
+  pt: {
+    verified_buyer: [
+      "Sua avaliação foi verificada",
+      "Seu e-mail corresponde a um pedido deste produto. Sua avaliação agora mostra que você o comprou.",
+    ],
+    email_confirmed: [
+      "Seu e-mail foi confirmado",
+      "Não encontramos um pedido deste produto com este e-mail, então sua avaliação continua igual.",
+    ],
+    invalid: ["Este link não funciona", "O link não é válido ou expirou."],
+  },
+  nl: {
+    verified_buyer: [
+      "Je review is geverifieerd",
+      "Je e-mailadres hoort bij een bestelling van dit product. Je review laat nu zien dat je het hebt gekocht.",
+    ],
+    email_confirmed: [
+      "Je e-mailadres is bevestigd",
+      "We vonden geen bestelling van dit product met dit e-mailadres, dus je review blijft zoals hij is.",
+    ],
+    invalid: ["Deze link werkt niet", "De link is ongeldig of verlopen."],
+  },
+  sv: {
+    verified_buyer: [
+      "Ditt omdöme är verifierat",
+      "Din e-postadress matchar en beställning av den här produkten. Ditt omdöme visar nu att du har köpt den.",
+    ],
+    email_confirmed: [
+      "Din e-postadress är bekräftad",
+      "Vi hittade ingen beställning av den här produkten med den här e-postadressen, så ditt omdöme är oförändrat.",
+    ],
+    invalid: ["Länken fungerar inte", "Länken är ogiltig eller har gått ut."],
+  },
+  da: {
+    verified_buyer: [
+      "Din anmeldelse er bekræftet",
+      "Din e-mailadresse passer til en ordre på dette produkt. Din anmeldelse viser nu, at du har købt det.",
+    ],
+    email_confirmed: [
+      "Din e-mailadresse er bekræftet",
+      "Vi fandt ingen ordre på dette produkt med denne e-mailadresse, så din anmeldelse er uændret.",
+    ],
+    invalid: ["Linket virker ikke", "Linket er ugyldigt eller udløbet."],
+  },
+  no: {
+    verified_buyer: [
+      "Anmeldelsen din er bekreftet",
+      "E-postadressen din samsvarer med en bestilling av dette produktet. Anmeldelsen din viser nå at du har kjøpt det.",
+    ],
+    email_confirmed: [
+      "E-postadressen din er bekreftet",
+      "Vi fant ingen bestilling av dette produktet med denne e-postadressen, så anmeldelsen din er uendret.",
+    ],
+    invalid: ["Lenken fungerer ikke", "Lenken er ugyldig eller utløpt."],
+  },
+  fi: {
+    verified_buyer: [
+      "Arvostelusi on vahvistettu",
+      "Sähköpostiosoitteesi vastaa tämän tuotteen tilausta. Arvostelusi näyttää nyt, että olet ostanut sen.",
+    ],
+    email_confirmed: [
+      "Sähköpostiosoitteesi on vahvistettu",
+      "Emme löytäneet tämän tuotteen tilausta tällä sähköpostiosoitteella, joten arvostelusi pysyy ennallaan.",
+    ],
+    invalid: ["Linkki ei toimi", "Linkki on virheellinen tai vanhentunut."],
+  },
+  pl: {
+    verified_buyer: [
+      "Twoja opinia jest zweryfikowana",
+      "Twój adres e-mail pasuje do zamówienia tego produktu. Twoja opinia jest teraz oznaczona jako opinia kupującego.",
+    ],
+    email_confirmed: [
+      "Twój adres e-mail jest potwierdzony",
+      "Nie znaleźliśmy zamówienia tego produktu z tym adresem e-mail, więc Twoja opinia pozostaje bez zmian.",
+    ],
+    invalid: ["Ten link nie działa", "Link jest nieprawidłowy lub wygasł."],
+  },
+  ja: {
+    verified_buyer: [
+      "レビューが認証されました",
+      "メールアドレスがこの商品の注文と一致しました。レビューに購入者であることが表示されます。",
+    ],
+    email_confirmed: [
+      "メールアドレスが確認されました",
+      "このメールアドレスでこの商品の注文が見つからなかったため、レビューは変更されません。",
+    ],
+    invalid: ["このリンクは使用できません", "リンクが無効か、有効期限が切れています。"],
+  },
+  ko: {
+    verified_buyer: [
+      "리뷰가 인증되었습니다",
+      "이메일 주소가 이 상품의 주문과 일치합니다. 이제 리뷰에 구매자임이 표시됩니다.",
+    ],
+    email_confirmed: [
+      "이메일 주소가 확인되었습니다",
+      "이 이메일 주소로 이 상품의 주문을 찾지 못해 리뷰는 그대로 유지됩니다.",
+    ],
+    invalid: ["이 링크는 작동하지 않습니다", "링크가 유효하지 않거나 만료되었습니다."],
+  },
+  zh: {
+    verified_buyer: [
+      "您的评价已验证",
+      "您的邮箱与该商品的一笔订单匹配。您的评价现在会显示您购买过该商品。",
+    ],
+    email_confirmed: [
+      "您的邮箱已确认",
+      "我们未找到使用此邮箱购买该商品的订单，因此您的评价保持不变。",
+    ],
+    invalid: ["此链接无效", "该链接无效或已过期。"],
+  },
+  ar: {
+    verified_buyer: [
+      "تم توثيق مراجعتك",
+      "يتطابق بريدك الإلكتروني مع طلب لهذا المنتج. تُظهر مراجعتك الآن أنك اشتريته.",
+    ],
+    email_confirmed: [
+      "تم تأكيد بريدك الإلكتروني",
+      "لم نعثر على طلب لهذا المنتج بهذا البريد الإلكتروني، لذا تبقى مراجعتك كما هي.",
+    ],
+    invalid: ["هذا الرابط لا يعمل", "الرابط غير صالح أو انتهت صلاحيته."],
+  },
+  he: {
+    verified_buyer: [
+      "הביקורת שלך אומתה",
+      "כתובת האימייל שלך תואמת הזמנה של המוצר הזה. הביקורת שלך מציגה עכשיו שקנית אותו.",
+    ],
+    email_confirmed: [
+      "כתובת האימייל שלך אושרה",
+      "לא מצאנו הזמנה של המוצר הזה עם כתובת האימייל הזו, ולכן הביקורת שלך לא השתנתה.",
+    ],
+    invalid: ["הקישור הזה לא עובד", "הקישור אינו תקין או שתוקפו פג."],
+  },
+  tr: {
+    verified_buyer: [
+      "Değerlendirmeniz doğrulandı",
+      "E-posta adresiniz bu ürünün bir siparişiyle eşleşiyor. Değerlendirmeniz artık ürünü satın aldığınızı gösteriyor.",
+    ],
+    email_confirmed: [
+      "E-posta adresiniz onaylandı",
+      "Bu e-posta adresiyle bu ürüne ait bir sipariş bulamadık, bu yüzden değerlendirmeniz değişmedi.",
+    ],
+    invalid: ["Bu bağlantı çalışmıyor", "Bağlantı geçersiz veya süresi dolmuş."],
+  },
+};
 
 function pathSegment(raw: string | undefined): string {
   const decoded = decodePathSegment(raw ?? "");
@@ -1494,6 +1804,8 @@ async function receiveMedia(
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
  *   POST /v1/:publicKey/reviews/:reviewId/media  (on-site upload; `x-upload-token` from the submit)
+ *   GET  /v1/verify-review/:token    (confirmation page; never verifies)
+ *   POST /v1/verify-review/:token    (spends an on-site review's emailed verification link)
  *   GET  /v1/unsubscribe/:token      (confirmation page; never unsubscribes)
  *   POST /v1/unsubscribe/:token      (RFC 8058 one-click unsubscribe)
  */
@@ -1513,6 +1825,11 @@ export function createCollectionHandler(
 
   const limitReceipts = keyedRateLimiter(
     "collect-receipt",
+    deps.publicIpRateLimitPerMinute ?? 30,
+    deps.sharedRateLimit,
+  );
+  const limitVerifications = keyedRateLimiter(
+    "verify-review",
     deps.publicIpRateLimitPerMinute ?? 30,
     deps.sharedRateLimit,
   );
@@ -1798,6 +2115,29 @@ export function createCollectionHandler(
           }
           throw error;
         }
+      }
+
+      // GET|POST /v1/verify-review/:token. Every refused link gets the same page, so none is an oracle.
+      if (
+        (request.method === "GET" || request.method === "POST") &&
+        parts.length === 3 &&
+        parts[0] === "v1" &&
+        parts[1] === "verify-review"
+      ) {
+        if (request.method === "GET") {
+          return htmlResponse(
+            200,
+            verifyReviewConfirmPage(`${url.pathname}${url.search}`, pageLocale(request, url)),
+          );
+        }
+        const limited = await limitVerifications?.(clientIpFromRequest(request));
+        if (limited && !limited.allowed) return rateLimitedResponse(limited.retryAfterSec);
+        const outcome = await deps.collection.verifyOnsiteReview(
+          decodePathSegment(parts[2] ?? "") ?? "",
+        );
+        const locale = pageLocale(request, url);
+        const [title, body] = VERIFY_REVIEW_STRINGS[locale][outcome];
+        return htmlResponse(outcome === "invalid" ? 404 : 200, messagePage(locale, title, body));
       }
 
       // GET|POST /v1/unsubscribe/one-click?token=... or /v1/unsubscribe/:token (RFC 8058 one-click)

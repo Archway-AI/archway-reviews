@@ -1,0 +1,2 @@
+# Keep SQL migration bytes identical across platforms so SHA-256 checksums match.
+*.sql text eol=lf

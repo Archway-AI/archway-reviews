@@ -35,7 +35,15 @@ import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { insertSanitizedMedia } from "../../src/store/requests.ts";
 import { setupCounts } from "../../src/store/setup-status.ts";
-import { createWorld, DAY, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
+import {
+  createWorld,
+  DAY,
+  enableMetafieldSync,
+  lead,
+  MINUTE,
+  reviewInput,
+  type World,
+} from "../support/world.ts";
 
 const HOUR = 60 * MINUTE;
 const PUBLIC_IP = "93.184.216.34";
@@ -1881,6 +1889,7 @@ describe("moderation alerts", () => {
     try {
       const app = composeReviewsApp(world.pool, config, world.clock);
       const id = (await app.core.createTenant({ host: "commerce", shopKey: "r.example.com" })).id;
+      await enableMetafieldSync(world.pool, id, world.clock.now());
       const ratings: string[] = [];
       const widgets: string[] = [];
       const ratingSync = createRatingSyncService({
@@ -2071,6 +2080,8 @@ describe("moderation alerts", () => {
       ].toSorted();
       const [first, second] = ids;
       if (first === undefined || second === undefined) throw new Error("two tenants expected");
+      for (const tenantId of ids)
+        await enableMetafieldSync(world.pool, tenantId, world.clock.now());
       const ratings: string[] = [];
       const widgets: string[] = [];
       const ratingSync = createRatingSyncService({
@@ -2142,6 +2153,7 @@ describe("moderation alerts", () => {
     try {
       const app = composeReviewsApp(world.pool, config, world.clock);
       const id = (await app.core.createTenant({ host: "commerce", shopKey: "w.example.com" })).id;
+      await enableMetafieldSync(world.pool, id, world.clock.now());
       await world.pool.query(
         `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
          values ($1::uuid, 'shopify', 'w.myshopify.com', 'installed', $2, $2)`,

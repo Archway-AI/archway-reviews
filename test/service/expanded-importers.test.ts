@@ -17,8 +17,8 @@ function importerFor(w: World): ImportService {
     keyring,
     core: w.core,
     resolveProductId: ({ productId }) => (productId === "P-1" ? "prod-mug" : null),
-    verifyOrderMatch: async ({ email, productId }) =>
-      email === "dana@example.com" && productId === "prod-mug",
+    verifyOrderMatch: async ({ email, claims }) =>
+      claims.map(({ productId }) => email === "dana@example.com" && productId === "prod-mug"),
   });
 }
 
@@ -415,8 +415,13 @@ describe("W4-B service: Loox, Junip, Klaviyo Reviews and REVIEWS.io importers", 
         "select body, shown_on_site as shown from reply where tenant_id = $1",
         [tenantId],
       );
+      // Only Klaviyo's `public_reply` column says a reply was public. Loox, Junip and REVIEWS.io
+      // name no reply visibility, so their replies stay private until a person confirms them.
       expect(replies.rows).toEqual([
-        { body: "Sorry Dana, a replacement is on its way", shown: true },
+        {
+          body: "Sorry Dana, a replacement is on its way",
+          shown: vendor.source === "import_klaviyo",
+        },
       ]);
 
       // Exact same file: refused.

@@ -8,7 +8,8 @@ import { normalizeOkendoRecord, normalizeYotpoRecord } from "../../src/domain/cs
 it("never treats a foreign permission column as consent or ignores a private veto", () => {
   const okendo = { rating: "4", body: "Example", reply: "Private" };
   const yotpo = { rating: "4", body: "Example", comment_content: "Private" };
-  expect(normalizeOkendoRecord({ ...okendo, reply_public: "true" })?.replyIsPublic).toBe(false);
+  // A foreign alias grants nothing: the reply stays private unless a person confirms it.
+  expect(normalizeOkendoRecord({ ...okendo, reply_public: "true" })?.replyIsPublic).toBeUndefined();
   expect(
     normalizeOkendoRecord({ ...okendo, replyispublic: "true", reply_public: "false" })
       ?.replyIsPublic,
@@ -441,7 +442,7 @@ it("treats an email-only marker as a restriction and never as consent", () => {
   expect(okendoReply({ replyispublic: "true", reply_email_only: "false" })?.replyIsPublic).toBe(
     true,
   );
-  expect(okendoReply({ reply_email_only: "false" })?.replyIsPublic).toBe(false);
+  expect(okendoReply({ reply_email_only: "false" })?.replyIsPublic).toBeUndefined();
   expect(okendoReply({ replyispublic: "yes", comment_public: "email_only" })?.replyIsPublic).toBe(
     false,
   );

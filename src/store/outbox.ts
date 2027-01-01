@@ -58,6 +58,54 @@ export interface EnqueueOutboxInput {
   readonly now: Date;
 }
 
+/**
+ * Whether the active profile of `tenantColumn` leaves metafield sync on. A tenant with no profile
+ * counts as on. While it is off no `sync_rating` job is queued, so a store rehearsing a migration
+ * never writes the host's rating metafields; turning it on queues every reviewed product.
+ */
+const METAFIELD_SYNC_ON_SQL = (tenantColumn: string) => `(
+  select p.profile->'widgets'->>'metafieldSyncEnabled'
+  from tenant_profile_revision p
+  where p.tenant_id = ${tenantColumn}
+  order by p.version desc
+  limit 1
+) is distinct from 'false'`;
+
+/**
+ * Queues one `sync_rating` job for every product that has no open one and either has a published
+ * review or holds a rating written earlier (its last review may have been erased while sync was
+ * off). The job hangs off the product's newest published review, else its newest review. Returns
+ * the number of products queued.
+ */
+export async function enqueueRatingSyncForRatedProducts(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  now: Date,
+): Promise<number> {
+  const result = await db.query(
+    `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+     select $1, p.review_id, 'sync_rating', p.product_id, 'publish',
+       jsonb_build_object('reviewId', p.review_id, 'productId', p.product_id,
+         'cause', 'publish', 'decisionId', null),
+       $2
+     from (
+       select distinct on (r.product_id) r.id as review_id, r.product_id
+       from review r
+       where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product'
+         and r.product_id is not null
+       order by r.product_id, r.submitted_at desc, r.id desc
+     ) p
+     where not exists (
+       select 1 from outbox o
+       where o.tenant_id = $1 and o.kind = 'sync_rating' and o.done_at is null
+         and o.product_id = p.product_id
+     )
+     order by p.product_id`,
+    [tenantId, now],
+  );
+  return result.rowCount ?? 0;
+}
+
 export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]): Promise<void> {
   if (items.length === 0) return;
   const tenantIds: string[] = [];
@@ -104,6 +152,7 @@ export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]):
      from jobs j
      left join group_tags g
        on j.kind = 'purge_cdn' and g.tenant_id = j.tenant_id and g.product_id = j.product_id
+     where j.kind <> 'sync_rating' or ${METAFIELD_SYNC_ON_SQL("j.tenant_id")}
      order by j.job_order`,
     [
       tenantIds,
@@ -258,13 +307,7 @@ export async function markDone(
  */
 export const ERASURE_BLOCKING_JOB_SQL = `o.done_at is null
 and o.kind <> all($3::outbox_kind[])
-and (o.kind <> 'sync_rating' or (
-  select p.profile->'widgets'->>'metafieldSyncEnabled'
-  from tenant_profile_revision p
-  where p.tenant_id = o.tenant_id
-  order by p.version desc
-  limit 1
-) is distinct from 'false')`;
+and (o.kind <> 'sync_rating' or ${METAFIELD_SYNC_ON_SQL("o.tenant_id")})`;
 
 export async function openJobsForReview(
   db: Pick<Db, "query">,

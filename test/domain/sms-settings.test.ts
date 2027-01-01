@@ -27,6 +27,8 @@ import {
   type SmsRequestSettings,
 } from "../../src/domain/sms-settings.ts";
 
+const RESOLVED_DEFAULTS = { ...DEFAULT_SMS_SETTINGS, smsDelayHoursAfterEmail: 0 };
+
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 
 function readSchema(name: string) {
@@ -115,7 +117,7 @@ describe("parseSmsSettings", () => {
   it("refuses a quiet window longer than 16 hours", () => {
     expect(parse({ quietHoursStart: "12:00", quietHoursEnd: "12:00" }).issues).toHaveLength(2);
     expect(resolveSmsSettings({ quietHoursStart: "12:00", quietHoursEnd: "12:00" })).toEqual(
-      DEFAULT_SMS_SETTINGS,
+      RESOLVED_DEFAULTS,
     );
   });
 
@@ -164,8 +166,8 @@ describe("parseSmsSettings", () => {
 
 describe("resolveSmsSettings", () => {
   it("falls back to defaults for missing or invalid input", () => {
-    expect(resolveSmsSettings(undefined)).toEqual(DEFAULT_SMS_SETTINGS);
-    expect(resolveSmsSettings([])).toEqual(DEFAULT_SMS_SETTINGS);
+    expect(resolveSmsSettings(undefined)).toEqual(RESOLVED_DEFAULTS);
+    expect(resolveSmsSettings([])).toEqual(RESOLVED_DEFAULTS);
     expect(
       resolveSmsSettings({
         enabled: true,
@@ -176,7 +178,7 @@ describe("resolveSmsSettings", () => {
         timeZone: "Mars/Base",
         messageTemplate: "no link here",
       }),
-    ).toEqual({ ...DEFAULT_SMS_SETTINGS, enabled: true, quietHoursEnd: "09:30" });
+    ).toEqual({ ...RESOLVED_DEFAULTS, enabled: true, quietHoursEnd: "09:30" });
   });
 
   it("turns a twilio setup without a sender back off", () => {
@@ -347,7 +349,9 @@ describe("requestPolicy.sms in the profile and config v1", () => {
     const snake = Object.keys(
       configSchema.properties.resources.properties.request_policy.properties.sms.properties,
     );
-    expect(camel.toSorted()).toEqual(Object.keys(DEFAULT_SMS_SETTINGS).toSorted());
+    expect(camel.toSorted()).toEqual(
+      [...Object.keys(DEFAULT_SMS_SETTINGS), "smsDelayHoursAfterEmail"].toSorted(),
+    );
     expect(snake).toEqual(camel.map((key) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)));
   });
 

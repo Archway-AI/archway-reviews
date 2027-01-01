@@ -77,7 +77,7 @@ describe("Wave 2-B AI topics and background refresh", () => {
       t.mentionCount,
     ]);
 
-  it("counts keyword topics without a model, hides them when stale and paces the refresh", async () => {
+  it("counts keyword topics without a model, serves them as stale until the paced recount", async () => {
     budget = { allowed: true };
     const { id } = await w.tenant();
     const ids = await seed(id);
@@ -100,10 +100,16 @@ describe("Wave 2-B AI topics and background refresh", () => {
     // Nothing changed: a second pass makes no new save.
     expect((await qa.refreshDueInsights(id, { provider: null })).refreshed).toEqual([]);
 
-    // One new review makes the stored topics stale. Readers see none until the recount.
+    // One new review makes the stored topics stale. Readers keep the last set, marked stale.
     w.clock.advance(MINUTE);
     await review(id, 1, "Far too small and the quality is poor.");
-    expect(await qa.getProductTopics(id, productId)).toEqual([]);
+    const stale = await qa.getProductTopics(id, productId);
+    expect(stale.map((t) => [t.slug, t.stale])).toEqual([
+      ["quality", true],
+      ["runs-small", true],
+      ["color", true],
+      ["comfort", true],
+    ]);
     // Delta 1 is below the threshold and the change is not yet quiet: wait.
     expect((await qa.refreshDueInsights(id, { provider: null })).refreshed).toEqual([]);
     // Quiet, but still inside the cooldown from the last refresh: wait.
@@ -111,6 +117,7 @@ describe("Wave 2-B AI topics and background refresh", () => {
     expect((await qa.refreshDueInsights(id, { provider: null })).refreshed).toEqual([]);
     w.clock.advance(INSIGHT_REFRESH.cooldownMs);
     expect((await qa.refreshDueInsights(id, { provider: null })).refreshed).toEqual([productId]);
+    expect((await qa.getProductTopics(id, productId)).some((t) => t.stale)).toBe(false);
     expect(await slugs(id)).toEqual([
       // 3 of 4 quality mentions are 4-5 stars: the 75% bar for positive.
       ["quality", "positive", 4],

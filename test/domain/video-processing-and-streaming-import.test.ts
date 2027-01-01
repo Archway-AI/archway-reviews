@@ -12,7 +12,10 @@ import {
 } from "../../src/domain/streaming-import.ts";
 import {
   MAX_VIDEO_DURATION_MS,
+  muxMp4Url,
+  parseCloudflareStreamDownloads,
   parseCloudflareStreamWebhook,
+  parseMuxAssetMp4,
   parseMuxWebhook,
   signCloudflareStreamWebhook,
   signMuxWebhook,
@@ -80,6 +83,12 @@ const streamReady = {
   duration: 6.125,
 };
 
+const muxAsset = (files: unknown[]) => ({
+  id: "asset_mux",
+  playback_ids: [{ id: "pb", policy: "public" }],
+  static_renditions: { files },
+});
+
 describe("video webhooks and config", () => {
   it("normalizes Cloudflare Stream ready, processing, and failed callbacks", () => {
     expect(parseCloudflareStreamWebhook(streamReady)).toEqual({
@@ -89,6 +98,7 @@ describe("video webhooks and config", () => {
       playbackUrl: streamReady.playback.hls,
       posterUrl: streamReady.thumbnail,
       durationMs: 6125,
+      mp4Url: null,
       errorCode: null,
     });
     expect(
@@ -125,6 +135,7 @@ describe("video webhooks and config", () => {
       playbackUrl: "https://stream.mux.com/playback_id.m3u8",
       posterUrl: "https://image.mux.com/playback_id/thumbnail.jpg",
       durationMs: MAX_VIDEO_DURATION_MS,
+      mp4Url: null,
       errorCode: null,
     });
     expect(
@@ -152,6 +163,98 @@ describe("video webhooks and config", () => {
       }),
     ).toBeNull();
     expect(parseMuxWebhook({ type: "video.upload.created", data: { id: "upload" } })).toBeNull();
+  });
+
+  it("reads the progressive MP4 Cloudflare Stream and Mux report", () => {
+    const download = "https://customer-abc.cloudflarestream.com/asset_cf/downloads/default.mp4";
+    expect(
+      parseCloudflareStreamWebhook({
+        ...streamReady,
+        downloads: { default: { status: "ready", url: download } },
+      }),
+    ).toMatchObject({ status: "ready", mp4Url: download });
+    expect(
+      parseCloudflareStreamWebhook({
+        ...streamReady,
+        downloads: { default: { status: "inprogress", url: download } },
+      }),
+    ).toMatchObject({ status: "ready", mp4Url: null });
+    expect(
+      parseCloudflareStreamWebhook({
+        ...streamReady,
+        downloads: { default: { status: "ready", url: "https://10.0.0.1/x.mp4" } },
+      }),
+    ).toMatchObject({ mp4Url: null });
+
+    expect(parseCloudflareStreamDownloads({})).toEqual({ status: "missing" });
+    expect(parseCloudflareStreamDownloads({ default: { status: "inprogress" } })).toEqual({
+      status: "preparing",
+    });
+    expect(parseCloudflareStreamDownloads({ default: { status: "error" } })).toEqual({
+      status: "failed",
+    });
+    expect(parseCloudflareStreamDownloads({ default: { status: "ready", url: download } })).toEqual(
+      { status: "ready", url: download },
+    );
+
+    expect(parseMuxAssetMp4(muxAsset([]))).toEqual({ status: "missing" });
+    expect(
+      parseMuxAssetMp4(muxAsset([{ name: "highest.mp4", ext: "mp4", status: "preparing" }])),
+    ).toEqual({ status: "preparing" });
+    expect(
+      parseMuxAssetMp4(
+        muxAsset([
+          { name: "audio.m4a", ext: "m4a", status: "ready" },
+          { name: "720p.mp4", ext: "mp4", status: "ready" },
+          { name: "highest.mp4", ext: "mp4", status: "ready" },
+        ]),
+      ),
+    ).toEqual({ status: "ready", url: "https://stream.mux.com/pb/highest.mp4" });
+    expect(
+      parseMuxAssetMp4(muxAsset([{ name: "highest.mp4", ext: "mp4", status: "errored" }])),
+    ).toEqual({ status: "failed" });
+    // Legacy mp4_support: files carry no status of their own.
+    expect(
+      parseMuxAssetMp4({
+        ...muxAsset([{ name: "high.mp4", ext: "mp4" }]),
+        static_renditions: { status: "ready", files: [{ name: "high.mp4", ext: "mp4" }] },
+      }),
+    ).toEqual({ status: "ready", url: "https://stream.mux.com/pb/high.mp4" });
+    expect(
+      parseMuxWebhook({
+        type: "video.asset.ready",
+        data: {
+          ...muxAsset([{ name: "highest.mp4", ext: "mp4", status: "ready" }]),
+          duration: 3,
+        },
+      }),
+    ).toMatchObject({ status: "ready", mp4Url: "https://stream.mux.com/pb/highest.mp4" });
+
+    expect(
+      parseMuxWebhook({
+        type: "video.asset.static_rendition.ready",
+        data: { asset_id: "asset_mux", name: "highest.mp4", ext: "mp4", status: "ready" },
+      }),
+    ).toEqual({
+      provider: "mux",
+      externalAssetId: "asset_mux",
+      status: "mp4_ready",
+      fileName: "highest.mp4",
+    });
+    for (const data of [
+      { asset_id: "asset_mux", name: "audio.m4a", ext: "m4a", status: "ready" },
+      { asset_id: "asset_mux", name: "highest.mp4", ext: "mp4", status: "preparing" },
+      { asset_id: "asset_mux", name: "../../x.mp4", ext: "mp4", status: "ready" },
+      { asset_id: "../x", name: "highest.mp4", ext: "mp4", status: "ready" },
+    ]) {
+      expect(parseMuxWebhook({ type: "video.asset.static_rendition.ready", data })).toBeNull();
+    }
+
+    expect(muxMp4Url("https://stream.mux.com/pb.m3u8", "highest.mp4")).toBe(
+      "https://stream.mux.com/pb/highest.mp4",
+    );
+    expect(muxMp4Url("https://evil.example/pb.m3u8", "highest.mp4")).toBeNull();
+    expect(muxMp4Url("https://stream.mux.com/pb.m3u8", "../a.mp4")).toBeNull();
   });
 
   it.each([

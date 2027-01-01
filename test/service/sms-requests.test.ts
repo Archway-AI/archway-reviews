@@ -1,6 +1,9 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import {
+  mintCollectionLinkToken,
+  verifyCollectionLinkToken,
+} from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
@@ -451,6 +454,47 @@ describe("SMS review requests", () => {
     await requests.processDueJobs("reminder");
     expect(sentTo(tenantId)).toHaveLength(1);
     expect(await phoneCipher(tenantId, orderId)).toBeNull();
+  });
+
+  it("records a review written through a texted link as an SMS review, and an email link's as email", async () => {
+    const tenantId = await tenantWith();
+    const orderId = "o-source";
+    await order(tenantId, orderId, {
+      items: [
+        { lineItemId: "1", productId: "mug", title: "Mug", imageUrl: null },
+        { lineItemId: "2", productId: "cup", title: "Cup", imageUrl: null },
+      ],
+    });
+    await requests.handleFulfillmentDelivered(tenantId, orderId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    const texted = /\/v1\/collect\/(\S+)/.exec(sentTo(tenantId)[0]!.body)![1]!;
+    const claims = verifyCollectionLinkToken(keyring, texted, w.clock.now().getTime() / 1000);
+    if (!claims.ok || !claims.boundIdentity) throw new Error("the texted link must verify");
+    // A link minted without a channel, as every email link and every link before SMS is.
+    const emailed = mintCollectionLinkToken(
+      keyring,
+      { tenantId, requestId: claims.requestId, orderId, boundIdentity: claims.boundIdentity },
+      Math.floor(w.clock.now().getTime() / 1000),
+    );
+    const collection = createCollectionService({
+      pool: w.pool,
+      keyring,
+      clock: w.clock,
+      core: w.core,
+    });
+    await collection.submitByToken(texted, { productId: "mug", body: "Keeps tea hot.", rating: 5 });
+    await collection.submitByToken(emailed, { productId: "cup", body: "Fits my hand.", rating: 4 });
+
+    const { rows } = await w.pool.query(
+      `select product_id, source, app_verification_status as status from review
+       where tenant_id = $1 order by product_id`,
+      [tenantId],
+    );
+    expect(rows).toEqual([
+      { product_id: "cup", source: "request_email", status: "verified_buyer" },
+      { product_id: "mug", source: "request_sms", status: "verified_buyer" },
+    ]);
   });
 
   it("never texts without explicit SMS consent, even under existing_customer_optout", async () => {

@@ -27,6 +27,27 @@ export type HeldBackAs = (typeof HELD_BACK_AS)[number];
 export const heldBackAs = (sourceStatus: string): HeldBackAs | null =>
   HELD_BACK_AS.find((value) => value === sourceStatus) ?? null;
 
+/**
+ * Where a review stands against an overlapping export: on the store, waiting for its deadline, or
+ * held offline until a person decides. A waiting review the import held back counts as held.
+ */
+export type Placement = "published" | "pending" | "held";
+export function placementOf(
+  state: PublicationState,
+  held: HeldBackAs | null | undefined,
+): Placement {
+  if (state === "published") return "published";
+  return (state === "pending" || state === "received") && held == null ? "pending" : "held";
+}
+
+/**
+ * An export's placement a person must resolve against the review's. Every pair of different
+ * places conflicts except a held review the export calls pending: accepting never starts the
+ * deadline on a held review, so there is nothing to accept.
+ */
+export const placementConflicts = (live: Placement, incoming: Placement): boolean =>
+  live !== incoming && !(live === "held" && incoming === "pending");
+
 export const PUBLICATION_EVENTS = [
   "submit",
   "finish_screening",
@@ -38,6 +59,7 @@ export const PUBLICATION_EVENTS = [
   "submit_revision",
   "publish_revision",
   "reject_revision",
+  "release_hold",
   "erase",
 ] as const;
 export type PublicationEvent = (typeof PUBLICATION_EVENTS)[number];
@@ -63,6 +85,8 @@ export const PUBLICATION_ROWS: readonly Row<PublicationFrom, PublicationEvent, A
   // unpublish only leaves `published`, so each revert has one possible target.
   { from: ["rejected"], event: "revert", actors: ["person"], to: "pending" },
   { from: ["unpublished"], event: "revert", actors: ["person"], to: "published" },
+  // A source hold writes no decision, so no revert can undo it. A person's publish releases it.
+  { from: ["unpublished"], event: "release_hold", actors: ["person"], to: "published" },
   // The public keeps `published_revision` until the new revision is decided.
   { from: ["published"], event: "submit_revision", actors: ["reviewer"], to: "published" },
   // Addition to the spec's table: the same edit before the first publish (R3's second submit).

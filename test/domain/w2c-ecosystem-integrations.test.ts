@@ -174,10 +174,23 @@ describe("parseIntegrationSettings", () => {
   it("accepts each kind's settings and round-trips them through config v1 keys", () => {
     const samples = {
       klaviyo: { syncProfileAttributes: true },
-      archway_helpdesk: { triggerOn: "all_published", endpointUrl: "https://help.example.com/t" },
-      gorgias: { triggerOn: "new_question", account: "Acme", apiUserEmail: "cx@acme.example" },
+      archway_helpdesk: {
+        triggerOn: "all_published",
+        triggers: ["new_question"],
+        lowRatingMax: 1,
+        endpointUrl: "https://help.example.com/t",
+      },
+      gorgias: {
+        triggerOn: "new_question",
+        triggers: ["low_rating_published"],
+        lowRatingMax: 3,
+        account: "Acme",
+        apiUserEmail: "cx@acme.example",
+      },
       zendesk: {
         triggerOn: "low_rating_published",
+        triggers: ["all_published", "new_question"],
+        lowRatingMax: 2,
         subdomain: "acme",
         apiUserEmail: "cx@acme.example",
       },

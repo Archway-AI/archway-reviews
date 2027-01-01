@@ -2,6 +2,7 @@ import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
+import { DEFAULT_SAFE_INCENTIVE_DISCLOSURE } from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
@@ -596,5 +597,38 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
     );
     expect(reviews.rows).toHaveLength(1);
     expect(reviews.rows[0]!.current_revision).toBe(2);
+  });
+
+  it("replaces a historical rating-gated incentive disclosure on the hosted collection form", async () => {
+    const { tenantId, requests, handler } = await hardeningSetup("legacy-reward.example.com");
+    await w.pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+       values ($1, true, 'percentage_off', 10, null, null, 'REV10', 30, false, $2, now())
+       on conflict (tenant_id) do update set enabled = true, disclosure_text = excluded.disclosure_text`,
+      [tenantId, "Rate us 5—get a coupon."],
+    );
+    const token = await seedOrderLink(requests, tenantId, "ord-legacy-rew", "cust-legacy-rew");
+    const res = await handler(new Request(`https://reviews.example.com/v1/collect/${token}`));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain("Rate us 5—get a coupon.");
+    expect(html).toContain(DEFAULT_SAFE_INCENTIVE_DISCLOSURE);
+
+    // Loyalty-points reward type falls back to accurate loyalty-points copy, not coupon copy.
+    await w.pool.query(
+      `update incentive_program
+         set reward_type = 'loyalty_points', reward_value = 250, currency_code = null
+       where tenant_id = $1`,
+      [tenantId],
+    );
+    const ptsToken = await seedOrderLink(requests, tenantId, "ord-legacy-pts", "cust-legacy-pts");
+    const ptsRes = await handler(new Request(`https://reviews.example.com/v1/collect/${ptsToken}`));
+    expect(ptsRes.status).toBe(200);
+    const ptsHtml = await ptsRes.text();
+    expect(ptsHtml).not.toContain("Rate us 5—get a coupon.");
+    expect(ptsHtml).not.toContain("thank-you coupon");
+    expect(ptsHtml).toContain("loyalty points");
   });
 });

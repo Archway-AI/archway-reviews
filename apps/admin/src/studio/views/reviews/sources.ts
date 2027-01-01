@@ -1,6 +1,7 @@
 /** Where a review came from, by `review_source`. */
 export const SOURCE_LABELS: Readonly<Record<string, string>> = {
   request_email: "From a review request",
+  request_sms: "From an SMS review request",
   onsite: "Written on your site",
   api: "Sent by another system",
   sampling: "From a sampling campaign",

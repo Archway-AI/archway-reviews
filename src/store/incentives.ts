@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { normalizeIncentiveDisclosureForReward } from "../domain/incentive-disclosure.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import type {
   IncentiveDisclosureKind,
@@ -22,16 +23,32 @@ const ISSUANCE_COLUMNS = `
   expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
   revocation_pending as "revocationPending"`;
 
+export async function getProgramWithRepairStatus(
+  db: Db,
+  tenantId: string,
+  lock?: "share",
+): Promise<{ readonly program: IncentiveProgram; readonly disclosureRepaired: boolean } | null> {
+  const { rows } = await db.query<IncentiveProgram>(
+    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1${lock === "share" ? " for share" : ""}`,
+    [tenantId],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const disclosureText = normalizeIncentiveDisclosureForReward(row.disclosureText, row.rewardType);
+  const disclosureRepaired = disclosureText !== row.disclosureText;
+  return {
+    program: disclosureRepaired ? { ...row, disclosureText } : row,
+    disclosureRepaired,
+  };
+}
+
 export async function getProgram(
   db: Db,
   tenantId: string,
   lock?: "share",
 ): Promise<IncentiveProgram | null> {
-  const { rows } = await db.query<IncentiveProgram>(
-    `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1${lock === "share" ? " for share" : ""}`,
-    [tenantId],
-  );
-  return rows[0] ?? null;
+  const found = await getProgramWithRepairStatus(db, tenantId, lock);
+  return found?.program ?? null;
 }
 
 export async function upsertProgram(

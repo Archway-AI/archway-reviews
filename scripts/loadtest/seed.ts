@@ -281,6 +281,7 @@ export function checkoutCroProfile() {
     maxStars: 5,
     starStyle: "trustpilot",
     starColor: "#00B67A",
+    verifiedOnly: true,
     labelTemplate: "Average Rating | {count} Verified Reviews",
     backgroundColor: "#162447",
     backgroundEndColor: "#0F1A36",

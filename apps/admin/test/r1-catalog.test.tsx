@@ -31,8 +31,14 @@ function runtime(client: ReviewsAdminClient): StudioRuntime {
     publicKey: null,
     publicApiUrl: null,
     oidc: null,
-    checkoutAllowedOrigins: ["https://api.reviews.archwayai.com"],
-    customerAccountAllowedOrigins: ["https://api.reviews.archwayai.com"],
+    checkoutAllowedOrigins: ["https://reviews.your-store.com"],
+    customerAccountAllowedOrigins: ["https://reviews.your-store.com"],
+    authMode: "none",
+    signedIn: false,
+    billingEnabled: true,
+    brandName: "Archway Reviews",
+    supportUrl: null,
+    archwayIntegrationsEnabled: true,
   };
   return {
     client,

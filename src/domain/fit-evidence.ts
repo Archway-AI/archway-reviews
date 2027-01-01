@@ -4,6 +4,7 @@ import { isSafeKey } from "./safe-key.ts";
 import { FIT_LIMIT, compareFitCounts, hasNarrowSample } from "./fit-thresholds.ts";
 
 export { FIT_LIMIT };
+export const FIT_DOMAIN = "footwear" as const;
 export const FIT_PERIOD = 28 * 86400000;
 export interface FitReview {
   id: string;
@@ -140,6 +141,19 @@ function clauseSignal(clause: string, continuation: boolean): FitSignal | null {
   return null;
 }
 
+/**
+ * Width and fit-scale excerpts are footwear evidence. A sample in which no review names footwear,
+ * a foot part or a shoe fit scale ("runs narrow", "true to size", "half size up") says nothing
+ * about shoe width, so a generic "it was wide" about a rug or a jacket must not surface as one.
+ * Within a sample that does show footwear evidence, a plain "the width was just right" still counts.
+ */
+const footwearEvidence =
+  /\b(?:boots?|shoes?|sneakers?|trainers?|flats?|sandals?|loafers?|clogs?|heels?|insoles?|toe[ -]?box|toes?|forefoot|midfoot|foot|feet|arch|socks?|half[ -]size|true to size|size (?:up|down)|runs? (?:small|large|big|narrow|wide|true))\b/i;
+
+export function hasFootwearEvidence(body: string): boolean {
+  return footwearEvidence.test(body);
+}
+
 // Exact excerpts only. A weak, negated or hypothetical phrase should not count as a complaint.
 export function fitExcerpts(body: string, language: FitLanguage = "en") {
   if (language === "es") return spanishFitExcerpts(body);
@@ -228,13 +242,22 @@ function measureWindow(
   end: number,
   byVariant: Map<string, VariantSample> | null,
   language: FitLanguage,
+  footwearSample?: boolean,
 ) {
   const mentions = { narrow: 0, wide: 0, standard: 0 };
-  const citations: { reviewId: string; revision: number; quote: string; signal: FitSignal }[] = [];
+  const citations: {
+    reviewId: string;
+    revision: number;
+    quote: string;
+    signal: FitSignal;
+    domain: typeof FIT_DOMAIN;
+  }[] = [];
   let matched = 0;
   const sample = rows.slice(0, FIT_LIMIT);
+  const footwear =
+    language === "es" || (footwearSample ?? sample.some((row) => hasFootwearEvidence(row.body)));
   for (const row of sample) {
-    const signals = fitExcerpts(row.body, language);
+    const signals = footwear ? fitExcerpts(row.body, language) : new Map<FitSignal, string>();
     if (byVariant && row.variantId && isSafeKey(row.variantId)) {
       const counts = byVariant.get(row.variantId) ?? { sampled: 0, narrow: 0 };
       counts.sampled++;
@@ -244,7 +267,13 @@ function measureWindow(
     if (signals.size) matched++;
     for (const [signal, quote] of signals) {
       if (++mentions[signal] <= 3)
-        citations.push({ reviewId: row.id, revision: row.revision, signal, quote });
+        citations.push({
+          reviewId: row.id,
+          revision: row.revision,
+          signal,
+          quote,
+          domain: FIT_DOMAIN,
+        });
     }
   }
   return {
@@ -269,6 +298,7 @@ export function compareFit(
 ) {
   return {
     topic: "width" as const,
+    domain: FIT_DOMAIN,
     language,
     current,
     previous,
@@ -286,17 +316,24 @@ export function merchantFitReport(
   language: FitLanguage = "en",
 ): MerchantFitEvidence {
   if (recent.length > FIT_LIMIT || earlier.length > FIT_LIMIT) {
+    const footwear = [...recent.slice(0, FIT_LIMIT), ...earlier.slice(0, FIT_LIMIT)].some((row) =>
+      hasFootwearEvidence(row.body),
+    );
     return compareFit(
-      fitWindow(recent, end, language),
-      fitWindow(earlier, end - FIT_PERIOD, language),
+      measureWindow(recent, end, null, language, footwear),
+      measureWindow(earlier, end - FIT_PERIOD, null, language, footwear),
       language,
     );
   }
   const now = new Map<string, VariantSample>();
   const before = new Map<string, VariantSample>();
+  // Footwear evidence in either period vouches for both, so a plain "width is perfect" counts.
+  const footwear = [...recent.slice(0, FIT_LIMIT), ...earlier.slice(0, FIT_LIMIT)].some((row) =>
+    hasFootwearEvidence(row.body),
+  );
   const evidence = compareFit(
-    measureWindow(recent, end, now, language),
-    measureWindow(earlier, end - FIT_PERIOD, before, language),
+    measureWindow(recent, end, now, language, footwear),
+    measureWindow(earlier, end - FIT_PERIOD, before, language, footwear),
     language,
   );
   const recurringVariants: RecurringFitVariant[] = [];

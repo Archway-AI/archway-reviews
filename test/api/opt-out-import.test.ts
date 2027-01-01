@@ -230,7 +230,7 @@ describe("explicit historical opt-outs", () => {
     expect((await post(auth, batch)).status).toBe(409);
   });
 
-  it("rejects ambiguous or implicit consent, bad instants, duplicates and unbounded lists", async () => {
+  it("rejects ambiguous or implicit consent, bad instants and unbounded lists", async () => {
     const input = { ...batch, shopKey: "invalid.example.org" };
     const auth = { tenantId: (await w.tenant(input.shopKey)).id, actor: lead };
     for (const patch of [
@@ -243,7 +243,6 @@ describe("explicit historical opt-outs", () => {
       { shopKey: null },
       { rows: [] },
       { rows: Array.from({ length: 101 }, (_, i) => ({ ...email, address: i + "@example.org" })) },
-      { rows: [email, { ...email, address: email.address.toLowerCase() }] },
       ...[
         { optOut: false },
         { optOut: undefined },

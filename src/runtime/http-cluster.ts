@@ -191,7 +191,8 @@ export interface HttpCluster {
 /**
  * Forks the workers and resolves once every one of them listens. `node:cluster` hands each
  * connection to a worker. The primary keeps the per-IP rate windows, so a limit holds across the
- * workers. A worker that exits before all listen stops the others and rejects.
+ * workers. A worker that exits before all listen, even one that already listened, stops the
+ * others and rejects.
  */
 export async function startHttpCluster(options: HttpClusterOptions): Promise<HttpCluster> {
   cluster.setupPrimary({ exec: options.exec });
@@ -202,18 +203,17 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
   const exits: Promise<boolean>[] = [];
   const forked: Worker[] = [];
   const listening: Promise<unknown>[] = [];
+  const earlyExits: Promise<never>[] = [];
   for (let index = 1; index <= options.workers; index++) {
     const worker = cluster.fork(options.envFor(index));
     forked.push(worker);
     const exited = once(worker, "exit").then(([code]) => code === 0);
     exits.push(exited);
-    listening.push(
-      Promise.race([
-        once(worker, "listening"),
-        exited.then(() => {
-          throw new Error(`HTTP worker ${index} exited before it listened`);
-        }),
-      ]),
+    listening.push(once(worker, "listening"));
+    earlyExits.push(
+      exited.then(() => {
+        throw new Error(`HTTP worker ${index} exited before every worker listened`);
+      }),
     );
     worker.on("message", (message: unknown) => {
       if (!isRateQuestion(message) && !isRateAllQuestion(message)) {
@@ -256,7 +256,7 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
   }
 
   try {
-    await Promise.all(listening);
+    await Promise.race([Promise.all(listening), ...earlyExits]);
   } catch (error) {
     await close();
     throw error;

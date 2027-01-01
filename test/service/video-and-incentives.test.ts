@@ -140,7 +140,7 @@ describe("review incentives", () => {
   });
 
   it("reuses the reserved code on retry, propagates disclosure for published reviews, and retries failed revocations", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(id, reviewInput());
     await w.decide(id, reviewId, { action: "publish" }, lead, "pub-for-incentive");
     const priorJobs = await w.core.outbox(id, { open: true });

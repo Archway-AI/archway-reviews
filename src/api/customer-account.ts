@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type pg from "pg";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { safeProductDisplayTitle } from "../domain/incentive-disclosure.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -22,6 +23,16 @@ export interface CustomerAccountReviewsHandlerDeps {
   readonly shopifyClientSecret: string;
   readonly incentives?: Pick<IncentiveService, "getProgram">;
   readonly allowedOrigins?: readonly string[];
+}
+
+const MAX_PAGE_LIMIT = 50;
+
+/** Strict decimal integer query value; `undefined` when the param is absent, `null` when malformed. */
+function parseIntParam(params: URLSearchParams, name: string): number | undefined | null {
+  const all = params.getAll(name);
+  if (all.length === 0) return undefined;
+  if (all.length > 1 || !/^\d{1,9}$/.test(all[0]!)) return null;
+  return Number(all[0]);
 }
 
 const CUSTOMER_GID = /^gid:\/\/shopify\/Customer\/([1-9]\d*)$/;
@@ -76,7 +87,12 @@ async function installedShopifyTenant(pool: pg.Pool, shopDomain: string): Promis
  * plus a signed collection link for unreviewed items (FTC 16 CFR 465).
  */
 export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviewsHandlerDeps) {
-  const origins = new Set(["https://extensions.shopifycdn.com", ...(deps.allowedOrigins ?? [])]);
+  // Session-token (Bearer) endpoints called from sandboxed extension workers, whose Origin varies
+  // (`null`, *.shopifycdn.com, shop checkout domains). With no explicit allowlist, answer `*`.
+  // Never send credentials headers: the token rides in `Authorization`, not cookies.
+  const allowlist = deps.allowedOrigins?.length
+    ? new Set(["https://extensions.shopifycdn.com", ...deps.allowedOrigins])
+    : null;
   const cleanBase = trimTrailingSlashes(deps.appBaseUrl);
   const isHttpsBase = /^https:\/\//i.test(cleanBase);
 
@@ -86,11 +102,12 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
-      vary: "Origin",
+      ...(allowlist ? { vary: "Origin" } : {}),
       "access-control-allow-headers": "authorization, accept",
       "access-control-allow-methods": "GET, OPTIONS",
     });
-    if (origin && origins.has(origin)) headers.set("access-control-allow-origin", origin);
+    if (!allowlist) headers.set("access-control-allow-origin", "*");
+    else if (origin && allowlist.has(origin)) headers.set("access-control-allow-origin", origin);
     const respond = (status: number, body: unknown) => Response.json(body, { status, headers });
 
     const pathname = trimTrailingSlashes(new URL(request.url).pathname);
@@ -122,6 +139,16 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
     const orderId = normalizeOrderId(rawOrderId);
     if (!orderId || orderId.includes("\0")) return respond(400, { error: "invalid_order_id" });
 
+    const query = new URL(request.url).searchParams;
+    const limitParam = parseIntParam(query, "limit");
+    if (limitParam === null || limitParam === 0 || (limitParam ?? 0) > MAX_PAGE_LIMIT) {
+      return respond(400, { error: "invalid_limit" });
+    }
+    const offsetParam = parseIntParam(query, "offset");
+    if (offsetParam === null) return respond(400, { error: "invalid_offset" });
+    const limit = limitParam ?? MAX_PAGE_LIMIT;
+    const offset = offsetParam ?? 0;
+
     try {
       const tenantId = await installedShopifyTenant(deps.pool, verified.shopDomain);
       if (!tenantId) return respond(401, { error: "unauthorized" });
@@ -138,7 +165,10 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
         ) {
           return null;
         }
-        const boundedItems = order.items.slice(0, 50);
+        // Line items live in our own order row (not a capped upstream read), so paging is exact.
+        const totalLineItems = order.items.length;
+        const boundedItems = order.items.slice(offset, offset + limit);
+        const nextOffset = offset + boundedItems.length < totalLineItems ? offset + limit : null;
         const existingByProduct = await findReviewsByOrderAndProducts(
           db,
           tenantId,
@@ -164,11 +194,12 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
         };
         const items = [];
         for (const item of boundedItems) {
+          const safeTitle = safeProductDisplayTitle(item.title, "Product");
           const existing = existingByProduct.get(item.productId);
           if (existing && existing.state !== "erased") {
             items.push({
               productId: item.productId,
-              title: item.title,
+              title: safeTitle,
               status:
                 existing.state === "published" ? ("published" as const) : ("submitted" as const),
             });
@@ -176,7 +207,7 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
             const linkToken = linkTokenForOrder();
             items.push({
               productId: item.productId,
-              title: item.title,
+              title: safeTitle,
               status: "not_reviewed" as const,
               ...(isHttpsBase
                 ? {
@@ -186,13 +217,16 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
             });
           }
         }
-        return items;
+        return { items, totalLineItems, hasMore: nextOffset !== null, nextOffset };
       });
       if (!result) return respond(404, { error: "not_found" });
 
       const program = deps.incentives ? await deps.incentives.getProgram(tenantId) : null;
       return respond(200, {
-        items: result,
+        items: result.items,
+        totalLineItems: result.totalLineItems,
+        hasMore: result.hasMore,
+        nextOffset: result.nextOffset,
         incentiveOffered: program?.enabled === true,
       });
     } catch {

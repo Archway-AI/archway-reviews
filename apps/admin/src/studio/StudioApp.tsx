@@ -50,7 +50,9 @@ import type { ReviewsAdminClient } from "../client.ts";
 import {
   addressStoreId,
   extractJwtStoreId,
+  isLocalAuth,
   isOtherStore,
+  type LocalStudioAuth,
   planSilentSignIn,
   safeLocalStorage,
   safeGetItem,
@@ -98,7 +100,7 @@ import {
   resolveOperatorDisplayName,
   resolveOperatorEmail,
 } from "./shell-chrome.ts";
-import { useDialogFocus, ShellDisplayContext, useShellDisplay } from "./ui.tsx";
+import { Field, inputClass, useDialogFocus, ShellDisplayContext, useShellDisplay } from "./ui.tsx";
 
 declare module "react" {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -682,6 +684,7 @@ function StudioFrame(props: {
   const theme = useThemeMode();
   const signedIn = auth?.oidc != null && authStatus === "signed-in";
   const accessToken = signedIn ? auth.getAccessToken() : null;
+  const canSignOut = authStatus === "signed-in" && (signedIn || isLocalAuth(auth));
   const consoleFrame = useConsoleFrame({
     consoleUrl: session.embedded ? null : session.consoleUrl,
     token: accessToken,
@@ -715,9 +718,9 @@ function StudioFrame(props: {
 
   useEffect(() => {
     if (typeof document !== "undefined") {
-      document.title = "Archway Reviews";
+      document.title = session.brandName;
     }
-  }, []);
+  }, [session.brandName]);
 
   const { client, navigate } = useStudio();
   const search = useCallback(
@@ -793,7 +796,9 @@ function StudioFrame(props: {
           theme={theme}
           email={resolveOperatorEmail(accessToken, consoleFrame)}
           search={search}
-          accountItems={signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []}
+          accountItems={
+            canSignOut && auth ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []
+          }
         >
           {page}
         </ReviewsFrame>
@@ -863,9 +868,10 @@ function useAuthStatus(auth: StudioAuth | null | undefined): StudioAuthStatus {
 export function authGate(
   session: StudioSession,
   status: StudioAuthStatus,
-): "studio" | "sign-in" | "unauthenticated" {
+): "studio" | "sign-in" | "local-sign-in" | "unauthenticated" {
   if (session.mode !== "live" || session.shopifyEmbedded) return "studio";
   if (session.oidc) return status === "signed-in" ? "studio" : "sign-in";
+  if (session.authMode === "local") return status === "signed-in" ? "studio" : "local-sign-in";
   return status === "unauthorized" ? "unauthenticated" : "studio";
 }
 
@@ -873,7 +879,7 @@ function AuthScreen(props: {
   readonly centered?: boolean;
   readonly title: string;
   readonly children: ReactNode;
-  readonly gate: "sign-in" | "unauthenticated";
+  readonly gate: "sign-in" | "local-sign-in" | "unauthenticated";
 }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
@@ -1088,6 +1094,80 @@ export function SignInScreen(props: {
   );
 }
 
+function localSignInError(
+  result: Awaited<ReturnType<LocalStudioAuth["signInWithPassword"]>>,
+): string | null {
+  if (result.ok) return null;
+  if (result.reason === "wrong_password") return "That password didn't work. Try again.";
+  if (result.reason === "api_secret_mismatch")
+    return "The password is right, but the Reviews API refused Studio. Set ADMIN_HMAC_SECRET to the same value on the API and on Studio, check STUDIO_DEFAULT_TENANT_ID, then restart both.";
+  if (result.reason === "rate_limited")
+    return `Too many tries. Wait ${result.retryAfterSec === 1 ? "1 second" : `${result.retryAfterSec} seconds`}, then try again.`;
+  return "Sign-in didn't finish. Try again.";
+}
+
+/** The built-in admin password form for a self-hosted Studio. */
+export function LocalSignInScreen(props: {
+  readonly auth: LocalStudioAuth;
+  readonly brandName: string;
+  readonly expired?: boolean;
+}) {
+  const [password, setPassword] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <AuthScreen
+      centered
+      title={props.expired ? "Your session ended" : `Sign in to ${props.brandName}`}
+      gate="local-sign-in"
+    >
+      <form
+        className="grid w-full gap-4 text-left"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (pending || !password) return;
+          setPending(true);
+          setError(null);
+          void props.auth.signInWithPassword(password).then((result) => {
+            if (result.ok) return;
+            setPending(false);
+            setPassword("");
+            setError(localSignInError(result));
+          });
+        }}
+      >
+        {props.expired ? (
+          <p className="text-sm text-ds-muted">Sign in again to keep working on your store.</p>
+        ) : null}
+        <Field label="Admin password">
+          {(id) => (
+            <input
+              id={id}
+              type="password"
+              autoComplete="current-password"
+              autoFocus
+              required
+              maxLength={1024}
+              className={`${inputClass} h-10`}
+              value={password}
+              aria-invalid={error !== null}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          )}
+        </Field>
+        {error ? (
+          <p role="alert" data-sign-in-error="" className="text-sm text-ds-danger">
+            {error}
+          </p>
+        ) : null}
+        <Button type="submit" variant="primary" data-local-sign-in="" disabled={pending}>
+          {pending ? "Signing in…" : "Sign in"}
+        </Button>
+      </form>
+    </AuthScreen>
+  );
+}
+
 export function UnauthenticatedScreen() {
   return (
     <AuthScreen title="You're not signed in" gate="unauthenticated">
@@ -1132,7 +1212,15 @@ export function StudioApp(props: StudioAppProps) {
         errorMessage={props.signInErrorMessage}
       />
     );
-  if (gate === "unauthenticated") return <UnauthenticatedScreen />;
+  if (gate === "local-sign-in" && isLocalAuth(props.auth))
+    return (
+      <LocalSignInScreen
+        auth={props.auth}
+        brandName={props.session.brandName}
+        expired={status === "unauthorized"}
+      />
+    );
+  if (gate !== "studio") return <UnauthenticatedScreen />;
   return (
     <AuthContext value={props.auth ?? null}>
       <StudioWorkspace {...props} />

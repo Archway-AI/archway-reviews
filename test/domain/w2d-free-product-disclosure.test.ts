@@ -375,7 +375,7 @@ describe("a free_product review in the database", () => {
     // Checkout CRO: the SQL top-quote read returns the stored incentive and the block shows it.
     const profile = JSON.parse(
       readFileSync(
-        join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
+        join(import.meta.dirname, "..", "..", "examples", "northwind-goods.reviews-profile.json"),
         "utf8",
       ),
     ) as Record<string, unknown>;

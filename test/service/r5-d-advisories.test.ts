@@ -50,7 +50,7 @@ describe("R5 D defense-in-depth advisories", () => {
 
     /** A shop whose products A and B share a group, with only A's sync job open. */
     async function shopWithGroupAndOpenJob() {
-      const { id } = await w.tenant();
+      const { id } = await w.liveTenant();
       await publish(id, "A", 5);
       await publish(id, "B", 3);
       const groups = createProductGroupService({ pool: w.pool, clock: w.clock });

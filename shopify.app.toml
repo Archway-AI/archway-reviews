@@ -1,6 +1,13 @@
 # Shopify CLI app manifest template for Archway Reviews.
 # Replace the placeholders per environment (or keep one shopify.app.<env>.toml per environment
 # and select it with `shopify app config use`). Never put the client secret in this file.
+#
+# Standalone deployment: one HTTPS host serves the whole app behind a reverse proxy.
+#   /      -> Admin Studio (apps/admin, default port 4420), the embedded app at application_url
+#   /v1/*  -> Reviews API (src/runtime/server.ts): OAuth, webhooks, Flow actions, checkout and
+#             customer-account blocks
+# Relative URLs below (webhook `uri`, Flow `runtime_url`) resolve against application_url when
+# you run `shopify app deploy`, so the host is set in one place.
 
 client_id = "REPLACE_WITH_SHOPIFY_CLIENT_ID"
 name = "Archway Reviews"
@@ -8,25 +15,48 @@ handle = "archway-reviews"
 application_url = "https://reviews.example.com"
 embedded = true
 
-# Theme App Extension, Shopify Plus Checkout UI, Flow Triggers, Flow Actions, and Customer
-# Accounts UI.
+# Theme app extension, checkout UI (its in-checkout block needs Shopify Plus, its Thank you and
+# Order status blocks do not), Customer Accounts UI, and one directory per Flow trigger and Flow
+# action (Shopify CLI shares top-level [settings] across a file's extensions).
 extension_directories = [
   "extensions/theme-app-extension",
   "extensions/checkout-ui-extension",
-  "extensions/flow-triggers",
-  "extensions/flow-actions",
   "extensions/customer-account-ui",
+  "extensions/flow-trigger-review-published",
+  "extensions/flow-trigger-review-submitted",
+  "extensions/flow-trigger-question-submitted",
+  "extensions/flow-trigger-checkout-experiment-converted",
+  "extensions/flow-action-send-review-request",
+  "extensions/flow-action-issue-review-incentive",
+  "extensions/flow-action-refresh-ai-summary",
 ]
 
 [build]
 automatically_update_urls_on_dev = false
 include_config_on_deploy = true
 
+# Install path 1, the default: Shopify managed installation.
+# `use_legacy_install_flow = false` makes Shopify grant these scopes at install time, with no
+# install redirect to this app. The embedded Studio sends an App Bridge session token with each
+# request (set SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true on the API). On the first request the API
+# provisions the shop and runs token exchange to store an expiring offline Admin API token for
+# webhooks and backfills. POST /v1/admin/setup/reconnect runs token exchange again.
+#
+# The Reviews API reads orders, customers and fulfillments. Before you install on a live store,
+# request Protected Customer Data access in the Partner Dashboard under API access: level 1, plus
+# level 2 for name, email, phone and address fields. Shopify returns only the last 60 days of
+# orders. Add `read_all_orders` only to backfill review requests for older orders. Shopify must
+# approve that scope.
 [access_scopes]
 scopes = "read_orders,read_customers,read_fulfillments,write_products,write_discounts"
+use_legacy_install_flow = false
 
-# Install / OAuth callback is served by the @archwayai/host-kit OAuth shell in front of this
-# service; point it at wherever that shell is deployed.
+# Install path 2, a fallback for recovery only: manual OAuth.
+# Use it when managed installation cannot store a token, for example when a store has no
+# working offline token and reconnect fails. The Reviews API serves the OAuth routes itself
+# (`@archwayai/host-kit` is a library inside it, not a separate service). Open
+# /v1/auth/shopify/install?shop=<shop>.myshopify.com once for that store. Shopify then returns
+# to the redirect URL below, and the API stores the offline token.
 [auth]
 redirect_urls = ["https://reviews.example.com/v1/auth/shopify/callback"]
 
@@ -35,24 +65,24 @@ api_version = "2026-10"
 
 [[webhooks.subscriptions]]
 topics = ["orders/create", "orders/fulfilled", "orders/cancelled"]
-uri = "https://reviews.example.com/v1/webhooks/shopify"
+uri = "/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
 topics = ["fulfillments/update", "fulfillment_events/create"]
-uri = "https://reviews.example.com/v1/webhooks/shopify"
+uri = "/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
 topics = ["customers_email_marketing_consent/update", "customers_marketing_consent/update"]
-uri = "https://reviews.example.com/v1/webhooks/shopify"
+uri = "/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
 topics = ["app/uninstalled", "app_subscriptions/update"]
-uri = "https://reviews.example.com/v1/webhooks/shopify"
+uri = "/v1/webhooks/shopify"
 
 # Mandatory privacy compliance topics.
 [[webhooks.subscriptions]]
 compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
-uri = "https://reviews.example.com/v1/webhooks/shopify"
+uri = "/v1/webhooks/shopify"
 
 [pos]
 embedded = false

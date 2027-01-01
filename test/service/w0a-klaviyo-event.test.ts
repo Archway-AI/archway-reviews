@@ -363,6 +363,7 @@ describe("W0-A klaviyo_event sender adapter", () => {
       KEYRING_PRIMARY_KEY_ID: "k1",
       CHECKOUT_SIGNING_SECRET: secret32(),
       SENDER_HMAC_SECRET: secret32(),
+      DEFAULT_SENDER_DOMAIN: "reviews.example.org",
       ...overrides,
     });
 
@@ -380,9 +381,10 @@ describe("W0-A klaviyo_event sender adapter", () => {
           }),
         ).mail,
       ).toEqual({ provider: "klaviyo_event", apiKey: "pk_live", baseUrl: "https://klaviyo.test" });
-      expect(() => parseRuntimeConfig(env({ MAIL_PROVIDER: "klaviyo_event" }))).toThrow(
-        /KLAVIYO_API_KEY/,
-      );
+      // Each store sends with its own Klaviyo key; the shared key is only a fallback.
+      expect(parseRuntimeConfig(env({ MAIL_PROVIDER: "klaviyo_event" })).mail).toEqual({
+        provider: "klaviyo_event",
+      });
       expect(() =>
         parseRuntimeConfig(
           env({ MAIL_PROVIDER: "resend", RESEND_API_KEY: "re_x", KLAVIYO_API_KEY: "pk" }),

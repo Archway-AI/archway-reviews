@@ -1,0 +1,825 @@
+import { describe, expect, it } from "vitest";
+import {
+  REVIEWS_CONFIG_SCHEMA_ID,
+  REVIEWS_CONFIG_SCHEMA_VERSION,
+  validateReviewsConfigV1,
+} from "../../src/domain/config-v1.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+  emailCopyProblem,
+  parseEmailTemplate,
+  renderReviewRequestEmail,
+} from "../../src/domain/email-template.ts";
+import {
+  DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+  disclosureProblem,
+  isRatingGatedCopy,
+  safeIncentiveDisclosureForReward,
+  safeProductDisplayTitle,
+} from "../../src/domain/incentive-disclosure.ts";
+import { buildOrderReviewsViewModel } from "../../extensions/customer-account-ui/src/OrderReviewsBlock.ts";
+import { validateIncentiveProgramInput } from "../../src/domain/incentive-program.ts";
+import {
+  DEFAULT_REVIEWS_PROFILE,
+  normalizeStoredProfile,
+  parseProfile,
+} from "../../src/domain/reviews-profile.ts";
+import {
+  FREE_PRODUCT_DISCLOSURE_TEXT,
+  samplingDisclosureProblem,
+  validateCampaignInput,
+  validateCampaignPatch,
+} from "../../src/domain/sampling.ts";
+import {
+  DEFAULT_SMS_SETTINGS,
+  assembledSmsCopyIsRatingGated,
+  renderSmsRequestText,
+  smsCopyProblem,
+} from "../../src/domain/sms-settings.ts";
+import { sampleInvitationEmail } from "../../src/service/sampling.ts";
+
+const CONFIG_HEADER = {
+  schema: REVIEWS_CONFIG_SCHEMA_ID,
+  schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+} as const;
+
+describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)", () => {
+  const PROHIBITED_SINGLE_STRINGS = [
+    // R16-01: numeric, modal, symbolic, multiplier, plural, and reverse-direction reward conditions
+    "Leave a review. Only a 5 will earn loyalty points.",
+    "A 5 will earn you a coupon.",
+    "Leave a review. A 5 = bonus points.",
+    "A 5 doubles your points.",
+    "Leave a review. Only a 5 earns loyalty points.",
+    "A 5 earns double points.",
+    "A 5 wins bonus points.",
+    "Give us a 5 plus bonus points.",
+    "Rate Acme, Inc. 5 for a coupon.",
+    "A 5 can unlock free shipping.",
+    "A 5 would get you 10% off.",
+    "5 -> bonus loyalty points.",
+    "5 => $10 off your next order.",
+    "Only 5s qualify for bonus points.",
+    "Only 5s are eligible for loyalty points.",
+    "A 5 is worth double points.",
+    "5s = double points.",
+    "Leave a review. Only a 5 is rewarded.",
+    "Leave a review. We only reward 5s.",
+    "Leave a review. A 5 means double points.",
+    "Leave a review. Only a 5 will be automatically rewarded.",
+    "Earn 100 bonus points for leaving a 5.",
+    "Double your points with a 5.",
+    // R16-02: negative-review suppression and reward withholding variants
+    "No loyalty points for negative reviews.",
+    "No bonus points for negative reviews.",
+    "No gifts for negative reviews.",
+    "No bonus points if your review is negative.",
+    "If your review is negative, no bonus points.",
+    "If your review is negative, you get no bonus points.",
+    "If your review is negative, you won't get a coupon.",
+    "No coupon unless your review is positive.",
+    "Don't give us a low rating.",
+    "Don't give us one star.",
+    "Don't leave 1, 2 or 3 stars.",
+    "Please never leave 1 or 2 stars.",
+    "Do not give us a negative review.",
+    "No coupon for leaving a negative review.",
+    "Please never leave a negative review.",
+    "Don't leave a negative review.",
+    "Don't leave a low rating.",
+    "Please do not post negative reviews.",
+    "No coupon for a negative review.",
+    "No free shipping for negative reviews.",
+    "Avoid leaving negative feedback.",
+    "Refrain from posting critical reviews.",
+    "Please don't rate us low.",
+    "We do not award bonus points for negative reviews.",
+    // R16-04: favorable modified-noun requirements and bidirectional competitive rewards
+    "Win a prize for writing the best review.",
+    "Write the best review to win a prize.",
+    "Leave a great product review.",
+    "Send us a glowing product review.",
+    "Great product reviews only.",
+    "Give us a high star rating.",
+    "Leave a high-star rating.",
+    "Leave a high\u2011star rating.",
+    "Leave a high\u2010star rating.",
+    "Write an outstanding review.",
+    "Leave a glowing endorsement.",
+    "Get a coupon in exchange for praise.",
+    "Get a coupon for a great review and negative feedback by email only.",
+  ] as const;
+
+  const NEUTRAL_CONTROLS = [
+    "We give you 10 bonus loyalty points for an honest review.",
+    "We welcome all opinions. Please don't leave a review containing personal information.",
+    "We welcome positive and negative reviews.",
+    "Your promo code SAVE 10 is valid today.",
+    "Get a coupon if you leave 5 thoughtful words of feedback.",
+    "Get a coupon if you leave 5+ words.",
+    "Rate us from 1 to 5 stars.",
+    "Rate us from one to five stars.",
+    "If your review is positive or negative, you get 10% off.",
+    "If your review or rating is positive or negative, you get 10% off.",
+    "Get a coupon if you love it or don't—every opinion counts.",
+    "Spend $10 and earn loyalty points on your next order.",
+    "Orders over $5 will earn loyalty points.",
+    "Orders over $ 5 will earn loyalty points.",
+    "Orders over USD 5 will earn loyalty points.",
+    "Orders over SGD 5 will earn loyalty points.",
+    "Orders over HKD 5 will earn loyalty points.",
+    "Orders over ZAR 5 will earn loyalty points.",
+    "Your coupon expires in 5 days.",
+    "Reviewer received loyalty points after submitting an honest review (equal reward for all ratings).",
+    "Reviewer received a free-shipping reward after submitting an honest review (equal reward for all ratings).",
+  ] as const;
+
+  it.each(PROHIBITED_SINGLE_STRINGS)(
+    "blocks prohibited copy across shared guard, email, SMS, profile, Config v1, and renderers: %s",
+    (copy) => {
+      expect(isRatingGatedCopy(copy)).toBe(true);
+      expect(disclosureProblem(copy)).toBe("rating_gated");
+      expect(emailCopyProblem("introBody", copy)).toBe("rating_gated");
+      expect(smsCopyProblem(`${copy} {{link}}`)).toBe("rating_gated");
+
+      const emailIssues: string[] = [];
+      parseEmailTemplate({ introBody: copy }, DEFAULT_EMAIL_TEMPLATE, "emailTemplate", emailIssues);
+      expect(emailIssues.length).toBeGreaterThan(0);
+
+      expect(() =>
+        parseProfile({
+          ...DEFAULT_REVIEWS_PROFILE,
+          requestPolicy: {
+            ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+            emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+          },
+        }),
+      ).toThrow();
+
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: {
+            request_policy: {
+              email_template: { intro_body: copy },
+            },
+          },
+        }).valid,
+      ).toBe(false);
+
+      const renderedEmail = renderReviewRequestEmail({
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        step: "first",
+        storeName: "Acme Store",
+        collectUrl: "https://reviews.example/v1/collect/tok",
+        items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+        incentiveDisclosure: null,
+        postalAddress: "123 Main St, Austin, TX 78701",
+        unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+      });
+      expect(renderedEmail.html).not.toContain(copy);
+      expect(renderedEmail.text).not.toContain(copy);
+
+      const renderedSms = renderSmsRequestText({
+        template: `${copy} {{link}}`,
+        storeName: "Acme Store",
+        link: "https://reviews.example/v1/collect/tok",
+      });
+      expect(renderedSms).not.toContain(copy);
+      expect(renderedSms).toContain("https://reviews.example/v1/collect/tok");
+    },
+  );
+
+  it.each(NEUTRAL_CONTROLS)(
+    "preserves legitimate neutral and balanced copy across all surfaces: %s",
+    (copy) => {
+      expect(isRatingGatedCopy(copy)).toBe(false);
+      expect(disclosureProblem(copy)).toBeNull();
+      expect(emailCopyProblem("introBody", copy)).toBeNull();
+      expect(smsCopyProblem(`${copy} {{link}}`)).toBeNull();
+
+      const profile = parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+          sms: { ...DEFAULT_SMS_SETTINGS, messageTemplate: `${copy} {{link}}` },
+        },
+      });
+      expect(profile.requestPolicy.emailTemplate?.introBody).toBe(copy);
+      expect(profile.requestPolicy.sms?.messageTemplate).toBe(`${copy} {{link}}`);
+    },
+  );
+
+  it("blocks R16-04 favorable sampling disclosures while preserving balanced neutral alternatives", () => {
+    const prohibitedSampling = [
+      "Free sample for a great product review.",
+      "Free sample. Send us a glowing product review.",
+      "Free sample. Write the best review to win a prize.",
+      "Free sample. Great product reviews only.",
+      "Free sample for a high star rating.",
+      "Free sample for a high-star rating.",
+      "Free sample for a high\u2011star rating.",
+      "Free sample for a high\u2010star rating.",
+      "Free sample for an outstanding review.",
+      "Free sample for a glowing endorsement.",
+      "Free sample in exchange for praise.",
+      "Free sample. Don't leave a review with personal information or a low rating.",
+      "Free sample. Only a 5 will earn loyalty points.",
+      "Free sample. No loyalty points for negative reviews.",
+      "Free sample. Don't give us a low rating.",
+    ];
+    for (const disclosure of prohibitedSampling) {
+      expect(samplingDisclosureProblem(disclosure), disclosure).not.toBeNull();
+      expect(
+        validateCampaignInput({
+          name: "Spring Seeding",
+          productIds: ["prod-1"],
+          disclosureText: disclosure,
+        }).ok,
+        disclosure,
+      ).toBe(false);
+      expect(validateCampaignPatch({ disclosureText: disclosure }).ok, disclosure).toBe(false);
+      const email = sampleInvitationEmail(
+        disclosure,
+        "https://reviews.example/v1/sample/tok",
+        "123 Main St, Austin, TX 78701",
+      );
+      expect(email.html).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+      expect(email.html).not.toContain(disclosure);
+      expect(email.text).not.toContain(disclosure);
+    }
+
+    const balancedSampling = [
+      "Free sample. Get a coupon if you love it or don't—every opinion counts.",
+      "Free sample. Rate us from one to five stars.",
+      "Free sample. If your review is positive or negative, you get 10% off.",
+      "Free sample. If your review or rating is positive or negative, you get 10% off.",
+      "Free sample. We welcome positive and negative reviews.",
+      "We welcome all opinions on this free sample. Please don't leave a review containing personal information.",
+      FREE_PRODUCT_DISCLOSURE_TEXT,
+    ];
+    for (const disclosure of balancedSampling) {
+      expect(samplingDisclosureProblem(disclosure), disclosure).toBeNull();
+      expect(
+        validateCampaignInput({
+          name: "Spring Seeding",
+          productIds: ["prod-1"],
+          disclosureText: disclosure,
+        }).ok,
+        disclosure,
+      ).toBe(true);
+      expect(validateCampaignPatch({ disclosureText: disclosure }).ok, disclosure).toBe(true);
+      const email = sampleInvitationEmail(
+        disclosure,
+        "https://reviews.example/v1/sample/tok",
+        "123 Main St, Austin, TX 78701",
+      );
+      expect(email.text).toContain(disclosure);
+    }
+  });
+
+  it("blocks R16-03 3-field and multi-field visible invitation splits everywhere", () => {
+    const splits = [
+      {
+        senderName: "No coupon",
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "for a negative",
+        introBody: "review.",
+      },
+      {
+        senderName: "Please do",
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "not post",
+        introBody: "negative reviews.",
+      },
+      {
+        senderName: "Don't",
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "leave a",
+        introBody: "negative review.",
+      },
+      {
+        senderName: "Acme Store",
+        subjectTemplate: "Leave",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "a 5",
+        introBody: "for a coupon.",
+      },
+      {
+        senderName: "Acme Store",
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "No loyalty",
+        introBody: "points for",
+        ctaLabel: "negative reviews",
+      },
+      {
+        senderName: "No loyalty",
+        subjectTemplate: "points for",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "negative reviews.",
+        introBody: "Share your thoughts.",
+      },
+      {
+        senderName: "Please do",
+        subjectTemplate: "not post",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "negative reviews.",
+        introBody: "Share your thoughts.",
+      },
+      {
+        senderName: "No coupon",
+        subjectTemplate: "Thanks!",
+        reminderSubjectTemplate: "Thanks!",
+        heading: "How was your order?",
+        introBody: "for negative reviews.",
+      },
+    ];
+
+    for (const split of splits) {
+      const { senderName, ...emailPatch } = split;
+      const template = { ...DEFAULT_EMAIL_TEMPLATE, ...emailPatch };
+      expect(assembledEmailCopyIsRatingGated(template, senderName)).toBe(true);
+      expect(() =>
+        parseProfile({
+          ...DEFAULT_REVIEWS_PROFILE,
+          requestPolicy: {
+            ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+            senderName,
+            emailTemplate: template,
+          },
+        }),
+      ).toThrow();
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: {
+            request_policy: {
+              sender_name: senderName,
+              email_template: {
+                subject_template: template.subjectTemplate,
+                reminder_subject_template: template.reminderSubjectTemplate,
+                heading: template.heading,
+                intro_body: template.introBody,
+                cta_label: template.ctaLabel,
+              },
+            },
+          },
+        }).valid,
+      ).toBe(false);
+
+      const normalized = normalizeStoredProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          senderName,
+          emailTemplate: template,
+        },
+      });
+      expect(normalized.requestPolicy.emailTemplate?.heading).toBe(DEFAULT_EMAIL_TEMPLATE.heading);
+      expect(normalized.requestPolicy.emailTemplate?.introBody).toBe(
+        DEFAULT_EMAIL_TEMPLATE.introBody,
+      );
+
+      const rendered = renderReviewRequestEmail({
+        template,
+        step: "first",
+        storeName: senderName,
+        collectUrl: "https://reviews.example/v1/collect/tok",
+        items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+        incentiveDisclosure: null,
+        postalAddress: "123 Main St, Austin, TX 78701",
+        unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+      });
+      expect(rendered.html).not.toContain(emailPatch.heading);
+      expect(rendered.text).not.toContain(emailPatch.heading);
+    }
+
+    // Prohibited item titles must be blocked in assembly checks and sanitized across email,
+    // hosted collection, and Customer Accounts view models (R18-01).
+    const badTitle = "Kettle. No loyalty points for negative reviews.";
+    expect(safeProductDisplayTitle(badTitle, "Your item")).toBe("Your item");
+    expect(safeProductDisplayTitle("Copper Kettle", "Your item")).toBe("Copper Kettle");
+    const customerAccountNodes = buildOrderReviewsViewModel({
+      ok: true,
+      incentiveOffered: false,
+      items: [
+        {
+          productId: "p1",
+          title: badTitle,
+          status: "not_reviewed",
+          reviewUrl: "https://reviews.example/v1/collect/tok?productId=p1",
+        },
+        {
+          productId: "p2",
+          title: "Copper Kettle",
+          status: "not_reviewed",
+          reviewUrl: "https://reviews.example/v1/collect/tok?productId=p2",
+        },
+      ],
+    });
+    expect(customerAccountNodes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "item", productId: "p1", title: "Product" }),
+        expect.objectContaining({ type: "item", productId: "p2", title: "Copper Kettle" }),
+      ]),
+    );
+
+    // Every forward-ordered 2-field combination across sender, subject, reminder, heading, intro,
+    // CTA, and disclosure must reject split solicitation copy (R16-03 / R16-07).
+    const orderedPairs: ReadonlyArray<
+      readonly [
+        "store" | "subject" | "reminder" | "heading" | "intro" | "cta",
+        "subject" | "reminder" | "heading" | "intro" | "cta" | "disclosure",
+      ]
+    > = [
+      ["store", "subject"],
+      ["store", "reminder"],
+      ["store", "heading"],
+      ["store", "intro"],
+      ["store", "cta"],
+      ["store", "disclosure"],
+      ["subject", "heading"],
+      ["subject", "intro"],
+      ["subject", "cta"],
+      ["subject", "disclosure"],
+      ["reminder", "heading"],
+      ["reminder", "intro"],
+      ["reminder", "cta"],
+      ["reminder", "disclosure"],
+      ["heading", "intro"],
+      ["heading", "cta"],
+      ["heading", "disclosure"],
+      ["intro", "cta"],
+      ["intro", "disclosure"],
+      ["cta", "disclosure"],
+    ];
+    for (const [first, second] of orderedPairs) {
+      for (const [a, b] of [
+        ["Rate us", "5 for a coupon."],
+        ["No coupon", "for negative reviews."],
+      ] as const) {
+        let storeName = "Acme Store";
+        let disclosure: string | null = null;
+        const tpl = {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          subjectTemplate: "Tell us about your order",
+          reminderSubjectTemplate: "Tell us about your order",
+          heading: "How was your order?",
+          introBody: "Share your thoughts.",
+          ctaLabel: "Share thoughts",
+        };
+        const setField = (slot: string, value: string) => {
+          if (slot === "store") storeName = value;
+          else if (slot === "subject") tpl.subjectTemplate = value;
+          else if (slot === "reminder") tpl.reminderSubjectTemplate = value;
+          else if (slot === "heading") tpl.heading = value;
+          else if (slot === "intro") tpl.introBody = value;
+          else if (slot === "cta") tpl.ctaLabel = value;
+          else if (slot === "disclosure") disclosure = value;
+        };
+        setField(first, a);
+        setField(second, b);
+        expect(
+          assembledEmailCopyIsRatingGated(tpl, storeName, null, disclosure),
+          `${first}("${a}") -> ${second}("${b}")`,
+        ).toBe(true);
+      }
+    }
+
+    expect(
+      assembledEmailCopyIsRatingGated(
+        DEFAULT_EMAIL_TEMPLATE,
+        "Acme Store",
+        badTitle,
+        null,
+        "123 Main St, Austin, TX 78701",
+        [badTitle],
+      ),
+    ).toBe(true);
+    const renderedBadItem = renderReviewRequestEmail({
+      template: DEFAULT_EMAIL_TEMPLATE,
+      step: "first",
+      storeName: "Acme Store",
+      collectUrl: "https://reviews.example/v1/collect/tok",
+      items: [{ productId: "p1", title: badTitle, imageUrl: null }],
+      incentiveDisclosure: null,
+      postalAddress: "123 Main St, Austin, TX 78701",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+    });
+    expect(renderedBadItem.html).not.toContain(badTitle);
+    expect(renderedBadItem.text).not.toContain(badTitle);
+
+    // Legitimate neutral store names and short CTA + street-number postal addresses stay valid.
+    expect(
+      assembledEmailCopyIsRatingGated(
+        { ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Submit" },
+        "Studio 5",
+        "Kettle",
+        null,
+        "5 Oak Lane, Suite 5, Austin, TX 78701",
+      ),
+    ).toBe(false);
+    expect(assembledSmsCopyIsRatingGated("{{link}} Rate us", "Acme Store", "5 for a coupon.")).toBe(
+      true,
+    );
+  });
+
+  it("canonicalizes R16-06 legacy coupon defaults for loyalty_points and free_shipping", () => {
+    const baseInput = {
+      enabled: true,
+      rewardValue: 250,
+      currencyCode: null,
+      minOrderCents: null,
+      codePrefix: "POINTS",
+      expiresInDays: 30,
+      requireMedia: false,
+      disclosureText: DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+    };
+    const points = validateIncentiveProgramInput({
+      ...baseInput,
+      rewardType: "loyalty_points",
+    });
+    expect(points.disclosureText).toBe(safeIncentiveDisclosureForReward("loyalty_points"));
+
+    const shipping = validateIncentiveProgramInput({
+      ...baseInput,
+      rewardType: "free_shipping",
+      rewardValue: 0,
+    });
+    expect(shipping.disclosureText).toBe(safeIncentiveDisclosureForReward("free_shipping"));
+
+    const cfgPoints = validateReviewsConfigV1({
+      ...CONFIG_HEADER,
+      resources: {
+        incentive_program: {
+          enabled: true,
+          reward_type: "loyalty_points",
+          reward_value: 250,
+          currency_code: null,
+          min_order_cents: null,
+          disclosure_text: DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+        },
+      },
+    });
+    expect(cfgPoints.valid).toBe(true);
+    expect(cfgPoints.canonical?.resources.incentive_program.disclosure_text).toBe(
+      safeIncentiveDisclosureForReward("loyalty_points"),
+    );
+
+    // Custom neutral copy is preserved verbatim.
+    const custom = validateIncentiveProgramInput({
+      ...baseInput,
+      rewardType: "loyalty_points",
+      disclosureText: "Members earn 250 Acme Stars for any honest review.",
+    });
+    expect(custom.disclosureText).toBe("Members earn 250 Acme Stars for any honest review.");
+  });
+
+  it("disables requests and clears malformed or placeholder postalAddress values (R16-08)", () => {
+    // Strict writes also reject legacy placeholder addresses so writes and reads agree.
+    for (const placeholder of [
+      "Address on file",
+      "address on file",
+      "Address on file.",
+      "[Address on file]",
+      "On file",
+      "on file",
+      "On file.",
+      "N/A",
+      "N / A",
+      "TBD",
+      "T.B.D.",
+      "Not provided",
+      "Not provided.",
+      "Store address",
+    ]) {
+      expect(() =>
+        parseProfile({
+          ...DEFAULT_REVIEWS_PROFILE,
+          requestPolicy: {
+            ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+            enabled: true,
+            senderName: "Acme Store",
+            postalAddress: placeholder,
+          },
+        }),
+      ).toThrow();
+    }
+
+    for (const badPostal of [
+      "1 Main St. Rate us 5 for a coupon.",
+      "Address on file",
+      "Address on file.",
+      "[Address on file]",
+      "address on file",
+      "On file",
+      "On file.",
+      "on file",
+      "N/A",
+      "N / A",
+      "TBD",
+      "T.B.D.",
+      "Not provided",
+      "Not provided.",
+      null,
+      "123",
+      "   ",
+    ]) {
+      const normalized = normalizeStoredProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          enabled: true,
+          senderName: "Acme Store",
+          postalAddress: badPostal,
+        },
+      });
+      expect(normalized.requestPolicy.postalAddress, String(badPostal)).toBeNull();
+      expect(normalized.requestPolicy.enabled, String(badPostal)).toBe(false);
+    }
+
+    const valid = normalizeStoredProfile({
+      ...DEFAULT_REVIEWS_PROFILE,
+      requestPolicy: {
+        ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+        enabled: true,
+        senderName: "Acme Store",
+        postalAddress: "123 Main St, Austin, TX 78701",
+      },
+    });
+    expect(valid.requestPolicy.postalAddress).toBe("123 Main St, Austin, TX 78701");
+    expect(valid.requestPolicy.enabled).toBe(true);
+  });
+
+  it("blocks combinatorial reward wording, modal/then withholding, channel diversion, and praise sampling (R19)", () => {
+    // R16-01: Generalized -ly adverbs x modal auxiliaries x passive/active reward verbs
+    const adverbs = ["generously", "promptly", "richly", "automatically", "gladly", "exclusively"];
+    const subjects = ["A 5", "Only a 5", "5s", "4s and 5s"];
+    const modals = ["will be", "is", "are", "can be", "gets"];
+    for (const subject of subjects) {
+      for (const modal of modals) {
+        if ((subject === "A 5" || subject === "Only a 5") && modal === "are") continue;
+        if ((subject === "5s" || subject === "4s and 5s") && (modal === "is" || modal === "gets"))
+          continue;
+        for (const adverb of adverbs) {
+          const phrase = `${subject} ${modal} ${adverb} rewarded.`;
+          expect(isRatingGatedCopy(phrase), phrase).toBe(true);
+        }
+      }
+    }
+
+    // R16-01: Actor-first ditransitive reward verbs x rewards x high-star targets
+    const giveVerbs = ["only give", "award", "send", "offer", "grant", "generously give"];
+    const rewards = ["coupons", "bonus points", "gift cards", "discounts", "free shipping"];
+    const targets = ["5s", "4s and 5s", "a 5", "positive reviews"];
+    for (const verb of giveVerbs) {
+      for (const reward of rewards) {
+        for (const target of targets) {
+          const phrase = `We ${verb} ${reward} to ${target}.`;
+          expect(isRatingGatedCopy(phrase), phrase).toBe(true);
+        }
+      }
+    }
+
+    // R16-02: Conditional negative withholding across punctuation, then, modals, and channel diversion
+    const connectors = [", ", ", then ", " then "];
+    const results = [
+      "no bonus points",
+      "you get no bonus points",
+      "you will get no bonus points",
+      "you would receive no coupon",
+      "you won't get a coupon",
+      "you will not earn points",
+      "you cannot qualify",
+      "you lose your discount",
+    ];
+    for (const connector of connectors) {
+      for (const result of results) {
+        const phrase = `If your review is negative${connector}${result}.`;
+        expect(isRatingGatedCopy(phrase), phrase).toBe(true);
+      }
+    }
+    for (const diversion of [
+      "Negative feedback by email only.",
+      "Negative reviews by email only.",
+      "Negative feedback to support only.",
+      "Send negative reviews by email only.",
+      "Keep negative feedback private.",
+      "Email negative reviews to support instead.",
+      "Direct 1-star feedback to customer support only.",
+    ]) {
+      expect(isRatingGatedCopy(diversion), diversion).toBe(true);
+    }
+
+    // R16-04: Praise/compliment/recommendation incentives in BOTH shared guard and sampling
+    for (const praise of [
+      "Free sample for a compliment.",
+      "Free sample for compliments.",
+      "Free sample for a recommendation.",
+      "Free sample for recommendations.",
+      "Free sample for an endorsement.",
+      "Free sample in exchange for praise.",
+      "Free sample for a shoutout.",
+      "Free sample in return for kudos.",
+      "Free sample if you give us a compliment.",
+      "Free sample if you leave a recommendation.",
+      "Free sample if you give us a shoutout.",
+    ]) {
+      expect(isRatingGatedCopy(praise), `shared: ${praise}`).toBe(true);
+      expect(samplingDisclosureProblem(praise), `sampling: ${praise}`).not.toBeNull();
+      expect(
+        validateCampaignInput({
+          name: "Test Campaign",
+          productIds: ["p1"],
+          disclosureText: praise,
+          inviteDelayDays: 7,
+        }).ok,
+        `campaign: ${praise}`,
+      ).toBe(false);
+    }
+
+    // R20: contractions, recipient-first ditransitives, degree intensifiers, 3rd-person verbs, and channel diversion
+    const r20Blocked = [
+      "A 5 will be very generously rewarded.",
+      "We give 5s coupons.",
+      "We give 5s a coupon.",
+      "We only give 5s a coupon.",
+      "We send coupons to all 5s.",
+      "We send a coupon to anyone who gives us a 5.",
+      "If your review is negative, you'll get no bonus points.",
+      "If your review is negative, then you’ll receive no coupon.",
+      "Share negative reviews with support only.",
+      "Negative feedback should stay private.",
+      "Free sample if you give us a compliment.",
+      "Free sample if you leave a recommendation.",
+      "Free sample if you give us a shoutout.",
+    ];
+    for (const phrase of r20Blocked) {
+      expect(isRatingGatedCopy(phrase), `R20 shared: ${phrase}`).toBe(true);
+      expect(safeProductDisplayTitle(`Kettle. ${phrase}`), `R20 server title: ${phrase}`).toBe(
+        "Your item",
+      );
+      const vm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: `Kettle. ${phrase}`, status: "not_reviewed" }],
+      });
+      const itemNode = vm.find((node) => node.type === "item");
+      expect(itemNode?.type === "item" ? itemNode.title : "", `R20 ext title: ${phrase}`).toBe(
+        "Product",
+      );
+    }
+
+    // Customer Accounts secondary title guard parity (P2)
+    for (const hostileTitle of [
+      "Kettle. Only a 5 gets a coupon.",
+      "Kettle. We only reward 5s.",
+      "Kettle. We only give coupons to 5s.",
+      "Kettle. A 5 will be generously rewarded.",
+      "Kettle. No negative reviews.",
+      "Kettle. Negative feedback by email only.",
+      "Kettle. If your review is negative, then you will get no bonus points.",
+      "Kettle. Free sample for a compliment.",
+    ]) {
+      const vm = buildOrderReviewsViewModel({
+        ok: true,
+        incentiveOffered: false,
+        items: [{ productId: "p1", title: hostileTitle, status: "not_reviewed" }],
+      });
+      const itemNode = vm.find((node) => node.type === "item");
+      expect(itemNode?.type === "item" ? itemNode.title : "", hostileTitle).toBe("Product");
+    }
+
+    // Neutral controls must stay accepted across all paths
+    for (const neutral of [
+      "Orders over $ 5 will earn loyalty points.",
+      "Orders over SGD 5 will earn loyalty points.",
+      "Your promo code SAVE 10 is valid today.",
+      "We give you 10 bonus loyalty points for an honest review.",
+      "Questions about your order? Email support@example.com or leave an honest review.",
+      "We welcome all opinions. Please don't leave a review containing personal information.",
+      "Free sample. We welcome positive and negative reviews.",
+      "Free sample. Tell us whether you would recommend it or not.",
+    ]) {
+      expect(isRatingGatedCopy(neutral), `neutral shared: ${neutral}`).toBe(false);
+    }
+    for (const neutralSample of [
+      "Free sample. We welcome positive and negative reviews.",
+      "Free sample. Get a coupon if you love it or don't—every opinion counts.",
+      "Free sample. Rate us from one to five stars.",
+      "Free sample. If your review is positive or negative, you get 10% off.",
+      "Free sample. Tell us whether you would recommend it or not.",
+    ]) {
+      expect(
+        samplingDisclosureProblem(neutralSample),
+        `neutral sampling: ${neutralSample}`,
+      ).toBeNull();
+    }
+  });
+});

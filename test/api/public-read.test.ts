@@ -4,6 +4,22 @@
 // status, headers and body.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
+import { validateReviewsConfigV1 } from "../../src/domain/config-v1.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  renderReviewRequestEmail,
+} from "../../src/domain/email-template.ts";
+import { DEFAULT_SAFE_INCENTIVE_DISCLOSURE } from "../../src/domain/incentive-disclosure.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import {
+  DEFAULT_REVIEWS_PROFILE,
+  normalizeStoredProfile,
+  parseProfile,
+  profileSha256,
+} from "../../src/domain/reviews-profile.ts";
+import { DEFAULT_SMS_SETTINGS, renderSmsRequestText } from "../../src/domain/sms-settings.ts";
+import { createReviewsConfigService } from "../../src/service/config-v1.ts";
+import { createIncentiveService } from "../../src/service/incentives.ts";
 import {
   DEFAULT_WIDGET_THEME,
   publicWidgetTheme,
@@ -395,5 +411,625 @@ describe("public read API", () => {
       expect(await fetchBlob(privateMode, key)).toBe(404);
     }
     expect(await fetchBlob(privateMode, "k-image")).toBe(200);
+  });
+
+  it("keeps storefront reads and profile remediation working after copy-guard upgrades sanitize legacy stored email and SMS templates", async () => {
+    const t = await w.tenant();
+    await make(t.id, "upgrade-pub", ["publish"]);
+
+    // Simulate a pre-upgrade tenant_profile_revision holding email, SMS and senderName values
+    // that are now rejected by stricter copy-guard rules, plus neutral historical quantity phrases.
+    const legacyProhibitedProfile = {
+      ...DEFAULT_REVIEWS_PROFILE,
+      requestPolicy: {
+        ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+        senderName: "Rate us 5—get a coupon.",
+        emailTemplate: {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          introBody: "Give us a 5 in exchange for a coupon.",
+        },
+        sms: {
+          ...DEFAULT_SMS_SETTINGS,
+          messageTemplate: "Give us a 5 in exchange for a coupon: {{link}}",
+        },
+      },
+    };
+    expect(() => parseProfile(legacyProhibitedProfile)).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          senderName: "Rate us",
+          emailTemplate: {
+            ...DEFAULT_EMAIL_TEMPLATE,
+            introBody: "{{storeName}} 5 for a coupon.",
+          },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          senderName: "Rate us",
+          sms: {
+            ...DEFAULT_SMS_SETTINGS,
+            messageTemplate: "{{storeName}} 5 for a coupon. {{link}}",
+          },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          emailTemplate: {
+            ...DEFAULT_EMAIL_TEMPLATE,
+            heading: "Your rating must be",
+            introBody: "5 to get the coupon.",
+          },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          emailTemplate: {
+            ...DEFAULT_EMAIL_TEMPLATE,
+            subjectTemplate: "Your rating must be",
+            introBody: "5 to get the coupon.",
+          },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          senderName: "Rate us",
+          emailTemplate: {
+            ...DEFAULT_EMAIL_TEMPLATE,
+            subjectTemplate: "Tell us about your order",
+            reminderSubjectTemplate: "Tell us about your order",
+            heading: "5 for a coupon.",
+          },
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          postalAddress: "1 Main St. Rate us 5 for a coupon.",
+        },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          senderName: "Rate us 5—get a coupon.",
+        },
+      }),
+    ).toThrow();
+
+    await w.pool.query(
+      `insert into tenant_profile_revision
+         (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role, created_at)
+       values ($1, 2, $2::jsonb, $3, 'legacy-admin', 'lead', now())`,
+      [t.id, JSON.stringify(legacyProhibitedProfile), profileSha256(DEFAULT_REVIEWS_PROFILE)],
+    );
+    await w.pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+       values ($1, true, 'percentage_off', 10, null, null, 'REV10', 30, false, $2, now())
+       on conflict (tenant_id) do update set enabled = true, disclosure_text = excluded.disclosure_text`,
+      [t.id, "Rate us 5—get a coupon."],
+    );
+
+    // 1. Storefront product reviews endpoint stays HTTP 200 (never throws profile_invalid).
+    const res = await get(`/v1/${t.publicKey}/products/prod-1/reviews`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { reviews: readonly unknown[] };
+    expect(body.reviews).toHaveLength(1);
+
+    // 1b. Config v1 export returns a self-validating sanitized document whose unchanged diff succeeds.
+    const cfgService = createReviewsConfigService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+    });
+    const exportedV1 = await cfgService.exportConfigV1(t.id);
+    expect(validateReviewsConfigV1(exportedV1.config).valid).toBe(true);
+    expect(exportedV1.config.resources.request_policy.sender_name).toBeNull();
+    expect(exportedV1.config.resources.incentive_program.disclosure_text).toBe(
+      DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+    );
+    const unchangedDiff = await cfgService.diffConfigV1(t.id, exportedV1.config);
+    expect(unchangedDiff.has_changes).toBe(false);
+
+    // 1c. Email and SMS renderers sanitize rating-gated storeName and composed runtime values.
+    const renderedEmail = renderReviewRequestEmail({
+      storeName: "Rate us 5—get a coupon.",
+      step: "first",
+      items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+      collectUrl: "https://reviews.example/v1/collect/t",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/t",
+      postalAddress: "1 Main St",
+      template: DEFAULT_EMAIL_TEMPLATE,
+      incentiveDisclosure: null,
+    });
+    expect(renderedEmail.html).not.toContain("Rate us 5—get a coupon.");
+    expect(renderedEmail.text).not.toContain("Rate us 5—get a coupon.");
+    const renderedComposedStore = renderReviewRequestEmail({
+      storeName: "Rate us",
+      step: "first",
+      items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+      collectUrl: "https://reviews.example/v1/collect/t",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/t",
+      postalAddress: "1 Main St",
+      template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: "{{storeName}} 5 for a coupon." },
+      incentiveDisclosure: null,
+    });
+    expect(renderedComposedStore.html).not.toContain("Rate us 5 for a coupon.");
+    expect(renderedComposedStore.text).not.toContain("Rate us 5 for a coupon.");
+    const renderedComposedProduct = renderReviewRequestEmail({
+      storeName: "Mug Co",
+      step: "first",
+      items: [{ productId: "p1", title: "Five", imageUrl: null }],
+      collectUrl: "https://reviews.example/v1/collect/t",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/t",
+      postalAddress: "1 Main St",
+      template: {
+        ...DEFAULT_EMAIL_TEMPLATE,
+        introBody: "Give us a {{productTitle}} for a coupon.",
+      },
+      incentiveDisclosure: null,
+    });
+    expect(renderedComposedProduct.html).not.toContain("Give us a Five for a coupon.");
+    expect(renderedComposedProduct.text).not.toContain("Give us a Five for a coupon.");
+    const renderedSplitFields = renderReviewRequestEmail({
+      storeName: "Mug Co",
+      step: "first",
+      items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+      collectUrl: "https://reviews.example/v1/collect/t",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/t",
+      postalAddress: "1 Main St. Rate us 5 for a coupon.",
+      template: {
+        ...DEFAULT_EMAIL_TEMPLATE,
+        subjectTemplate: "Your rating must be",
+        introBody: "5 to get the coupon.",
+      },
+      incentiveDisclosure: null,
+    });
+    expect(renderedSplitFields.subject).not.toContain("Your rating must be");
+    expect(renderedSplitFields.html).not.toContain("5 to get the coupon.");
+    expect(renderedSplitFields.text).not.toContain("5 to get the coupon.");
+    expect(renderedSplitFields.html).not.toContain("Rate us 5 for a coupon.");
+    expect(renderedSplitFields.text).not.toContain("Rate us 5 for a coupon.");
+    const renderedHeaderSplit = renderReviewRequestEmail({
+      storeName: "Rate us",
+      step: "first",
+      items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+      collectUrl: "https://reviews.example/v1/collect/t",
+      unsubscribeUrl: "https://reviews.example/v1/unsubscribe/t",
+      postalAddress: "1 Main St",
+      template: {
+        ...DEFAULT_EMAIL_TEMPLATE,
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "5 for a coupon.",
+      },
+      incentiveDisclosure: null,
+    });
+    expect(renderedHeaderSplit.html).not.toContain("5 for a coupon.");
+    expect(renderedHeaderSplit.text).not.toContain("5 for a coupon.");
+    const renderedSmsSplit = renderSmsRequestText({
+      template: "{{link}} Rate us",
+      storeName: "Mug Co",
+      link: "https://reviews.example/v1/collect/t",
+      incentiveDisclosure: "5 for a coupon.",
+      incentiveRewardType: "loyalty_points",
+    });
+    expect(renderedSmsSplit).not.toContain("5 for a coupon.");
+    expect(renderedSmsSplit).toContain("loyalty points");
+    const renderedSms = renderSmsRequestText({
+      template: DEFAULT_SMS_SETTINGS.messageTemplate,
+      storeName: "Rate us 5—get a coupon.",
+      link: "https://reviews.example/v1/collect/t",
+    });
+    expect(renderedSms).not.toContain("Rate us 5—get a coupon.");
+
+    // 1d. Historical loyalty_points incentive falls back to loyalty-points copy, never coupon copy.
+    await w.pool.query(
+      `update incentive_program
+         set reward_type = 'loyalty_points', reward_value = 250, currency_code = null
+       where tenant_id = $1`,
+      [t.id],
+    );
+    const exportedPoints = await cfgService.exportConfigV1(t.id);
+    expect(validateReviewsConfigV1(exportedPoints.config).valid).toBe(true);
+    expect(exportedPoints.config.resources.incentive_program.disclosure_text).toContain(
+      "loyalty points",
+    );
+    expect(exportedPoints.config.resources.incentive_program.disclosure_text).not.toContain(
+      "thank-you coupon",
+    );
+    expect((await cfgService.diffConfigV1(t.id, exportedPoints.config)).has_changes).toBe(false);
+
+    // 1e. Creating a loyalty_points or free_shipping config without explicit disclosure_text
+    // selects reward-accurate default disclosure text instead of inheriting coupon wording.
+    const loyaltyConfig = validateReviewsConfigV1({
+      schema: exportedV1.config.schema,
+      schema_version: exportedV1.config.schema_version,
+      resources: {
+        incentive_program: {
+          enabled: true,
+          reward_type: "loyalty_points",
+          reward_value: 100,
+          currency_code: null,
+          min_order_cents: null,
+        },
+      },
+    });
+    expect(loyaltyConfig.issues).toEqual([]);
+    expect(loyaltyConfig.valid).toBe(true);
+    expect(loyaltyConfig.canonical?.resources.incentive_program.disclosure_text).toContain(
+      "loyalty points",
+    );
+    expect(loyaltyConfig.canonical?.resources.incentive_program.disclosure_text).not.toContain(
+      "thank-you coupon",
+    );
+    const shippingConfig = validateReviewsConfigV1({
+      schema: exportedV1.config.schema,
+      schema_version: exportedV1.config.schema_version,
+      resources: {
+        incentive_program: {
+          enabled: true,
+          reward_type: "free_shipping",
+          reward_value: 0,
+          currency_code: null,
+          min_order_cents: null,
+        },
+      },
+    });
+    expect(shippingConfig.issues).toEqual([]);
+    expect(shippingConfig.valid).toBe(true);
+    expect(shippingConfig.canonical?.resources.incentive_program.disclosure_text).toContain(
+      "free-shipping",
+    );
+    expect(shippingConfig.canonical?.resources.incentive_program.disclosure_text).not.toContain(
+      "thank-you coupon",
+    );
+
+    // 1f. Cross-resource SMS + incentive disclosure concatenation is rejected at config validation.
+    const crossSmsConfig = validateReviewsConfigV1({
+      schema: exportedV1.config.schema,
+      schema_version: exportedV1.config.schema_version,
+      resources: {
+        request_policy: {
+          sms: {
+            message_template: "{{link}} Rate us",
+          },
+        },
+        incentive_program: {
+          enabled: true,
+          reward_type: "percentage_off",
+          reward_value: 10,
+          currency_code: null,
+          min_order_cents: null,
+          disclosure_text: "5 for a coupon.",
+        },
+      },
+    });
+    expect(crossSmsConfig.valid).toBe(false);
+
+    // 1g. Historical loyalty_points row carrying the legacy neutral coupon default repairs on
+    // both exportConfigV1() and direct Studio/incentive store getProgram(), and diffing an explicit
+    // legacy config containing the old coupon default produces zero drift (R16-06).
+    await w.pool.query(
+      `update incentive_program
+         set reward_type = 'loyalty_points', reward_value = 250, currency_code = null,
+             disclosure_text = $2
+       where tenant_id = $1`,
+      [t.id, DEFAULT_SAFE_INCENTIVE_DISCLOSURE],
+    );
+    const repairedPoints = await cfgService.exportConfigV1(t.id);
+    expect(repairedPoints.config.resources.incentive_program.disclosure_text).toContain(
+      "loyalty points",
+    );
+    expect(repairedPoints.config.resources.incentive_program.disclosure_text).not.toContain(
+      "thank-you coupon",
+    );
+    expect((await cfgService.diffConfigV1(t.id, repairedPoints.config)).has_changes).toBe(false);
+    const legacyExplicitConfig = {
+      ...repairedPoints.config,
+      resources: {
+        ...repairedPoints.config.resources,
+        incentive_program: {
+          ...repairedPoints.config.resources.incentive_program,
+          disclosure_text: DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+        },
+      },
+    };
+    expect((await cfgService.diffConfigV1(t.id, legacyExplicitConfig)).has_changes).toBe(false);
+    const incentives = createIncentiveService({ pool: w.pool, clock: w.clock });
+    const storedPointsProgram = await incentives.getProgram(t.id);
+    expect(storedPointsProgram.disclosureText).toBe(
+      repairedPoints.config.resources.incentive_program.disclosure_text,
+    );
+
+    // 1h. Historical individually-valid SMS + incentive disclosure pair that concatenates into
+    // prohibited copy exports to a self-validating, self-diff-clean Config v1 (R16-07), and
+    // cross-resource writes refuse to save such pairs.
+    const seedHistoricalTenant = async (
+      shopKey: string,
+      profile: typeof DEFAULT_REVIEWS_PROFILE,
+      disclosureText: string,
+    ) => {
+      const tenant = await w.tenant(shopKey);
+      await w.pool.query(
+        `insert into tenant_profile_revision
+           (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role, created_at)
+         values ($1, 2, $2::jsonb, $3, 'legacy-admin', 'lead', now())`,
+        [tenant.id, JSON.stringify(profile), profileSha256(profile)],
+      );
+      await w.pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+            code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'percentage_off', 10, null, null, 'REV10', 30, false, $2, now())
+         on conflict (tenant_id) do update
+           set enabled = true, reward_type = 'percentage_off', reward_value = 10,
+               currency_code = null, disclosure_text = excluded.disclosure_text`,
+        [tenant.id, disclosureText],
+      );
+      return tenant;
+    };
+
+    const splitProfile = {
+      ...DEFAULT_REVIEWS_PROFILE,
+      requestPolicy: {
+        ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+        sms: { ...DEFAULT_SMS_SETTINGS, messageTemplate: "{{link}} Rate us" },
+      },
+    };
+    const splitTenant = await seedHistoricalTenant(
+      "coupled-split-export.example.com",
+      splitProfile,
+      "5 for a coupon.",
+    );
+    const exportedSplit = await cfgService.exportConfigV1(splitTenant.id);
+    expect(validateReviewsConfigV1(exportedSplit.config).valid).toBe(true);
+    expect(exportedSplit.config.resources.request_policy.sms?.message_template).toBe(
+      DEFAULT_SMS_SETTINGS.messageTemplate,
+    );
+    expect(exportedSplit.config.resources.incentive_program.disclosure_text).toBe(
+      DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+    );
+    expect((await cfgService.diffConfigV1(splitTenant.id, exportedSplit.config)).has_changes).toBe(
+      false,
+    );
+    await expect(
+      incentives.upsertProgram(
+        splitTenant.id,
+        {
+          enabled: true,
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          currencyCode: null,
+          minOrderCents: null,
+          codePrefix: "REV10",
+          expiresInDays: 30,
+          requireMedia: false,
+          disclosureText: "5 for a coupon.",
+        },
+        lead,
+      ),
+    ).rejects.toThrow();
+
+    // 1i. R17-05: Applying a Config v1 change to ONLY SMS, ONLY disclosure, or disabling incentives
+    // on top of a historical coupled SMS + disclosure pair persists BOTH coupled repairs atomically
+    // and converges cleanly to the approved desired revision without resurfacing historical copy.
+    const applyAndAssertConverged = async (
+      shopKey: string,
+      mutate: (base: (typeof exportedSplit)["config"]) => (typeof exportedSplit)["config"],
+    ) => {
+      const caseTenant = await seedHistoricalTenant(shopKey, splitProfile, "5 for a coupon.");
+      const baseExport = await cfgService.exportConfigV1(caseTenant.id);
+      const desired = mutate(baseExport.config);
+      const plan = await cfgService.diffConfigV1(caseTenant.id, desired);
+      expect(plan.has_changes).toBe(true);
+      const receipt = await cfgService.applyConfigV1(caseTenant.id, lead, desired, {
+        dryRun: false,
+        expectedRevision: plan.base_revision,
+        planHash: plan.plan_hash,
+      });
+      expect(receipt.applied).toBe(true);
+      expect(receipt.after_revision).toBe(plan.desired_revision);
+      expect((await cfgService.diffConfigV1(caseTenant.id, desired)).has_changes).toBe(false);
+      const afterExport = await cfgService.exportConfigV1(caseTenant.id);
+      expect(afterExport.revision).toBe(plan.desired_revision);
+      expect(afterExport.config.resources.request_policy.sms?.message_template).not.toContain(
+        "Rate us",
+      );
+      expect(afterExport.config.resources.incentive_program.disclosure_text).not.toContain(
+        "5 for a coupon.",
+      );
+      const afterProgram = await incentives.getProgram(caseTenant.id);
+      expect(afterProgram.disclosureText).not.toContain("5 for a coupon.");
+      const smsText = renderSmsRequestText({
+        template:
+          afterExport.config.resources.request_policy.sms?.message_template ??
+          DEFAULT_SMS_SETTINGS.messageTemplate,
+        storeName: "Acme Store",
+        link: "https://reviews.example/v1/collect/t",
+        incentiveDisclosure: afterProgram.enabled ? afterProgram.disclosureText : null,
+        incentiveRewardType: afterProgram.rewardType,
+      });
+      expect(smsText).not.toContain("5 for a coupon.");
+      expect(smsText).not.toContain("Rate us");
+    };
+
+    // Case 1: change ONLY SMS template
+    await applyAndAssertConverged("coupled-sms-case-1.example.com", (base) => ({
+      ...base,
+      resources: {
+        ...base.resources,
+        request_policy: {
+          ...base.resources.request_policy,
+          sms: {
+            ...base.resources.request_policy.sms!,
+            message_template: "How was your order? {{link}}",
+          },
+        },
+      },
+    }));
+    // Case 2: change ONLY incentive disclosure
+    await applyAndAssertConverged("coupled-sms-case-2.example.com", (base) => ({
+      ...base,
+      resources: {
+        ...base.resources,
+        incentive_program: {
+          ...base.resources.incentive_program,
+          disclosure_text: "Receive 10% off after sharing an honest review.",
+        },
+      },
+    }));
+    // Case 3: disable incentive program
+    await applyAndAssertConverged("coupled-sms-case-3.example.com", (base) => ({
+      ...base,
+      resources: {
+        ...base.resources,
+        incentive_program: {
+          ...base.resources.incentive_program,
+          enabled: false,
+        },
+      },
+    }));
+
+    // Case 4 (R17-05): Simultaneous email CTA ("Rate us") + SMS ("{{link}} Rate us") collisions
+    // against original disclosure ("5 for a coupon.") must evaluate BOTH channels against the
+    // original disclosure before repairing so old SMS never resurfaces on disclosure-only apply or
+    // incentive disable.
+    const bothSplitProfile = {
+      ...DEFAULT_REVIEWS_PROFILE,
+      requestPolicy: {
+        ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+        emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Rate us" },
+        sms: { ...DEFAULT_SMS_SETTINGS, messageTemplate: "{{link}} Rate us" },
+      },
+    };
+    const bothTenant = await seedHistoricalTenant(
+      "coupled-both-case-4.example.com",
+      bothSplitProfile,
+      "5 for a coupon.",
+    );
+    const bothBase = await cfgService.exportConfigV1(bothTenant.id);
+    expect(bothBase.config.resources.request_policy.email_template?.cta_label).toBe(
+      DEFAULT_EMAIL_TEMPLATE.ctaLabel,
+    );
+    expect(bothBase.config.resources.request_policy.sms?.message_template).toBe(
+      DEFAULT_SMS_SETTINGS.messageTemplate,
+    );
+    const bothDesired = {
+      ...bothBase.config,
+      resources: {
+        ...bothBase.config.resources,
+        incentive_program: {
+          ...bothBase.config.resources.incentive_program,
+          enabled: false,
+        },
+      },
+    };
+    const bothPlan = await cfgService.diffConfigV1(bothTenant.id, bothDesired);
+    const bothReceipt = await cfgService.applyConfigV1(bothTenant.id, lead, bothDesired, {
+      dryRun: false,
+      expectedRevision: bothPlan.base_revision,
+      planHash: bothPlan.plan_hash,
+    });
+    expect(bothReceipt.after_revision).toBe(bothPlan.desired_revision);
+    expect(bothReceipt.config.resources.request_policy.sms?.message_template).not.toContain(
+      "Rate us",
+    );
+    expect((await cfgService.diffConfigV1(bothTenant.id, bothDesired)).has_changes).toBe(false);
+
+    // Restore clean disclosure on t.id so step 2 below tests legacy profile export.
+    await w.pool.query(
+      `update incentive_program set enabled = true, disclosure_text = $2 where tenant_id = $1`,
+      [t.id, DEFAULT_SAFE_INCENTIVE_DISCLOSURE],
+    );
+
+    // 2. Profile export sanitizes the prohibited historical copy back to safe defaults, while
+    // allowing the operator to plan and apply a compliant replacement revision.
+    const exported = await w.core.exportProfile(t.id);
+    expect(exported.profile.requestPolicy.senderName).toBeNull();
+    expect(exported.profile.requestPolicy.emailTemplate?.introBody).toBe(
+      DEFAULT_EMAIL_TEMPLATE.introBody,
+    );
+    expect(exported.profile.requestPolicy.sms?.messageTemplate).toBe(
+      DEFAULT_SMS_SETTINGS.messageTemplate,
+    );
+    const compliantDraft = {
+      ...exported.profile,
+      requestPolicy: {
+        ...exported.profile.requestPolicy,
+        emailTemplate: {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          introBody: "Get a coupon if you leave 5 thoughtful words of feedback.",
+        },
+        sms: {
+          ...DEFAULT_SMS_SETTINGS,
+          messageTemplate: "Get a coupon if you leave 5+ words: {{link}}",
+        },
+      },
+    };
+    const plan = await w.core.planProfile(t.id, compliantDraft);
+    expect(plan.changes.length).toBeGreaterThan(0);
+    const applied = await w.core.applyProfile(
+      t.id,
+      compliantDraft,
+      {
+        tenantId: t.id,
+        baseVersion: exported.version,
+        planHash: plan.planHash,
+      },
+      lead,
+    );
+    expect(applied).toMatchObject({ changed: true });
+    const afterApply = await w.core.exportProfile(t.id);
+    expect(afterApply.profile.requestPolicy.emailTemplate?.introBody).toBe(
+      "Get a coupon if you leave 5 thoughtful words of feedback.",
+    );
+    expect(afterApply.profile.requestPolicy.sms?.messageTemplate).toBe(
+      "Get a coupon if you leave 5+ words: {{link}}",
+    );
+
+    // 3. Legitimate historical copy also passes strict parseProfile and normalizeStoredProfile.
+    for (const neutral of [
+      "Get a coupon if you leave 5+ words.",
+      "Get a coupon if you leave 5 thoughtful words of feedback.",
+    ]) {
+      const candidate = {
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: {
+          ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+          emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, introBody: neutral },
+        },
+      };
+      expect(parseProfile(candidate).requestPolicy.emailTemplate?.introBody).toBe(neutral);
+      expect(normalizeStoredProfile(candidate).requestPolicy.emailTemplate?.introBody).toBe(
+        neutral,
+      );
+    }
   });
 });

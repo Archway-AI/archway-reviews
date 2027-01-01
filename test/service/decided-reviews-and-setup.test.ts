@@ -359,8 +359,8 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
     const now = w.clock.now();
     await w.pool.query(
       `insert into host_install (tenant_id, host, deployment, shop_domain, install_state, scopes,
-         installed_at, updated_at)
-       values ($1, 'shopify', 'shopify', 'decided-a.myshopify.com', 'installed', '{read_orders}', $2, $2)`,
+         installed_at, updated_at, authorized_at)
+       values ($1, 'shopify', 'shopify', 'decided-a.myshopify.com', 'installed', '{read_orders}', $2, $2, $2)`,
       [a.id, now],
     );
     await w.pool.query(
@@ -383,6 +383,10 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
         kind: "shopify",
         shopDomain: "decided-a.myshopify.com",
         deployment: "shopify",
+        installed: true,
+        authorized: true,
+        scopesGranted: ["read_orders"],
+        tokenExchangeError: null,
         connected: true,
       },
       metafieldSync: {
@@ -408,7 +412,10 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
         retailTargets: 0,
       },
     });
-    expect(keysDeep(status).filter((key) => SECRET_KEY.test(key))).toEqual([]);
+    // `tokenExchangeError` holds an error code such as "exchange_refused", never a token.
+    expect(
+      keysDeep(status).filter((key) => SECRET_KEY.test(key) && key !== "tokenExchangeError"),
+    ).toEqual([]);
 
     const other = await service.setupStatus(b.id);
     expect(other).toMatchObject({

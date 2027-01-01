@@ -1,11 +1,15 @@
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import type pg from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminAuthenticator } from "../../src/api/auth.ts";
+import { signConsoleS2sRequest } from "../../src/api/console-auth.ts";
 import {
   parseAdminIdentity,
   signAdminS2SRequest,
   verifyAdminS2SRequest,
 } from "../../src/domain/s2s-auth.ts";
+import { createPgReplayNonceStore } from "../../src/store/replay-nonces.ts";
+import { createTestDb, TestPool, type TestDb } from "../support/db.ts";
 import { TestClock } from "../support/world.ts";
 
 const clock = new TestClock();
@@ -154,6 +158,104 @@ describe("legacy S2S authenticator", () => {
       status: 401,
       error: "nonce_replayed",
     });
+  });
+});
+
+const s2sSecret = randomBytes(32);
+const consoleS2sRequest = (nonce: string) =>
+  new Request(APP + "/v1/config/profile", {
+    method: "POST",
+    headers: signConsoleS2sRequest({
+      method: "POST",
+      pathname: "/v1/config/profile",
+      body: "{}",
+      secretBase64: s2sSecret.toString("base64"),
+      orgId: "org-1",
+      workspaceId: tenantId,
+      timestampSec: now,
+      nonce,
+    }),
+    body: "{}",
+  });
+
+describe("Console S2S replay with the in-memory default", () => {
+  it("rejects a replayed nonce", async () => {
+    const authenticate = createAdminAuthenticator({ clock, consoleS2s: { secret: s2sSecret } });
+    const nonce = randomBytes(16).toString("hex");
+    expect((await authenticate.detailed(consoleS2sRequest(nonce))).ok).toBe(true);
+    expect(await authenticate.detailed(consoleS2sRequest(nonce))).toEqual({
+      ok: false,
+      status: 401,
+      error: "s2s_nonce_replayed",
+    });
+  });
+});
+
+describe("replay protection shared through Postgres across processes", () => {
+  let db: TestDb;
+  let otherPool: pg.Pool;
+  let first: ReturnType<typeof createAdminAuthenticator>;
+  let second: ReturnType<typeof createAdminAuthenticator>;
+
+  beforeAll(async () => {
+    db = await createTestDb();
+    otherPool = new TestPool({ connectionString: db.pool.options.connectionString, max: 1 });
+    const options = { clock, adminHmacSecret: secret, consoleS2s: { secret: s2sSecret } };
+    first = createAdminAuthenticator({
+      ...options,
+      replayNonceStore: createPgReplayNonceStore(db.pool, clock),
+    });
+    second = createAdminAuthenticator({
+      ...options,
+      replayNonceStore: createPgReplayNonceStore(otherPool, clock),
+    });
+  });
+  afterAll(async () => {
+    await otherPool?.end();
+    await db?.drop();
+  });
+
+  it("rejects an admin HMAC nonce that another process accepted", async () => {
+    const nonce = `ha-${randomUUID()}`;
+    expect((await first.detailed(post(signedHeaders({}, nonce)))).ok).toBe(true);
+    expect(await second.detailed(post(signedHeaders({}, nonce)))).toEqual({
+      ok: false,
+      status: 401,
+      error: "nonce_replayed",
+    });
+  });
+
+  it("rejects a Console S2S nonce that another process accepted", async () => {
+    const nonce = randomBytes(16).toString("hex");
+    expect((await first.detailed(consoleS2sRequest(nonce))).ok).toBe(true);
+    expect(await second.detailed(consoleS2sRequest(nonce))).toEqual({
+      ok: false,
+      status: 401,
+      error: "s2s_nonce_replayed",
+    });
+  });
+});
+
+describe("replay nonce store outage", () => {
+  const authenticate = createAdminAuthenticator({
+    clock,
+    adminHmacSecret: secret,
+    consoleS2s: { secret: s2sSecret },
+    replayNonceStore: { claim: () => Promise.reject(new Error("database unavailable")) },
+  });
+
+  it("answers 503 for a signed admin HMAC request, not 401", async () => {
+    expect(await authenticate.detailed(post(signedHeaders({}, `down-${randomUUID()}`)))).toEqual({
+      ok: false,
+      status: 503,
+      error: "nonce_store_unavailable",
+    });
+  });
+
+  it("answers 503 for a signed Console S2S request", async () => {
+    expect(await authenticate.detailed(consoleS2sRequest(randomBytes(16).toString("hex")))).toEqual(
+      { ok: false, status: 503, error: "s2s_nonce_store_unavailable" },
+    );
   });
 });
 

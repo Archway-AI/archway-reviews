@@ -1,7 +1,21 @@
 import { restrictedReplies, saveReplyRestrictions } from "../store/import-reply-restrictions.ts";
-import { confirmImportPurchases } from "../store/import-evidence.ts";
-import { hasImportDisclosure, importRowConflict } from "../domain/csv-vendors.ts";
+import { confirmImportPurchases, importPurchaseEvidence } from "../store/import-evidence.ts";
+import {
+  confirmPublicReply,
+  hasImportDisclosure,
+  importReplyPermission,
+  importedReplyShown,
+  importRowConflict,
+  type ImportReplyPermission,
+} from "../domain/csv-vendors.ts";
 import { detectLanguage } from "../domain/locales.ts";
+import {
+  MAX_IMPORTED_REPLY_CHARS,
+  importableReply,
+  unreadRecordReason,
+  type ReplyDiscardReason,
+} from "../domain/csv-preview-shared.ts";
+import { importOutcome } from "../domain/import-status.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import type pg from "pg";
@@ -16,6 +30,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
+  csvRecords,
   deriveImportKey,
   importKeyWindow,
   normalizeJudgemeRecord,
@@ -23,15 +38,11 @@ import {
   normalizePowerReviewsRecord,
   normalizeTrustpilotRecord,
   normalizeYotpoRecord,
-  parseJudgemeCsv,
-  parseOkendoCsv,
-  parseYotpoCsv,
-  parsePowerReviewsCsv,
   parsePowerReviewsXml,
-  parseTrustpilotCsv,
   productMatchKeys,
   type CsvRecordNormalizer,
   withRecordLanguage,
+  type ImportedAttribute,
   type ImportRowChunkStream,
   type ImportSource,
   type NormalizedImportRow,
@@ -41,16 +52,20 @@ import {
   normalizeKlaviyoRecord,
   normalizeLooxRecord,
   normalizeReviewsIoRecord,
-  streamJunipCsv,
-  streamKlaviyoCsv,
-  streamLooxCsv,
-  streamReviewsIoCsv,
 } from "../domain/importers-expanded.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
+import { cleanProductName, newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
+import { parseCustomQuestionCreate, questionLimitReason } from "../domain/custom-questions.ts";
+import {
+  isChoiceList,
+  validateReviewAttributes,
+  type ReviewAttribute,
+} from "../domain/review-attributes.ts";
 import {
   heldBackAs,
+  placementConflicts,
+  placementOf,
   publicationTransition,
   type HeldBackAs,
   type PublicationState,
@@ -71,6 +86,11 @@ import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../stor
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { saveProductNames } from "../store/product-names.ts";
+import {
+  countCustomQuestions,
+  insertCustomQuestion,
+  lockCustomQuestions,
+} from "../store/custom-questions.ts";
 import { holdBackMany } from "../store/reviews.ts";
 import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
@@ -148,8 +168,20 @@ export const CSV_IMPORT_FORMATS = {
 >;
 export type CsvImportFormat = keyof typeof CSV_IMPORT_FORMATS;
 
-function csvBatchHash(format: CsvImportFormat, fileSha256: string): string {
-  return sha256Hex(`${format}:${fileSha256}`);
+/** The format's record reader, with the reply confirmation a person gave. */
+function csvNormalizer(format: CsvImportFormat, options?: ImportOptions): CsvRecordNormalizer {
+  const { normalize } = CSV_IMPORT_FORMATS[format];
+  return options?.confirmPublicReplies
+    ? (record) => confirmPublicReply(normalize(record), record)
+    : normalize;
+}
+
+function csvBatchHash(format: CsvImportFormat, fileSha256: string, part?: ImportPart): string {
+  return part?.fileId
+    ? sha256Hex(
+        `${format}:file:${part.fileId}:${part.offset}:${part.rows}:${part.of}:${fileSha256}`,
+      )
+    : sha256Hex(`${format}:${fileSha256}`);
 }
 
 /**
@@ -167,10 +199,8 @@ export function csvImportHashes(
   };
 }
 
-const MAX_REPLY_CHARS = 5000;
-
 function validReplyText(reply: string): boolean {
-  return reply.length <= MAX_REPLY_CHARS && !hasControlChars(reply, true);
+  return reply.length <= MAX_IMPORTED_REPLY_CHARS && !hasControlChars(reply, true);
 }
 
 export interface CsvStreamImportInput {
@@ -186,6 +216,31 @@ export interface CsvStreamImportInput {
   /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
   readonly batchSize?: number;
   readonly part?: ImportPart | undefined;
+  /** See `ImportOptions`. The admin API forwards `confirmPublicReplies` from the request body. */
+  readonly confirmPublicReplies?: boolean;
+}
+
+export interface ImportOptions {
+  /**
+   * A person confirmed that the old app showed its replies. Native Judge.me and Okendo exports
+   * name no reply permission, so without this their replies import as private. A permission
+   * column that is not public, an email-only mark or a saved restriction still keeps one private.
+   */
+  readonly confirmPublicReplies?: boolean;
+}
+
+/** What an export names a product by. */
+export interface ProductRef {
+  readonly productId: string | null;
+  readonly handle: string | null;
+  readonly sku: string | null;
+}
+
+/** A product the store's catalog knows. */
+export interface ResolvedProductRef {
+  readonly productId: string;
+  readonly productTitle: string | null;
+  readonly productUrl: string | null;
 }
 
 export interface ImportReport {
@@ -213,6 +268,65 @@ export interface ImportReport {
   readonly rejectedMediaUrls: readonly string[];
 }
 
+/** Stars are counts of published reviews by rating, one star first, across the store. */
+type StarCounts = readonly [number, number, number, number, number];
+
+export interface ReconciliationReport {
+  readonly sourceRows: number;
+  /** Rows that created or matched a review. */
+  readonly acceptedRows: number;
+  readonly created: number;
+  readonly merged: number;
+  /** Rows that matched a review an earlier row of this run created. */
+  readonly duplicates: number;
+  readonly remoderationOpened: number;
+  /** New reviews by where they landed. */
+  readonly published: number;
+  readonly pending: number;
+  readonly held: number;
+  readonly starsBefore: StarCounts;
+  readonly starsAfter: StarCounts;
+  /** New reviews the old app marked verified, confirmed against an order, and not confirmed. */
+  readonly verifiedClaimed: number;
+  readonly verifiedConfirmed: number;
+  readonly verifiedUnmatched: number;
+  /** Replies this run stored, by whether the storefront shows them. */
+  readonly repliesPublic: number;
+  readonly repliesPrivate: number;
+  readonly repliesDiscarded: {
+    readonly total: number;
+    readonly rows: readonly { readonly rowIndex: number; readonly reason: ReplyDiscardReason }[];
+  };
+  /** Picture and video links in the file. This run copies none of them. */
+  readonly mediaLinksFound: number;
+  /** New reviews with an incentive or affiliation disclosure that import kept offline. */
+  readonly disclosuresHeld: number;
+  readonly unmappedCount: number;
+  /**
+   * Rows refused: unreadable, or matched to a review of another product. The run's `unmapped`.
+   * Absent in reports stored before round 7.
+   */
+  readonly rejected?: number;
+  /** Rows left out because their review was erased. The run's `tombstoneSkipped`. Absent before round 7. */
+  readonly skipped?: number;
+}
+
+/** What an import run reports: the `ImportReport` plus two counts the Studio does not read yet. */
+export interface ImportRunReport extends ImportReport {
+  readonly counts: ImportReport["counts"] & {
+    /**
+     * Re-moderation items this run opened or replaced for reviews whose status, rating, text or
+     * reply changed in an overlapping export. The same as `remoderationOpened`.
+     */
+    readonly conflictsOpened: number;
+    /** Video links in the file. Videos are not copied. */
+    readonly videosNotImported: number;
+    /** Old replies left out because today's rules refuse them. Their reviews came in. */
+    readonly repliesDropped: number;
+  }; /** The run's before and after, for a person to check and download. The admin API returns it. */
+  readonly reconciliationReport: ReconciliationReport;
+}
+
 export interface ImportPicturesReport {
   /** The row to go on from, or null once every row was looked at. */
   readonly next: number | null;
@@ -233,6 +347,11 @@ export interface ImportPart {
   readonly rows: number;
   /** Records in the whole file. */
   readonly of: number;
+  /**
+   * Hex SHA-256 of the whole original file. Present on multipart uploads from Studio so parts
+   * from competing same-length files never cross-merge and >50-part files retrieve completely.
+   */
+  readonly fileId?: string;
 }
 
 /** One import a person ran, as kept in `import_batch`. Counts exist only once it completed. */
@@ -247,9 +366,32 @@ export interface ImportHistoryEntry {
   readonly finishedAt: Date | null;
 }
 
+/** An import history entry with its stored report. The Studio client checks only the entry. */
+export interface ImportHistoryRecord extends ImportHistoryEntry {
+  /** The batch's file hash, so a resumed multipart upload can match the parts already done. */
+  readonly fileHash: string;
+  /**
+   * The reconciliation report the run returned, as stored when it completed, so a person can
+   * download it again later. Null while running, after a failure, and for runs before 0076.
+   */
+  readonly reconciliationReport: ReconciliationReport | null;
+}
+
 const IMPORT_HISTORY_LIMIT = 50;
+const IMPORT_FILE_PARTS_LIMIT = 500;
+const IMPORT_HISTORY_MAX_ROWS = 1_000;
+const IMPORT_FILE_ID_HEX = /^[0-9a-f]{64}$/;
 /** A run this old lost its server, so the same file may be tried again. */
 const IMPORT_ABANDONED_MS = 15 * 60_000;
+
+/** One imported row's purchase claim, checked against the host's orders. */
+export interface OrderMatchClaim {
+  readonly productId: string;
+  /** The review date. The order must have been fulfilled by then. */
+  readonly writtenAt: Date;
+  /** The order the row names, if any. Then only that order counts. */
+  readonly orderId: string | null;
+}
 
 export interface ImportServiceDeps {
   readonly pool: pg.Pool;
@@ -262,14 +404,26 @@ export interface ImportServiceDeps {
     readonly handle: string | null;
     readonly sku: string | null;
   }) => string | null;
-  /** Optional host order lookup for re-verifying imported purchase claims (§7.2). */
+  /**
+   * Optional host order lookup for re-verifying imported purchase claims (§7.2). Called once per
+   * address with that address's dated claims that no stored order answers. Answers each claim by
+   * position, or one boolean for all of them.
+   */
   readonly verifyOrderMatch?: (input: {
     readonly tenantId: string;
     readonly email: string;
-    readonly productId: string;
-  }) => Promise<boolean>;
+    readonly claims: readonly OrderMatchClaim[];
+  }) => Promise<boolean | readonly boolean[]>;
   /** Retained key IDs (for checking erasure tombstones & matches across key rotations). */
   readonly retainedKeyIds?: (tenantId: string) => readonly string[];
+  /**
+   * Looks products up in the store's catalog, one call per slice of rows. Answers by position,
+   * null for a product the store lacks. When set, it replaces `resolveProductId`.
+   */
+  readonly resolveProductRefs?: (
+    tenantId: string,
+    refs: readonly ProductRef[],
+  ) => Promise<readonly (ResolvedProductRef | null)[]>;
 }
 
 export interface PreviewRow {
@@ -291,22 +445,34 @@ export interface ImportService {
     source: CsvImportFormat,
     payload: string,
     offset?: number,
+    options?: ImportOptions,
   ): Promise<ImportPreview>;
   readPreview?(tenantId: string, id: string): Promise<ImportPreview | null>;
   /** The newest imports of this store. Leaves out the Shop app sync, which nobody starts by hand. */
-  listImports(tenantId: string): Promise<readonly ImportHistoryEntry[]>;
-  importJudgemeCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importOkendoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importTrustpilotCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importPowerReviewsCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importPowerReviewsXml(tenantId: string, xmlText: string): Promise<ImportReport>;
-  importYotpoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importLooxCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importJunipCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importKlaviyoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  importReviewsIoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  listImports(
+    tenantId: string,
+    options?: { readonly fileId?: string },
+  ): Promise<readonly ImportHistoryRecord[]>;
+  importJudgemeCsv(
+    tenantId: string,
+    csvText: string,
+    options?: ImportOptions,
+  ): Promise<ImportRunReport>;
+  importOkendoCsv(
+    tenantId: string,
+    csvText: string,
+    options?: ImportOptions,
+  ): Promise<ImportRunReport>;
+  importTrustpilotCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importPowerReviewsCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importPowerReviewsXml(tenantId: string, xmlText: string): Promise<ImportRunReport>;
+  importYotpoCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importLooxCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importJunipCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importKlaviyoCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
+  importReviewsIoCsv(tenantId: string, csvText: string): Promise<ImportRunReport>;
   /** Parses a CSV export incrementally from `chunks`. */
-  importCsvStream(tenantId: string, input: CsvStreamImportInput): Promise<ImportReport>;
+  importCsvStream(tenantId: string, input: CsvStreamImportInput): Promise<ImportRunReport>;
   importNormalizedRows(
     tenantId: string,
     input: {
@@ -315,7 +481,7 @@ export interface ImportService {
       readonly rows: readonly NormalizedImportRow[];
       readonly existingRefMode?: ExistingRefMode;
     },
-  ): Promise<ImportReport>;
+  ): Promise<ImportRunReport>;
   /**
    * Streams bounded chunks of normalized rows through the same idempotent, tombstone-aware,
    * rating-blind pipeline without requiring the full export to be materialized at once.
@@ -328,7 +494,7 @@ export interface ImportService {
       readonly chunks: ImportRowChunkStream;
       readonly existingRefMode?: ExistingRefMode;
     },
-  ): Promise<ImportReport>;
+  ): Promise<ImportRunReport>;
 }
 
 /**
@@ -387,10 +553,20 @@ interface CsvReplyGuard {
   readonly inserted: Set<string>;
   checks: number;
   plan?: () => Promise<void>;
+  /** Source CSV records rejected during normalization before reaching `processSlice`. */
+  unreadCount: number;
+  readonly unreadRows: { readonly rowIndex: number; readonly reason: string }[];
 }
 
 function csvReplyGuard(): CsvReplyGuard {
-  return { scopes: new Map(), inserted: new Set(), scoreHolds: new Set(), checks: 0 };
+  return {
+    scopes: new Map(),
+    inserted: new Set(),
+    scoreHolds: new Set(),
+    checks: 0,
+    unreadCount: 0,
+    unreadRows: [],
+  };
 }
 
 function countReplyChecks(current: number, additional: number) {
@@ -415,9 +591,71 @@ interface PreparedRow {
   verifiedOrder: boolean;
 }
 
-function namedProducts({ row, resolvedProductId: productId }: PreparedRow): NamedProduct[] {
+/** The catalog's current title outranks the name an old record carried. */
+function namedProducts(
+  { row, resolvedProductId: productId }: PreparedRow,
+  catalog: SliceCatalog,
+  now: Date,
+): NamedProduct[] {
+  if (!productId) return [];
+  const known = catalog.product(productId);
+  if (known) return [{ productId, ...known, namedAt: now }];
   const name = row.productName;
-  return productId && name ? [{ productId, name, namedAt: row.submittedAt }] : [];
+  return name ? [{ productId, name, namedAt: row.submittedAt }] : [];
+}
+
+/** A row's purchase claim, for checking against stored orders. An undated row abstains. */
+function purchaseClaim(prep: PreparedRow) {
+  return {
+    item: prep,
+    productId: prep.resolvedProductId,
+    email: prep.row.authorEmail,
+    orderId: prep.row.orderId,
+    writtenAt: prep.row.submittedAt.getTime() > 0 ? prep.row.submittedAt.toISOString() : null,
+  };
+}
+
+/** How one slice of rows finds its products. */
+interface SliceCatalog {
+  resolve(ref: ProductRef): string | null;
+  /** The catalog's name and storefront URL for a product it found. */
+  product(productId: string): { name: string; productUrl: string | null } | null;
+}
+
+const productRefKey = (ref: ProductRef) => JSON.stringify([ref.productId, ref.handle, ref.sku]);
+
+function productRef(row: NormalizedImportRow): ProductRef {
+  return { productId: row.productId, handle: row.productHandle, sku: row.sku };
+}
+
+/** One catalog call for the slice's distinct product references. */
+export async function sliceCatalog(
+  deps: Pick<ImportServiceDeps, "resolveProductId" | "resolveProductRefs">,
+  tenantId: string,
+  rows: readonly NormalizedImportRow[],
+): Promise<SliceCatalog> {
+  const lookup = deps.resolveProductRefs;
+  if (!lookup) return { resolve: deps.resolveProductId, product: () => null };
+  const refs = new Map<string, ProductRef>();
+  for (const row of rows) {
+    if (row.subjectKind !== "product") continue;
+    const ref = productRef(row);
+    refs.set(productRefKey(ref), ref);
+  }
+  const asked = [...refs.values()];
+  const answers = asked.length ? await lookup(tenantId, asked) : [];
+  if (answers.length !== asked.length)
+    throw new Error("resolveProductRefs must answer every reference, in order");
+  const found = new Map(asked.map((ref, i) => [productRefKey(ref), answers[i] ?? null]));
+  const products = new Map<string, { name: string; productUrl: string | null }>();
+  for (const answer of answers) {
+    const name = cleanProductName(answer?.productTitle);
+    if (answer && name) products.set(answer.productId, { name, productUrl: answer.productUrl });
+  }
+  return {
+    resolve: (ref) => found.get(productRefKey(ref))?.productId ?? null,
+    product: (productId) => products.get(productId) ?? null,
+  };
 }
 
 interface MatchedReview {
@@ -445,32 +683,27 @@ function prepareImportRow(
   retainedKeys: readonly string[],
   sliceRow: NormalizedImportRow,
   i: number,
+  catalog: SliceCatalog,
 ):
   | PreparedRow
   | "invalid_content"
   | "product_unmatched"
-  | "variant_conflict"
-  | "product_conflict"
-  | "score_conflict" {
-  const { keyring, resolveProductId } = deps;
+  | NonNullable<ReturnType<typeof importRowConflict>> {
+  const { keyring } = deps;
   const conflict = importRowConflict(sliceRow);
   if (conflict) return conflict;
   const parsedContent = parseImportedContent(sliceRow);
   const parsedName = parseAuthorDisplayName(sliceRow.authorName);
-  const replyBody = sliceRow.replyBody?.trim() || null;
-  const replyOk =
-    replyBody === null || (validReplyText(replyBody) && lintMerchantReply(replyBody).clean);
-  if (!parsedContent.ok || !parsedName.ok || !replyOk) {
+  if (!parsedContent.ok || !parsedName.ok) {
     return "invalid_content";
   }
+  // An old reply that today's rules refuse is left behind. The review still comes in.
+  const reply = importableReply(sliceRow.replyBody);
+  const replyBody = reply.kind === "ready" ? reply.body : null;
   const row: NormalizedImportRow = { ...sliceRow, authorName: parsedName.value, replyBody };
   let resolvedProductId: string | null = null;
   if (row.subjectKind === "product") {
-    resolvedProductId = resolveProductId({
-      productId: row.productId,
-      handle: row.productHandle,
-      sku: row.sku,
-    });
+    resolvedProductId = catalog.resolve(productRef(row));
     if (!resolvedProductId) {
       return "product_unmatched";
     }
@@ -502,7 +735,7 @@ type MatchInput = Pick<PreparedRow, "row" | "resolvedProductId" | "keyCandidates
 // A rejected score or a legacy reply blocked by newer rules can withdraw
 // an exact import. Neither can supply new content, evidence or an identity.
 function privateReplyVeto(
-  deps: ImportServiceDeps,
+  catalog: SliceCatalog,
   row: NormalizedImportRow,
   reason: string,
 ): MatchInput | null {
@@ -518,10 +751,7 @@ function privateReplyVeto(
     (reason === "invalid_content" && lintMerchantReply(replyBody).clean)
   )
     return null;
-  const resolvedProductId =
-    row.subjectKind === "product"
-      ? deps.resolveProductId({ productId: row.productId, handle: row.productHandle, sku: row.sku })
-      : null;
+  const resolvedProductId = row.subjectKind === "product" ? catalog.resolve(productRef(row)) : null;
   if (row.subjectKind === "product" && !resolvedProductId) return null;
   return { row: { ...row, replyBody }, resolvedProductId, keyCandidates: [] };
 }
@@ -687,6 +917,499 @@ function matchImportRow(
   return matched;
 }
 
+/**
+ * What a matched review shows now: its state, disclosures, newest reply, and the text and rating
+ * of its approved revision. That is the published one when the review has one, so a buyer's edit
+ * that waits for moderation or was rejected is never what an export is compared against.
+ */
+interface LiveReview {
+  readonly state: PublicationState;
+  readonly heldBackAs: HeldBackAs | null;
+  readonly currentRevision: number;
+  readonly updatedAt: Date;
+  readonly rating: number | null;
+  readonly title: string | null;
+  readonly body: string | null;
+  readonly incentiveDisclosed: boolean;
+  readonly incentiveKind: string | null;
+  /** The incentive is an offer of this store's own program: its kind outranks the export's. */
+  readonly incentiveOffer: boolean;
+  readonly affiliation: "none" | "employee" | "affiliated";
+  readonly replyId: string | null;
+  readonly replyBody: string | null;
+  readonly replyEditedAt: Date | null;
+  /** True when the live reply was written, edited or emailed by a person rather than an import. */
+  readonly replyPreserved: boolean;
+  /** Latest moderation decision timestamp on this review, if any. */
+  readonly latestDecisionAt: Date | null;
+  /** The review's re-moderation items that are not superseded: at most one open, any resolved. */
+  readonly items: readonly StoredItem[];
+}
+
+/**
+ * How an overlapping export's row differs from the review it matched. Null when it does not.
+ * The `incoming*` fields are the item's identity: two exports with equal ones are one conflict.
+ */
+export interface ExportRevisionDiff {
+  readonly conflictKind: "status" | "rating" | "content" | "reply" | "multiple";
+  readonly statusBefore: string;
+  readonly statusAfter: string;
+  /** The review's revision the comparison read. Accepting against a later one is refused. */
+  readonly expectedReviewRevision: number;
+  /** Each incoming value is set only for the part that changed. */
+  readonly incomingRating: number | null;
+  readonly incomingTitle: string | null;
+  readonly incomingBody: string | null;
+  readonly incomingReplyBody: string | null;
+  readonly incomingReplyPermission: ImportReplyPermission | null;
+  /** True only when the import's own rule would show this reply. */
+  readonly incomingReplyPublic: boolean | null;
+  readonly incomingReplyPostedAt: Date | null;
+  /** The reply the incoming one would replace, and its edit mark, as the comparison read them. */
+  readonly targetReplyId: string | null;
+  readonly targetReplyEditedAt: Date | null;
+  /** Set only when the export adds or changes a disclosure. It never removes one. */
+  readonly incomingIncentiveDisclosed: boolean | null;
+  readonly incomingIncentiveKind: string | null;
+  readonly incomingAffiliation: "none" | "employee" | "affiliated" | null;
+}
+
+/**
+ * Compares a matched review with the export's row. A changed place (published, waiting or held),
+ * rating, text, merchant reply, a new disclosure or a different kind of incentive is a conflict a
+ * person resolves. The import never applies it itself. A disclosure the export drops is not a
+ * conflict: accepting never removes one. See `placementConflicts` for the places.
+ */
+export function exportRevisionDiff(
+  live: LiveReview,
+  incoming: Pick<PreparedRow, "row" | "parsedContent">,
+  options: { readonly statusOnly?: boolean; readonly replyShown?: boolean } = {},
+): ExportRevisionDiff | null {
+  const { row, parsedContent } = incoming;
+  const compare = options.statusOnly !== true;
+  const status = placementConflicts(
+    placementOf(live.state, live.heldBackAs),
+    importOutcome(row.sourceStatus),
+  );
+  const rating = compare && live.rating !== parsedContent.rating;
+  const content =
+    compare &&
+    ((live.title ?? "") !== (parsedContent.title ?? "") ||
+      (live.body ?? "") !== parsedContent.body);
+  const reply =
+    compare &&
+    !!row.replyBody &&
+    live.replyBody !== null &&
+    live.replyBody.trim() !== row.replyBody.trim();
+  const incentive =
+    compare &&
+    !!row.incentiveKind &&
+    (!live.incentiveDisclosed ||
+      (!live.incentiveOffer && live.incentiveKind !== row.incentiveKind));
+  const affiliation = compare && !!row.affiliation && row.affiliation !== live.affiliation;
+  const disclosure = incentive || affiliation;
+  const changed = [
+    status && ("status" as const),
+    rating && ("rating" as const),
+    content && ("content" as const),
+    reply && ("reply" as const),
+    // The kind check allows no `disclosure`. A disclosure decides whether a review may show.
+    disclosure && ("status" as const),
+  ].filter((kind) => kind !== false);
+  if (changed.length === 0) return null;
+  return {
+    conflictKind: changed.length > 1 ? "multiple" : changed[0]!,
+    statusBefore: live.state,
+    statusAfter: row.sourceStatus,
+    expectedReviewRevision: live.currentRevision,
+    incomingRating: rating ? parsedContent.rating : null,
+    incomingTitle: content ? parsedContent.title : null,
+    incomingBody: content ? parsedContent.body : null,
+    incomingReplyBody: reply ? row.replyBody : null,
+    incomingReplyPermission: reply ? importReplyPermission(row) : null,
+    incomingReplyPublic: reply ? options.replyShown === true : null,
+    incomingReplyPostedAt: reply ? row.replyDate : null,
+    targetReplyId: reply ? live.replyId : null,
+    targetReplyEditedAt: reply ? live.replyEditedAt : null,
+    incomingIncentiveDisclosed: disclosure ? incentive || live.incentiveDisclosed : null,
+    incomingIncentiveKind: incentive ? row.incentiveKind! : null,
+    incomingAffiliation: disclosure ? (affiliation ? row.affiliation! : live.affiliation) : null,
+  };
+}
+
+/**
+ * The caller holds every review's row lock, and resolving or erasing an item takes that lock
+ * first, so the items read with the review cannot change before the import writes.
+ */
+async function liveReviews(
+  db: pg.PoolClient,
+  tenantId: string,
+  reviewIds: readonly string[],
+): Promise<Map<string, LiveReview>> {
+  if (reviewIds.length === 0) return new Map();
+  const { rows } = await db.query<LiveReview & { id: string }>(
+    `select r.id, r.state::text as state, r.held_back_as as "heldBackAs",
+       r.current_revision as "currentRevision", r.updated_at as "updatedAt",
+       v.rating, v.title, v.body,
+       coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
+       r.incentive->>'kind' as "incentiveKind", r.incentive ? 'offerRef' as "incentiveOffer",
+       r.affiliation::text as affiliation,
+       p.id as "replyId", p.body as "replyBody", p.edited_at as "replyEditedAt",
+       (p.id is not null and not (p.author_id = 'import' and not p.emailed and p.edited_at is null)) as "replyPreserved",
+       (select max(d.at) from decision d
+        where d.tenant_id = r.tenant_id and d.review_id = r.id) as "latestDecisionAt",
+       m.items
+     from review r
+     join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
+       and v.n = coalesce(r.published_revision, r.current_revision)
+     left join lateral (
+       select id, body, edited_at, author_id, emailed from reply
+       where tenant_id = r.tenant_id and review_id = r.id
+       order by posted_at desc, id desc limit 1
+     ) p on true
+     cross join lateral (
+       select coalesce(json_agg(json_build_object(
+         'id', m.id, 'resolved', m.resolved_at is not null,
+         'resolution', m.resolution, 'resolvedAt', m.resolved_at,
+         'statusBefore', m.source_status_before,
+         'expectedReviewRevision', m.expected_review_revision,
+         'targetReplyId', m.target_reply_id,
+         'targetReplyEditedAt', m.target_reply_edited_at,
+         'conflictKind', m.conflict_kind, 'statusAfter', m.source_status_after,
+         'incomingRating', m.incoming_rating, 'incomingTitle', m.incoming_title,
+         'incomingBody', m.incoming_body, 'incomingReplyBody', m.incoming_reply_body,
+         'incomingReplyPermission', m.incoming_reply_permission,
+         'incomingReplyPublic', m.incoming_reply_public,
+         'incomingIncentiveDisclosed', m.incoming_incentive_disclosed,
+         'incomingIncentiveKind', m.incoming_incentive_kind,
+         'incomingAffiliation', m.incoming_affiliation
+       ) order by m.id), '[]') as items
+       from remoderation_item m
+       where m.tenant_id = r.tenant_id and m.review_id = r.id and m.superseded_at is null
+     ) m
+     where r.tenant_id = $1 and r.id = any($2::uuid[])`,
+    [tenantId, reviewIds],
+  );
+  return new Map(rows.map(({ id, ...live }) => [id, live]));
+}
+
+/** The fields that make two re-moderation items the same conflict. */
+const ITEM_IDENTITY = [
+  "conflictKind",
+  "statusAfter",
+  "incomingRating",
+  "incomingTitle",
+  "incomingBody",
+  "incomingReplyBody",
+  "incomingReplyPermission",
+  "incomingReplyPublic",
+  "incomingIncentiveDisclosed",
+  "incomingIncentiveKind",
+  "incomingAffiliation",
+] as const satisfies readonly (keyof ExportRevisionDiff)[];
+
+type ItemIdentity = Pick<ExportRevisionDiff, (typeof ITEM_IDENTITY)[number]>;
+type StoredItem = ItemIdentity & {
+  readonly id: string;
+  readonly resolved: boolean;
+  readonly resolution: "keep_existing" | "accept_incoming" | "hold_offline" | null;
+  readonly resolvedAt: string | null;
+  readonly statusBefore: string;
+  readonly expectedReviewRevision: number | null;
+  readonly targetReplyId: string | null;
+  readonly targetReplyEditedAt: string | null;
+};
+
+const sameConflict = (a: ItemIdentity, b: ItemIdentity) =>
+  ITEM_IDENTITY.every((key) => a[key] === b[key]);
+
+const toEpochMs = (value: Date | string | null | undefined): number | null => {
+  if (value == null) return null;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/**
+ * True only when `item` records a person's decision for this exact difference against the review's
+ * current live state. Historical `accept_incoming` decisions never suppress a later conflict after
+ * the review changed back (except for an untouched human reply preserved ahead of an import reply);
+ * `hold_offline` never suppresses a review that is `published` again; and `keep_existing` suppresses
+ * only while state, revision, reply target and review modification timestamps stay unchanged.
+ */
+function resolvedItemSuppressesDiff(
+  live: LiveReview,
+  item: StoredItem,
+  diff: ExportRevisionDiff,
+): boolean {
+  if (!item.resolved || !sameConflict(item, diff)) return false;
+  const resolvedAtMs = toEpochMs(item.resolvedAt);
+  const updatedAtMs = toEpochMs(live.updatedAt);
+  const decisionAtMs = toEpochMs(live.latestDecisionAt);
+  if (
+    resolvedAtMs !== null &&
+    ((updatedAtMs !== null && updatedAtMs > resolvedAtMs) ||
+      (decisionAtMs !== null && decisionAtMs > resolvedAtMs))
+  ) {
+    return false;
+  }
+  const laterMutatingResolution =
+    resolvedAtMs !== null &&
+    live.items.some((other) => {
+      if (!other.resolved || other.id === item.id) return false;
+      if (other.resolution !== "accept_incoming" && other.resolution !== "hold_offline") {
+        return false;
+      }
+      const otherMs = toEpochMs(other.resolvedAt);
+      return otherMs !== null && otherMs > resolvedAtMs;
+    });
+  if (laterMutatingResolution) return false;
+
+  const sameReplyTarget =
+    item.targetReplyId === diff.targetReplyId &&
+    toEpochMs(item.targetReplyEditedAt) === toEpochMs(diff.targetReplyEditedAt);
+
+  if (item.resolution === "accept_incoming") {
+    return item.conflictKind === "reply" && live.replyPreserved && sameReplyTarget;
+  }
+  if (item.resolution === "hold_offline") {
+    if (live.state === "published") return false;
+  } else if (item.resolution !== "keep_existing") {
+    return false;
+  }
+
+  if (item.statusBefore !== diff.statusBefore) return false;
+  if (item.expectedReviewRevision === null) {
+    if (live.currentRevision !== 1) return false;
+  } else if (item.expectedReviewRevision !== diff.expectedReviewRevision) {
+    return false;
+  }
+  if (diff.incomingReplyBody !== null || item.incomingReplyBody !== null) {
+    if (!sameReplyTarget) return false;
+  }
+  return true;
+}
+
+/**
+ * Brings each compared review's re-moderation items in line with this export. Items never change
+ * once written. An open item equal to the export's difference stays. A different one is
+ * superseded, and a new item replaces it unless a person already resolved that same difference
+ * against the review's current live state. An export that matches the review again (A, then B,
+ * then A) supersedes the open item and opens nothing. Returns how many items it opened.
+ */
+async function reconcileRemoderationItems(
+  db: pg.PoolClient,
+  tenantId: string,
+  batchId: string,
+  now: Date,
+  compared: ReadonlyMap<
+    string,
+    { readonly diff: ExportRevisionDiff | null; readonly live: LiveReview }
+  >,
+): Promise<number> {
+  const superseded: { id: string; reviewId: string }[] = [];
+  const opened: [string, ExportRevisionDiff][] = [];
+  for (const [reviewId, { diff, live }] of compared) {
+    const { items } = live;
+    const open = items.find((item) => !item.resolved);
+    if (diff && open && sameConflict(open, diff)) continue;
+    if (open) superseded.push({ id: open.id, reviewId });
+    if (diff && !items.some((item) => resolvedItemSuppressesDiff(live, item, diff)))
+      opened.push([reviewId, diff]);
+  }
+  // Release the one-open-item index first, then add each replacement and point the old item at it.
+  if (superseded.length > 0)
+    await db.query(
+      `update remoderation_item set superseded_at = $3 where tenant_id = $1 and id = any($2::uuid[])`,
+      [tenantId, superseded.map((item) => item.id), now],
+    );
+  if (opened.length === 0) return 0;
+  const replaced = new Map(superseded.map((item) => [item.reviewId, item.id]));
+  const { rows } = await db.query<{ n: number }>(
+    `with u as (
+       select * from unnest($4::uuid[], $5::text[], $6::text[], $7::text[], $8::int[],
+         $9::smallint[], $10::text[], $11::text[], $12::text[], $13::text[], $14::boolean[],
+         $15::timestamptz[], $16::uuid[], $17::timestamptz[], $18::boolean[], $19::text[],
+         $20::text[], $21::uuid[])
+         with ordinality as u(review_id, conflict_kind, status_before, status_after, revision,
+           rating, title, body, reply_body, reply_permission, reply_public, reply_posted_at,
+           target_reply_id, target_reply_edited_at, incentive_disclosed, incentive_kind,
+           affiliation, replaces, ord)
+     ), inserted as (
+       insert into remoderation_item
+         (tenant_id, review_id, import_batch_id, created_at, conflict_kind, source_status_before,
+          source_status_after, expected_review_revision, incoming_rating, incoming_title,
+          incoming_body, incoming_reply_body, incoming_reply_permission, incoming_reply_public,
+          incoming_reply_posted_at, target_reply_id, target_reply_edited_at,
+          incoming_incentive_disclosed, incoming_incentive_kind, incoming_affiliation)
+       select $1, u.review_id, $2, $3, u.conflict_kind, u.status_before, u.status_after,
+         u.revision, u.rating, u.title, u.body, u.reply_body, u.reply_permission, u.reply_public,
+         u.reply_posted_at, u.target_reply_id, u.target_reply_edited_at, u.incentive_disclosed,
+         u.incentive_kind, u.affiliation
+       from u order by u.ord
+       returning id, review_id
+     ), linked as (
+       update remoderation_item m set superseded_by = i.id
+       from inserted i join u on u.review_id = i.review_id
+       where m.tenant_id = $1 and m.id = u.replaces
+     )
+     select count(*)::int as n from inserted`,
+    [
+      tenantId,
+      batchId,
+      now,
+      opened.map(([id]) => id),
+      opened.map(([, d]) => d.conflictKind),
+      opened.map(([, d]) => d.statusBefore),
+      opened.map(([, d]) => d.statusAfter),
+      opened.map(([, d]) => d.expectedReviewRevision),
+      opened.map(([, d]) => d.incomingRating),
+      opened.map(([, d]) => d.incomingTitle),
+      opened.map(([, d]) => d.incomingBody),
+      opened.map(([, d]) => d.incomingReplyBody),
+      opened.map(([, d]) => d.incomingReplyPermission),
+      opened.map(([, d]) => d.incomingReplyPublic),
+      opened.map(([, d]) => d.incomingReplyPostedAt),
+      opened.map(([, d]) => d.targetReplyId),
+      opened.map(([, d]) => d.targetReplyEditedAt),
+      opened.map(([, d]) => d.incomingIncentiveDisclosed),
+      opened.map(([, d]) => d.incomingIncentiveKind),
+      opened.map(([, d]) => d.incomingAffiliation),
+      opened.map(([id]) => replaced.get(id) ?? null),
+    ],
+  );
+  return rows[0]?.n ?? 0;
+}
+
+/** Published reviews by star rating across the store, one star first, for tenant `$1`. */
+const PUBLISHED_STARS = `(select array[
+    count(*) filter (where published_rating = 1), count(*) filter (where published_rating = 2),
+    count(*) filter (where published_rating = 3), count(*) filter (where published_rating = 4),
+    count(*) filter (where published_rating = 5)]::int[]
+  from review where tenant_id = $1 and state = 'published')`;
+
+/** Answers the one `review_attribute` rule accepts. A bad answer is left out, not its review. */
+function storableAttributes(attributes: readonly ImportedAttribute[] = []): ReviewAttribute[] {
+  return attributes.flatMap((attribute) => {
+    try {
+      return validateReviewAttributes([attribute]);
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The question a set of imported answers can stand for: a scale, or the choices buyers made. */
+function importedQuestionShape(values: readonly string[], scale: boolean) {
+  if (scale) return { kind: "scale_1_5", lowLabel: "Low", midLabel: "Medium", highLabel: "High" };
+  const picks = new Map<string, string>();
+  let multi = false;
+  for (const value of values) {
+    const list = isChoiceList(value) ? (JSON.parse(value) as string[]) : [value];
+    multi ||= list.length > 1;
+    for (const pick of list) picks.set(pick.trim().toLowerCase(), pick.trim());
+  }
+  return { kind: multi ? "multi_choice" : "single_choice", options: [...picks.values()] };
+}
+
+/**
+ * Gives Studio a definition for each imported key the store has none for. It is created turned
+ * off, so the review form asks nothing new. Options come from the answers stored so far, so a
+ * later slice can create one an earlier slice could not. A key that fits no question, such as
+ * free text, keeps its answers without a definition.
+ */
+async function ensureAttributeDefinitions(
+  db: pg.PoolClient,
+  tenantId: string,
+  labels: ReadonlyMap<string, string>,
+  now: Date,
+) {
+  if (!labels.size) return;
+  await lockCustomQuestions(db, tenantId);
+  const { rows } = await db.query<{ key: string; values: string[]; scale: boolean }>(
+    `select k.key,
+       array(select distinct a.value_text from review_attribute a
+             where a.tenant_id = $1 and a.attribute_key = k.key
+             order by a.value_text limit 13) as values,
+       exists(select 1 from review_attribute a
+              where a.tenant_id = $1 and a.attribute_key = k.key and a.numeric_scale is not null)
+         as scale
+     from unnest($2::text[]) as k(key)
+     where not exists (select 1 from custom_question_definition d
+                       where d.tenant_id = $1 and d.attribute_key = k.key)
+     order by k.key`,
+    [tenantId, [...labels.keys()]],
+  );
+  let { total } = await countCustomQuestions(db, tenantId);
+  for (const { key, values, scale } of rows) {
+    if (questionLimitReason({ total, enabled: 0 }, { addsQuestion: true, enablesQuestion: false }))
+      return;
+    const parsed = parseCustomQuestionCreate({
+      attributeKey: key,
+      label: labels.get(key),
+      enabled: false,
+      ...importedQuestionShape(values, scale),
+    });
+    if (!parsed.ok) continue;
+    await insertCustomQuestion(db, tenantId, parsed.value, now);
+    total++;
+  }
+}
+
+/** Adds the imported answers each review lacks. Returns the reviews that gained one. */
+async function saveImportedAttributes(
+  db: pg.PoolClient,
+  tenantId: string,
+  targets: readonly { readonly reviewId: string; readonly row: NormalizedImportRow }[],
+  now: Date,
+): Promise<ReadonlySet<string>> {
+  const rows = targets.flatMap(({ reviewId, row }) =>
+    storableAttributes(row.customAttributes).map((attribute) => ({ reviewId, ...attribute })),
+  );
+  if (!rows.length) return new Set();
+  const { rows: added } = await db.query<{ reviewId: string; key: string; label: string }>(
+    `insert into review_attribute
+       (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at)
+     select $1, u.review_id, u.attribute_key, u.attribute_label, u.value_text, u.numeric_scale, $2
+     from unnest($3::uuid[], $4::text[], $5::text[], $6::text[], $7::smallint[])
+       as u(review_id, attribute_key, attribute_label, value_text, numeric_scale)
+     on conflict do nothing
+     returning review_id as "reviewId", attribute_key as key, attribute_label as label`,
+    [
+      tenantId,
+      now,
+      rows.map((r) => r.reviewId),
+      rows.map((r) => r.attributeKey),
+      rows.map((r) => r.attributeLabel),
+      rows.map((r) => r.valueText),
+      rows.map((r) => r.numericScale ?? null),
+    ],
+  );
+  await ensureAttributeDefinitions(db, tenantId, new Map(added.map((a) => [a.key, a.label])), now);
+  return new Set(added.map((a) => a.reviewId));
+}
+
+/** The readable rows of a CSV held as text, each marked with its place in the file. */
+function indexedRows(
+  csvText: string,
+  source: ImportSource | undefined,
+  normalize: CsvRecordNormalizer,
+  guard?: CsvReplyGuard,
+): NormalizedImportRow[] {
+  return [...csvRecords(csvText, source ? { source } : {})].flatMap((record, csvRow) => {
+    const row = normalize(record);
+    if (!row) {
+      if (guard && source) {
+        guard.unreadCount++;
+        if (guard.unreadRows.length < MAX_IMPORT_REPORT_DETAILS) {
+          guard.unreadRows.push({ rowIndex: csvRow, reason: unreadRecordReason(source, record) });
+        }
+      }
+      return [];
+    }
+    return [{ ...row, csvRow }];
+  });
+}
+
 export function createImportService(deps: ImportServiceDeps): ImportService {
   const { pool, clock, keyring, verifyOrderMatch } = deps;
 
@@ -701,23 +1424,29 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       readonly part?: ImportPart | undefined;
     },
     guard?: CsvReplyGuard,
-  ): Promise<ImportReport> {
+  ): Promise<ImportRunReport> {
     const now = clock.now();
     const part = input.part ? { part: input.part } : {};
     const firstRow = input.part?.offset ?? 0;
     const existingRefMode = input.existingRefMode ?? "remoderate";
+    // The row's place in the file, not among the rows that were readable.
+    const reportRow = (row: NormalizedImportRow, ordinal: number) =>
+      row.csvRow === undefined ? ordinal : firstRow + row.csvRow;
 
-    const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
+    const batch = await withTenantTransaction(pool, tenantId, async (db) => {
       await assertTenantActive(db, tenantId);
       await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
         tenantId,
       ]);
       const fileHashes = [input.fileHash, ...(input.legacyFileHashes ?? [])];
-      // An import that read no reviews is not done, and neither is one whose server went away.
+      // An import that read no usable rows is not done, and neither is one whose server went away.
+      // Batches whose rows passed normalization (even if rejected downstream by product_unmatched
+      // or score_conflict) stay idempotent.
       await db.query(
         `update import_batch set status = 'failed'
          where tenant_id = $1 and file_hash = any($2::text[])
-           and ((status = 'completed' and counts->>'total' = '0')
+           and ((status = 'completed'
+                 and (counts->>'total' = '0' or counts->>'noReadableRows' = 'true'))
              or (status = 'running' and created_at < $3))`,
         [tenantId, fileHashes, new Date(now.getTime() - IMPORT_ABANDONED_MS)],
       );
@@ -734,14 +1463,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         });
       }
 
-      const batchInsert = await db.query<{ id: string }>(
+      const batchInsert = await db.query<{ id: string; starsBefore: StarCounts }>(
         `insert into import_batch (tenant_id, source, file_hash, status, counts, created_at)
          values ($1, $2, $3, 'running', $4::jsonb, $5)
-         returning id`,
+         returning id, ${PUBLISHED_STARS} as "starsBefore"`,
         [tenantId, input.source, input.fileHash, JSON.stringify(part), now],
       );
-      return requiredRow(batchInsert.rows).id;
+      return requiredRow(batchInsert.rows);
     });
+    const batchId = batch.id;
 
     let created = 0;
     let awaitingReviewStatistics = true;
@@ -754,6 +1484,14 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let tombstoneSkipped = 0;
     let unmappedCount = 0;
     let mediaNotImported = 0;
+    let videosNotImported = 0;
+    let repliesDropped = 0;
+    let duplicates = 0;
+    const landed = { published: 0, pending: 0, held: 0 };
+    const claims = { verified: 0, confirmed: 0 };
+    const storedReplies = { public: 0, private: 0 };
+    let disclosuresHeld = 0;
+    const discardedReplies: { rowIndex: number; reason: ReplyDiscardReason }[] = [];
     const unmapped: { rowIndex: number; reason: string }[] = [];
     const conflicts: { rowIndex: number; reason: string }[] = [];
     const rejectedMediaUrls: string[] = [];
@@ -769,19 +1507,23 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const pendingTargetState: PublicationState = pendStep.to;
 
     const seenRestrictions = new Set<string>();
+    /** Reviews this run created. A later row matching one is not an overlapping export. */
+    const createdInRun = new Set<string>();
 
     async function processSlice(slice: readonly NormalizedImportRow[]): Promise<void> {
       const prepared: PreparedRow[] = [];
       const vetoes: MatchInput[] = [];
       const candidateKeySet = new Set<string>();
       const refMap = new Map<string, { source: string; sourceId: string }>();
+      const catalog = await sliceCatalog(deps, tenantId, slice);
 
       for (const sliceRow of slice) {
         const i = firstRow + total++;
         if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
-        const result = prepareImportRow(deps, tenantId, retainedKeys, sliceRow, i);
+        const result = prepareImportRow(deps, tenantId, retainedKeys, sliceRow, i, catalog);
         if (result !== "invalid_content") {
           const row = sliceRow;
+          videosNotImported += row.videoUrls?.length ?? 0;
           for (const mediaUrl of row.imageUrls) {
             const check = validateHttpsMediaUrl(mediaUrl);
             if (check.ok) mediaNotImported++;
@@ -792,7 +1534,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
         if (typeof result === "string") {
           if (existingRefMode !== "noop") {
-            const veto = privateReplyVeto(deps, sliceRow, result);
+            const veto = privateReplyVeto(catalog, sliceRow, result);
             if (veto && sliceRow.sourceId) {
               vetoes.push(veto);
               refMap.set(`${sliceRow.source}\0${sliceRow.sourceId}`, {
@@ -803,10 +1545,20 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
           unmappedCount++;
           if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
-            unmapped.push({ rowIndex: i, reason: result });
+            unmapped.push({ rowIndex: reportRow(sliceRow, i), reason: result });
           continue;
         }
         const { row, keyCandidates } = result;
+        const reply = importableReply(sliceRow.replyBody);
+        if (reply.kind === "discarded") {
+          repliesDropped++;
+          if (discardedReplies.length < MAX_IMPORT_REPORT_DETAILS)
+            discardedReplies.push({ rowIndex: reportRow(sliceRow, i), reason: reply.reason });
+          // The refused reply can still withdraw a reply this review already shows.
+          const veto =
+            existingRefMode !== "noop" && privateReplyVeto(catalog, sliceRow, "invalid_content");
+          if (veto && sliceRow.sourceId) vetoes.push(veto);
+        }
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
           const rk = `${row.source}\0${row.sourceId}`;
@@ -830,6 +1582,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
       // A preliminary read is needed only before sending identity to the host.
       // The mandatory, locked tombstone check below remains the authority for all writes.
+      // Stored orders answer first, checked against the review date; the host is asked only
+      // about buyers with no stored order for the product.
+      let storedEvidence = new Set<PreparedRow>();
       const probed =
         verifyOrderMatch && prepared.some((p) => p.resolvedProductId && p.row.authorEmail)
           ? await withTenantTransaction(pool, tenantId, async (db) => {
@@ -842,31 +1597,38 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               const live = dropTombstoned(
                 prepared,
                 await batchTombstoneHits(db, tenantId, tombstoneProbe),
-              );
-              return live.filter((item) => {
+              ).filter((item) => {
                 if (!awaitingScrub(item, existingByRef, existingByKey)) return true;
                 tombstoneSkipped++;
                 return false;
               });
+              const evidence = await importPurchaseEvidence(
+                db,
+                tenantId,
+                keyring,
+                live.map(purchaseClaim),
+                now,
+              );
+              for (const item of evidence.confirmed) item.verifiedOrder = true;
+              storedEvidence = evidence.evidenced;
+              return live;
             })
           : prepared;
 
       if (probed.length === 0 && !vetoes.length) return;
 
       if (verifyOrderMatch) {
-        // Share identical lookups only within this tenant and bounded slice.
-        const checks = new Map<
-          string,
-          { productId: string; email: string; items: PreparedRow[] }
-        >();
+        // One host lookup per address in this tenant and bounded slice. An undated or
+        // future-dated review cannot show the order came first, so it stays unverified.
+        const checks = new Map<string, { email: string; items: PreparedRow[] }>();
         for (const item of probed) {
-          const productId = item.resolvedProductId;
           const email = item.row.authorEmail?.trim().toLowerCase();
-          if (!productId || !email) continue;
-          const key = JSON.stringify([productId, email]);
-          const check = checks.get(key) ?? { productId, email, items: [] };
+          const writtenAt = item.row.submittedAt.getTime();
+          if (!item.resolvedProductId || !email || storedEvidence.has(item)) continue;
+          if (writtenAt <= 0 || writtenAt > now.getTime()) continue;
+          const check = checks.get(email) ?? { email, items: [] };
           check.items.push(item);
-          checks.set(key, check);
+          checks.set(email, check);
         }
         const toVerify = [...checks.values()];
         let cursor = 0;
@@ -879,9 +1641,16 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               const verified = await verifyOrderMatch({
                 tenantId,
                 email: job.email,
-                productId: job.productId,
+                claims: job.items.map((item) => ({
+                  productId: item.resolvedProductId!,
+                  writtenAt: item.row.submittedAt,
+                  orderId: item.row.orderId ?? null,
+                })),
               });
-              for (const item of job.items) item.verifiedOrder = verified;
+              job.items.forEach((item, i) => {
+                item.verifiedOrder =
+                  typeof verified === "boolean" ? verified : verified[i] === true;
+              });
             }
           },
         );
@@ -940,7 +1709,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (conflict) {
               unmappedCount++;
               if (unmapped.length < MAX_IMPORT_REPORT_DETAILS)
-                unmapped.push({ rowIndex: item.index, reason: conflict });
+                unmapped.push({ rowIndex: reportRow(item.row, item.index), reason: conflict });
               continue;
             }
             if (item.row.sourceId) {
@@ -948,8 +1717,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
             if (existingRefMode !== "noop" && item.row.replyEmailOnly)
               restrictedInputs.push({ row: item.row, resolvedProductId: matched.productId });
-            names.push(...namedProducts(item));
+            names.push(...namedProducts(item, catalog, now));
             merges.push({ prep: item, matched });
+            if (createdInRun.has(matched.id)) duplicates++;
             continue;
           }
 
@@ -973,8 +1743,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             authorEmailHmac: hashedEmail?.hmac ?? null,
             authorEmailKeyId: hashedEmail?.keyId ?? null,
           };
-          names.push(...namedProducts(item));
+          names.push(...namedProducts(item, catalog, now));
           newPlans.push(plan);
+          createdInRun.add(reviewId);
 
           const newMatch: MatchedReview = {
             id: reviewId,
@@ -1067,12 +1838,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
         const privateBodies = await restrictedReplies(db, tenantId, candidates);
         const canShow = (id: string, { row, index }: PreparedRow) =>
-          Boolean(
-            row.replyIsPublic &&
-            row.replyBody &&
-            !guard?.scoreHolds.has(index) &&
-            !privateBodies.get(id)?.has(sha256Hex(row.replyBody)),
-          );
+          !!row.replyBody &&
+          importedReplyShown({
+            permission: importReplyPermission(row),
+            held: guard?.scoreHolds.has(index) === true,
+            restricted: privateBodies.get(id)?.has(sha256Hex(row.replyBody)) === true,
+          });
 
         if (newPlans.length > 0) {
           if (!verifyOrderMatch) {
@@ -1082,14 +1853,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               keyring,
               newPlans
                 .filter(({ prep }) => prep.row.vendorVerifiedClaim)
-                .map(({ prep }) => ({
-                  item: prep,
-                  productId: prep.resolvedProductId,
-                  email: prep.row.authorEmail,
-                  orderId: prep.row.orderId,
-                  writtenAt:
-                    prep.row.submittedAt.getTime() > 0 ? prep.row.submittedAt.toISOString() : null,
-                })),
+                .map(({ prep }) => purchaseClaim(prep)),
               now,
             );
             for (const prep of purchases) prep.verifiedOrder = true;
@@ -1259,13 +2023,24 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [
                 tenantId,
                 withReply.map((p) => p.reviewId),
-                withReply.map(({ prep, reviewId }) => canShow(reviewId, prep)),
+                withReply.map(({ prep, reviewId }) => {
+                  const shown = canShow(reviewId, prep);
+                  storedReplies[shown ? "public" : "private"]++;
+                  return shown;
+                }),
                 withReply.map((p) => p.prep.row.replyBody),
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
             );
             if (guard?.scopes.size) for (const p of withReply) inserted.push(p.reviewId);
           }
+
+          await saveImportedAttributes(
+            db,
+            tenantId,
+            newPlans.map(({ reviewId, prep }) => ({ reviewId, row: prep.row })),
+            now,
+          );
 
           const screenReviewIds: string[] = [];
           const screenStates: Exclude<ScreeningState, "not_run">[] = [];
@@ -1275,6 +2050,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           const publishedPlans: NewRowPlan[] = [];
 
           for (const plan of newPlans) {
+            const lands = importOutcome(plan.prep.row.sourceStatus);
+            landed[lands]++;
+            if (plan.prep.row.vendorVerifiedClaim) claims.verified++;
+            if (plan.prep.row.vendorVerifiedClaim && plan.prep.verifiedOrder) claims.confirmed++;
+            if (lands !== "published" && (plan.prep.row.affiliation || plan.prep.row.incentiveKind))
+              disclosuresHeld++;
             const hashKey = productHashKey(plan.prep.resolvedProductId, plan.prep.bodySha256);
             if (plan.state === "published") {
               screenReviewIds.push(plan.reviewId);
@@ -1458,6 +2239,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
           }
 
+          // One read per slice gives the merge both the reviews that already have a reply and
+          // what each review shows now. It comes before this slice adds missing replies, so
+          // only a reply the review already had can conflict with the export's. It also comes
+          // before the export's holds: a review waiting for its deadline that the export holds
+          // back stays out of the deadline sweep, and its status conflict still opens.
+          const liveById =
+            existingRefMode === "noop"
+              ? new Map<string, LiveReview>()
+              : await liveReviews(db, tenantId, [
+                  ...new Set(merges.map(({ matched }) => matched.id)),
+                ]);
           if (mergeHoldBacks.size > 0) {
             await holdBackMany(
               db,
@@ -1511,23 +2303,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               }
               if (privateBodies.has(matched.id)) restrictions.set(matched.id, matched);
             }
-            const replyCandidateIds = [
-              ...new Set(
-                merges
-                  .filter(({ prep }) => Boolean(prep.row.replyBody))
-                  .map(({ matched }) => matched.id),
-              ),
-            ];
-            const hasReplySet = new Set<string>();
-            if (replyCandidateIds.length > 0) {
-              const existingReplies = await db.query<{ reviewId: string }>(
-                `select distinct review_id as "reviewId"
-                 from reply
-                 where tenant_id = $1 and review_id = any($2::uuid[])`,
-                [tenantId, replyCandidateIds],
-              );
-              for (const row of existingReplies.rows) hasReplySet.add(row.reviewId);
-            }
+            const hasReplySet = new Set(
+              [...liveById].flatMap(([id, review]) => (review.replyBody === null ? [] : [id])),
+            );
 
             const repliesToInsert: {
               readonly reviewId: string;
@@ -1563,17 +2341,18 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   });
               }
             }
-            const remoderationItems: {
-              readonly reviewId: string;
-              readonly statusBefore: string;
-              readonly statusAfter: string;
-            }[] = [];
+            /** The first comparison of each matched review in this slice. Null: it matches. */
+            const compared = new Map<
+              string,
+              { readonly diff: ExportRevisionDiff | null; readonly live: LiveReview }
+            >();
 
             for (const { prep, matched } of merges) {
               const { row } = prep;
               if (row.replyBody && !hasReplySet.has(matched.id)) {
                 hasReplySet.add(matched.id);
                 const shownOnSite = canShow(matched.id, prep);
+                storedReplies[shownOnSite ? "public" : "private"]++;
                 repliesToInsert.push({
                   reviewId: matched.id,
                   shownOnSite,
@@ -1591,16 +2370,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   });
                 }
               }
-              const effectiveMatchesPublished = matched.state === "published";
-              const sourceIsPublished = row.sourceStatus === "published";
-              if (effectiveMatchesPublished !== sourceIsPublished) {
-                remoderationItems.push({
-                  reviewId: matched.id,
-                  statusBefore: matched.state,
-                  statusAfter: row.sourceStatus,
+              const current = liveById.get(matched.id);
+              // Two rows of one run that match one review are already a shared-source warning.
+              // Only their status disagreement opens an item, as before.
+              if (current && !compared.has(matched.id))
+                compared.set(matched.id, {
+                  diff: exportRevisionDiff(current, prep, {
+                    statusOnly: createdInRun.has(matched.id),
+                    replyShown: canShow(matched.id, prep),
+                  }),
+                  live: current,
                 });
-                remoderationOpened++;
-              }
               merged++;
             }
 
@@ -1623,28 +2403,38 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 for (const reply of repliesToInsert) inserted.push(reply.reviewId);
             }
 
+            const gained = await saveImportedAttributes(
+              db,
+              tenantId,
+              merges.map(({ prep, matched }) => ({ reviewId: matched.id, row: prep.row })),
+              now,
+            );
+            const refreshing = new Set(mergeOutboxItems.map((item) => item.reviewId));
+            for (const { matched } of merges) {
+              if (!gained.has(matched.id) || matched.state !== "published") continue;
+              if (refreshing.has(matched.id)) continue;
+              refreshing.add(matched.id);
+              mergeOutboxItems.push({
+                tenantId,
+                reviewId: matched.id,
+                productId: matched.productId,
+                cause: "publish_revision",
+                decisionId: null,
+                now,
+              });
+            }
+
             if (mergeOutboxItems.length > 0) {
               await enqueueMany(db, mergeOutboxItems);
             }
 
-            if (remoderationItems.length > 0) {
-              await db.query(
-                `insert into remoderation_item
-                   (tenant_id, review_id, import_batch_id, source_status_before, source_status_after, created_at)
-                 select $1::uuid, u.review_id, $2::uuid, u.status_before, u.status_after, $3::timestamptz
-                 from unnest($4::uuid[], $5::text[], $6::text[])
-                   with ordinality as u(review_id, status_before, status_after, ord)
-                 order by u.ord`,
-                [
-                  tenantId,
-                  batchId,
-                  now,
-                  remoderationItems.map((r) => r.reviewId),
-                  remoderationItems.map((r) => r.statusBefore),
-                  remoderationItems.map((r) => r.statusAfter),
-                ],
-              );
-            }
+            remoderationOpened += await reconcileRemoderationItems(
+              db,
+              tenantId,
+              batchId,
+              now,
+              compared,
+            );
           }
         }
       };
@@ -1670,6 +2460,16 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
       }
 
+      if (guard && guard.unreadCount > 0) {
+        total += guard.unreadCount;
+        unmappedCount += guard.unreadCount;
+        for (const dropped of guard.unreadRows) {
+          if (unmapped.length >= MAX_IMPORT_REPORT_DETAILS) break;
+          unmapped.push(dropped);
+        }
+        unmapped.sort((a, b) => a.rowIndex - b.rowIndex);
+      }
+
       const counts = {
         total,
         created,
@@ -1677,27 +2477,64 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         queuedForModeration,
         merged,
         remoderationOpened,
+        conflictsOpened: remoderationOpened,
         tombstoneSkipped,
         unmapped: unmappedCount,
         conflicts: conflictCount,
         mediaNotImported,
+        videosNotImported,
+        repliesDropped,
       };
 
-      await withTenantTransaction(pool, tenantId, async (db) => {
-        await db.query(
+      // Everything but the stars after, which the completing statement counts and stores with it.
+      const report: Omit<ReconciliationReport, "starsAfter"> = {
+        sourceRows: total,
+        acceptedRows: created + merged,
+        created,
+        merged,
+        duplicates,
+        remoderationOpened,
+        published: landed.published,
+        pending: landed.pending,
+        held: landed.held,
+        starsBefore: batch.starsBefore,
+        verifiedClaimed: claims.verified,
+        verifiedConfirmed: claims.confirmed,
+        verifiedUnmatched: claims.verified - claims.confirmed,
+        repliesPublic: storedReplies.public,
+        repliesPrivate: storedReplies.private,
+        repliesDiscarded: { total: repliesDropped, rows: discardedReplies },
+        mediaLinksFound: mediaNotImported + videosNotImported,
+        disclosuresHeld,
+        unmappedCount,
+        rejected: unmappedCount,
+        skipped: tombstoneSkipped,
+      };
+      const noReadableRows = Boolean(total > 0 && guard && guard.unreadCount === total);
+      const starsAfter = await withTenantTransaction(pool, tenantId, async (db) => {
+        const completed = await db.query<{ starsAfter: StarCounts }>(
           `update import_batch
-           set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4
-           where tenant_id = $1 and id = $5`,
+           set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4,
+             reconciliation_report = $6::jsonb || jsonb_build_object('starsAfter', s.stars)
+           from (select ${PUBLISHED_STARS} as stars) s
+           where tenant_id = $1 and id = $5
+           returning s.stars as "starsAfter"`,
           [
             tenantId,
-            JSON.stringify({ ...counts, ...part }),
+            JSON.stringify({
+              ...counts,
+              ...part,
+              ...(noReadableRows ? { noReadableRows: true } : {}),
+            }),
             JSON.stringify(unmapped),
             clock.now(),
             batchId,
+            JSON.stringify(report),
           ],
         );
+        return requiredRow(completed.rows).starsAfter;
       });
-
+      const reconciliationReport: ReconciliationReport = { ...report, starsAfter };
       return {
         batchId,
         source: input.source,
@@ -1705,6 +2542,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         unmapped,
         conflicts,
         rejectedMediaUrls,
+        reconciliationReport,
       };
     } catch (error) {
       await withTenantTransaction(pool, tenantId, async (db) => {
@@ -1723,7 +2561,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     csvText: string,
     chunks: ImportRowChunkStream,
     guard?: CsvReplyGuard,
-  ): Promise<ImportReport> {
+  ): Promise<ImportRunReport> {
     const { fileHash, legacyFileHashes } = csvImportHashes(format, csvText);
     return runImport(
       tenantId,
@@ -1741,22 +2579,25 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     tenantId: string,
     format: "judgeme_csv" | "okendo_csv" | "yotpo_csv",
     csv: string,
+    options?: ImportOptions,
   ) {
-    const parse = {
-      judgeme_csv: parseJudgemeCsv,
-      okendo_csv: parseOkendoCsv,
-      yotpo_csv: parseYotpoCsv,
-    }[format];
     const guard = csvReplyGuard();
-    if (possibleEmailOnly.test(csv))
+    // A confirmation changes how records read, so it takes the path that reads records.
+    if (options?.confirmPublicReplies || possibleEmailOnly.test(csv))
       return importWholeCsv(
         tenantId,
         format,
         csv,
-        csvBatches(tenantId, format, [csv], guard),
+        csvBatches(tenantId, format, [csv], guard, IMPORT_TX_CHUNK_SIZE, 0, options),
         guard,
       );
-    const rows = parse(csv);
+    const { source, normalize } = CSV_IMPORT_FORMATS[format];
+    const rows = indexedRows(
+      csv,
+      source,
+      (record) => withRecordLanguage(normalize(record), record),
+      guard,
+    );
     guard.hasPrivateScoreConflict =
       format === "yotpo_csv" &&
       rows.some((row) => row.scoreConflict && row.replyBody && !row.replyIsPublic);
@@ -1774,8 +2615,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     guard: CsvReplyGuard,
     batchSize = IMPORT_TX_CHUNK_SIZE,
     offset = 0,
+    options?: ImportOptions,
   ) {
-    const { normalize, source } = CSV_IMPORT_FORMATS[format];
+    const { source } = CSV_IMPORT_FORMATS[format];
+    const normalize = csvNormalizer(format, options);
     async function* normalized(): AsyncGenerator<NormalizedImportRow> {
       let records = chunks;
       const withheld = new Set<number>();
@@ -1783,7 +2626,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         const csv = await replayableCsv(chunks);
         records = [csv];
         guard.plan = async () => {
-          await planCsv(tenantId, format, csv, offset, { guard });
+          await planCsv(tenantId, format, csv, offset, { guard }, options);
         };
         // A dual-score Yotpo export can include a private rejected reply even
         // without an email-only column. Check the actual record before planning.
@@ -1805,7 +2648,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             if (!checkEmail && record.rating === record.review_score) continue;
             const row = normalize(record);
             if (row?.replyEmailOnly) {
-              await planCsv(tenantId, format, csv, offset, { guard, withheld });
+              await planCsv(tenantId, format, csv, offset, { guard, withheld }, options);
               delete guard.plan;
               break;
             }
@@ -1817,9 +2660,19 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
       }
       let ordinal = offset;
-      for await (const { record } of streamCsvRecords(records, { source })) {
-        const row = withRecordLanguage(normalize(record), record);
-        if (!row) continue;
+      for await (const { record, rowIndex } of streamCsvRecords(records, { source })) {
+        const read = withRecordLanguage(normalize(record), record);
+        if (!read) {
+          guard.unreadCount++;
+          if (guard.unreadRows.length < MAX_IMPORT_REPORT_DETAILS) {
+            guard.unreadRows.push({
+              rowIndex: offset + rowIndex,
+              reason: unreadRecordReason(source, record),
+            });
+          }
+          continue;
+        }
+        const row = { ...read, csvRow: rowIndex };
         yield withheld.has(ordinal++)
           ? { ...row, replyIsPublic: false, replyEmailOnly: "conflict" }
           : row;
@@ -1841,10 +2694,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     payload: string,
     offset = 0,
     preflight?: { guard: CsvReplyGuard; withheld?: Set<number> },
+    options?: ImportOptions,
   ): Promise<ImportPreview> {
     if (!Object.hasOwn(CSV_IMPORT_FORMATS, source) || !Number.isSafeInteger(offset) || offset < 0)
       throw new ReviewError("invalid_command");
     const format = CSV_IMPORT_FORMATS[source];
+    const normalize = csvNormalizer(source, options);
     const deferredPlan = preflight !== undefined && !preflight.withheld;
     const rows: PreviewRow[] = [];
     // Forecast restrictions across all groups in this preview, even if an alias arrives last.
@@ -1908,12 +2763,41 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         if (preflight) rows.length = 0;
         const ready: { item: PreparedRow; index: number }[] = [];
         const vetoes: MatchInput[] = [];
-        for (const { record, rowIndex } of group) {
+        const normalizedGroup = group.map(({ record, rowIndex }) => {
           if (!deferredPlan && rowIndex >= (preflight ? MAX_STREAM_REPLY_RESTRICTIONS : 100_001))
             throw new ReviewError("invalid_command");
-          const row = withRecordLanguage(format.normalize(record), record);
+          return { record, rowIndex, row: withRecordLanguage(normalize(record), record) };
+        });
+        const catalog = await sliceCatalog(
+          deps,
+          tenantId,
+          normalizedGroup.flatMap(({ row }) => row ?? []),
+        );
+        const addVeto = (veto: MatchInput) => {
+          if (deferredPlan) {
+            // A repeated rejected copy cannot link a new review. Keep the
+            // first restriction for the later alias, including its full scope.
+            const { source: vetoSource, sourceId, replyBody, variantId, replyEmailOnly } = veto.row;
+            const key = sha256Hex(
+              JSON.stringify([
+                vetoSource,
+                sourceId,
+                veto.resolvedProductId,
+                variantId,
+                replyBody,
+                replyEmailOnly,
+              ]),
+            );
+            if (plannedVetoes.has(key)) return;
+            if (plannedVetoes.size >= MAX_STREAM_REPLY_RESTRICTIONS)
+              throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
+            plannedVetoes.add(key);
+          }
+          vetoes.push(veto);
+        };
+        for (const { record, rowIndex, row } of normalizedGroup) {
           const item = row
-            ? prepareImportRow(deps, tenantId, retained, row, normalizedIndex++)
+            ? prepareImportRow(deps, tenantId, retained, row, normalizedIndex++, catalog)
             : null;
           // Earlier rejected rows already participate in the locked slice check.
           // Only a later veto can arrive too late to protect a proposed insert.
@@ -1929,10 +2813,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           rows.push({
             row: offset + rowIndex + 1,
             action: "reject",
-            reason:
-              validRating && !(record.body || record.review_content)
-                ? "rating_only"
-                : "invalid_content",
+            // The reason every preview gives a record the vendor reader drops.
+            reason: unreadRecordReason(format.source, record),
             productId: catalogKey(row?.productId ?? record.product_id ?? record.productid),
             sourceVariantId: catalogKey(
               row?.variantId || record.variant_id || record.variantid || record.product_variant_id,
@@ -1943,34 +2825,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           if (!row || !item) continue;
           if (typeof item === "string") {
             rows[index] = { ...rows[index]!, reason: item };
-            const veto = privateReplyVeto(deps, row, item);
-            if (veto && deferredPlan) {
-              // A repeated rejected copy cannot link a new review. Keep the
-              // first restriction for the later alias, including its full scope.
-              const {
-                source: vetoSource,
-                sourceId,
-                replyBody,
-                variantId,
-                replyEmailOnly,
-              } = veto.row;
-              const key = sha256Hex(
-                JSON.stringify([
-                  vetoSource,
-                  sourceId,
-                  veto.resolvedProductId,
-                  variantId,
-                  replyBody,
-                  replyEmailOnly,
-                ]),
-              );
-              if (plannedVetoes.has(key)) continue;
-              if (plannedVetoes.size >= MAX_STREAM_REPLY_RESTRICTIONS)
-                throw new ReviewError("invalid_content", { reason: "too_many_reply_restrictions" });
-              plannedVetoes.add(key);
-            }
-            if (veto) vetoes.push(veto);
+            const veto = privateReplyVeto(catalog, row, item);
+            if (veto) addVeto(veto);
             continue;
+          }
+          if (row.replyBody?.trim() && !item.row.replyBody) {
+            const veto = privateReplyVeto(catalog, row, "invalid_content");
+            if (veto) addVeto(veto);
           }
           rows[index] = {
             ...rows[index]!,
@@ -2224,27 +3085,79 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
   }
 
   return {
-    listImports: (tenantId) =>
+    listImports: (tenantId, options) =>
       withTenantTransaction(pool, tenantId, async (db) => {
-        const { rows } = await db.query<ImportHistoryEntry>(
-          `select id as "batchId", source, status::text as status,
-                  case when status = 'completed' then counts - 'part' end as counts,
-                  counts->'part' as part,
-                  created_at as "startedAt", finished_at as "finishedAt"
-           from import_batch
-           where tenant_id = $1 and source <> 'shop_app'
-           order by created_at desc, id
-           limit $2`,
-          [tenantId, IMPORT_HISTORY_LIMIT],
+        if (options?.fileId !== undefined) {
+          if (!IMPORT_FILE_ID_HEX.test(options.fileId)) {
+            throw new ReviewError("invalid_command", { field: "fileId" });
+          }
+          const { rows } = await db.query<ImportHistoryRecord>(
+            `select id as "batchId", source, status::text as status, file_hash as "fileHash",
+                    case when status = 'completed' then counts - 'part' end as counts,
+                    counts->'part' as part,
+                    created_at as "startedAt", finished_at as "finishedAt",
+                    case when status = 'completed' then reconciliation_report end
+                      as "reconciliationReport"
+             from import_batch
+             where tenant_id = $1 and source <> 'shop_app' and counts->'part'->>'fileId' = $2
+             order by created_at desc, id
+             limit $3`,
+            [tenantId, options.fileId, IMPORT_FILE_PARTS_LIMIT],
+          );
+          return rows;
+        }
+        // Fetch the 50 most recent distinct import files/batches so a >50-part file (for example
+        // 100,001 rows in 51 parts) still returns every one of its parts together.
+        const { rows } = await db.query<ImportHistoryRecord>(
+          `with recent_groups as (
+             select coalesce(counts->'part'->>'fileId', id::text) as group_key,
+                    max(created_at) as latest_at
+             from import_batch
+             where tenant_id = $1 and source <> 'shop_app'
+             group by 1
+             order by latest_at desc, group_key
+             limit $2
+           )
+           select b.id as "batchId", b.source, b.status::text as status, b.file_hash as "fileHash",
+                  case when b.status = 'completed' then b.counts - 'part' end as counts,
+                  b.counts->'part' as part,
+                  b.created_at as "startedAt", b.finished_at as "finishedAt",
+                  case when b.status = 'completed' then b.reconciliation_report end
+                    as "reconciliationReport"
+           from import_batch b
+           join recent_groups g
+             on g.group_key = coalesce(b.counts->'part'->>'fileId', b.id::text)
+           where b.tenant_id = $1 and b.source <> 'shop_app'
+           order by b.created_at desc, b.id
+           limit $3`,
+          [tenantId, IMPORT_HISTORY_LIMIT, IMPORT_HISTORY_MAX_ROWS],
         );
         return rows;
       }),
-    importJudgemeCsv: (tenantId, csvText) => guardedCsv(tenantId, "judgeme_csv", csvText),
-    importOkendoCsv: (tenantId, csvText) => guardedCsv(tenantId, "okendo_csv", csvText),
-    importTrustpilotCsv: (tenantId, csvText) =>
-      importWholeCsv(tenantId, "trustpilot_csv", csvText, [parseTrustpilotCsv(csvText)]),
-    importPowerReviewsCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "powerreviews_csv", csvText, [parsePowerReviewsCsv(csvText)]),
+    importJudgemeCsv: (tenantId, csvText, options) =>
+      guardedCsv(tenantId, "judgeme_csv", csvText, options),
+    importOkendoCsv: (tenantId, csvText, options) =>
+      guardedCsv(tenantId, "okendo_csv", csvText, options),
+    importTrustpilotCsv: (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "trustpilot_csv",
+        csvText,
+        [indexedRows(csvText, "import_trustpilot", normalizeTrustpilotRecord, guard)],
+        guard,
+      );
+    },
+    importPowerReviewsCsv: async (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "powerreviews_csv",
+        csvText,
+        [indexedRows(csvText, "import_powerreviews", normalizePowerReviewsRecord, guard)],
+        guard,
+      );
+    },
     importPowerReviewsXml: async (tenantId, xmlText) =>
       runImport(tenantId, {
         source: "import_powerreviews",
@@ -2252,14 +3165,46 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         chunks: [parsePowerReviewsXml(xmlText)],
       }),
     importYotpoCsv: async (tenantId, csvText) => guardedCsv(tenantId, "yotpo_csv", csvText),
-    importLooxCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "loox_csv", csvText, streamLooxCsv(csvText)),
-    importJunipCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "junip_csv", csvText, streamJunipCsv(csvText)),
-    importKlaviyoCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "klaviyo_csv", csvText, streamKlaviyoCsv(csvText)),
-    importReviewsIoCsv: async (tenantId, csvText) =>
-      importWholeCsv(tenantId, "reviewsio_csv", csvText, streamReviewsIoCsv(csvText)),
+    importLooxCsv: async (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "loox_csv",
+        csvText,
+        csvBatches(tenantId, "loox_csv", [csvText], guard),
+        guard,
+      );
+    },
+    importJunipCsv: async (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "junip_csv",
+        csvText,
+        csvBatches(tenantId, "junip_csv", [csvText], guard),
+        guard,
+      );
+    },
+    importKlaviyoCsv: async (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "klaviyo_csv",
+        csvText,
+        csvBatches(tenantId, "klaviyo_csv", [csvText], guard),
+        guard,
+      );
+    },
+    importReviewsIoCsv: async (tenantId, csvText) => {
+      const guard = csvReplyGuard();
+      return importWholeCsv(
+        tenantId,
+        "reviewsio_csv",
+        csvText,
+        csvBatches(tenantId, "reviewsio_csv", [csvText], guard),
+        guard,
+      );
+    },
     async readPreview(tenantId, id) {
       return withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
@@ -2270,7 +3215,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         return res.rows[0] ?? null;
       });
     },
-    previewCsv: (tenantId, source, payload, offset) => planCsv(tenantId, source, payload, offset),
+    previewCsv: (tenantId, source, payload, offset, options) =>
+      planCsv(tenantId, source, payload, offset, undefined, options),
     async importCsvStream(tenantId, input) {
       const format = Object.hasOwn(CSV_IMPORT_FORMATS, input.source)
         ? CSV_IMPORT_FORMATS[input.source]
@@ -2290,8 +3236,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         tenantId,
         {
           source: format.source,
-          fileHash: csvBatchHash(input.source, input.fileHash),
-          ...(input.legacyFileHashes ? { legacyFileHashes: input.legacyFileHashes } : {}),
+          fileHash: csvBatchHash(input.source, input.fileHash, input.part),
+          ...(!input.part?.fileId && input.legacyFileHashes
+            ? { legacyFileHashes: input.legacyFileHashes }
+            : {}),
           chunks: csvBatches(
             tenantId,
             input.source,
@@ -2299,6 +3247,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             guard,
             batchSize,
             input.part?.offset,
+            { confirmPublicReplies: input.confirmPublicReplies === true },
           ),
           part: input.part,
         },

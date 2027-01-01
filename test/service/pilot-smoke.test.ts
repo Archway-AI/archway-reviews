@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  runMerchantPilotSmoke,
+  runPilotSmoke,
   syntheticOkendoCsv,
   syntheticPowerReviewsXml,
 } from "../../scripts/pilot-smoke.ts";
 import { createWorld, type World } from "../support/world.ts";
 
-describe("Merchant pilot cutover smoke harness (PG18)", () => {
+describe("pilot cutover smoke harness", () => {
   let w: World;
   beforeAll(async () => {
     w = await createWorld();
@@ -24,7 +24,7 @@ describe("Merchant pilot cutover smoke harness (PG18)", () => {
   });
 
   it("runs migration-to-feeds end to end and returns a structured receipt", async () => {
-    const report = await runMerchantPilotSmoke({ pool: w.pool, clock: w.clock });
+    const report = await runPilotSmoke({ pool: w.pool, clock: w.clock });
 
     expect(report.ok).toBe(true);
     expect(report.profile.version).toBeGreaterThan(0);

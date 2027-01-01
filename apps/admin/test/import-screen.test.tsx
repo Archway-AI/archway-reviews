@@ -725,13 +725,14 @@ describe("the import screen", () => {
       offset: number,
       status: "completed" | "failed" | "running" = "completed",
       of = 5,
+      fileId: string | undefined = `${of}`.padStart(64, "0"),
     ) =>
       ({
         batchId: `${of}-${offset}-${status}`,
         source: "import_okendo",
         status,
         counts: status === "completed" ? report().counts : null,
-        part: { offset, rows: Math.min(2, of - offset), of },
+        part: { offset, rows: Math.min(2, of - offset), of, ...(fileId ? { fileId } : {}) },
         startedAt: at,
         finishedAt: at,
       }) as const;

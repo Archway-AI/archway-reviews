@@ -26,6 +26,8 @@ export interface MintCollectionLinkParams {
    * different customer/email.
    */
   readonly boundIdentity?: CollectionLinkIdentityBinding;
+  /** Set for a link sent by SMS. Email links omit it, as every link minted before it did. */
+  readonly channel?: "sms";
 }
 
 export type VerifyCollectionLinkResult =
@@ -37,6 +39,7 @@ export type VerifyCollectionLinkResult =
       readonly keyId: string;
       readonly offer?: InvitationOffer | null;
       readonly boundIdentity?: CollectionLinkIdentityBinding;
+      readonly channel?: "sms";
     }
   | {
       readonly ok: false;
@@ -73,6 +76,7 @@ export function mintCollectionLinkToken(
             ...(bound.emailHmac !== null ? { eh: bound.emailHmac } : {}),
           }
         : {}),
+      ...(params.channel ? { ch: params.channel } : {}),
     }),
     "utf8",
   ).toString("base64url");
@@ -103,6 +107,7 @@ export function verifyCollectionLinkToken(
     b?: unknown;
     c?: unknown;
     eh?: unknown;
+    ch?: unknown;
   };
   try {
     parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as typeof parsed;
@@ -125,7 +130,8 @@ export function verifyCollectionLinkToken(
     parsed.k.length === 0 ||
     parsed.k.length > 64 ||
     typeof parsed.exp !== "number" ||
-    !Number.isFinite(parsed.exp)
+    !Number.isFinite(parsed.exp) ||
+    (parsed.ch !== undefined && parsed.ch !== "sms")
   ) {
     return { ok: false, error: "invalid_claims" };
   }
@@ -194,5 +200,6 @@ export function verifyCollectionLinkToken(
     keyId: parsed.k,
     ...(offer === undefined ? {} : { offer }),
     ...(boundIdentity ? { boundIdentity } : {}),
+    ...(parsed.ch === "sms" ? { channel: "sms" as const } : {}),
   };
 }

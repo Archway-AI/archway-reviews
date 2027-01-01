@@ -568,7 +568,9 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
     const w = await createWorld();
     try {
       const flowPayloads: Array<{ handle: string; payload: Record<string, unknown> }> = [];
-      const flow = (await import("../../src/service/shopify-flow.ts")).createShopifyFlowDispatcher({
+      const { buildFlowTriggerPayload, createShopifyFlowSender } =
+        await import("../../src/service/shopify-flow.ts");
+      const flow = createShopifyFlowSender({
         resolveShopSession: async () => ({
           graphqlEndpoint: "https://flow.myshopify.com/admin/api/{version}/graphql.json",
           accessToken: "shpat_flow",
@@ -581,7 +583,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           return Response.json({ data: { flowTriggerReceive: { userErrors: [] } } });
         }) as typeof fetch,
       });
-      const sent = await flow.dispatch("00000000-0000-4000-8000-000000000001", {
+      const payload = buildFlowTriggerPayload({
         handle: "review-published",
         productId: "42",
         customerId: "99",
@@ -590,13 +592,18 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         incentiveDisclosed: false,
         hasMedia: true,
       });
-      expect(sent).toBe(true);
+      const sent = await flow.send(
+        "00000000-0000-4000-8000-000000000001",
+        "review-published",
+        payload ?? {},
+      );
+      expect(sent).toEqual({ ok: true });
       expect(flowPayloads).toEqual([
         {
           handle: "review-published",
           payload: {
-            product_id: "gid://shopify/Product/42",
-            customer_id: "gid://shopify/Customer/99",
+            product_id: 42,
+            customer_id: 99,
             "Review ID": "rev-1",
             "Verified buyer": true,
             "Incentive disclosed": false,

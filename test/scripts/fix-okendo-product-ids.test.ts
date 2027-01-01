@@ -64,8 +64,8 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
   beforeAll(async () => {
     w = await createWorld();
     appPool = await reviewsAppPool(w.pool);
-    tenantId = (await w.tenant()).id;
-    otherTenantId = (await w.tenant()).id;
+    tenantId = (await w.liveTenant()).id;
+    otherTenantId = (await w.liveTenant()).id;
     const importer = createImportService({
       pool: w.pool,
       clock: w.clock,

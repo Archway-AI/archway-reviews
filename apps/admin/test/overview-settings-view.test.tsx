@@ -284,10 +284,17 @@ describe("Overview", () => {
 });
 
 describe("Settings", () => {
-  it("lists the five tabs and the connected store summary", () => {
+  it("lists the six tabs and the connected store summary", () => {
     const rt = runtime({ location: { route: "settings", tab: "setup" } });
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
-    for (const label of ["Setup", "Review rules", "Services", "Billing", "Import and export"])
+    for (const label of [
+      "Setup",
+      "Review rules",
+      "Services",
+      "Billing",
+      "Privacy requests",
+      "Import and export",
+    ])
       expect(html).toContain(label);
     // Custom questions moved to Collect.
     expect(html).not.toContain("Custom questions");

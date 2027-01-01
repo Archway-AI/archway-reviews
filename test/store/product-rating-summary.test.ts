@@ -41,7 +41,7 @@ const SINGLE_STATEMENT_FUNCTIONS = [
 const PILOT_PROFILE = parseProfile(
   JSON.parse(
     readFileSync(
-      new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
+      new URL("../../examples/northwind-goods.reviews-profile.json", import.meta.url),
       "utf8",
     ),
   ),
@@ -463,9 +463,9 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   async function staticCheckoutShop(
     shopKey: string,
     quoteBody: string | null,
-    quoteHeading = "Verified Buyer Review",
+    quoteHeading = "Verified Parent Review",
   ) {
-    const tenantId = (await w.tenant(shopKey)).id;
+    const tenantId = (await w.liveTenant(shopKey)).id;
     await installShopify(tenantId, shopKey);
     const profile = staticCheckoutProfile(shopKey, quoteHeading);
     await w.core.applyProfile(tenantId, profile, await w.core.planProfile(tenantId, profile), lead);
@@ -556,8 +556,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       { enabled: true, forced: true, key: "PRIMARY KEY (tenant_id, product_id)" },
     ]);
 
-    const a = (await w.tenant()).id;
-    const b = (await w.tenant()).id;
+    const a = (await w.liveTenant()).id;
+    const b = (await w.liveTenant()).id;
     await published(a, "rls-a", 5);
     await published(b, "rls-b", 3);
 
@@ -587,8 +587,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       new URL("../../scripts/check-published-ratings.sql", import.meta.url),
       "utf8",
     );
-    const tenantId = (await w.tenant()).id;
-    const other = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
+    const other = (await w.liveTenant()).id;
     const review = await published(tenantId, "drift", 5);
     const inspect = (id: string) =>
       withTenantTransaction(app, id, async (db) => (await db.query(check)).rows);
@@ -613,7 +613,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("follows publish, edit, unpublish, revert, reject and erase exactly", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const product = "lifecycle";
     async function currentHistogram() {
       const histogram = await histogramOf(tenantId, product);
@@ -738,7 +738,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("counts a 500-row import and a multi-row statement once per statement, with no drift", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const importer = createImportService({
       pool: app,
       clock: w.clock,
@@ -803,7 +803,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("applies concurrent publishes of one product without losing a count", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const pendingReviews = await Promise.all(
       Array.from({ length: 12 }, (_, i) => submit(tenantId, "contended", 1 + (i % 5))),
     );
@@ -818,9 +818,9 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("lets a share target read the owner's summary until the share is revoked or the owner uninstalls", async () => {
-    const owner = (await w.tenant()).id;
-    const target = (await w.tenant()).id;
-    const stranger = (await w.tenant()).id;
+    const owner = (await w.liveTenant()).id;
+    const target = (await w.liveTenant()).id;
+    const stranger = (await w.liveTenant()).id;
     await published(owner, "owner-sku", 5);
     await published(owner, "owner-sku", 4);
     await published(owner, "owner-private", 1);
@@ -898,7 +898,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("reads the summary by primary key, with no sequential scan of review, for a page and a rollup", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     for (const rating of [5, 4, 4]) await published(tenantId, "planned", rating);
     const client = await w.pool.connect();
     try {
@@ -974,8 +974,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       expect(row.settings).toContain("search_path=pg_catalog, public, pg_temp");
     }
 
-    const a = await w.tenant("prs-a.myshopify.com");
-    const b = await w.tenant("prs-b.myshopify.com");
+    const a = await w.liveTenant("prs-a.myshopify.com");
+    const b = await w.liveTenant("prs-b.myshopify.com");
     await published(a.id, "shared-name", 5);
     await published(b.id, "shared-name", 1);
     const qa = createQaAndAiService({
@@ -1187,7 +1187,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("refuses a blanket delete of live summary rows, so a redaction that a previous release began still completes", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     await published(tenantId, "legacy-redact", 5);
     await published(tenantId, "legacy-redact", 3);
     await uninstall(tenantId);
@@ -1261,7 +1261,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       client.release();
     }
 
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     await published(tenantId, "kept", 4);
     await expect(
       w.pool.query("delete from tenant where id = $1", [tenantId]),
@@ -1280,7 +1280,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   ] as const)(
     "writes no sync receipt when the tenant is %s while the host write is in flight",
     async (_lifecycle, reinstalled) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       await published(tenantId, "late-sync", 5);
       const hostCalled = deferred();
       const hostAnswers = deferred();
@@ -1322,7 +1322,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   );
 
   it("raises lifecycle_generation once per uninstall, redaction request, redaction and reinstall, and for no other update", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const frozen = w.clock.now();
     const generationAfter = async (assignments: string, params: readonly unknown[] = []) => {
       const { rows } = await w.pool.query<{ generation: string }>(
@@ -1373,7 +1373,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   ] as const)(
     "clears the sync receipt when a previous-release worker completes the redaction as %s",
     async (actor) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const sync = createRatingSyncService({
         pool: app,
         clock: w.clock,
@@ -1431,9 +1431,9 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       const { rows } = await w.pool.query<{ count: string }>(sql);
       return Number(rows[0]?.count);
     };
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     await published(tenantId, "runbook-drift", 5);
-    const redactedId = (await w.tenant()).id;
+    const redactedId = (await w.liveTenant()).id;
     await uninstall(redactedId);
     expect(await core.requestTenantRedaction(redactedId)).toBe(true);
     expect(await redactInBatchesOfOne(redactedId)).toBe(true);
@@ -1477,7 +1477,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       const shopKey = `cold-wait-${method.toLowerCase()}-${lifecycle.length}.myshopify.com`;
       const tenantSecret = "c".repeat(64);
       const quoteBody = "Erased while the render waited.";
-      const tenantId = (await w.tenant(shopKey)).id;
+      const tenantId = (await w.liveTenant(shopKey)).id;
       await installShopify(tenantId, shopKey);
       const profile = {
         ...PILOT_PROFILE,
@@ -1606,7 +1606,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       const tenantSecret = "q".repeat(64);
       const quoteBody = "Withdrawn while the render waited.";
       const editedBody = "Edited to one star while the render waited.";
-      const tenantId = (await w.tenant(shopKey)).id;
+      const tenantId = (await w.liveTenant(shopKey)).id;
       await installShopify(tenantId, shopKey);
       const profile = {
         ...PILOT_PROFILE,
@@ -1744,7 +1744,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   it.each(["drainOutbox", "syncProductRating"] as const)(
     "%s writes nothing to the host and records no receipt when the tenant is redacted and reinstalled while the sync waits for its product",
     async (caller) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const productId = `queued-sync-${caller.toLowerCase()}`;
       await published(tenantId, productId, 5);
       const openRatingJobs = async () =>
@@ -1808,7 +1808,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   );
 
   it("drainOutbox leaves a skipped rating job and widget job open when the tenant is uninstalled and reinstalled with no redaction, and the next drain syncs them", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "skipped-sync";
     await published(tenantId, productId, 5);
     const openJobs = async (kind: "sync_rating" | "rewrite_widget_metafield") =>
@@ -1866,7 +1866,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   it.each(["sync_rating", "rewrite_widget_metafield"] as const)(
     "drainOutbox writes nothing to the host for a %s job and keeps it open when the tenant is uninstalled and reinstalled while its check waits for the outbox table",
     async (kind) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const productId = `outbox-wait-${kind}`;
       await published(tenantId, productId, 5);
       const openJobs = async () =>
@@ -1925,7 +1925,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   );
 
   it("drainOutbox records no receipt and keeps a rating job open when the tenant is uninstalled and reinstalled during the host write, and the next drain syncs it", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "reinstalled-in-flight";
     await published(tenantId, productId, 5);
     const openRatingJobs = async () =>
@@ -1967,7 +1967,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   ] as const)(
     "drainOutbox does not call onProductSynced when %s during the widget write",
     async (change) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const productId = `synced-guard-${change.length}`;
       const reviewId = await published(tenantId, productId, 5);
       await core.submitRevision(tenantId, reviewId, { body: "Edited after a week.", rating: 4 });
@@ -2024,7 +2024,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   );
 
   it("drainOutbox sends no erased review text to the host when the tenant is redacted and reinstalled while the widget writer holds its loaded payload", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "730001";
     const { reviewId, tag } = await submit(tenantId, productId, 5);
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${tag}`);
@@ -2081,7 +2081,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("drainOutbox keeps a plain publish widget job open when the tenant is uninstalled and reinstalled during the widget write, and the next drain sends it", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "730002";
     await published(tenantId, productId, 5);
     const before = await openJobsOf(tenantId, "rewrite_widget_metafield");
@@ -2118,7 +2118,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("the runtime's drain writes the widget and the Shop App copy and closes a publish_revision job on a pool of one connection", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "730003";
     await publishedThenEdited(tenantId, productId);
     const ratingJobs = await openJobsOf(tenantId, "sync_rating");
@@ -2156,7 +2156,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   ])(
     "the runtime's drain keeps a publish_revision job open when the tenant is $change while the Shop App rewrite looks up its session",
     async ({ lateSession }) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const productId = "730004";
       await publishedThenEdited(tenantId, productId);
       await core.markOutboxDone(
@@ -2205,7 +2205,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   );
 
   it("drainOutbox sends no stale rating when the tenant is uninstalled and reinstalled and the review is edited while the rating writer looks up its session, and the next drain sends the new rating", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const productId = "730006";
     const reviewId = await published(tenantId, productId, 4);
     const lookingUp = deferred();
@@ -2256,7 +2256,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   ])(
     "drainOutbox sends nothing more for a product with no published review when the tenant is uninstalled and reinstalled while $pause",
     async ({ sentBeforeResume }) => {
-      const tenantId = (await w.tenant()).id;
+      const tenantId = (await w.liveTenant()).id;
       const productId = "730007";
       const reviewId = await published(tenantId, productId, 3);
       await w.decide(
@@ -2737,8 +2737,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       call.by === "tenant" ? tenantId : tenantId === a ? shopA : shopB;
 
     beforeAll(async () => {
-      a = (await w.tenant(shopA)).id;
-      b = (await w.tenant(shopB)).id;
+      a = (await w.liveTenant(shopA)).id;
+      b = (await w.liveTenant(shopB)).id;
       await installShopify(a, shopA);
       await installShopify(b, shopB);
       await published(a, "scope-sku", 5);
@@ -2850,7 +2850,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("completes overlapping bulk publishes of existing and new products without a deadlock", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const template = await published(tenantId, "lock-b", 4);
     await published(tenantId, "lock-z", 4);
     const sessions = new TestPool({
@@ -2929,7 +2929,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("takes no lock and writes nothing for an update that changes no count", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const reviewId = await published(tenantId, "untouched", 5);
     const client = await w.pool.connect();
     try {
@@ -2971,8 +2971,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     );
     expect(receiptColumns.rows).toEqual([]);
 
-    const owner = (await w.tenant()).id;
-    const target = (await w.tenant()).id;
+    const owner = (await w.liveTenant()).id;
+    const target = (await w.liveTenant()).id;
     const reviewId = await published(owner, "synced-sku", 5);
     await groups.upsertGroup(owner, { groupKey: "synced", scope: "sister_storefront", title: "S" });
     await groups.addMembers(owner, "synced", [{ productId: "synced-sku" }]);
@@ -3031,7 +3031,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   });
 
   it("refuses a published review without a rating", async () => {
-    const tenantId = (await w.tenant()).id;
+    const tenantId = (await w.liveTenant()).id;
     const template = await published(tenantId, "rated", 4);
     const { reviewId } = await submit(tenantId, "rated", 3);
     await expect(
