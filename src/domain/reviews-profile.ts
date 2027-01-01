@@ -1606,9 +1606,9 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "default",
 ]);
 
-/** Explicit placeholder phrases/markers that invalidate an address even when digits appear (e.g. "Address TBD 123"). */
+/** Explicit placeholder phrases/markers that invalidate an address even when digits or punctuation appear (e.g. "Address TBD 123", "Address T.B.C. 123", "Address: withheld 123"). */
 const EXPLICIT_POSTAL_PLACEHOLDER_RE =
-  /\b(?:tbd|tba|tbc|n\/a|todo|fixme|placeholder|coming\s+soon|forthcoming|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared|entered|configured)|(?:no|without)\s+(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+){0,2}address(?:\s+(?:on\s+file|provided|supplied|available|given|listed|set|specified|configured|entered|yet))?|(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+)?address\s+(?:on\s+file|on\s+request|upon\s+request|by\s+request|pending|unavailable|missing|omitted|redacted|withheld|hidden|private|confidential|undisclosed|unlisted|masked|blank|empty|forthcoming|to\s+follow|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|will\s+(?:follow|be\s+(?:provided|supplied|added|updated|confirmed|shared)))|(?:available|provided|supplied|given|shared)\s+(?:on|upon|by)\s+request|(?:contact|email|message|ask)(?:\s+us)?\s+for\s+(?:(?:our|the|a|mailing|postal|physical|street|store|business|company)\s+){0,2}address)\b/iu;
+  /\b(?:tbd|tba|tbc|t\s*\.\s*b\s*\.\s*[dac]\.?|n\s*\/\s*a|n\.\s*a\.?|todo|fixme|placeholder|coming\s+soon|forthcoming|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared|entered|configured)|(?:no|without)\s+(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+){0,2}address(?:\s+(?:on\s+file|provided|supplied|available|given|listed|set|specified|configured|entered|yet))?|(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+)?address\s+(?:on\s+file|on\s+request|upon\s+request|by\s+request|pending|unavailable|missing|omitted|redacted|withheld|hidden|private|confidential|undisclosed|unlisted|masked|blank|empty|forthcoming|to\s+follow|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|will\s+(?:follow|be\s+(?:provided|supplied|added|updated|confirmed|shared)))|(?:available|provided|supplied|given|shared)\s+(?:on|upon|by)\s+request|(?:contact|email|message|ask)(?:\s+us)?\s+for\s+(?:(?:our|the|a|mailing|postal|physical|street|store|business|company)\s+){0,2}address)\b/iu;
 
 function isLegacyPostalPlaceholder(value: string): boolean {
   const normalized = value.normalize("NFKC");
@@ -1618,6 +1618,7 @@ function isLegacyPostalPlaceholder(value: string): boolean {
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (!words) return true;
+  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(words)) return true;
   if (LEGACY_POSTAL_PLACEHOLDERS.has(words)) return true;
   const compact = words.replace(/\s+/g, "");
   if (compact === "na" || compact === "tbd" || compact === "tba" || compact === "tbc") return true;

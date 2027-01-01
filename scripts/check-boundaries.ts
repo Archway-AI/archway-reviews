@@ -20,11 +20,13 @@ const ALLOWED_LAYERS: Record<string, readonly string[]> = {
   api: ["domain", "store", "service", "api"],
 };
 
+const SCRIPT_SOURCE_EXT = /\.(?:[cm]?[tj]s|[tj]sx)$/i;
+
 function* sourceFiles(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) yield* sourceFiles(path);
-    else if (name.endsWith(".ts") || name.endsWith(".tsx")) yield path;
+    else if (SCRIPT_SOURCE_EXT.test(name)) yield path;
   }
 }
 
@@ -65,28 +67,36 @@ function parseSourceSpecifiers(
   }
   const found: string[] = [];
   const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
       found.push(node.moduleSpecifier.text);
     } else if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
+      ts.isStringLiteralLike(node.moduleSpecifier)
     ) {
       found.push(node.moduleSpecifier.text);
     } else if (
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference) &&
-      ts.isStringLiteral(node.moduleReference.expression)
+      ts.isStringLiteralLike(node.moduleReference.expression)
     ) {
       found.push(node.moduleReference.expression.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "require" &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteralLike(node.arguments[0] as ts.Expression)
+    ) {
+      found.push((node.arguments[0] as ts.StringLiteralLike).text);
     } else if (
       includeDynamic &&
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
       node.arguments.length >= 1 &&
-      ts.isStringLiteral(node.arguments[0] as ts.Expression)
+      ts.isStringLiteralLike(node.arguments[0] as ts.Expression)
     ) {
-      found.push((node.arguments[0] as ts.StringLiteral).text);
+      found.push((node.arguments[0] as ts.StringLiteralLike).text);
     }
     ts.forEachChild(node, visit);
   };
@@ -322,7 +332,7 @@ export function checkOfflineCliGraph(
         });
         continue;
       }
-      if (!visited.has(targetRel) && /\.(?:tsx?|mjs|cjs|js)$/.test(targetRel)) {
+      if (!visited.has(targetRel) && SCRIPT_SOURCE_EXT.test(targetRel)) {
         queue.push(targetRel);
       }
     }
@@ -357,7 +367,7 @@ export function checkOfflineCliIsolation(
       const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
         .split(sep)
         .join("/");
-      if (!sources.has(targetRel) && /\.(?:tsx?|mjs|cjs|js)$/.test(targetRel)) {
+      if (!sources.has(targetRel) && SCRIPT_SOURCE_EXT.test(targetRel)) {
         queue.push(targetRel);
       }
     }

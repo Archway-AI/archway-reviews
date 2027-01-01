@@ -126,6 +126,30 @@ describe("boundaries:check", () => {
       "domain/result.ts: pg",
     ]);
 
+    // Offline CLI traversal must also inspect .jsx, .mts, and .cjs (including CommonJS require).
+    const multiExtCases: ReadonlyArray<readonly [string, string, string]> = [
+      [
+        "src/cli/helper.jsx",
+        'import "@archwayai/host-kit";\nexport const X = () => <div />;',
+        "jsx import",
+      ],
+      ["src/cli/helper.jsx", "export const X = () => <div <<<;", "jsx parse error"],
+      [
+        "src/cli/helper.cjs",
+        'const kit = require("@archwayai/host-kit");\nmodule.exports = kit;',
+        "cjs require",
+      ],
+      ["src/cli/helper.mts", 'import "@archwayai/host-kit";\nexport const x = 1;', "mts import"],
+    ];
+    for (const [helperPath, helperBody, label] of multiExtCases) {
+      const importSpec = `./${helperPath.slice("src/cli/".length)}`;
+      const files = new Map<string, string>([
+        ["src/cli/reviews-cli-main.ts", `import "${importSpec}";`],
+        [helperPath, helperBody],
+      ]);
+      expect(checkOfflineCliGraph(files).length, label).toBeGreaterThan(0);
+    }
+
     const cleanFiles = new Map<string, string>([
       [
         "src/cli/reviews-cli-main.ts",

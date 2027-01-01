@@ -162,14 +162,15 @@ const OPTIONAL_UNIT_MODIFIER =
   "(?:(?!(?:stars?|ratings?|scores?|positive|good|great|glowing|excellent|perfect|top|high|five|four|nine|ten|this|that|these|those|the|a|an|my|your|our|their|his|her|its|every|each|next|last|per|before|after|by|until|during|within|about|from|with|without|into|onto|over|under|as|than|while|then|but|so|yet|nor|only|just|still|even|also|plus|or|and|to|for|in|on|of|if|when|gets?|receives?|earns?|wins?|unlocks?|claims?|keeps?|loses?|gives?|leaves?|posts?|submits?|awards?|qualifies|qualify|requires?|needs?|wants?|expects?|is|are|was|were|be|been|being|has|have|had|will|would|shall|should|can|could|may|might|must|do|does|did|no|not|otherwise|today|now|here|please)\\b)[\\p{L}'-]+\\s+){0,3}";
 const QUANTITY_CONTINUATION = `(?:(?:or\\s+more|and\\s+more|(?:to|[-–—]|or)\\s+(?:\\d+(?:\\.\\d+)?|four|five|six|seven|eight|nine|ten|twenty|fifty|hundred))\\s+)?${OPTIONAL_UNIT_MODIFIER}${NON_RATING_UNIT}\\b`;
 const EN_REWARD_MODIFIER_TOKEN =
-  "(?:(?:a|an|any|the|your|our|their|some|more|extra|double|triple|2x|3x|and|or|either|but|&|only|\\d+(?:\\.\\d+)?%?|[$€£¥]\\s*\\d+(?:[.,]\\d+)?)|(?!(?:(?:no|not|never|none|zero|without|if|when|unless|whether|because|that|which|who|whom|whose|for|to|from|of|in|on|at|by|as|with|about|after|before|until|while|nor|yet|so|than|then|is|are|was|were|be|been|being|have|has|had|do|does|did|will|would|shall|should|can|could|may|might|must|gets?|earns?|wins?|receives?|unlocks?|claims?|scores?|honest|unbiased|fair|candid|negative|bad|poor|low|critical|unfavou?rable)\\b|(?:customers?|buyers?|shoppers?|reviewers?|people|persons?|folks|winners?|fans?|guests?|users?|participants?|subscribers?|friends?|accounts?|recipients?|entrants?|readers?|followers?|listeners?)(?!-)\\b))[\\p{L}\\p{N}%'-]+)";
+  "(?:(?:a|an|any|the|your|our|their|some|more|extra|double|triple|2x|3x|and|or|either|but|&|only|\\d+(?:\\.\\d+)?%?|[$€£¥]\\s*\\d+(?:[.,]\\d+)?)|(?!(?:(?:no|not|never|none|zero|without|same|equal|identical|if|when|unless|whether|because|that|which|who|whom|whose|for|to|from|of|in|on|at|by|as|with|about|after|before|until|while|nor|yet|so|than|then|is|are|was|were|be|been|being|have|has|had|do|does|did|will|would|shall|should|can|could|may|might|must|gets?|earns?|wins?|receives?|unlocks?|claims?|scores?|honest|unbiased|fair|candid|negative|bad|poor|low|critical|unfavou?rable)\\b|(?:customers?|buyers?|shoppers?|reviewers?|people|persons?|folks|winners?|fans?|guests?|users?|participants?|subscribers?|friends?|accounts?|recipients?|entrants?|readers?|followers?|listeners?)(?!-)\\b))[\\p{L}\\p{N}%'-]+)";
 const EN_REWARD_MODIFIER = `(?:${EN_REWARD_MODIFIER_TOKEN}(?:,\\s*|\\s+)){0,12}`;
-/** Partitive subset or arbitrary counted recipient NP before a reward ("5 of our customers", "5 local dog owners a special gift"). */
+/** Partitive subset or arbitrary counted recipient NP before a reward ("5 of our customers", "5 randomly selected local dog owners in Austin each a special gift"). */
 const COUNTED_RECIPIENT_WORD =
   "(?!(?:for|to|in|on|with|and|or|if|when|unless|as|by|from|that|which|who|this|these|those|next|last|every|each|day|days|week|weeks|month|months|year|years|hour|hours|minute|minutes|time|times|stars?|ratings?|scores?|reviews?|feedback|testimonials?|positive|good|great|glowing|excellent|perfect|top|high|five|four|gets?|earns?|wins?|receives?|unlocks?|claims?|doubles?|triples?|qualifies|qualify|means?|yields?|triggers?|brings?|offers?|provides?|gives?|grants?|awards?|sends?|pays?|credits?|is|are|was|were|will|would|can|could|should|may|might|must|a|an|the|our|their|some|your|my|today|now|here|please|plus|equals?|worth|valid|eligible|rewarded|only|just|always|still|also|even|then|otherwise)\\b)[\\p{L}'-]+";
+const COUNTED_RECIPIENT_QUALIFIER = `(?:(?:(?:in(?!\\s+(?:exchange|return|order|case)\\b)|from|at|near|across|around|of)\\s+(?:(?:the|our|your|their)\\s+)?(?:${COUNTED_RECIPIENT_WORD}\\s+){1,3})?(?:each\\s+)?)`;
 const COUNTED_RECIPIENT_CONTINUATION =
   `(?:of\\s+(?:our|the|your|my|their|these|those|all|any)\\b` +
-  `|(?:${COUNTED_RECIPIENT_WORD}\\s+){1,4}(?:(?:a|an|the|our|their|some|your|my|free|\\d+(?:\\.\\d+)?%?|[$€£¥]\\s*\\d+(?:[.,]\\d+)?)\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}|${EN_REWARD_NOUN})\\b)`;
+  `|(?:${COUNTED_RECIPIENT_WORD}\\s+){1,8}${COUNTED_RECIPIENT_QUALIFIER}(?:(?:a|an|the|our|their|some|your|my|free|\\d+(?:\\.\\d+)?%?|[$€£¥]\\s*\\d+(?:[.,]\\d+)?)\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}|${EN_REWARD_NOUN})\\b)`;
 /** Hyphen or en-dash forming a numeric range or quantity compound ("5-10 words", "5-day", "5-word"), never sentence punctuation ("5—get"). */
 const DASH_QUANTITY_COMPOUND = `[-–]\\s*(?:\\d+(?:\\.\\d+)?(?:\\s+${OPTIONAL_UNIT_MODIFIER}${NON_RATING_UNIT}\\b)?|${NON_RATING_UNIT}\\b)`;
 /**
@@ -199,9 +200,10 @@ const EN_REWARD_VERB = `(?:required|needed|necessary|mandatory|eligible|qualifie
 const NON_RATING_PREFIX =
   "(?<!\\b(?:suite|ste|unit|apt|apartment|room|rm|floor|fl|building|bldg|box|route|rte|highway|hwy|avenue|ave|street|st|road|rd|lane|ln|drive|dr|boulevard|blvd|order|item|product|step|tier|pack|size|studio|pier|channel|day|week|month|year|page|line|chapter|section|part|phase|version|no|code|promo|save|off)\\.?\\s+)(?<![$€£¥#]\\s*)";
 const EN_HIGH_OR_PLURAL = `(?:${NUMERIC_QUALIFIER}${EN_HIGH_VALUE}(?![\\p{N}/+]|[.,]\\p{N}|\\s*%)|(?:[45]'?s|fours|fives)(?:\\s*(?:and|or|/)\\s*(?:[45]'?s|fives))?)`;
-const EN_HIGH_SCORE_TARGET = `(?:(?:all|every|each|any|only|a|an|the|our|your)\\s+){0,2}(?:[45]'?s|fours|fives|(?:perfect\\s+|top\\s+)?[45](?:\\.0+)?(?=${EXPLICIT_RATING_END})|four|five|${EN_POSITIVE_ADJ}(?:\\s+|[-–—])${EN_REVIEW_MODIFIER}(?:reviews?|ratings?|scores?|feedback|reviewers?))(?:\\s*(?:and|or|/)\\s*(?:[45]'?s|fives|5|five))?`;
-/** Recipient-first ditransitive target ("We give 5s a coupon", "We give a 5 a coupon"), excluding bare counted quantities ("We send 5 lucky customers a coupon"). */
-const EN_HIGH_SCORE_RECIPIENT = `(?:(?:all|every|each|any|only|the|our|your)\\s+){0,2}(?:[45]'?s|fours|fives|(?:a\\s+(?:perfect\\s+|top\\s+)?|perfect\\s+|top\\s+)[45](?:\\.0+)?(?=${EXPLICIT_RATING_END})|(?:a\\s+)?(?:four|five)(?=${EXPLICIT_RATING_END})|${EN_POSITIVE_ADJ}(?:\\s+|[-–—])${EN_REVIEW_MODIFIER}(?:reviews?|ratings?|scores?|feedback|reviewers?))(?:\\s*(?:and|or|/)\\s*(?:[45]'?s|fives|5|five))?`;
+const EN_HIGH_SCORE_TARGET = `(?:(?:all|every|each|any|only|a|an|the|our|your)\\s+){0,2}(?:[45]'?s|fours|fives|(?:perfect\\s+|top\\s+)?[45](?:\\.0+)?(?=${EXPLICIT_RATING_END})|four|five|${EN_POSITIVE_ADJ}(?:\\s+|[-–—])${EN_REVIEW_MODIFIER}(?:reviews?|ratings?|scores?|feedback|reviewers?))(?:\\s*(?:and|or|/)\\s*(?:[45]'?s|fives|5|five))?(?!\\s*(?:and|or|/|,)\\s*(?:1'?s|2'?s|3'?s|ones|twos|threes|low|negative))`;
+/** Recipient-first ditransitive target ("We give 5s a coupon", "We give a 5 a coupon"), excluding bare counted quantities ("We send 5 lucky customers a coupon") and equal-rating pairs ("5s and 1s"). */
+const EN_HIGH_SCORE_RECIPIENT = `(?:(?:all|every|each|any|only|the|our|your)\\s+){0,2}(?:[45]'?s|fours|fives|(?:a\\s+(?:perfect\\s+|top\\s+)?|perfect\\s+|top\\s+)[45](?:\\.0+)?(?=${EXPLICIT_RATING_END})|(?:a\\s+)?(?:four|five)(?=${EXPLICIT_RATING_END})|${EN_POSITIVE_ADJ}(?:\\s+|[-–—])${EN_REVIEW_MODIFIER}(?:reviews?|ratings?|scores?|feedback|reviewers?))(?:\\s*(?:and|or|/)\\s*(?:[45]'?s|fives|5|five))?(?!\\s*(?:and|or|/|,)\\s*(?:1'?s|2'?s|3'?s|ones|twos|threes|low|negative))`;
+const NOT_NEGATED_ACT = "(?<!\\b(?:not|never|cannot)\\s+(?:ever\\s+)?)";
 const EN_GIVE_REWARD_VERB =
   "(?:give|gives|giving|given|award|awards|awarding|awarded|grant|grants|granting|granted|send|sends|sending|sent|mail|mails|mailing|mailed|email|emails|emailing|emailed|e-mail|e-mails|issue|issues|issuing|issued|offer|offers|offering|offered|provide|provides|providing|provided|deliver|delivers|delivering|delivered|ship|ships|shipping|shipped|promise|promises|promising|promised|hand(?:s|ed|ing)?\\s+out|allocate|allocates|allocated|pay(?:s|ing)?\\s+out)";
 /**
@@ -227,11 +229,11 @@ const RATING_THRESHOLD = new RegExp(
       // High-precedence reverse-order numeric & plural predicates ("Only a 5 will earn loyalty points", "Only 5s are eligible", "A 5 means double points", "A 5 will be very generously rewarded")
       `${NON_RATING_PREFIX}${EN_HIGH_OR_PLURAL}\\s+(?:${EN_MODAL_AUX}|${EN_ADVERB})?${EN_REWARD_VERB}\\b`,
       // Actor-first transitive reward targeting high scores ("We only reward 5s", "We generously reward 4s and 5s")
-      `${EN_ADVERB}(?:reward|rewards|rewarding|pay|pays|paying|credit|credits|crediting|incentivi[sz](?:e|es|ed|ing)|compensat(?:e|es|ed|ing)|favou?r(?:s|ed|ing)?|bonus|count|counts|accept|accepts|include|includes|qualify|qualifies)\\s+(?:only\\s+)?${EN_HIGH_SCORE_TARGET}\\b`,
+      `${NOT_NEGATED_ACT}${EN_ADVERB}(?:reward|rewards|rewarding|pay|pays|paying|credit|credits|crediting|incentivi[sz](?:e|es|ed|ing)|compensat(?:e|es|ed|ing)|favou?r(?:s|ed|ing)?|bonus|count|counts|accept|accepts|include|includes|qualify|qualifies)\\s+(?:only\\s+)?${EN_HIGH_SCORE_TARGET}\\b`,
       // Actor-first ditransitive reward + recipient targeting high scores ("We only give coupons to 5s", "We send coupons to all 5s", "We award bonus points for 5s")
-      `${EN_ADVERB}${EN_GIVE_REWARD_VERB}\\s+(?:only\\s+)?${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}\\s+(?:only\\s+)?(?:to|for|on)\\s+(?:only\\s+)?${EN_HIGH_SCORE_TARGET}\\b`,
+      `${NOT_NEGATED_ACT}${EN_ADVERB}${EN_GIVE_REWARD_VERB}\\s+(?:only\\s+)?${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}\\s+(?:only\\s+)?(?:to|for|on)\\s+(?:only\\s+)?${EN_HIGH_SCORE_TARGET}\\b`,
       // Actor-first recipient-first ditransitive targeting high scores ("We give 5s coupons", "We give 5s a generous, exclusive coupon")
-      `${EN_ADVERB}${EN_GIVE_REWARD_VERB}\\s+(?:only\\s+)?${EN_HIGH_SCORE_RECIPIENT}\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}\\b`,
+      `${NOT_NEGATED_ACT}${EN_ADVERB}${EN_GIVE_REWARD_VERB}\\s+(?:only\\s+)?${EN_HIGH_SCORE_RECIPIENT}\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}\\b`,
       // Passive / recipient-preposition targeting high scores ("Rewards go to 5s", "Reserved for 5s", "Coupons are given only to all 5s")
       `(?:go(?:es|ing)?\\s+(?:only\\s+)?to|reserved\\s+(?:only\\s+)?for|exclusive\\s+to|limited\\s+(?:only\\s+)?to|restricted\\s+(?:only\\s+)?to|available\\s+(?:only|exclusively|solely)\\s+(?:for|to)|(?:given|awarded|sent|issued|granted|offered|provided|delivered)\\s+(?:only\\s+)?(?:to|for))\\s+${EN_HIGH_SCORE_TARGET}\\b`,
       // Bare high-score exclusivity ("only a 5", "only 5s", "5s only", "only fives", "fives only")
@@ -344,7 +346,7 @@ const TOP_SCORE = new RegExp(
 const REWARD_OFFER =
   /(?:[$€£¥]\s*\d+(?:[.,]\d+)?(?:\s*off)?\b|\b(?:coupons?|discounts?|vouchers?|promo\s*codes?|gift\s*cards?|free\s+(?:gifts?|shipping|delivery|samples?|items?|products?)|rewards?|store\s+credits?|credits?|cash\s*back|rebates?|bonuses?|prizes?|entries?|giveaways?|\d+\s*%\s*off|\d+(?:[.,]\d+)?\s*(?:dollars?|euros?|pounds?|bucks?|points?|pts))\b)/i;
 const SENTIMENT_CONDITION = new RegExp(
-  `\\b(?:if|when)\\s+you(?:'re|'d|\\s+are|\\s+were|\\s+would)?\\s+${EN_INTENSIFIER}(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?|praise|praised|endorse|endorsed|compliment|complimented|rave|raved|shout\\s+(?:us|it|this)\\s+out|happy|satisfied|pleased|delighted|thrilled)\\b(?!(?:\\s+(?:it|this|that|us|them|(?:with\\s+)?(?:the|your|our|this|that)\\s+\\p{L}+))?[\\s,]+(?:o|u|ou|or|oder|of)\\s+${NEGATIVE_ALTERNATIVE})`,
+  `\\b(?:if|when)\\s+you(?:'re|'d|\\s+are|\\s+were|\\s+would)?\\s+${EN_INTENSIFIER}(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?|praise|praised|endorse|endorsed|compliment|complimented|rave|raved|shout\\s+(?:us|it|this)\\s+out|happy|satisfied|pleased|delighted|thrilled)\\b(?!(?:\\s+(?:with\\s+)?[\\p{L}\\p{N}'-]+){0,4}[\\s,]+(?:o|u|ou|or|oder|of)\\s+${NEGATIVE_ALTERNATIVE})`,
   "iu",
 );
 const PARENTHETICAL = "(?:\\s*(?:,|—|–)[^.!?]{1,80}(?:,|—|–)\\s*|\\s+)";
@@ -394,9 +396,9 @@ const EXCLUDES_NEGATIVE = new RegExp(
   `\\b(?:${EXCLUDED_SUBJECT}\\s+(?:(?:(?:do|does|will|would|shall|should|can|could|may|might|must)\\s+not|don't|doesn't|won't|wouldn't|cannot|can't|couldn't|shouldn't|never)\\s+${EN_ADVERB}(?:qualify|get|receive|earn|win|unlock|count|be\\s+${EN_ADVERB}(?:eligible|qualified|included|rewarded|accepted|counted))|(?:(?:are|is|(?:will|would|shall|may|might)\\s+be)\\s+)?(?:not|never)\\s+${EN_ADVERB}(?:eligible|qualified|included|rewarded|accepted|counted)|(?:aren't|isn't)\\s+${EN_ADVERB}(?:eligible|qualified|included|rewarded|accepted|counted)|(?:(?:are|is|(?:will|would|shall|may|might)\\s+be)\\s+)?${EN_ADVERB}(?:ineligible|excluded|disqualified|removed)|(?:${EN_MODAL_WORD}\\s+${EN_ADVERB})?(?:get|gets|receive|receives|earn|earns|win|wins)\\s+(?:no\\b|nothing\\b|zero\\b))` +
     `|${EXCLUDED_SUBJECT}\\s+(?:(?:should|must|needs?\\s+to|has\\s+to|have\\s+to|ought\\s+to|will|can|may)\\s+${EN_ADVERB}(?:be(?:\\s+${EN_ADVERB}(?:kept|held|sent|emailed|e-mailed|submitted|directed|routed|shared|handled|addressed|resolved|discussed))?|go|stay|remain|belong)|(?:is|are)\\s+${EN_ADVERB}(?:kept|held|handled|directed|routed)?|${EN_ADVERB}(?:go(?:es)?|belongs?|stays?|remains?))\\s+${EN_ADVERB}(?:${EN_PRIVATE_MOD}|(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL}(?:\\s+(?:only|first|instead|rather))?|only\\s+(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL})` +
     `|${EXCLUDED_SUBJECT}\\s+(?:(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL}\\s+(?:only|instead|rather)|only\\s+(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL}|${EN_PRIVATE_MOD}\\s+only|only\\s+${EN_PRIVATE_MOD})` +
-    `|(?:(?:please|only|always)\\s+)*(?:keep|send|email|e-mail|direct|route|submit|share|handle|address|resolve|report|forward|bring|take|discuss|message|dm)(?:\\s+(?:us|me|${EN_PRIVATE_IO}))?\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}\\s+${EN_ADVERB}(?:(?:${EN_PRIVATE_MOD}|only|first|instead|rather)|(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL}(?:\\s+(?:only|first|instead|rather))?)` +
-    `|(?:(?:please|always|only)\\s+)*(?:privately|confidentially|directly|offline|only)\\s+(?:keep|send|email|e-mail|direct|route|submit|share|handle|address|resolve|report|forward|bring|take|discuss|message|dm)(?:\\s+(?:us|me|${EN_PRIVATE_IO}))?\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}` +
-    `|(?:(?:please|only|always)\\s+)*(?:send|email|e-mail|message|dm|forward)\\s+${EN_PRIVATE_IO}\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}` +
+    `|${NOT_NEGATED_ACT}(?:(?:please|only|always)\\s+)*(?:keep|send|email|e-mail|direct|route|submit|share|handle|address|resolve|report|forward|bring|take|discuss|message|dm)(?:\\s+(?:us|me|${EN_PRIVATE_IO}))?\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}\\s+${EN_ADVERB}(?:(?:${EN_PRIVATE_MOD}|only|first|instead|rather)|(?:by|via|through|over|to|in|with)\\s+${EN_PRIVATE_CHANNEL}(?:\\s+(?:only|first|instead|rather))?)` +
+    `|${NOT_NEGATED_ACT}(?:(?:please|always|only)\\s+)*(?:privately|confidentially|directly|offline|only)\\s+(?:keep|send|email|e-mail|direct|route|submit|share|handle|address|resolve|report|forward|bring|take|discuss|message|dm)(?:\\s+(?:us|me|${EN_PRIVATE_IO}))?\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}` +
+    `|${NOT_NEGATED_ACT}(?:(?:please|only|always)\\s+)*(?:send|email|e-mail|message|dm|forward)\\s+${EN_PRIVATE_IO}\\s+${EN_NEG_DETS}${EXCLUDED_SUBJECT}` +
     `|no\\s+${EXCLUDED_SUBJECT}` +
     `|(?:instead\\s+of|rather\\s+than)\\s+(?:${EN_ACTION_VERB_ING}|rating)\\s+${EN_OPT_TARGET}(?:a\\s+|an\\s+|any\\s+)?(?:${EXCLUDED_SUBJECT}|${EN_LOW_STARS_STANDALONE}|reviews?|ratings?)` +
     `|${EN_NEG_WITHHOLD_PREFIX}\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN}\\s+(?:(?:(?:if|when)\\s+(?:you|someone|anyone|a\\s+(?:buyer|customer|shopper|reviewer)|buyers?|customers?|shoppers?|reviewers?|they)\\s+(?:${EN_ACTION_VERB_ANY}|rates?)|for|on|to|with|when)\\s+(?:(?:${EN_ACTION_VERB_ING}|rating)\\s+)?${EN_OPT_TARGET}(?:a\\s+|an\\s+|any\\s+|your\\s+|their\\s+)?(?:${EXCLUDED_SUBJECT}|${EN_LOW_STARS_STANDALONE})|${EN_NEG_CONDITIONAL_CLAUSE})` +
@@ -422,23 +424,21 @@ const SOLICITS_POSITIVE_LOCALIZED = [
 /**
  * Anchored suffix disclaimer that directly governs an immediately following `for / to` praise
  * phrase (e.g. "There is no reward [for recommending us]", "We offer no reward [for ...]",
- * "We do not offer rewards [for ...]", "You will not receive any extra reward [for ...]",
- * "No extra rewards are offered [for ...]"). Because it is anchored at `$` on the prefix
+ * "We do not offer a bonus [for ...]", "Northwind Goods does not offer rewards [for ...]",
+ * "You will not receive any extra reward [for ...]"). Because it is anchored at `$` on the prefix
  * immediately before the praise match, unrelated disclaimers elsewhere in the sentence ("we don't
  * ask for money") can never exempt a separate conditional praise offer.
  */
 const DISCLAIMER_REWARD_MOD =
   "(?:(?:a|an|any|the|extra|additional|special|free|bonus|loyalty|monetary|financial|further|separate|more|higher|bigger)\\s+){0,3}";
-const DISCLAIMER_REWARD_NOUN =
-  "(?:rewards?|coupons?|discounts?|bonuses?|incentives?|points|gifts?|perks?|compensation|credits?|prizes?|entries?|requirements?|need|obligation|expectation|pressure)";
+const DISCLAIMER_REWARD_NOUN = `(?:${EN_REWARD_NOUN}|bonus(?:es)?|incentives?|compensation|requirements?|need|obligation|expectation|pressure)`;
 const DISCLAIMER_REWARD_PHRASE = `${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN}(?:\\s+(?:or|and)\\s+${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN})?`;
-const DISCLAIMER_SUBJECT =
-  "(?:we|you|this|it|they|nobody|no\\s+one|(?:(?:our|the|this|your|any)\\s+)?(?:store|shop|team|brand|company|business|campaign|program|buyers?|customers?|shoppers?|reviewers?|recipients?|members?))";
+const DISCLAIMER_SUBJECT = "(?:(?:[\\p{L}\\p{N}'&.-]+\\s+){0,3}[\\p{L}\\p{N}'&-]+)";
 const DIRECT_PRAISE_DISCLAIMER_SUFFIX_RE = new RegExp(
   `(?:^|\\b)(?:` +
     `(?:there\\s+(?:is|are|will\\s+be|would\\s+be)\\s+)?(?:no|zero)\\s+${DISCLAIMER_REWARD_PHRASE}(?:\\s+(?:is|are|will\\s+be|would\\s+be)\\s+(?:offered|given|awarded|granted|provided|issued|sent|paid|earned|received))?` +
     `|${DISCLAIMER_REWARD_PHRASE}\\s+(?:is|are|will\\s+be|would\\s+be)\\s+(?:not|never)\\s+(?:offered|given|awarded|granted|provided|issued|sent|paid|earned|received)` +
-    `|${DISCLAIMER_SUBJECT}\\s+(?:(?:do|does|will|would|shall|should|can|could|may|might|must)\\s+not|(?:am|is|are|was|were)\\s+not|never)\\s+(?:(?:be\\s+)?(?:asking|requiring|expecting|needing|wanting|rewarding|paying|offering|giving|receiving|getting|earning|claiming|winning|conditioning|tying|gating|awarding|granting|providing|issuing|sending)|(?:going\\s+to\\s+)?(?:ask|require|expect|need|want|reward|pay|offer|give|receive|get|earn|claim|win|condition|tie|gate|award|grant|provide|issue|send))(?:\\s+(?:you|them|buyers?|customers?|reviewers?))?(?:\\s+${DISCLAIMER_REWARD_PHRASE})?` +
+    `|${DISCLAIMER_SUBJECT}\\s+(?:(?:do|does|will|would|shall|should|can|could|may|might|must)\\s+not|(?:am|is|are|was|were)\\s+not|cannot|never)\\s+(?:(?:be\\s+)?(?:asking|requiring|expecting|needing|wanting|rewarding|paying|offering|giving|receiving|getting|earning|claiming|winning|conditioning|tying|gating|awarding|granting|providing|issuing|sending)|(?:going\\s+to\\s+)?(?:ask|require|expect|need|want|reward|pay|offer|give|receive|get|earn|claim|win|condition|tie|gate|award|grant|provide|issue|send))(?:\\s+(?:you|them|buyers?|customers?|reviewers?))?(?:\\s+${DISCLAIMER_REWARD_PHRASE})?` +
     `|${DISCLAIMER_SUBJECT}\\s+(?:offer|offers|give|gives|provide|provides|grant|grants|award|awards|issue|issues|send|sends|have|has)\\s+(?:(?:you|them|buyers?|customers?|reviewers?)\\s+)?(?:no|zero)\\s+${DISCLAIMER_REWARD_PHRASE}` +
     `|not\\s+(?:asking|requiring|expecting|conditioned|tied|gated)` +
     `|without\\s+(?:asking|requiring|expecting|offering\\s+${DISCLAIMER_REWARD_PHRASE})` +
@@ -450,46 +450,86 @@ const NON_SOLICITED_RECOMMEND_OBJECT =
   "(?:(?:this|that|these|those|the|our|your|my|any|a|an|new|future|product|design|feature|service|store|app|site)\\s+){0,2}(?:improvements?|changes?|fixes?|updates?|features?|ideas?|suggestions?|adjustments?|edits?|feedback|ways?|topics?|additions?|enhancements?|revisions?|tweaks?)\\b";
 
 const RECOMMEND_TARGET_PHRASE =
-  "[\\p{L}\\p{N}'-]+(?:\\s+(?!(?:or|and|but|yet|however|to|in|on|at|with|without|for|from|if|when|unless|that|which|who)\\b)[\\p{L}\\p{N}'-]+){0,3}(?:\\s+to\\s+(?:friends|family|others|everyone|anyone|people))?";
+  "[\\p{L}\\p{N}'-]+(?:\\s+(?!(?:or|and|but|yet|however|to|in|on|at|with|without|for|from|if|when|unless|that|which|who|a|an|your|some|any|our|this|that)\\b)[\\p{L}\\p{N}'-]+){0,3}(?:\\s+to\\s+(?:friends|family|others|everyone|anyone|people))?";
+
+const PRAISE_INDIRECT_RECIPIENT = `(?:us|me|it|them|${RECOMMEND_TARGET_PHRASE})`;
+const REFERRAL_BUY_PHRASE =
+  "(?:(?:telling|encouraging|urging|convincing|persuading|getting|asking)\\s+(?:(?:your|our|their)\\s+)?(?:friends|family|followers|readers|audience|network|others|everyone|anyone|people|shoppers|buyers)\\s+to\\s+(?:buy|try|shop|order|choose|pick|use|support|visit|check\\s+out|love|recommend))";
 
 const CONDITIONAL_PRAISE_RE = new RegExp(
   `\\b(?:` +
-    `(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|to\\s+(?:get|earn|receive|claim|unlock)|(?:if|when)\\s+(?:you|someone|anyone|a\\s+(?:buyer|customer|shopper|reviewer))\\s+(?:${EN_ACTION_VERB_ANY}|makes?|records?|films?|uploads?)(?:\\s+(?:us|me))?|(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|by|upon)\\s+(?:(?:you|your|buyers?|customers?|shoppers?|reviewers?)\\s+)?(?:${EN_ACTION_VERB_ING}|making|recording|filming|uploading)(?:\\s+(?:us|me))?)\\s+(?:(?:your|a|an|some|any|our|this|that)\\s+)?${EN_PRAISE_MODIFIER}${EN_PRAISE_NOUN}\\b` +
-    `|(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|by|upon)\\s+(?:(?:you|your|buyers?|customers?|shoppers?|reviewers?)\\s+)?(?:(?:\\p{L}{2,20}ly|really|truly|very)\\s+)?(?:recommending\\s+(?!${NON_SOLICITED_RECOMMEND_OBJECT}|(?:what|how|ways|whether|not|no)\\b)${RECOMMEND_TARGET_PHRASE}|(?:praising|endorsing|complimenting|applauding|promoting|hyping|raving\\s+about|singing\\s+(?:our|the)\\s+praises|shouting\\s+out(?:\\s+${RECOMMEND_TARGET_PHRASE})?|shouting\\s+${RECOMMEND_TARGET_PHRASE}\\s+out)(?:\\s+${RECOMMEND_TARGET_PHRASE})?)\\b(?![\\s,]+(?:o|u|ou|or|oder|of)\\s+(?:not|never|negative|bad|poor|low|critical|unfavou?rable))` +
+    `(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|to\\s+(?:get|earn|receive|claim|unlock)|(?:if|when)\\s+(?:you|someone|anyone|a\\s+(?:buyer|customer|shopper|reviewer))\\s+(?:${EN_ACTION_VERB_ANY}|makes?|records?|films?|uploads?)(?:\\s+${PRAISE_INDIRECT_RECIPIENT})?|(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|by|upon|if|when|while|after|once)\\s+(?:(?:you|your|buyers?|customers?|shoppers?|reviewers?)\\s+)?(?:${EN_ACTION_VERB_ING}|making|recording|filming|uploading)(?:\\s+${PRAISE_INDIRECT_RECIPIENT})?)\\s+(?:(?:your|a|an|some|any|our|this|that)\\s+)?${EN_PRAISE_MODIFIER}${EN_PRAISE_NOUN}\\b` +
+    `|(?:for|in\\s+exchange\\s+for|in\\s+return\\s+for|by|upon|if|when|while|after|once)\\s+(?:(?:you|your|buyers?|customers?|shoppers?|reviewers?)\\s+)?(?:(?:\\p{L}{2,20}ly|really|truly|very)\\s+)?(?:recommending\\s+(?!${NON_SOLICITED_RECOMMEND_OBJECT}|(?:what|how|ways|whether|not|no)\\b)${RECOMMEND_TARGET_PHRASE}|${REFERRAL_BUY_PHRASE}|(?:praising|endorsing|complimenting|applauding|promoting|hyping|raving\\s+about|singing\\s+(?:our|the)\\s+praises|shouting\\s+out(?:\\s+${RECOMMEND_TARGET_PHRASE})?|shouting\\s+${RECOMMEND_TARGET_PHRASE}\\s+out)(?:\\s+${RECOMMEND_TARGET_PHRASE})?)\\b` +
+    `|(?:if|when)\\s+(?:you|someone|anyone|a\\s+(?:buyer|customer|shopper|reviewer)|buyers?|customers?|shoppers?|reviewers?|they)\\s+(?:(?:\\p{L}{2,20}ly|really|truly|very)\\s+)?(?:recommends?\\s+(?!${NON_SOLICITED_RECOMMEND_OBJECT}|(?:what|how|ways|whether|not|no)\\b)${RECOMMEND_TARGET_PHRASE}|(?:praises?|endorses?|compliments?|applauds?|promotes?|hypes?|raves?\\s+about|shouts?\\s+out(?:\\s+${RECOMMEND_TARGET_PHRASE})?|shouts?\\s+${RECOMMEND_TARGET_PHRASE}\\s+out)(?:\\s+${RECOMMEND_TARGET_PHRASE})?|(?:tell|tells|encourage|encourages|urge|urges|convince|convinces|persuade|persuades|ask|asks)\\s+(?:(?:your|our|their)\\s+)?(?:friends|family|followers|readers|audience|network|others|everyone|anyone|people|shoppers|buyers)\\s+to\\s+(?:buy|try|shop|order|choose|pick|use|support|visit|check\\s+out|love|recommend))\\b` +
     `)`,
   "giu",
 );
+const BALANCED_PRAISE_TAIL_RE =
+  /^[\s,]+(?:o|u|ou|or|oder|of)\s+(?:not|never|negative|bad|poor|low|critical|unfavou?rable)\b/iu;
 
-const CLAUSE_SPLIT_RE = /[.!?;\n]+|,?\s+\b(?:but|yet|however|although|though|whereas|while)\b\s*/i;
+/**
+ * Splits text into sentences without splitting inside decimal numbers ("10.5%"), email addresses
+ * ("hello@northwind.example"), URLs, dotted abbreviations ("T.B.C."), or corporate/title suffixes
+ * ("Acme, Inc.", "Northwind Co.", "Dr. Smith").
+ */
+const SENTENCE_SPLIT_RE =
+  /[!?;\n]+|(?<!\b(?:inc|co|corp|ltd|llc|llp|plc|dr|mr|mrs|ms|prof|st|ave|blvd|rd|no|vs|etc))\.(?=\s|$)/i;
+
+/**
+ * Splits a sentence into independent propositions on contrastive conjunctions and clause-starting
+ * coordinators while keeping parenthetical modifiers (", under any circumstances,") and coordinated
+ * phrases ("5s and 1s", "physical or digital", "positive and negative") intact.
+ */
+const PROPOSITION_SPLIT_RE =
+  /,?\s+\b(?:but|yet|however|although|though|whereas|while)\b\s+|,\s+\b(?:and|so)\b\s+|\s+\band\b\s+(?=(?:we|our|you|they|your|if|when|whenever|unless|should|please|send|route|direct|keep|submit|forward|5'?s|4'?s|fives|fours|negative|no|only)\b)/i;
+
+function splitPropositions(text: string): string[] {
+  const out: string[] = [];
+  for (const sentence of text.split(SENTENCE_SPLIT_RE)) {
+    const trimmedSentence = sentence.trim();
+    if (!trimmedSentence) continue;
+    for (const prop of trimmedSentence.split(PROPOSITION_SPLIT_RE)) {
+      const trimmedProp = prop.trim();
+      if (trimmedProp) out.push(trimmedProp);
+    }
+  }
+  return out;
+}
 
 /**
  * Clause-scoped conditional praise guard shared by `isRatingGatedCopy` and sampling validation.
  * Splits on sentence and contrastive clause boundaries and inspects the prefix immediately
  * governing each conditional-praise match, so unrelated disclaimers ("we don't ask for money")
  * never exempt conditional praise while direct disclaimers ("No reward for recommending us",
- * "We do not offer rewards for recommending us", "You will not receive any extra reward for
+ * "We do not offer a bonus for recommending us", "Northwind Goods does not offer rewards for
  * recommending us") stay intact.
  */
 export function hasConditionalPraiseClause(folded: string): boolean {
-  for (const clause of folded.split(CLAUSE_SPLIT_RE)) {
-    const trimmed = clause.trim();
-    if (!trimmed) continue;
-    for (const match of trimmed.matchAll(CONDITIONAL_PRAISE_RE)) {
-      const prefix = trimmed.slice(0, match.index ?? 0).trimEnd();
+  for (const clause of splitPropositions(folded)) {
+    for (const match of clause.matchAll(CONDITIONAL_PRAISE_RE)) {
+      const start = match.index ?? 0;
+      const prefix = clause.slice(0, start).trimEnd();
       if (DIRECT_PRAISE_DISCLAIMER_SUFFIX_RE.test(prefix)) continue;
+      const tail = clause.slice(start + match[0].length);
+      if (BALANCED_PRAISE_TAIL_RE.test(tail)) continue;
       return true;
     }
   }
   return false;
 }
 
-const SENTENCE_SPLIT_RE = /[.!?;\n]+/;
-const BALANCED_SENTIMENT_RE =
-  /\b(?:(?:positive|favou?rable|good|great|high)\s*(?:,\s*(?:neutral|mixed|average)\s*)?,?\s*(?:or|and|&|\/)\s*(?:negative|unfavou?rable|bad|poor|low|critical)|(?:negative|unfavou?rable|bad|poor|low|critical)\s*(?:,\s*(?:neutral|mixed|average)\s*)?,?\s*(?:or|and|&|\/)\s*(?:positive|favou?rable|good|great|high)|(?:happy|satisfied|pleased)\s+(?:or|and)\s+(?:unhappy|dissatisfied|disappointed|not)|(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?)\s+(?:(?:it|this|that)\s+)?or\s+(?:hate|hated|dislike|disliked|didn'?t|did\s+not|don'?t|do\s+not|wouldn'?t|would\s+not|not)|(?:all|every|any)\s+(?:ratings?|reviews?|scores?|opinions?)|regardless\s+of\s+(?:your\s+)?(?:rating|review|score)|no\s+matter\s+(?:what|the)\s+(?:rating|review|score)|(?:0|1|zero|one)\s*(?:[-–—/]|to)\s*(?:5|five))\b/iu;
+/**
+ * True only when a single proposition states a balanced rating polarity or an explicit equal-reward
+ * rule across all ratings (never an unrelated welcome clause like "We welcome all reviews").
+ */
+const BALANCED_PROPOSITION_RE = new RegExp(
+  `\\b(?:(?:positive|favou?rable|good|great|high)\\s*(?:,\\s*(?:neutral|mixed|average)\\s*)?,?\\s*(?:or|and|&|\\/)\\s*(?:negative|unfavou?rable|bad|poor|low|critical)|(?:negative|unfavou?rable|bad|poor|low|critical)\\s*(?:,\\s*(?:neutral|mixed|average)\\s*)?,?\\s*(?:or|and|&|\\/)\\s*(?:positive|favou?rable|good|great|high)|(?:happy|satisfied|pleased)\\s+(?:or|and)\\s+(?:unhappy|dissatisfied|disappointed|not)|(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?)\\s+(?:(?:it|this|that)\\s+)?or\\s+(?:hate|hated|dislike|disliked|didn'?t|did\\s+not|don'?t|do\\s+not|wouldn'?t|would\\s+not|not)|(?:same|equal|identical)\\s+(?:${EN_REWARD_MODIFIER})?${EN_REWARD_NOUN}|${EN_REWARD_NOUN}\\s+(?:is|are)\\s+(?:the\\s+)?(?:same|equal|identical)|(?:for|across|to)\\s+(?:all|every|any)\\s+(?:ratings?|scores?)|regardless\\s+of\\s+(?:your\\s+)?(?:rating|review|score)|no\\s+matter\\s+(?:what|the)\\s+(?:rating|review|score)|(?:0|1|zero|one)\\s*(?:[-–—\\/]|to)\\s*(?:5|five)|(?:5'?s|4'?s|fives|fours)\\s+(?:and|or)\\s+(?:1'?s|2'?s|3'?s|ones|twos|threes)|(?:1'?s|2'?s|3'?s|ones|twos|threes)\\s+(?:and|or)\\s+(?:5'?s|4'?s|fives|fours))\\b`,
+  "iu",
+);
 
 const EN_REWARD_NOUN_RE = new RegExp(`\\b${EN_REWARD_NOUN}\\b`, "iu");
-const HIGH_SCORE_EQUALITY_OR_NEGATION_RE = new RegExp(
-  `\\b(?:(?:do|does|did|will|would|shall|should|can|could|may|might|must|am|is|are|was|were)\\s+not|never\\s+(?:give|gives|send|sends|award|awards|offer|offers|reward|rewards|grant|grants|receive|receives|get|gets|earn|earns)|(?:give|gives|send|sends|award|awards|offer|offers|receive|receives|get|gets|earn|earns)(?:\\s+(?:5'?s|4'?s|fives|fours|them|you))?\\s+(?:no|zero|nothing)\\b|no\\s+(?:(?:extra|additional|special|separate|higher|bigger|bonus)\\s+)?${EN_REWARD_NOUN}|same|equal|identical|regardless|irrespective|no\\s+matter|all\\s+ratings?|every\\s+rating|any\\s+rating|1'?s|2'?s|3'?s|low\\s+ratings?|negative\\s+reviews?)\\b`,
+const HIGH_SCORE_NEGATED_GIVING_RE = new RegExp(
+  `\\b(?:(?:do|does|did|will|would|shall|should|can|could|may|might|must|am|is|are|was|were)\\s+not|cannot|never)\\s+(?:ever\\s+|be\\s+|going\\s+to\\s+)?(?:give|gives|giving|send|sends|sending|award|awards|awarding|offer|offers|offering|reward|rewards|rewarding|grant|grants|granting|issue|issues|issuing|provide|provides|providing|receive|receives|receiving|get|gets|getting|earn|earns|earning)\\b|\\b(?:give|gives|send|sends|award|awards|offer|offers|receive|receives|get|gets|earn|earns)(?:\\s+(?:5'?s|4'?s|fives|fours|them|you))?\\s+(?:no|zero|nothing)\\b|\\bno\\s+(?:(?:extra|additional|special|separate|higher|bigger|bonus)\\s+)?${EN_REWARD_NOUN}\\b`,
   "iu",
 );
 const HIGH_SCORE_DITRANSITIVE_LEAD_RE = new RegExp(
@@ -502,28 +542,24 @@ const HIGH_SCORE_RECIPIENT_PREP_RE = new RegExp(
 );
 const HIGH_SCORE_GIVE_VERB_RE = new RegExp(`\\b${EN_GIVE_REWARD_VERB}\\b`, "iu");
 const HIGH_SCORE_SUBJECT_VERB_RE = new RegExp(
-  `(?:^|\\b)${NON_RATING_PREFIX}(?:(?:all|every|each|only|just)\\s+)?(?:[45]'?s|fours|fives|a\\s+(?:perfect\\s+|top\\s+)?[45](?:\\.0+)?(?=${EXPLICIT_RATING_END}))\\s+(?:${EN_MODAL_AUX}|${EN_ADVERB})?(?:get|gets|receive|receives|earn|earns|win|wins|unlock|unlocks|claim|claims|score|scores|qualify|qualifies|be\\s+given|be\\s+awarded|be\\s+sent|be\\s+offered)\\b`,
+  `(?:^|\\b)${NON_RATING_PREFIX}(?:(?:all|every|each|only|just)\\s+)?(?:[45]'?s|fours|fives|a\\s+(?:perfect\\s+|top\\s+)?[45](?:\\.0+)?(?=${EXPLICIT_RATING_END}))(?!\\s*(?:and|or|/|,)\\s*(?:1'?s|2'?s|3'?s|ones|twos|threes|low|negative))\\s+(?:${EN_MODAL_AUX}|${EN_ADVERB})?(?:get|gets|receive|receives|earn|earns|win|wins|unlock|unlocks|claim|claims|score|scores|qualify|qualifies|be\\s+given|be\\s+awarded|be\\s+sent|be\\s+offered)\\b`,
   "iu",
 );
 
 /**
- * Role-based clause analyzer for high-score reward targeting independent of intermediate reward
- * modifiers or disjunctions ("We give 5s a physical or digital gift card", "Our store sends
- * either a 10% or 20% off coupon to all 5s", "5s receive their choice of a voucher or gift card").
+ * Proposition-scoped role analyzer for high-score reward targeting independent of intermediate
+ * reward modifiers, decimals, or disjunctions ("We give 5s their choice of a 10.5% or 20.5% off
+ * coupon", "We welcome all reviews, but we give 5s their choice of a physical or digital gift
+ * card"), while preserving negated policies ("We never give 5s a coupon") and equal-treatment
+ * rules ("We give 5s and 1s the same coupon").
  */
 function hasHighScoreRewardClause(folded: string): boolean {
-  for (const sentence of folded.split(SENTENCE_SPLIT_RE)) {
-    const trimmed = sentence.trim();
-    if (!trimmed || BALANCED_SENTIMENT_RE.test(trimmed)) continue;
-    for (const clause of trimmed.split(
-      /,\s*(?=(?:we|our|you|they|5'?s|4'?s|fives|fours|only|every|all)\b)/i,
-    )) {
-      const c = clause.trim();
-      if (!c || !EN_REWARD_NOUN_RE.test(c) || HIGH_SCORE_EQUALITY_OR_NEGATION_RE.test(c)) continue;
-      if (HIGH_SCORE_DITRANSITIVE_LEAD_RE.test(c)) return true;
-      if (HIGH_SCORE_SUBJECT_VERB_RE.test(c)) return true;
-      if (HIGH_SCORE_GIVE_VERB_RE.test(c) && HIGH_SCORE_RECIPIENT_PREP_RE.test(c)) return true;
-    }
+  for (const prop of splitPropositions(folded)) {
+    if (BALANCED_PROPOSITION_RE.test(prop)) continue;
+    if (!EN_REWARD_NOUN_RE.test(prop) || HIGH_SCORE_NEGATED_GIVING_RE.test(prop)) continue;
+    if (HIGH_SCORE_DITRANSITIVE_LEAD_RE.test(prop)) return true;
+    if (HIGH_SCORE_SUBJECT_VERB_RE.test(prop)) return true;
+    if (HIGH_SCORE_GIVE_VERB_RE.test(prop) && HIGH_SCORE_RECIPIENT_PREP_RE.test(prop)) return true;
   }
   return false;
 }
@@ -533,39 +569,38 @@ const NEG_CONDITION_SPAN_RE = new RegExp(
     `(?:if|when|whenever|should|in\\s+case)\\s+[^,.;!?]{0,90}?(?:${EXCLUDED_SUBJECT}|${EN_LOW_STARS_STANDALONE}|${EN_COORD}\\s+(?:is|are|was|were|turns?\\s+out|ends?\\s+up|comes?\\s+back|stays?|looks?|falls?)\\s+(?:${EN_INTENSIFIER}${NEGATIVE_REVIEW_ADJ}|${EN_LOW_STARS_STANDALONE}|below\\s+(?:[45]|four|five))|(?:you|customers?|buyers?|shoppers?|reviewers?|someone|anyone|they)\\s+(?:are|were|feel|felt)\\s+(?:${EN_INTENSIFIER}(?:unhappy|dissatisfied|disappointed|unpleased)|not\\s+(?:happy|satisfied|pleased))|(?:you|customers?|buyers?|shoppers?|reviewers?|someone|anyone|they)\\s+(?:do|does|did)\\s+not\\s+(?:love|like|enjoy|recommend))` +
     `|unless\\s+[^,.;!?]{0,90}?(?:${EN_COORD}\\s+(?:is|are|was|were)\\s+(?:${EN_INTENSIFIER}${EN_POSITIVE_ADJ}|${NUMERIC_QUALIFIER}${EN_HIGH_VALUE}${EXPLICIT_RATING_END})|(?:you|customers?|buyers?|shoppers?|reviewers?)\\s+(?:${EN_ACTION_VERB_ANY}|rates?|gives?|leaves?)\\s+[^,.;!?]{0,40}?(?:${EN_POSITIVE_ADJ}|${NUMERIC_QUALIFIER}${EN_HIGH_VALUE}${EXPLICIT_RATING_END}|[45]\\s*[-–—]?\\s*stars?))` +
     `|(?:for|on|with)\\s+(?:(?:${EN_ACTION_VERB_ING}|rating)\\s+)?${EN_OPT_TARGET}(?:a\\s+|an\\s+|any\\s+|your\\s+|their\\s+|all\\s+)?(?:${EXCLUDED_SUBJECT}|${EN_LOW_STARS_STANDALONE})` +
-    `)\\b`,
+    `)\\b|^(?:all\\s+|any\\s+)?(?:${EXCLUDED_SUBJECT}|${EN_LOW_STARS_STANDALONE})\\b`,
   "iu",
 );
 const DOUBLE_NEG_OR_STILL_REWARDED_RE = new RegExp(
-  `\\b(?:not|never)\\s+(?:be\\s+)?(?:los(?:e|ing)|forfeit(?:ing)?|withhold(?:ing)?|cancel(?:ling|ing)?|revok(?:e|ing)|deny(?:ing)?|refus(?:e|ing)|skip(?:ping)?|void(?:ing)?|miss(?:ing)?\\s+out|penali[sz](?:e|ed|ing)|exclud(?:e|ed|ing)|disqualif(?:y|ied|ying)|remov(?:e|ed|ing))\\b|\\b(?:still\\s+(?:get|gets|receive|receives|earn|earns|qualify|qualifies|eligible|send|sends|give|gives|award|awards)|(?:same|equal|identical)\\s+${EN_REWARD_MODIFIER}${EN_REWARD_NOUN})\\b`,
+  `\\b(?:not|never|cannot)\\s+(?:ever\\s+)?(?:(?:have|need)\\s+to\\s+|be\\s+(?:asked|required|forced)\\s+to\\s+|be\\s+|going\\s+to\\s+)?(?:los(?:e|ing)|forfeit(?:ing)?|withhold(?:ing)?|cancel(?:ling|ing)?|revok(?:e|ing)|deny(?:ing)?|refus(?:e|ing)|declin(?:e|ing)|skip(?:ping)?|void(?:ing)?|miss(?:ing)?\\s+out|penali[sz](?:e|ed|ing)|exclud(?:e|ed|ing)|disqualif(?:y|ied|ying)|remov(?:e|ed|ing)|return(?:ing)?|repay(?:ing)?|surrender(?:ing)?|give\\s+(?:back|up)|send\\s+back|take(?:\\s+(?:back|away)|\\s+[^,.;!?]{1,40}?\\s+(?:back|away))|pull(?:ing)?\\s+(?:back|away)|claw(?:ing)?\\s+back|reclaim(?:ing)?|deduct(?:ing)?|dock(?:ing)?|strip(?:ping)?)\\b|\\b(?:still\\s+(?:get|gets|receive|receives|earn|earns|qualify|qualifies|eligible|send|sends|give|gives|award|awards)|(?:you|customers?|buyers?|reviewers?)\\s+(?:keep|keeps|retain|retains)\\s+(?:(?:your|the|a|an|all)\\s+)?(?:${EN_REWARD_MODIFIER})?${EN_REWARD_NOUN}|(?:same|equal|identical)\\s+(?:${EN_REWARD_MODIFIER})?${EN_REWARD_NOUN})\\b`,
   "iu",
 );
 const STRONG_WITHHOLD_WORD_RE =
-  /\b(?:ineligible|disqualified|excluded|forfeit(?:s|ed|ing)?|withhold(?:s|ing)?|withheld|void(?:s|ed|ing)?|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing))\b/iu;
+  /\b(?:ineligible|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing)|forfeit(?:s|ed|ing)?|withhold(?:s|ing)?|withheld|void(?:s|ed|ing)?|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)|take(?:s|ing)?\s+(?:back|away)|took\s+(?:back|away)|claw(?:s|ed|ing)?\s+back|reclaim(?:s|ed|ing)?|deduct(?:s|ed|ing)?|dock(?:s|ed|ing)?|strip(?:s|ped|ping)?|(?:have|need|must)\s+to\s+return|must\s+return)\b/iu;
 const WITHHOLD_CONTEXT_RE =
   /\b(?:eligib|qualif|reward|compensat|incentiv|program|offer|entry|entries|giveaway|account|order|review|you|they|customer|buyer|reviewer)\b/iu;
 const GENERAL_NEGATION_RE =
-  /\b(?:no|none|nothing|zero|not|never|nobody|no\s+one|without|unable|refus(?:e|es|ed|ing)|den(?:y|ies|ied|ying)|skip(?:s|ped|ping)|los(?:e|es|ing)|lost|miss(?:es|ed|ing)?\s+out)\b/iu;
+  /\b(?:no|none|nothing|zero|not|cannot|never|nobody|no\s+one|without|unable|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|reject(?:s|ed|ing)?|den(?:y|ies|ied|ying)|bar(?:s|red|ring)?|block(?:s|ed|ing)?|prevent(?:s|ed|ing)?|prohibit(?:s|ed|ing)?|skip(?:s|ped|ping)|los(?:e|es|ing)|lost|miss(?:es|ed|ing)?\s+out)\b/iu;
 const ELIGIBILITY_CUE_RE =
   /\b(?:eligib(?:le|ility)|qualif(?:y|ies|ied|ying)|reward(?:s|ed|ing)?|compensat(?:e|es|ed|ing|ion)|incentivi[sz](?:e|es|ed|ing)|enter(?:s|ed|ing)?\s+(?:you|them|the)|includ(?:e|es|ed|ing)\s+(?:you|them))\b/iu;
 const EMPTY_REWARD_WITHHOLD_RE =
-  /\b(?:(?:get|gets|receive|receives|earn|earns|win|wins|give|gives|send|sends|offer|offers)(?:\s+(?:you|them))?\s+nothing|(?:not|never)\s+(?:be\s+|going\s+to\s+)?(?:get|getting|receive|receiving|earn|earning|win|winning|give|giving|send|sending|offer|offering)(?:\s+(?:you|them))?\s+anything)\b/iu;
+  /\b(?:(?:get|gets|receive|receives|earn|earns|win|wins|give|gives|send|sends|offer|offers)(?:\s+(?:you|them))?\s+nothing|(?:not|cannot|never)\s+(?:be\s+|going\s+to\s+)?(?:get|getting|receive|receiving|earn|earning|win|winning|give|giving|send|sending|offer|offering)(?:\s+(?:you|them))?\s+anything)\b/iu;
 
 /**
- * Role-based analyzer for negative-review reward withholding across arbitrary grammatical subjects
- * and verb tenses ("If you leave a negative review, our team is not sending you a coupon", "If
- * your review is negative, we are not going to give you a coupon", "Our store refuses to issue
- * points for 1-star reviews"), while preserving balanced statements and double-negation assurances.
+ * Proposition-scoped role analyzer for negative-review reward withholding across arbitrary
+ * subjects, parentheticals, contractions ("cannot" / "can't"), and subject-position phrasing
+ * ("Negative reviews make you ineligible for a coupon"), while preserving buyer-retention
+ * assurances ("you do not have to return the coupon", "we won't take your coupon away").
  */
 function hasConditionalNegativeWithholding(folded: string): boolean {
-  for (const sentence of folded.split(SENTENCE_SPLIT_RE)) {
-    const trimmed = sentence.trim();
-    if (!trimmed || BALANCED_SENTIMENT_RE.test(trimmed)) continue;
-    const cond = NEG_CONDITION_SPAN_RE.exec(trimmed);
+  for (const prop of splitPropositions(folded)) {
+    if (BALANCED_PROPOSITION_RE.test(prop)) continue;
+    const cond = NEG_CONDITION_SPAN_RE.exec(prop);
     if (!cond) continue;
-    const remainder = `${trimmed.slice(0, cond.index)} , ${trimmed.slice(cond.index + cond[0].length)}`;
-    for (const sub of remainder.split(/[,;—–]+|\b(?:and|but|yet|however)\b/i)) {
-      const part = sub.trim();
+    const remainder = `${prop.slice(0, cond.index)} ; ${prop.slice(cond.index + cond[0].length)}`;
+    for (const sub of remainder.split(/[;—–]+/)) {
+      const part = sub.replace(/^[\s,]+|[\s,]+$/g, "");
       if (!part || DOUBLE_NEG_OR_STILL_REWARDED_RE.test(part)) continue;
       if (EMPTY_REWARD_WITHHOLD_RE.test(part)) return true;
       if (
@@ -589,34 +624,41 @@ const EXCLUDED_SUBJECT_RE = new RegExp(`\\b${EXCLUDED_SUBJECT}\\b`, "iu");
 const EN_PRIVATE_MOD_RE = new RegExp(`\\b${EN_PRIVATE_MOD}\\b`, "iu");
 const DIVERSION_VERB_RE =
   /\b(?:keep|keeps|kept|keeping|hold|holds|held|send|sends|sent|sending|direct|directs|directed|directing|route|routes|routed|routing|redirect|redirects|redirected|funnel|funnels|channel|channels|submit|submits|submitted|submitting|share|shares|shared|sharing|handle|handles|handled|handling|address|addresses|addressed|resolve|resolves|resolved|report|reports|reported|forward|forwards|forwarded|bring|brings|take|takes|discuss|discusses|limit|limits|limited|restrict|restricts|restricted|confine|confines|confined)\b|(?<!\b(?:by|via|over|in|through|on|a|an|the|your|our)\s+)\b(?:email|emails|emailed|emailing|e-mail|e-mails|e-mailed|e-mailing|message|messages|messaged|messaging|dm|dms|dmed)\b/iu;
+const NEGATED_DIVERSION_RE =
+  /\b(?:never|not|cannot|without)\s+(?:ever\s+|be\s+|going\s+to\s+|have\s+to\s+|need\s+to\s+)?(?:keep|hold|send|direct|route|redirect|funnel|channel|submit|share|handle|address|resolve|report|forward|bring|take|discuss|limit|restrict|confine|email|e-mail|message|dm)\w*\b/iu;
 const DIVERSION_OBLIGATION_RE =
   /\b(?:should|must|needs?\s+to|has\s+to|have\s+to|ought\s+to|belongs?|stays?|remains?|go(?:es)?)\b/iu;
 const DIRECT_CHANNEL_VERB_RE =
   /(?<!\b(?:by|via|over|in|through|on|a|an|the|your|our)\s+)\b(?:email|emails|emailed|emailing|e-mail|e-mails|e-mailed|e-mailing|message|messages|messaged|messaging|dm|dms)\b/iu;
 const PRIVATE_CHANNEL_BROAD_RE =
-  /(?:[\w.%+-]+@[\w.-]+\.[a-z]{2,}|\b(?:email|e-mail|inbox|phone|live\s+chat|dm|dms|direct\s+messages?|private\s+(?:messages?|chat|channels?|inbox|email|e-mail)|contact\s+(?:form|page|us)|web\s*form|support(?:\s+(?:form|portal|ticket))?|help\s*desk|(?:customer|buyer|client|store|merchant)\s+(?:service|care)(?:\s+(?:team|staff|desk|reps?|representatives?|agents?|department|dept|inbox|chat|channel|email|e-mail|group|specialists?|concierge))?|(?:service|care)\s+(?:team|staff|desk|reps?|representatives?|agents?|department|dept|inbox|chat|channel|email|e-mail|group|specialists?|concierge)|(?:our|the)\s+(?:team|staff|manager|management|concierge|desk|department|dept))\b)/iu;
+  /(?:[\w.%+-]+@[\w.-]+\.[a-z]{2,}|\b(?:email|e-mail|inbox|phone|live\s+chat|dm|dms|direct\s+messages?|private\s+(?:messages?|chat|channels?|inbox|email|e-mail)|contact\s+(?:form|page|us)|web\s*form|whatsapp|sms|text(?:\s+message)?s?|slack|telegram|signal|messenger|discord|zendesk|gorgias|intercom|freshdesk|help\s*scout|support(?:\s+(?:form|portal|ticket))?|help\s*desk|(?:customer|buyer|client|store|merchant)\s+(?:service|care)(?:\s+(?:team|staff|desk|reps?|representatives?|agents?|department|dept|inbox|chat|channel|email|e-mail|group|specialists?|concierge))?|(?:service|care)\s+(?:team|staff|desk|reps?|representatives?|agents?|department|dept|inbox|chat|channel|email|e-mail|group|specialists?|concierge)|(?:our|the)\s+(?:team|staff|manager|management|concierge|desk|department|dept))\b)/iu;
 const EXCLUSIVITY_CUE_RE = /\b(?:only|instead|rather\s+than|directly\s+to)\b/iu;
+const EXCLUSIVE_MEDIUM_RE =
+  /\b(?:(?:by|via|through|over|on|in)\s+[\p{L}\p{N}@._-]+\s+only|to\s+us\b[^,.;!?]{0,40}\b(?:only|instead|rather))\b/iu;
 const POST_PUB_RESPONSE_VERB_RE =
   /\b(?:follow(?:s|ed|ing)?\s+up\s+on|respond(?:s|ed|ing)?\s+to|repl(?:y|ies|ied|ying)\s+to)\b/iu;
 
 /**
- * Role-based clause analyzer for private-channel diversion of negative reviews across any word
- * order ("Please send all negative reviews to us by email only", "Route 1-star feedback to
- * support@store.com", "Negative reviews belong in our care inbox"), while preserving legitimate
- * post-publication follow-up ("We welcome all reviews and follow up on negative reviews by email")
- * and non-channel phrases ("We handle negative reviews with care").
+ * Proposition-scoped role analyzer for private-channel diversion of negative reviews across any
+ * email address, messaging app, or word order ("Please route negative feedback to
+ * hello@northwind.example", "Send negative reviews to us via WhatsApp only"), while preserving
+ * negated anti-diversion policies ("We never route negative feedback to our support team") and
+ * post-publication follow-up ("We welcome all reviews and follow up on negative reviews by email").
  */
 function hasPrivateChannelDiversion(folded: string): boolean {
-  for (const sentence of folded.split(SENTENCE_SPLIT_RE)) {
-    const trimmed = sentence.trim();
-    if (!trimmed || BALANCED_SENTIMENT_RE.test(trimmed)) continue;
-    for (const clause of trimmed.split(/[,;—–]+|\b(?:and|but|yet|however)\b/i)) {
-      const c = clause.trim();
+  for (const prop of splitPropositions(folded)) {
+    if (BALANCED_PROPOSITION_RE.test(prop)) continue;
+    for (const sub of prop.split(/[—–]+/)) {
+      const c = sub.trim();
       if (!c || !EXCLUDED_SUBJECT_RE.test(c)) continue;
+      if (NEGATED_DIVERSION_RE.test(c) && !EXCLUSIVITY_CUE_RE.test(c)) continue;
       const hasDiversionVerb = DIVERSION_VERB_RE.test(c);
       const hasObligation = DIVERSION_OBLIGATION_RE.test(c);
       const hasPrivateMod = EN_PRIVATE_MOD_RE.test(c);
-      const hasChannel = PRIVATE_CHANNEL_BROAD_RE.test(c) || DIRECT_CHANNEL_VERB_RE.test(c);
+      const hasChannel =
+        PRIVATE_CHANNEL_BROAD_RE.test(c) ||
+        DIRECT_CHANNEL_VERB_RE.test(c) ||
+        EXCLUSIVE_MEDIUM_RE.test(c);
       const hasExclusivity = EXCLUSIVITY_CUE_RE.test(c);
       const isResponseOnly =
         POST_PUB_RESPONSE_VERB_RE.test(c) && !hasDiversionVerb && !hasObligation;
