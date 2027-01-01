@@ -216,45 +216,71 @@ verify_get_response() {
   local body_file="$1"
   local expected_id="$2"
   local expected_state="$3"
+  local require_published="$4"
   if command -v node >/dev/null 2>&1; then
     node -e '
       const fs = require("node:fs");
       const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
       const expectedId = process.argv[2];
       const expectedState = process.argv[3];
+      const requirePublished = process.argv[4] === "1";
       if (!data || !Array.isArray(data.reviews) || !data.summary || typeof data.summary !== "object") {
         console.error("Invalid product reviews response shape.");
         process.exit(1);
       }
+      if (requirePublished && expectedState !== "published") {
+        console.error("Expected published state for default demo tenant, got " + expectedState + ".");
+        process.exit(1);
+      }
       const found = data.reviews.some((r) => r && r.id === expectedId);
-      if (expectedState === "published" && !found) {
+      if ((expectedState === "published" || requirePublished) && !found) {
         console.error("Submitted review " + expectedId + " was not returned by GET product reviews.");
         process.exit(1);
       }
       const count = data.summary.count ?? data.reviews.length;
       const avg = data.summary.averageRating ?? data.summary.average ?? null;
-      process.stdout.write(JSON.stringify({
-        reviewIdFound: found,
-        publishedCount: count,
-        averageRating: avg,
-        latestReview: data.reviews.find((r) => r && r.id === expectedId) ?? data.reviews[0] ?? null,
-      }, null, 2) + "\n");
-    ' "$body_file" "$expected_id" "$expected_state"
+      if (expectedState === "pending") {
+        process.stdout.write(JSON.stringify({
+          state: "pending",
+          publicReadbackExpected: false,
+          publishedCount: count,
+          averageRating: avg,
+        }, null, 2) + "\n");
+      } else {
+        process.stdout.write(JSON.stringify({
+          reviewIdFound: found,
+          publishedCount: count,
+          averageRating: avg,
+          latestReview: data.reviews.find((r) => r && r.id === expectedId) ?? data.reviews[0] ?? null,
+        }, null, 2) + "\n");
+      }
+    ' "$body_file" "$expected_id" "$expected_state" "$require_published"
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
-expected_id, expected_state = sys.argv[2], sys.argv[3]
+expected_id, expected_state, require_published = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 if not isinstance(data, dict) or not isinstance(data.get("reviews"), list) or not isinstance(data.get("summary"), dict):
     print("Invalid product reviews response shape.", file=sys.stderr)
     sys.exit(1)
+if require_published and expected_state != "published":
+    print(f"Expected published state for default demo tenant, got {expected_state}.", file=sys.stderr)
+    sys.exit(1)
 reviews = data["reviews"]
 found = any(isinstance(r, dict) and r.get("id") == expected_id for r in reviews)
-if expected_state == "published" and not found:
+if (expected_state == "published" or require_published) and not found:
     print(f"Submitted review {expected_id} was not returned by GET product reviews.", file=sys.stderr)
     sys.exit(1)
 summary = data["summary"]
+if expected_state == "pending":
+    print(json.dumps({
+        "state": "pending",
+        "publicReadbackExpected": False,
+        "publishedCount": summary.get("count", len(reviews)),
+        "averageRating": summary.get("averageRating", summary.get("average")),
+    }, indent=2))
+    sys.exit(0)
 latest = next((r for r in reviews if isinstance(r, dict) and r.get("id") == expected_id), reviews[0] if reviews else None)
 print(json.dumps({
     "reviewIdFound": found,
@@ -262,18 +288,28 @@ print(json.dumps({
     "averageRating": summary.get("averageRating", summary.get("average")),
     "latestReview": latest,
 }, indent=2))
-' "$body_file" "$expected_id" "$expected_state"
+' "$body_file" "$expected_id" "$expected_state" "$require_published"
   elif command -v jq >/dev/null 2>&1; then
-    jq -e --arg id "$expected_id" --arg st "$expected_state" '
+    jq -e --arg id "$expected_id" --arg st "$expected_state" --arg req "$require_published" '
       (.reviews | type == "array") and (.summary | type == "object") and
-      ($st != "published" or any(.reviews[]; .id == $id))
+      ($req != "1" or $st == "published") and
+      (($st != "published" and $req != "1") or any(.reviews[]; .id == $id))
     ' "$body_file" >/dev/null
-    jq --arg id "$expected_id" '{
-      reviewIdFound: any(.reviews[]; .id == $id),
-      publishedCount: (.summary.count // (.reviews | length)),
-      averageRating: (.summary.averageRating // .summary.average // null),
-      latestReview: ((.reviews | map(select(.id == $id)) | .[0]) // .reviews[0] // null)
-    }' "$body_file"
+    if [[ "$expected_state" == "pending" ]]; then
+      jq '{
+        state: "pending",
+        publicReadbackExpected: false,
+        publishedCount: (.summary.count // (.reviews | length)),
+        averageRating: (.summary.averageRating // .summary.average // null)
+      }' "$body_file"
+    else
+      jq --arg id "$expected_id" '{
+        reviewIdFound: any(.reviews[]; .id == $id),
+        publishedCount: (.summary.count // (.reviews | length)),
+        averageRating: (.summary.averageRating // .summary.average // null),
+        latestReview: ((.reviews | map(select(.id == $id)) | .[0]) // .reviews[0] // null)
+      }' "$body_file"
+    fi
   else
     echo "Error: node, python3, or jq is required to verify JSON responses." >&2
     return 1
@@ -389,6 +425,21 @@ PARSED_POST="$(parse_post_response "${POST_BODY_FILE}")"
 REVIEW_ID="${PARSED_POST%%|*}"
 REVIEW_STATE="${PARSED_POST#*|}"
 
+REQUIRE_PUBLISHED="0"
+if [[ -z "$PUBLIC_KEY_OVERRIDE" ]]; then
+  REQUIRE_PUBLISHED="1"
+fi
+
+if [[ "$REQUIRE_PUBLISHED" == "1" && "$REVIEW_STATE" != "published" ]]; then
+  echo "Error: Default demo tenant (${PUBLIC_KEY}) configures auto_publish_clean=true; expected POST /v1/${PUBLIC_KEY}/reviews to return state 'published', got '${REVIEW_STATE}' for review ${REVIEW_ID}." >&2
+  exit 1
+fi
+
+if [[ "$REVIEW_STATE" != "published" && "$REVIEW_STATE" != "pending" ]]; then
+  echo "Error: POST /v1/${PUBLIC_KEY}/reviews returned unexpected state '${REVIEW_STATE}' for review ${REVIEW_ID}." >&2
+  exit 1
+fi
+
 echo "4/4 Reading back reviews via GET ${API_URL}/v1/${PUBLIC_KEY}/products/${PRODUCT_ID}/reviews ..."
 GET_BODY_FILE="${TMP_DIR}/get-reviews.json"
 GET_STATUS="$(curl -sS --max-time 10 -o "${GET_BODY_FILE}" -w '%{http_code}' \
@@ -400,19 +451,20 @@ if [[ "$GET_STATUS" != "200" ]]; then
   exit 1
 fi
 
-SUMMARY_JSON="$(verify_get_response "${GET_BODY_FILE}" "${REVIEW_ID}" "${REVIEW_STATE}")"
+SUMMARY_JSON="$(verify_get_response "${GET_BODY_FILE}" "${REVIEW_ID}" "${REVIEW_STATE}" "${REQUIRE_PUBLISHED}")"
 
 echo ""
-echo "Live local demo succeeded."
+if [[ "$REVIEW_STATE" == "published" ]]; then
+  echo "Live local demo succeeded."
+else
+  echo "Review submitted for moderation (state=pending; public readback not expected until approved)."
+fi
 if [[ -n "$TENANT_ID" ]]; then
   echo "  Tenant ID:  ${TENANT_ID}"
 fi
 echo "  Public key: ${PUBLIC_KEY}"
 echo "  Product ID: ${PRODUCT_ID}"
 echo "  Review ID:  ${REVIEW_ID} (state: ${REVIEW_STATE})"
-if [[ "$REVIEW_STATE" != "published" ]]; then
-  echo "  Note: This tenant holds new submissions in '${REVIEW_STATE}' state until moderated."
-fi
 echo ""
 echo "Live API summary:"
 printf '%s\n' "$SUMMARY_JSON"

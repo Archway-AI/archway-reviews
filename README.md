@@ -75,12 +75,13 @@ curl -fsS http://127.0.0.1:3000/readyz
 # Public Config-as-Code JSON Schema (archway.reviews.config.v1)
 curl -fsS http://127.0.0.1:3000/v1/config/schema.json | head -c 200
 
-# Using the <publicKey> printed by ./scripts/demo-live.sh, submit and read product reviews
-curl -fsS -X POST http://127.0.0.1:3000/v1/<publicKey>/reviews \
+# Using the public key printed by ./scripts/demo-live.sh, submit and read product reviews
+PUBLIC_KEY="pk_demo_local_reviews_v1"
+curl -fsS -X POST "http://127.0.0.1:3000/v1/${PUBLIC_KEY}/reviews" \
   -H "content-type: application/json" \
   -d '{"productId":"prod-001","rating":5,"title":"Great fit","body":"Arrived fast and holds up well.","authorDisplayName":"Alex"}'
 
-curl -fsS "http://127.0.0.1:3000/v1/<publicKey>/products/prod-001/reviews"
+curl -fsS "http://127.0.0.1:3000/v1/${PUBLIC_KEY}/products/prod-001/reviews"
 ```
 
 Open Reviews Studio at `http://localhost:4421`.
