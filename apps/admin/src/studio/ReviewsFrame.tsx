@@ -110,6 +110,17 @@ export function ReviewsFrame(props: {
     typeof props.console === "object"
       ? props.console.apps.find((entry) => entry.slug === "reviews")
       : undefined;
+  // The app picker reads its own URL even when the header has an explicit home.
+  const overview = href("overview");
+  const frame =
+    typeof props.console === "string"
+      ? props.console
+      : {
+          ...props.console,
+          apps: props.console.apps.map((app) =>
+            app.slug === "reviews" ? { ...app, url: overview } : app,
+          ),
+        };
   const questions: FrameNavItem = {
     id: "qa",
     label: "Questions",
@@ -153,8 +164,8 @@ export function ReviewsFrame(props: {
     <AppFrame
       appSlug="reviews"
       appName={currentApp?.name ?? "Reviews"}
-      console={props.console}
-      appHome={currentApp?.url ?? href("overview")}
+      console={frame}
+      appHome={overview}
       {...(props.console === "none" ? { organizationName: tenant.store.name } : {})}
       nav={
         denied

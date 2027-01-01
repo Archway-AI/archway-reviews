@@ -227,6 +227,39 @@ describe("Reviews in the shared menu", () => {
     expect(mounts).toBe(1);
   });
 
+  it("keeps the mounted Overview address and store when Console returns a bare app URL", async () => {
+    const store = "6f2c3b1a-1111-4222-8333-944455556666";
+    const home = `/studio?store_id=${store}`;
+    const previous = window.location.href;
+    window.history.replaceState(null, "", `/studio/reviews?store_id=${store}&tab=published`);
+    try {
+      let respond!: (response: Response) => void;
+      const { container } = await open(
+        () => new Promise<Response>((resolve) => (respond = resolve)),
+        live({ basePath: "/studio" }),
+        { ...signedIn(), getStoreId: () => store },
+      );
+      const checkHome = () => {
+        expect(hrefs(container, '[data-part="apps"] a')).toContain(home);
+        expect(hrefs(container, ".aui-frame__menu a")).toContain(home);
+      };
+      checkHome();
+      const frame = {
+        ...FRAME_ANSWER,
+        stores: [{ ...FRAME_ANSWER.stores[0], id: store }],
+        apps: [{ ...FRAME_ANSWER.apps[0], name: "Store reviews", storeIds: [store] }],
+      };
+      await act(async () => respond(new Response(JSON.stringify({ frame }))));
+      await settle();
+      expect(container.querySelector('[data-part="apps"] a')?.textContent).toContain(
+        "Store reviews",
+      );
+      checkHome();
+    } finally {
+      window.history.replaceState(null, "", previous);
+    }
+  });
+
   it("names each page once and leaves its padding to the frame", async () => {
     const { container } = await open(answer);
     expect([...container.querySelectorAll("h1")].map((h1) => h1.textContent)).toEqual(["Reviews"]);

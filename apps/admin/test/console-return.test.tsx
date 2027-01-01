@@ -422,6 +422,51 @@ it.each(["new tab", "download", "modified"])(
   },
 );
 
+it("keeps the current app in the store and leaves the other app's address intact", async () => {
+  const previous = window.location.href;
+  const store = "6f2c3b1a-1111-4222-8333-944455556666";
+  window.history.replaceState(null, "", `/reviews?store_id=${store}`);
+  try {
+    await withConsole();
+    const other = await openLink("Change app", peer);
+    expect(other.textContent).toContain("Ledger");
+    const current = document.querySelector<HTMLAnchorElement>('a[aria-current="true"]');
+    expect(current?.textContent).toContain("Reviews");
+    expect(current?.getAttribute("href")).toBe(`/?store_id=${store}`);
+  } finally {
+    window.history.replaceState(null, "", previous);
+  }
+});
+
+it("lets the header open a new tab and asks before leaving a local draft", async () => {
+  const previous = window.location.href;
+  window.history.replaceState(null, "", "/reviews");
+  try {
+    const { input, assign, discard } = await withConsole();
+    const link = view.container.querySelector<HTMLAnchorElement>('[data-part="apps"] a')!;
+    expect(link.getAttribute("href")).toBe("/");
+    setValue(input, "Unsaved reply");
+    expect(await followLink(link, { metaKey: true })).toBe(false);
+    expect(await followLink(link, { ctrlKey: true })).toBe(false);
+    expect(document.body.textContent).not.toContain("Leave without saving?");
+    expect(await followLink(link)).toBe(true);
+    click(byText(document.body, "button", "Stay"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(input.value).toBe("Unsaved reply");
+    expect(discard).not.toHaveBeenCalled();
+    expect(await followLink(link)).toBe(true);
+    click(byText(document.body, "button", "Leave"));
+    await settle();
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector("[data-route='overview']")).not.toBeNull();
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    window.history.replaceState(null, "", previous);
+  }
+});
+
 it("keeps dirty local navigation in Reviews", async () => {
   const { input, assign, discard } = await withConsole();
   setValue(input, "Local edit");
