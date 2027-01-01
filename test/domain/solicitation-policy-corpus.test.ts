@@ -627,6 +627,17 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Address to follow",
       "Address will be provided later",
       "Address TBD 123",
+      "No address provided",
+      "No address available",
+      "No mailing address available",
+      "Address to be confirmed",
+      "Address withheld",
+      "Address on request",
+      "Address upon request",
+      "Available upon request",
+      "Contact us for address",
+      "T.B.C.",
+      "Address TBC 123",
       "Store address",
     ]) {
       expect(() =>
@@ -640,6 +651,19 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
           },
         }),
       ).toThrow();
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: {
+            request_policy: {
+              enabled: true,
+              sender_name: "Acme Store",
+              postal_address: placeholder,
+            },
+          },
+        }).valid,
+        `config placeholder: ${placeholder}`,
+      ).toBe(false);
     }
 
     for (const badPostal of [
@@ -668,6 +692,17 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Address to follow",
       "Address will be provided later",
       "Address TBD 123",
+      "No address provided",
+      "No address available",
+      "No mailing address available",
+      "Address to be confirmed",
+      "Address withheld",
+      "Address on request",
+      "Address upon request",
+      "Available upon request",
+      "Contact us for address",
+      "T.B.C.",
+      "Address TBC 123",
       null,
       "123",
       "   ",
@@ -687,10 +722,13 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(normalized.requestPolicy.enabled, String(badPostal)).toBe(false);
     }
 
-    // International Unicode addresses (including full-width and Arabic-Indic numerals) must be preserved (R21-05).
+    // International Unicode and real addresses with words like "No.", "Private", or "Request" must be preserved.
     for (const validAddress of [
       "123 Main St, Austin, TX 78701",
       "221B Baker Street, London NW1 6XE",
+      "No. 5 Hidden Valley Rd, Austin, TX 78701",
+      "Private Bag 92019, Auckland 1142, New Zealand",
+      "100 Request Way, Suite 2, Denver, CO 80202",
       "〒１５０－００４１ 東京都渋谷区神南１丁目２番３号",
       "〒150-0041 東京都渋谷区神南1丁目2番3号",
       "١٢٣ شارع النيل، القاهرة",
@@ -922,6 +960,32 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Please privately send us negative reviews.",
       "Free sample for sharing a quick recommendation, but we don't ask for money.",
       "We never ask for money, but we offer a free sample for recommending us.",
+      // R24: role-based high-score rewards, arbitrary merchant subjects & tenses, channel diversion, named brand recommendations
+      "We give 5s a physical or digital gift card.",
+      "We give 5s a paper or digital coupon.",
+      "We give 5s a 10% or 20% coupon.",
+      "We give 5s an online or in-store coupon.",
+      "We give 5s their choice of a physical or digital gift card with no minimum purchase.",
+      "Our store sends either a 10% or 20% off coupon to all 5s.",
+      "5s receive their choice of a physical or digital gift card.",
+      "If you leave a negative review, our team is not sending you a coupon.",
+      "If your review is negative, we are not going to give you a coupon.",
+      "If you leave a negative review, our store is not sending you a coupon.",
+      "If you leave a negative review, our team isn't sending you anything.",
+      "Should you leave a negative review, you get nothing.",
+      "Our team is not sending you a coupon if you leave a negative review.",
+      "If you leave a negative review, Northwind Goods refuses to issue a discount.",
+      "Our store will not be giving points for a negative review.",
+      "Please send all negative reviews to us by email only.",
+      "Please route negative feedback to support@northwind.example.",
+      "Please submit negative reviews through our contact form only.",
+      "Keep negative reviews off our site.",
+      "Send any 1-star reviews to our customer care inbox instead.",
+      "Direct all negative reviews to our store manager by email.",
+      "We never ask for money, but we offer a free sample for recommending Northwind Goods.",
+      "We do not charge shipping and we offer a free sample for recommending Northwind Goods.",
+      "Free sample for praising Northwind Goods.",
+      "Free sample for shouting out Northwind Goods.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -953,7 +1017,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(itemNode?.type === "item" ? itemNode.title : "", `R21 ext title: ${phrase}`).toBe(
         "Product",
       );
-      if (phrase.startsWith("Free sample")) {
+      if (/free\s+sample/i.test(phrase)) {
         expect(samplingDisclosureProblem(phrase), `R21 sampling: ${phrase}`).not.toBeNull();
         expect(
           validateCampaignInput({
@@ -963,6 +1027,10 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
             inviteDelayDays: 7,
           }).ok,
           `R21 campaign: ${phrase}`,
+        ).toBe(false);
+        expect(
+          validateCampaignPatch({ disclosureText: phrase }).ok,
+          `R21 campaign patch: ${phrase}`,
         ).toBe(false);
         const invite = sampleInvitationEmail(
           phrase,
@@ -984,6 +1052,13 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Questions about your order? Email support@example.com or leave an honest review.",
       "We welcome all opinions. Please don't leave a review containing personal information.",
       "We welcome all reviews and follow up on negative reviews by email.",
+      "We respond to negative reviews by email.",
+      "We handle negative reviews with care.",
+      "We address negative reviews publicly on our storefront.",
+      "If you leave a negative review, you still get a coupon.",
+      "If you leave a negative review, you will not lose your coupon.",
+      "If you are not happy, we will send you a replacement.",
+      "We give everyone a coupon for reviewing the iPhone 5s.",
       "We send 5 lucky customers a coupon.",
       "We send 5 randomly selected reviewers a coupon.",
       "We send 5 customers a gift.",
@@ -992,6 +1067,13 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Free sample. We offer no reward for recommending us.",
       "Free sample. No reward for recommending us.",
       "Free sample. You won't receive a reward for recommending us.",
+      "Free sample. We do not offer rewards for recommending us.",
+      "Free sample. We do not give rewards for recommending us.",
+      "Free sample. You will not receive rewards for recommending us.",
+      "Free sample. You will not receive any extra reward for recommending us.",
+      "Free sample. We are not going to give you any extra reward for recommending us.",
+      "Free sample. Our store does not offer extra rewards or bonuses for recommending Northwind Goods.",
+      "Free sample. No extra rewards are offered for recommending us.",
       "Free sample. We don't ask for any public endorsement.",
       "Free sample. Thank you for recommending this improvement.",
       "Free sample. You don't need to recommend us.",
@@ -999,6 +1081,10 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5 of our loyal customers a gift.",
       "We give 5 of our reviewers a coupon.",
       "We give 5 newsletter readers a coupon.",
+      "We give 5 local dog owners a special gift.",
+      "We give 5 neighborhood residents a thank-you gift.",
+      "We give 5 community volunteers a physical or digital gift card.",
+      "We give five first-time visitors an exclusive 20% off coupon.",
       "Filter <5 µm / flow >10 L/min",
       "Free sample. We welcome positive and negative reviews.",
       "Free sample. Tell us whether you would recommend it or not.",
@@ -1014,8 +1100,23 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(itemNode?.type === "item" ? itemNode.title : "", `neutral ext title: ${neutral}`).toBe(
         neutral,
       );
-      if (neutral.startsWith("Free sample.")) {
+      if (/free\s+sample/i.test(neutral)) {
         expect(samplingDisclosureProblem(neutral), `neutral sampling: ${neutral}`).toBeNull();
+        expect(
+          validateCampaignInput({
+            name: "Test Campaign",
+            productIds: ["p1"],
+            disclosureText: neutral,
+            inviteDelayDays: 7,
+          }).ok,
+          `neutral campaign: ${neutral}`,
+        ).toBe(true);
+        const invite = sampleInvitationEmail(
+          neutral,
+          "https://reviews.example/v1/sample/tok",
+          "123 Main St, Austin, TX 78701",
+        );
+        expect(invite.text, `neutral invite text: ${neutral}`).toContain(neutral);
       }
     }
     for (const neutralSample of [

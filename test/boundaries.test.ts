@@ -106,6 +106,9 @@ describe("boundaries:check", () => {
       'import "node:fs"; import "@archwayai/host-kit";',
       'import /* offline */ "../service/requests.ts";',
       'export * from "@archwayai/host-kit";',
+      'const identity = <T>(x: T) => x;\nimport "@archwayai/host-kit";',
+      'export const ok = <T>(value: T) => ({ ok: true, value });\nexport * from "@archwayai/host-kit";',
+      'const broken = <<<;\nimport "@archwayai/host-kit";',
     ];
     for (const helperBody of badCases) {
       const files = new Map<string, string>([
@@ -114,6 +117,14 @@ describe("boundaries:check", () => {
       ]);
       expect(checkOfflineCliGraph(files).length, helperBody).toBeGreaterThan(0);
     }
+
+    // Generic arrows in .ts domain files must not hide trailing imports under boundary checks.
+    const genericDomain = tree({
+      "domain/result.ts": 'export const ok = <T>(v: T) => ({ ok: true, v });\nimport "pg";',
+    });
+    expect(checkBoundaries(genericDomain).map((v) => `${v.file}: ${v.specifier}`)).toEqual([
+      "domain/result.ts: pg",
+    ]);
 
     const cleanFiles = new Map<string, string>([
       [

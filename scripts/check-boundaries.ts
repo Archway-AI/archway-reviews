@@ -28,14 +28,41 @@ function* sourceFiles(dir: string): Generator<string> {
   }
 }
 
-function staticSpecifiers(source: string): string[] {
+function scriptKindFor(filePath: string): ts.ScriptKind {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (lower.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+    return ts.ScriptKind.JS;
+  }
+  return ts.ScriptKind.TS;
+}
+
+interface ParsedSpecifiers {
+  readonly specifiers: string[];
+  readonly parseErrors: string[];
+}
+
+function parseSourceSpecifiers(
+  source: string,
+  filePath: string,
+  includeDynamic: boolean,
+): ParsedSpecifiers {
   const sf = ts.createSourceFile(
-    "module.tsx",
+    filePath,
     source,
     ts.ScriptTarget.Latest,
     false,
-    ts.ScriptKind.TSX,
+    scriptKindFor(filePath),
   );
+  const parseErrors: string[] = [];
+  const diagnostics = (sf as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] })
+    .parseDiagnostics;
+  if (diagnostics && diagnostics.length > 0) {
+    for (const d of diagnostics) {
+      parseErrors.push(ts.flattenDiagnosticMessageText(d.messageText, " "));
+    }
+  }
   const found: string[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -52,24 +79,8 @@ function staticSpecifiers(source: string): string[] {
       ts.isStringLiteral(node.moduleReference.expression)
     ) {
       found.push(node.moduleReference.expression.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
-}
-
-function specifiers(source: string): string[] {
-  const sf = ts.createSourceFile(
-    "module.tsx",
-    source,
-    ts.ScriptTarget.Latest,
-    false,
-    ts.ScriptKind.TSX,
-  );
-  const found = staticSpecifiers(source);
-  const visit = (node: ts.Node) => {
-    if (
+    } else if (
+      includeDynamic &&
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
       node.arguments.length >= 1 &&
@@ -80,7 +91,15 @@ function specifiers(source: string): string[] {
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return found;
+  return { specifiers: found, parseErrors };
+}
+
+function staticSpecifiers(source: string, filePath: string): ParsedSpecifiers {
+  return parseSourceSpecifiers(source, filePath, false);
+}
+
+function specifiers(source: string, filePath: string): ParsedSpecifiers {
+  return parseSourceSpecifiers(source, filePath, true);
 }
 
 function layerOf(srcRoot: string, absolute: string): string | undefined {
@@ -98,7 +117,15 @@ export function checkBoundaries(srcRoot: string, repoRoot = resolve(srcRoot, "..
   for (const file of sourceFiles(srcRoot)) {
     const layer = layerOf(srcRoot, file);
     const shown = relative(srcRoot, file).split(sep).join("/");
-    for (const specifier of specifiers(readFileSync(file, "utf8"))) {
+    const parsed = specifiers(readFileSync(file, "utf8"), file);
+    for (const parseError of parsed.parseErrors) {
+      violations.push({
+        file: shown,
+        specifier: parseError,
+        rule: "source file has TypeScript parse errors that prevent reliable boundary checking",
+      });
+    }
+    for (const specifier of parsed.specifiers) {
       if (specifier.startsWith(".")) {
         const resolved = resolve(dirname(file), specifier);
         if (isUnderTestDir(repoRoot, resolved)) {
@@ -264,7 +291,15 @@ export function checkOfflineCliGraph(
     visited.add(relPath);
     const source = sources.get(relPath);
     if (source === undefined) continue;
-    for (const specifier of staticSpecifiers(source)) {
+    const parsed = staticSpecifiers(source, relPath);
+    for (const parseError of parsed.parseErrors) {
+      violations.push({
+        file: relPath,
+        specifier: parseError,
+        rule: "offline CLI static graph file has TypeScript parse errors",
+      });
+    }
+    for (const specifier of parsed.specifiers) {
       if (!specifier.startsWith(".")) {
         if (!specifier.startsWith("node:")) {
           violations.push({
@@ -317,7 +352,7 @@ export function checkOfflineCliIsolation(
       continue;
     }
     sources.set(relPath, source);
-    for (const specifier of staticSpecifiers(source)) {
+    for (const specifier of staticSpecifiers(source, relPath).specifiers) {
       if (!specifier.startsWith(".")) continue;
       const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
         .split(sep)
@@ -335,7 +370,15 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
 
   // 1. review-core imports no integration sender.
   const reviewCorePath = join(repoRoot, "src", "service", "review-core.ts");
-  for (const specifier of specifiers(readFileSync(reviewCorePath, "utf8"))) {
+  const reviewCoreParsed = specifiers(readFileSync(reviewCorePath, "utf8"), reviewCorePath);
+  for (const parseError of reviewCoreParsed.parseErrors) {
+    violations.push({
+      file: "src/service/review-core.ts",
+      specifier: parseError,
+      rule: "source file has TypeScript parse errors",
+    });
+  }
+  for (const specifier of reviewCoreParsed.specifiers) {
     if (REVIEW_CORE_FORBIDDEN_IMPORTS.test(specifier)) {
       violations.push({
         file: "src/service/review-core.ts",
@@ -350,7 +393,15 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
   for (const file of sourceFiles(widgetsSrcRoot)) {
     const shown = relative(repoRoot, file).split(sep).join("/");
     const text = readFileSync(file, "utf8");
-    for (const specifier of specifiers(text)) {
+    const parsed = specifiers(text, file);
+    for (const parseError of parsed.parseErrors) {
+      violations.push({
+        file: shown,
+        specifier: parseError,
+        rule: "source file has TypeScript parse errors",
+      });
+    }
+    for (const specifier of parsed.specifiers) {
       if (specifier.includes("src/domain")) {
         violations.push({
           file: shown,
@@ -377,7 +428,15 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
   const customerAccountSrcRoot = join(repoRoot, "extensions", "customer-account-ui", "src");
   for (const file of sourceFiles(customerAccountSrcRoot)) {
     const shown = relative(repoRoot, file).split(sep).join("/");
-    for (const specifier of specifiers(readFileSync(file, "utf8"))) {
+    const parsed = specifiers(readFileSync(file, "utf8"), file);
+    for (const parseError of parsed.parseErrors) {
+      violations.push({
+        file: shown,
+        specifier: parseError,
+        rule: "source file has TypeScript parse errors",
+      });
+    }
+    for (const specifier of parsed.specifiers) {
       if (specifier.startsWith("node:")) {
         violations.push({
           file: shown,
@@ -417,8 +476,15 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
   //    single source of truth for vendor moderation/visibility classification.
   for (const rel of ["src/domain/csv-vendors.ts", "src/domain/canonical-migration.ts"]) {
     const full = join(repoRoot, rel);
-    const imports = specifiers(readFileSync(full, "utf8"));
-    if (!imports.includes("./import-status.ts")) {
+    const parsed = specifiers(readFileSync(full, "utf8"), full);
+    for (const parseError of parsed.parseErrors) {
+      violations.push({
+        file: rel,
+        specifier: parseError,
+        rule: "source file has TypeScript parse errors",
+      });
+    }
+    if (!parsed.specifiers.includes("./import-status.ts")) {
       violations.push({
         file: rel,
         specifier: "./import-status.ts",
