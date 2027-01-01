@@ -204,6 +204,18 @@ describe("disclosure neutrality lint", () => {
     expect(samplingDisclosureProblem("The reviewer received free express shipping.")).toBe(
       "missing_free_product",
     );
+    expect(samplingDisclosureProblem("The reviewer received free tracked shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer received free insured shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(
+      samplingDisclosureProblem("The reviewer received free tracked and insured shipping."),
+    ).toBe("missing_free_product");
+    expect(samplingDisclosureProblem("The reviewer received a consultation at no cost.")).toBe(
+      "missing_free_product",
+    );
     expect(samplingDisclosureProblem("The reviewer received a shipping upgrade at no cost.")).toBe(
       "missing_free_product",
     );
@@ -213,12 +225,32 @@ describe("disclosure neutrality lint", () => {
     expect(samplingDisclosureProblem("The reviewer has not been sent a free sample.")).toBe(
       "missing_free_product",
     );
+    expect(samplingDisclosureProblem("The reviewer has not yet been sent a free sample.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer has not been mailed a free sample.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer was sent a sample that was not free.")).toBe(
+      "missing_free_product",
+    );
     expect(samplingDisclosureProblem("The reviewer has not been given a free sample.")).toBe(
       "missing_free_product",
     );
     expect(samplingDisclosureProblem("The reviewer received a sample and paid for it.")).toBe(
       "missing_free_product",
     );
+    expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample but paid $5 for it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample but paid five dollars for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample, which cost $5."),
+    ).toBe("missing_free_product");
     expect(
       samplingDisclosureProblem("Free sample. You do not need to leave a 5-star review."),
     ).toBeNull();
@@ -238,6 +270,15 @@ describe("disclosure neutrality lint", () => {
         "I received a free sample, but I did not receive free express shipping.",
       ),
     ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "I received a free sample, but I did not receive free tracked shipping.",
+      ),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem("The reviewer received a free sample and did not pay for it."),
+    ).toBeNull();
+    expect(samplingDisclosureProblem("The reviewer received a free sample worth $25.")).toBeNull();
   });
 });
 

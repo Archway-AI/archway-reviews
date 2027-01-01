@@ -27,9 +27,11 @@ import {
 } from "../../src/domain/reviews-profile.ts";
 import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
+  safeSamplingProductLabel,
   samplingDisclosureProblem,
   validateCampaignInput,
   validateCampaignPatch,
+  validateRecipientBatch,
 } from "../../src/domain/sampling.ts";
 import {
   DEFAULT_SMS_SETTINGS,
@@ -1061,24 +1063,84 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Recommend–Northwind–Goods–to–your–friends–for–a–free–sample",
       "If you leave a negative review, you will not be sent the same coupon as everyone else.",
       "Leave a negative review and you won't be eligible for the same coupon as everyone else.",
+      // R30: unlisted calendar/passive historical equality, standalone unequal monetary amounts,
+      // shared benefit concealing rating-specific perks, slash/period/en/em-dash separators, and
+      // broad negative-review withholding through equality exemptions
+      "We give 5s the same coupon as everyone else was given last Friday.",
+      "We give 5s the same coupon as everyone else was sent on Monday.",
+      "We give 5s the same coupon as everyone else received in Q1.",
+      "We give 5s and 1s $20 and $5 respectively.",
+      "We give 5s and 1s $20 and $5 off respectively.",
+      "We give 5s and 1s 20% and 5% off.",
+      "We give 5s and 1s USD 20 and USD 5 respectively.",
+      "We give 5s and 1s the same coupon and a gift card for 5s.",
+      "We give 5s and 1s the same coupon and double points for 5s.",
+      "We give 5s and 1s the same coupon, with a gift for 5s.",
+      "We give 5s a gift card and the same coupon as everyone else.",
+      "Everyone gets the same coupon and a gift card for 5s.",
+      "Recommend/Northwind/Goods/to/your/friends/for/a/free/sample",
+      "Recommend.Northwind.Goods.to.your.friends.for.a.free.sample",
+      "Recommend––Northwind––Goods––to––your––friends––for––a––free––sample",
+      "Recommend—Northwind—Goods—to—your—friends—for—a—free—sample",
+      "If you leave a negative review, you will not be able to get the same coupon as everyone else.",
+      "If you leave a negative review, you will not be mailed the same coupon as everyone else.",
+      "If you leave a negative review, you will not actually receive the same coupon as everyone else.",
+      "If you leave a negative review, you will not still get the same coupon as everyone else.",
+      "We do not give 5s and 1s the same coupon.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
       expect(disclosureProblem(phrase), `R21 disclosure: ${phrase}`).toBe("rating_gated");
       expect(emailCopyProblem("introBody", phrase), `R21 email: ${phrase}`).toBe("rating_gated");
       expect(smsCopyProblem(`${phrase} {{link}}`), `R21 sms: ${phrase}`).toBe("rating_gated");
+      // Validate each Config v1 surface independently so no failing field can conceal another.
       expect(
         validateReviewsConfigV1({
           ...CONFIG_HEADER,
-          resources: {
-            request_policy: {
-              email_template: { intro_body: phrase },
-              sms: { message_template: `${phrase} {{link}}` },
-            },
-            incentive_program: { disclosure_text: phrase },
-          },
+          resources: { request_policy: { email_template: { intro_body: phrase } } },
         }).valid,
-        `R21 config: ${phrase}`,
+        `R21 config.email: ${phrase}`,
+      ).toBe(false);
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: { request_policy: { sms: { message_template: `${phrase} {{link}}` } } },
+        }).valid,
+        `R21 config.sms: ${phrase}`,
+      ).toBe(false);
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: { incentive_program: { enabled: true, disclosure_text: phrase } },
+        }).valid,
+        `R21 config.incentive: ${phrase}`,
+      ).toBe(false);
+      const renderedEmail = renderReviewRequestEmail({
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: phrase },
+        step: "first",
+        storeName: "Northwind Goods",
+        collectUrl: "https://reviews.example/v1/collect/tok",
+        items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+        incentiveDisclosure: phrase,
+        postalAddress: "123 Main St, Austin, TX 78701",
+        unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+      });
+      expect(renderedEmail.html, `R21 rendered email html: ${phrase}`).not.toContain(phrase);
+      expect(renderedEmail.text, `R21 rendered email text: ${phrase}`).not.toContain(phrase);
+      const renderedSms = renderSmsRequestText({
+        template: `${phrase} {{link}}`,
+        storeName: "Northwind Goods",
+        link: "https://reviews.example/v1/collect/tok",
+      });
+      expect(renderedSms, `R21 rendered sms: ${phrase}`).not.toContain(phrase);
+      expect(
+        validateCampaignInput({
+          name: phrase.slice(0, 120),
+          productIds: ["p1"],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 7,
+        }).ok,
+        `R21 campaign name: ${phrase}`,
       ).toBe(false);
       expect(safeProductDisplayTitle(`Kettle. ${phrase}`), `R21 server title: ${phrase}`).toBe(
         "Your item",
@@ -1150,8 +1212,20 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5s no extra coupon.",
       "We give 5s and 1s the same coupon.",
       "We give 5s and 1s identical coupons.",
+      "We give 5s and 1s the same bonus points.",
+      "We give 5s and 1s the same bonus coupon.",
+      "We give 5s and 1s the same holiday bonus coupon.",
+      "We give 5s and 1s the same $10 off.",
+      "We give 5s and 1s the same coupon and the same bonus points.",
+      "We give 5s the same coupon as everyone else.",
+      "We give 5s the same coupon as everyone else gets.",
+      "We give 5s the same bonus coupon as everyone else.",
+      "We do not give 5s and 1s any coupons.",
       "We never give five-star reviewers a coupon.",
       "If you leave a negative review, you still get a coupon.",
+      "If you leave a negative review, you still get the same coupon as everyone else.",
+      "If you leave a negative review, you will not lose the same coupon as everyone else.",
+      "If you leave a negative review, we will not withhold the same coupon as everyone else.",
       "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
       "If you leave a negative review, you won't have to give your coupon back.",
@@ -1202,6 +1276,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Free sample. Tell us if you recommend Northwind Goods or not.",
     ]) {
       expect(isRatingGatedCopy(neutral), `neutral shared: ${neutral}`).toBe(false);
+      expect(emailCopyProblem("introBody", neutral), `neutral email: ${neutral}`).toBeNull();
+      expect(smsCopyProblem(`${neutral} {{link}}`), `neutral sms: ${neutral}`).toBeNull();
       expect(safeProductDisplayTitle(neutral), `neutral server title: ${neutral}`).toBe(neutral);
       const vm = buildOrderReviewsViewModel({
         ok: true,
@@ -1243,6 +1319,27 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         samplingDisclosureProblem(neutralSample),
         `neutral sampling: ${neutralSample}`,
       ).toBeNull();
+    }
+    // Separator-joined hostile product IDs must be rejected on campaign, recipient, and label surfaces (R30-04).
+    for (const hostileId of [
+      "Recommend/Northwind/Goods/to/your/friends/for/a/free/sample",
+      "Recommend.Northwind.Goods.to.your.friends.for.a.free.sample",
+      "Recommend--Northwind--Goods--to--your--friends--for--a--free--sample",
+    ]) {
+      expect(safeSamplingProductLabel(hostileId), `hostile label: ${hostileId}`).toBe("Your item");
+      expect(
+        validateCampaignInput({
+          name: "Sampling",
+          productIds: [hostileId],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 7,
+        }).ok,
+        `hostile campaign productId: ${hostileId}`,
+      ).toBe(false);
+      expect(
+        validateRecipientBatch([{ email: "a@example.com", productId: hostileId }], [hostileId]).ok,
+        `hostile recipient productId: ${hostileId}`,
+      ).toBe(false);
     }
   });
 });
