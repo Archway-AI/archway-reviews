@@ -1499,13 +1499,18 @@ const LEGACY_POSTAL_PLACEHOLDERS = new Set([
   "fixme",
 ]);
 
-/** Words that only form a placeholder when an entire numberless string consists solely of them. */
-const POSTAL_PLACEHOLDER_WORDS = new Set([
+/**
+ * Pure placeholder vocabulary: when every non-numeric token in a postal address comes from this
+ * set, the value is a placeholder even when digits appear (e.g. "Address: unknown 123",
+ * "Not available 123", "Address: T-B-C 123"). Words that also occur in real/test street names
+ * ("street", "example", "sample", "private", "hidden", "request") stay outside this set and are
+ * only treated as placeholder vocabulary when the address has no digits at all.
+ */
+const STRICT_POSTAL_PLACEHOLDER_WORDS = new Set([
   "address",
   "postal",
   "mailing",
   "physical",
-  "street",
   "store",
   "shop",
   "company",
@@ -1565,6 +1570,28 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "confirm",
   "n",
   "na",
+  "todo",
+  "fixme",
+  "missing",
+  "omitted",
+  "redacted",
+  "withheld",
+  "withhold",
+  "undisclosed",
+  "unprovided",
+  "blank",
+  "empty",
+  "ask",
+  "contact",
+  "email",
+  "message",
+  "us",
+]);
+
+/** Words that only form a placeholder when an entire numberless string consists solely of them. */
+const POSTAL_PLACEHOLDER_WORDS = new Set([
+  ...STRICT_POSTAL_PLACEHOLDER_WORDS,
+  "street",
   "enter",
   "insert",
   "add",
@@ -1576,28 +1603,12 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "change",
   "me",
   "update",
-  "todo",
-  "fixme",
   "required",
-  "missing",
-  "omitted",
-  "redacted",
-  "withheld",
-  "withhold",
   "hidden",
   "masked",
   "private",
   "confidential",
-  "undisclosed",
-  "unprovided",
-  "blank",
-  "empty",
   "request",
-  "ask",
-  "contact",
-  "email",
-  "message",
-  "us",
   "test",
   "sample",
   "dummy",
@@ -1606,9 +1617,9 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "default",
 ]);
 
-/** Explicit placeholder phrases/markers that invalidate an address even when digits or punctuation appear (e.g. "Address TBD 123", "Address T.B.C. 123", "Address: withheld 123"). */
+/** Explicit placeholder phrases/markers that invalidate an address even when digits or punctuation appear (e.g. "Address TBD 123", "Address: T-B-C 123", "Address: unknown 123", "Not available 123"). */
 const EXPLICIT_POSTAL_PLACEHOLDER_RE =
-  /\b(?:tbd|tba|tbc|t\s*\.\s*b\s*\.\s*[dac]\.?|n\s*\/\s*a|n\.\s*a\.?|todo|fixme|placeholder|coming\s+soon|forthcoming|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared|entered|configured)|(?:no|without)\s+(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+){0,2}address(?:\s+(?:on\s+file|provided|supplied|available|given|listed|set|specified|configured|entered|yet))?|(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+)?address\s+(?:on\s+file|on\s+request|upon\s+request|by\s+request|pending|unavailable|missing|omitted|redacted|withheld|hidden|private|confidential|undisclosed|unlisted|masked|blank|empty|forthcoming|to\s+follow|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|will\s+(?:follow|be\s+(?:provided|supplied|added|updated|confirmed|shared)))|(?:available|provided|supplied|given|shared)\s+(?:on|upon|by)\s+request|(?:contact|email|message|ask)(?:\s+us)?\s+for\s+(?:(?:our|the|a|mailing|postal|physical|street|store|business|company)\s+){0,2}address)\b/iu;
+  /\b(?:tbd|tba|tbc|t\s*[.-]\s*b\s*[.-]\s*[dac]\.?|n\s*[/. -]\s*a\.?|todo|fixme|placeholder|coming\s+soon|forthcoming|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared|entered|configured)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|(?:no|without)\s+(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+){0,2}address(?:\s+(?:on\s+file|provided|supplied|available|given|listed|set|specified|configured|entered|yet))?|(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+)?address\s+(?:on\s+file|on\s+request|upon\s+request|by\s+request|pending|unknown|unavailable|missing|omitted|redacted|withheld|hidden|private|confidential|undisclosed|unlisted|masked|blank|empty|forthcoming|to\s+follow|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|will\s+(?:follow|be\s+(?:provided|supplied|added|updated|confirmed|shared)))|(?:available|provided|supplied|given|shared)\s+(?:on|upon|by)\s+request|(?:contact|email|message|ask)(?:\s+us)?\s+for\s+(?:(?:our|the|a|mailing|postal|physical|street|store|business|company)\s+){0,2}address)\b/iu;
 
 function isLegacyPostalPlaceholder(value: string): boolean {
   const normalized = value.normalize("NFKC");
@@ -1618,13 +1629,20 @@ function isLegacyPostalPlaceholder(value: string): boolean {
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
   if (!words) return true;
-  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(words)) return true;
-  if (LEGACY_POSTAL_PLACEHOLDERS.has(words)) return true;
-  const compact = words.replace(/\s+/g, "");
+  const canonicalWords = words.replace(/\bt\s+b\s+([dac])\b/g, "tb$1").replace(/\bn\s+a\b/g, "na");
+  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(canonicalWords)) return true;
+  if (LEGACY_POSTAL_PLACEHOLDERS.has(canonicalWords)) return true;
+  const compact = canonicalWords.replace(/\s+/g, "");
   if (compact === "na" || compact === "tbd" || compact === "tba" || compact === "tbc") return true;
-  if (!/\p{N}/u.test(words)) {
-    const tokens = words.split(" ");
-    if (tokens.every((token) => POSTAL_PLACEHOLDER_WORDS.has(token))) return true;
+  const tokens = canonicalWords.split(" ");
+  const nonNumericTokens = tokens.filter((token) => !/^\p{N}+$/u.test(token));
+  if (nonNumericTokens.length === 0) return true;
+  if (nonNumericTokens.every((token) => STRICT_POSTAL_PLACEHOLDER_WORDS.has(token))) return true;
+  if (
+    !/\p{N}/u.test(canonicalWords) &&
+    tokens.every((token) => POSTAL_PLACEHOLDER_WORDS.has(token))
+  ) {
+    return true;
   }
   return false;
 }

@@ -283,6 +283,19 @@ export function checkRepoBrandCleanRoom(
 
 const OFFLINE_CLI_FORBIDDEN_LAYERS = new Set(["api", "service", "store"]);
 
+const MODULE_EXTS = [".js", ".cjs", ".mjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"] as const;
+
+function resolveRelativeModuleCandidates(fromRel: string, specifier: string): string[] {
+  const base = relative("/", resolve("/", dirname(fromRel), specifier))
+    .split(sep)
+    .join("/");
+  if (SCRIPT_SOURCE_EXT.test(base)) return [base];
+  const candidates: string[] = [];
+  for (const ext of MODULE_EXTS) candidates.push(`${base}${ext}`);
+  for (const ext of MODULE_EXTS) candidates.push(`${base}/index${ext}`);
+  return candidates;
+}
+
 /**
  * Pure transitive static import checker over an in-memory map of POSIX repo-relative file paths to
  * source text. Used directly by unit tests and by `checkOfflineCliIsolation` on disk.
@@ -320,10 +333,10 @@ export function checkOfflineCliGraph(
         }
         continue;
       }
-      const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
+      const baseRel = relative("/", resolve("/", dirname(relPath), specifier))
         .split(sep)
         .join("/");
-      const segments = targetRel.split("/");
+      const segments = baseRel.split("/");
       if (segments[0] === "src" && segments[1] && OFFLINE_CLI_FORBIDDEN_LAYERS.has(segments[1])) {
         violations.push({
           file: relPath,
@@ -332,7 +345,10 @@ export function checkOfflineCliGraph(
         });
         continue;
       }
-      if (!visited.has(targetRel) && SCRIPT_SOURCE_EXT.test(targetRel)) {
+      const targetRel = resolveRelativeModuleCandidates(relPath, specifier).find((candidate) =>
+        sources.has(candidate),
+      );
+      if (targetRel && !visited.has(targetRel)) {
         queue.push(targetRel);
       }
     }
@@ -364,11 +380,16 @@ export function checkOfflineCliIsolation(
     sources.set(relPath, source);
     for (const specifier of staticSpecifiers(source, relPath).specifiers) {
       if (!specifier.startsWith(".")) continue;
-      const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
-        .split(sep)
-        .join("/");
-      if (!sources.has(targetRel) && SCRIPT_SOURCE_EXT.test(targetRel)) {
-        queue.push(targetRel);
+      for (const candidate of resolveRelativeModuleCandidates(relPath, specifier)) {
+        if (sources.has(candidate)) break;
+        try {
+          if (statSync(join(repoRoot, candidate)).isFile()) {
+            queue.push(candidate);
+            break;
+          }
+        } catch {
+          // Try next Node/TypeScript module resolution candidate.
+        }
       }
     }
   }

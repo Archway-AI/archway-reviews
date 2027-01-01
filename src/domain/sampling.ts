@@ -11,8 +11,10 @@ import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
   disclosureProblem,
   hasConditionalPraiseClause,
+  isRatingGatedCopy,
   type DisclosureProblem,
 } from "./incentive-disclosure.ts";
+import { isSafeKey } from "./safe-key.ts";
 
 export const CAMPAIGN_STATUSES = ["draft", "active", "completed", "cancelled"] as const;
 export type CampaignStatus = (typeof CAMPAIGN_STATUSES)[number];
@@ -200,12 +202,39 @@ const CAMPAIGN_KEYS: ReadonlySet<string> = new Set([
   "inviteDelayDays",
 ]);
 
+/**
+ * Sanitizes a campaign product identifier before displaying it to shoppers in sampling forms or
+ * receipts, ensuring historical or untrusted identifiers carrying prose or rating solicitation
+ * never appear to buyers.
+ */
+export function safeSamplingProductLabel(
+  productId: string | null | undefined,
+  fallback = "Your item",
+): string {
+  const clean = typeof productId === "string" ? productId.trim() : "";
+  if (!clean || !isSafeKey(clean)) return fallback;
+  if (isRatingGatedCopy(clean) || isRatingGatedCopy(clean.replace(/[_.:/-]+/g, " "))) {
+    return fallback;
+  }
+  return clean;
+}
+
+/** Sanitizes a sampling campaign name before exposing it on public form payloads. */
+export function safeSamplingCampaignName(
+  name: string | null | undefined,
+  fallback = "Product sampling",
+): string {
+  const clean = typeof name === "string" ? name.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+  return clean && !isRatingGatedCopy(clean) ? clean : fallback;
+}
+
 function checkName(value: unknown): SamplingValidation<string> {
   if (typeof value !== "string") return fail("name", "required");
   const name = value.trim();
   if (name.length < 1 || name.length > MAX_CAMPAIGN_NAME_CHARS || CONTROL_CHARS.test(name)) {
     return fail("name", "length");
   }
+  if (isRatingGatedCopy(name)) return fail("name", "rating_gated");
   return { ok: true, value: name };
 }
 
@@ -218,7 +247,10 @@ function checkProductIds(value: unknown): SamplingValidation<readonly string[]> 
       typeof item !== "string" ||
       item.trim() === "" ||
       item.length > MAX_PRODUCT_ID_CHARS ||
-      CONTROL_CHARS.test(item)
+      CONTROL_CHARS.test(item) ||
+      !isSafeKey(item) ||
+      isRatingGatedCopy(item) ||
+      isRatingGatedCopy(item.replace(/[_.:/-]+/g, " "))
     ) {
       return fail("productIds", "invalid_product_id");
     }

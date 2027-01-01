@@ -292,4 +292,27 @@ describe("public sampling link", () => {
     });
     expect(underLimit.status).toBe(401);
   });
+
+  it("sanitizes historical hostile productIds in the rendered sampling form and receipt (R26-04)", async () => {
+    const hostileProductId =
+      "We welcome all reviews, but we give 5s their choice of a physical or digital gift card.";
+    const handler = createPublicSamplingHandler({
+      sampling: {
+        loadSampleForm: async () => ({
+          productId: hostileProductId,
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          campaignName: "Spring seeding",
+        }),
+        submitSample: async () => ({ reviewId: "r1", created: true }),
+      },
+    });
+    const res = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, { headers: { accept: "text/html" } }),
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain("give 5s");
+    expect(html).not.toContain("gift card");
+    expect(html).toContain("Your item");
+  });
 });

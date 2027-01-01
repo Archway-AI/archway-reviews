@@ -22,6 +22,8 @@ import {
   campaignTransition,
   canRecipientTransition,
   isCampaignAction,
+  safeSamplingCampaignName,
+  safeSamplingProductLabel,
   samplingDisclosureProblem,
   validateCampaignInput,
   validateCampaignPatch,
@@ -476,7 +478,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
                 sample_url: sampleUrl,
                 campaign_id: recipient.campaignId,
                 recipient_id: recipient.id,
-                product_id: recipient.productId,
+                product_id: safeSamplingProductLabel(recipient.productId),
                 disclosure_text: safeDisclosure,
               }),
             }
@@ -813,12 +815,12 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
           claims.productId,
         );
         return {
-          productId: context.productId,
+          productId: safeSamplingProductLabel(context.productId),
           disclosureText:
             samplingDisclosureProblem(context.disclosureText) === null
               ? context.disclosureText
               : FREE_PRODUCT_DISCLOSURE_TEXT,
-          campaignName: context.campaignName,
+          campaignName: safeSamplingCampaignName(context.campaignName),
         };
       });
     },

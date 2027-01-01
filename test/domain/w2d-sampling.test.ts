@@ -83,6 +83,28 @@ describe("campaign input", () => {
       error: { field: "productIds", reason: "duplicate" },
     });
     expect(validateCampaignInput({ ...good, productIds: [] })).toMatchObject({ ok: false });
+    expect(
+      validateCampaignInput({
+        ...good,
+        productIds: [
+          "We welcome all reviews, but we give 5s their choice of a physical or digital gift card.",
+        ],
+      }),
+    ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
+    expect(validateCampaignInput({ ...good, productIds: ["We give 5s a coupon."] })).toMatchObject({
+      ok: false,
+      error: { field: "productIds", reason: "invalid_product_id" },
+    });
+    expect(
+      validateCampaignInput({ ...good, productIds: ["rate-us-5-for-a-coupon"] }),
+    ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
+    expect(validateCampaignInput({ ...good, name: "We give 5s a coupon." })).toMatchObject({
+      ok: false,
+      error: { field: "name", reason: "rating_gated" },
+    });
+    expect(
+      validateCampaignInput({ ...good, productIds: ["gid://shopify/Product/123", "sku_walnut-1"] }),
+    ).toMatchObject({ ok: true });
   });
 });
 

@@ -7,6 +7,7 @@ import { isRecord } from "../domain/policy.ts";
 import {
   RECIPIENT_STATUSES,
   isCampaignAction,
+  safeSamplingProductLabel,
   samplingDisclosureProblem,
   type RecipientStatus,
 } from "../domain/sampling.ts";
@@ -321,6 +322,7 @@ function renderForm(view: {
     samplingDisclosureProblem(view.disclosureText) === null
       ? view.disclosureText
       : FREE_PRODUCT_DISCLOSURE_TEXT;
+  const safeProduct = safeSamplingProductLabel(view.productId);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -336,7 +338,7 @@ function renderForm(view: {
     <p class="disclosure">${escapeHtml(safeDisclosure)}</p>
     <p>Share what you honestly think. Any rating is welcome.</p>
     <strong>Your item</strong>
-    <p class="product"><span aria-hidden="true">${escapeHtml([...view.productId][0]?.toUpperCase() ?? "")}</span>${escapeHtml(view.productId)}</p>
+    <p class="product"><span aria-hidden="true">${escapeHtml([...safeProduct][0]?.toUpperCase() ?? "")}</span>${escapeHtml(safeProduct)}</p>
     <fieldset><legend>Your rating</legend><div class="stars">
     ${["Poor", "Fair", "Okay", "Good", "Excellent"].map((word, i) => `<input type="radio" name="rating" id="rating-${i + 1}" value="${i + 1}" required aria-label="${i + 1} of 5, ${word}"><label for="rating-${i + 1}" title="${word}"><span aria-hidden="true">&#9733;</span></label>`).join("")}
     </div><p class="hint" id="rating-word">Select a rating</p></fieldset>
@@ -352,7 +354,7 @@ function renderForm(view: {
   </form>
   <section hidden id="receipt" tabindex="-1" role="status">
     <h1>Thank you for your review</h1>
-    <p>We received your review for <bdi>${escapeHtml(view.productId)}</bdi>.</p>
+    <p>We received your review for <bdi>${escapeHtml(safeProduct)}</bdi>.</p>
   </section>
   <script>${FORM_SCRIPT}</script>
 </body>

@@ -150,6 +150,27 @@ describe("boundaries:check", () => {
       expect(checkOfflineCliGraph(files).length, label).toBeGreaterThan(0);
     }
 
+    // Extensionless CommonJS require("./helper") and directory require("./sub") must resolve helper.js / sub/index.js.
+    const extensionlessCases: ReadonlyArray<readonly [Map<string, string>, string]> = [
+      [
+        new Map<string, string>([
+          ["src/cli/reviews-cli-main.ts", 'const h = require("./helper");\nexport { h };'],
+          ["src/cli/helper.js", 'module.exports = require("@archwayai/host-kit");'],
+        ]),
+        "extensionless helper.js",
+      ],
+      [
+        new Map<string, string>([
+          ["src/cli/reviews-cli-main.ts", 'const sub = require("./sub");\nexport { sub };'],
+          ["src/cli/sub/index.cjs", 'module.exports = require("@archwayai/host-kit");'],
+        ]),
+        "extensionless directory sub/index.cjs",
+      ],
+    ];
+    for (const [files, label] of extensionlessCases) {
+      expect(checkOfflineCliGraph(files).length, label).toBeGreaterThan(0);
+    }
+
     const cleanFiles = new Map<string, string>([
       [
         "src/cli/reviews-cli-main.ts",
