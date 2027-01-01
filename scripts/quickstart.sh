@@ -68,6 +68,7 @@ if [[ -f "$ENV_FILE" && "$FORCE" -ne 1 ]]; then
   echo "Keeping existing ${ENV_FILE} (pass --force to regenerate)."
 else
   POSTGRES_PORT="${POSTGRES_PORT:-5442}"
+  STUDIO_PORT="${STUDIO_PORT:-4421}"
   POSTGRES_PASSWORD="$(rand_hex 24)"
   REVIEWS_APP_PASSWORD="$(rand_hex 24)"
   KEYRING_MASTER_K1="$(rand_base64 32)"
@@ -83,7 +84,7 @@ else
 NODE_ENV=development
 HOST=127.0.0.1
 PORT=3000
-STUDIO_PORT=4420
+STUDIO_PORT=${STUDIO_PORT}
 POSTGRES_PORT=${POSTGRES_PORT}
 POSTGRES_DB=reviews
 POSTGRES_USER=postgres
@@ -92,7 +93,7 @@ REVIEWS_APP_PASSWORD=${REVIEWS_APP_PASSWORD}
 MIGRATION_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/reviews
 DATABASE_URL=postgresql://reviews_app:${REVIEWS_APP_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/reviews
 APP_BASE_URL=http://localhost:3000
-STUDIO_BASE_URL=http://localhost:4420
+STUDIO_BASE_URL=http://localhost:${STUDIO_PORT}
 REQUIRE_STRICT_DB_ROLE=true
 ALLOW_IN_MEMORY_MEDIA=true
 KEYRING_JSON='{"k1":"${KEYRING_MASTER_K1}"}'
@@ -114,11 +115,11 @@ fi
 cat <<'EOF'
 
 Next steps:
-  1. Start PostgreSQL 18, migrations, API (:3000), and Studio (:4420):
+  1. Start PostgreSQL 18, migrations, API (:3000), and Studio (:4421):
        docker compose up -d --build --wait
   2. Verify health and readiness:
        curl -fsS http://127.0.0.1:3000/healthz
        curl -fsS http://127.0.0.1:3000/readyz
-  3. Open Studio in your browser:
-       http://localhost:4420
+  3. Open Studio in your browser (interactive sample mode by default):
+       http://localhost:4421
 EOF
