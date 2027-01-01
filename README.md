@@ -59,7 +59,13 @@ cd archway-reviews
 docker compose up -d --build --wait
 ```
 
-Verify the running service with `curl`:
+4. Run the one-command live local demo against the running API (`:3000`) and PostgreSQL 18 (`:5442`). It provisions or reuses a local demo tenant (`demo-local.example.com`), submits a review over HTTP, reads it back, and prints copy-paste `curl` commands with zero external credentials.
+
+```sh
+./scripts/demo-live.sh
+```
+
+You can also probe individual endpoints with `curl`:
 
 ```sh
 # Liveness and PostgreSQL 18 readiness
@@ -69,7 +75,7 @@ curl -fsS http://127.0.0.1:3000/readyz
 # Public Config-as-Code JSON Schema (archway.reviews.config.v1)
 curl -fsS http://127.0.0.1:3000/v1/config/schema.json | head -c 200
 
-# Once you provision a tenant with a public key, submit and read product reviews
+# Using the <publicKey> printed by ./scripts/demo-live.sh, submit and read product reviews
 curl -fsS -X POST http://127.0.0.1:3000/v1/<publicKey>/reviews \
   -H "content-type: application/json" \
   -d '{"productId":"prod-001","rating":5,"title":"Great fit","body":"Arrived fast and holds up well.","authorDisplayName":"Alex"}'
@@ -83,13 +89,13 @@ Open Reviews Studio at `http://localhost:4421`.
 
 Docker Compose starts Reviews Studio in interactive sample mode by default because `REVIEWS_API_URL` is unset. In sample mode, Studio serves an in-memory sample store (`pk_sample_fieldwork`) and does not read from or write to your local PostgreSQL instance. The Reviews API at `http://127.0.0.1:3000` is connected to PostgreSQL 18 (`:5442`) immediately.
 
-To switch Studio to a live local tenant, run Studio against a loopback or HTTPS API origin alongside Console OIDC (`CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_AUDIENCE`) or Shopify session auth (`SHOPIFY_API_KEY`):
+Run `./scripts/demo-live.sh` to exercise a real live end-to-end API and PostgreSQL 18 flow in one command without configuring Studio OIDC or Shopify auth. For a larger synthetic smoke run against the migrated database (150 imported reviews, Checkout CRO holdout lift, and XML syndication feeds), run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm pilot:smoke`.
+
+Studio remains in sample mode until you point it at a loopback or HTTPS API origin alongside Console OIDC (`CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_AUDIENCE`) or Shopify session auth (`SHOPIFY_API_KEY`):
 
 ```sh
 REVIEWS_API_URL=http://127.0.0.1:3000 PORT=4421 pnpm start:admin
 ```
-
-To exercise a provisioned tenant directly against the migrated local database without OIDC, run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm pilot:smoke` or call the Reviews API on `http://127.0.0.1:3000`.
 
 ### Run natively with Node 24
 
