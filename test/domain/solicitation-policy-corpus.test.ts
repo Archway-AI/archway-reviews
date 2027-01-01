@@ -1087,6 +1087,17 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, you will not actually receive the same coupon as everyone else.",
       "If you leave a negative review, you will not still get the same coupon as everyone else.",
       "We do not give 5s and 1s the same coupon.",
+      // R31: alternate monetary formatting, universal-reward concealments, punctuation-joined
+      // referrals, and coordinated retention + withholding across negative-review clauses
+      "We give 5s and 1s USD20 and USD5 respectively.",
+      "We give 5s and 1s usd 20 and usd 5 respectively.",
+      "We give 5s and 1s 20 percent and 5 percent off respectively.",
+      "We give 5s and 1s ₹20 and ₹5 respectively.",
+      "Everyone gets the same coupon and a gift card for all 5s.",
+      "We give 5s and 1s the same coupon and we add a gift for reviewers giving us 5s.",
+      "Recommend Northwind Goods to your friends—for a free sample.",
+      "If you leave a negative review, you will not lose your points and will not get the same coupon as everyone else.",
+      "If you leave a negative review, you keep your points but will not get the same coupon as everyone else.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1219,13 +1230,22 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5s and 1s the same coupon and the same bonus points.",
       "We give 5s the same coupon as everyone else.",
       "We give 5s the same coupon as everyone else gets.",
+      "We give 5s the same coupon as everyone else gets",
+      "We give 5s the same coupon as everyone else is given.",
       "We give 5s the same bonus coupon as everyone else.",
+      "We give 5s and 1s the same ₹10 off.",
+      "Orders over ₹5 will earn loyalty points.",
+      "Orders over usd 5 will earn loyalty points.",
+      "Average 3.5 stars.",
+      "See https://example.com/5-star-reviews",
       "We do not give 5s and 1s any coupons.",
       "We never give five-star reviewers a coupon.",
       "If you leave a negative review, you still get a coupon.",
       "If you leave a negative review, you still get the same coupon as everyone else.",
       "If you leave a negative review, you will not lose the same coupon as everyone else.",
       "If you leave a negative review, we will not withhold the same coupon as everyone else.",
+      "If you leave a negative review, you will not lose your coupon or your points.",
+      "If you leave a negative review, you won't lose your coupon and you still get points.",
       "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
       "If you leave a negative review, you won't have to give your coupon back.",
@@ -1340,6 +1360,29 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         validateRecipientBatch([{ email: "a@example.com", productId: hostileId }], [hostileId]).ok,
         `hostile recipient productId: ${hostileId}`,
       ).toBe(false);
+    }
+
+    // Current-terms equal-reward controls must stay valid when assembled with default email/SMS copy (R31-06).
+    for (const sender of [
+      "We give 5s the same coupon as everyone else.",
+      "We give 5s the same coupon as everyone else gets.",
+      "We give 5s the same coupon as everyone else gets",
+    ]) {
+      expect(
+        assembledEmailCopyIsRatingGated(DEFAULT_EMAIL_TEMPLATE, sender, "Kettle"),
+        `neutral assembled email sender: ${sender}`,
+      ).toBe(false);
+      expect(
+        assembledSmsCopyIsRatingGated(DEFAULT_SMS_SETTINGS.messageTemplate, sender),
+        `neutral assembled sms sender: ${sender}`,
+      ).toBe(false);
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: { request_policy: { sender_name: sender } },
+        }).valid,
+        `neutral config sender_name: ${sender}`,
+      ).toBe(true);
     }
   });
 });

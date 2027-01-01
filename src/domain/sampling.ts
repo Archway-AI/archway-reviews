@@ -126,7 +126,7 @@ const BALANCED_NEUTRAL_PHRASE =
  * statements and full-scale ranges.
  */
 const NOT_NEUTRAL: readonly RegExp[] = [
-  /(?<!\d\s*[-–—]\s*)\b(?:5|five)[- ]?stars?\b/,
+  /(?<!\d\s*[-–—]\s*|\d[.,])\b(?:5|five)[- ]?stars?\b/,
   /\b(?:positive|favou?rable|good|great|glowing|excellent|outstanding|superb|brilliant|phenomenal|exceptional|remarkable|terrific|marvelou?s|splendid|superior|stellar|amazing|awesome|wonderful|fantastic|perfect|flattering|best|top|high|higher|better)(?:\s+|[-–—])(?:(?!(?:or|and|nor|but|not|negative|unfavou?rable|bad|poor|low|critical|neutral|mixed)\b)\w+(?:\s+|[-–—])){0,2}(?:reviews?|ratings?|feedback|stars?|scores?|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|praise)\b/,
   /\b(?:(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless)|(?<!\b(?:do\s+not|does\s+not|did\s+not|will\s+not|would\s+not|need\s+not|not|never|no)\s+)(?:must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to))\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love|praise|endorse)\b/,
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
@@ -136,23 +136,32 @@ const NON_PRODUCT_NOUN =
   "(?:shipping(?:\\s+upgrades?)?|delivery(?:\\s+upgrades?)?|postage|freight|handling|packaging|returns?|exchanges?(?!\\s+for\\b)|support|services?|consultations?|appointments?|sessions?|advice|coaching|fitting|quotes?|estimates?|guides?|manuals?|downloads?|updates?|trials?|access|accounts?|memberships?|subscriptions?|plans?|registrations?|newsletters?|setup|set[- ]?up|installations?|assembly|onboarding|training|repairs?|maintenance|cleaning|sizing|resizing|tailoring|tuning|calibration|upgrades?|warrant(?:y|ies)|protection\\s+plans?|insurance|tracking|engraving|monogramming|alterations?|gift[- ]?wrap(?:ping)?|gift[- ]?receipts?|gift[- ]?messages?|gift[- ]?notes?|gift[- ]?cards?|gift[- ]?certificates?|gift[- ]?boxes?|gift[- ]?bags?|demos?|tutorials?|webinars?|e[- ]?books?|coupons?|vouchers?|discounts?|promo\\s*codes?|discount\\s*codes?|store\\s+credits?|points?|credits?)";
 const NON_PRODUCT_MOD_WORD =
   "(?!(?:product|products|item|items|sample|samples|goods|unit|units|set|sets|kit|kits|pack|packs|bottle|bottles|box|boxes|bag|bags|mug|mugs|merch|merchandise|order|orders|package|packages|received|receive|got|get|gave|give|given|sent|send|shipped|ship|mailed|mail|provided|provide|supplied|supply|furnished|furnish|gifted|gift|offered|offer|paid|pay|bought|buy|purchased|purchase|not|no|never|without|but|and|or|if|when|that|which|who|for|to|of|in|on|with|from|by|as|was|were|is|are|has|have|had|did|do|does|will|would|can|cannot|reviewer|reviewers|customer|customers|buyer|buyers|shopper|shoppers|i|we|you|they|he|she|it|this|these|those|the|a|an|my|our|your|their)\\b)[\\w'-]+";
-const NON_PRODUCT_MOD = `(?:${NON_PRODUCT_MOD_WORD}(?:,\\s+(?:and\\s+)?|\\s+and\\s+|\\s+)){0,3}`;
+const NON_PRODUCT_MOD = `(?:${NON_PRODUCT_MOD_WORD}(?:,\\s+(?:and\\s+)?|\\s+and\\s+|\\s+)){0,8}`;
 const NON_PRODUCT_BENEFIT_PHRASE = new RegExp(
   `\\b(?:(?:free|complimentary|gifted|no[- ]cost)\\s+${NON_PRODUCT_MOD}${NON_PRODUCT_NOUN}|${NON_PRODUCT_MOD}${NON_PRODUCT_NOUN}\\s+(?:for\\s+free|free(?:\\s+of\\s+charge)?|at\\s+no\\s+(?:cost|charge))|sample\\s+(?:code|data|text|csv|file|size|rate|question)|for\\s+example)\\b`,
   "g",
 );
-const NONZERO_CURRENCY_NUM = "(?:[1-9]\\d*(?:[.,]\\d+)?|0[.,]\\d*[1-9]\\d*)";
-const SPELLED_AMOUNT_NUM =
-  "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty(?:[- ]?five)?|thirty|forty|fifty|hundred)";
-const PAYMENT_AMOUNT_OR_PRICE = `(?:(?:a|an|about|around|over|only|just)\\s+)?(?:[$€£¥]\\s*${NONZERO_CURRENCY_NUM}(?:\\s+(?:fee|charge|price|cost))?|(?:${NONZERO_CURRENCY_NUM}|${SPELLED_AMOUNT_NUM})\\s*(?:dollars?|euros?|pounds?|bucks?|cents?|usd|eur|gbp|cad|aud)(?:\\s+(?:fee|charge|price|cost))?|(?:reduced|discounted|partial|half|full|retail|regular|normal|small|nominal|modest|handling)\\s+(?:price|fee|cost|amount|charge|rate)|(?:price|fee|cost|charge)|full\\s+price|retail(?:\\s+price)?|out\\s+of\\s+pocket|for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|unit|set|kit|pack|bottle|box|bag|goods|merch(?:andise)?)))`;
+const NONZERO_CURRENCY_NUM = "(?:[1-9]\\d*(?:[.,]\\d+)?|0[.,]\\d*[1-9]\\d*)(?![\\d.,])";
+const SAMPLING_ISO_CURRENCY =
+  "(?:usd|eur|gbp|cad|aud|nzd|jpy|chf|sek|nok|dkk|pln|mxn|brl|inr|sgd|hkd|krw|zar)";
+const SPELLED_NUMBER_WORD =
+  "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)";
+const SPELLED_AMOUNT_NUM = `(?:${SPELLED_NUMBER_WORD}(?:[\\s-]+(?:and\\s+)?${SPELLED_NUMBER_WORD}){0,4})`;
+const PAYMENT_CURRENCY_UNIT = `(?:dollars?|euros?|pounds?|bucks?|cents?|rupees?|yen|won|pesos?|francs?|${SAMPLING_ISO_CURRENCY})`;
+const PAYMENT_AMOUNT_OR_PRICE = `(?:(?:a|an|about|around|over|only|just)\\s+)?(?:(?:\\p{Sc}|\\b${SAMPLING_ISO_CURRENCY})\\s*${NONZERO_CURRENCY_NUM}(?:\\s+(?:fee|charge|price|cost))?|(?:${NONZERO_CURRENCY_NUM}|\\b${SPELLED_AMOUNT_NUM})\\s*${PAYMENT_CURRENCY_UNIT}\\b(?:\\s+(?:fee|charge|price|cost))?|(?:reduced|discounted|partial|half|full|retail|regular|normal|small|nominal|modest|handling)\\s+(?:price|fee|cost|amount|charge|rate)|(?:price|fee|cost|charge)|full\\s+price|retail(?:\\s+price)?|out\\s+of\\s+pocket|for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|unit|set|kit|pack|bottle|box|bag|goods|merch(?:andise)?)))`;
 const NEGATED_FREE_PRODUCT_RE = new RegExp(
   `\\b(?:not|never|cannot)(?:\\s+|,\\s+)(?!(?:required|asked|expected|told|pressured|obligated|forced|need|have|having)\\s+to\\s+(?:leave|write|post|submit|rate|recommend|return|pay|buy|purchase)\\b)(?:(?!(?:but|although|though|however)\\b)[\\w'.,-]+\\s+){0,8}(?:free|complimentary|gifted|samples?|no[- ]cost|no\\s+charge)\\b` +
+    `|\\b(?:not|never|cannot)(?:\\s+|,\\s+)(?:(?:ever|yet|actually|really|truly|already)\\s+){0,2}(?:been\\s+|being\\s+)?(?:receive|received|get|got|gotten|accept|accepted|obtain|obtained|deliver|delivered|send|sent|ship|shipped|mail|mailed|give|given|provide|provided|supply|supplied|keep|kept)\\s+(?:it|them|this|that|one|anything|any(?=$|[.,;!?])|the\\s+(?:product|item|sample|gift|mug|order|package))\\b` +
     `|\\bno\\s+(?:free|complimentary|gifted)\\s+(?:products?|items?|samples?|gifts?)\\b` +
     `|\\b(?:free|complimentary|gifted)\\s+(?:[\\w'-]+\\s+){0,2}(?:products?|items?|samples?|gifts?)\\s+(?:(?:has|have|had|was|were|is|are|will|would)\\s+not|never)\\b` +
     `|\\b(?:declined|refused|turned\\s+down|rejected)\\s+(?:the\\s+|a\\s+|this\\s+)?(?:free|complimentary|gifted)?\\s*(?:product|item|sample|gift)\\b` +
-    `|(?<!\\b(?:not|never|cannot|without)\\s+(?:ever\\s+|actually\\s+|really\\s+|have\\s+to\\s+|need\\s+to\\s+|having\\s+to\\s+)?)\\b(?:(?:paid|pay|pays|paying|spent|spend|spends|spending|charged)\\s+(?:${PAYMENT_AMOUNT_OR_PRICE}(?:\\s+for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|unit|goods|merch(?:andise)?)))?)|(?:bought|purchased)\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|unit|goods|merch(?:andise)?))\\s+(?:for\\s+${PAYMENT_AMOUNT_OR_PRICE}|at\\s+(?:full|retail|regular|discounted|half)\\s+price)|cost(?:s|ing)?\\s+(?:(?:them|him|her|me|us|the\\s+reviewer)\\s+)?(?:[$€£¥]\\s*${NONZERO_CURRENCY_NUM}|(?:${NONZERO_CURRENCY_NUM}|${SPELLED_AMOUNT_NUM})\\s*(?:dollars?|euros?|pounds?|bucks?|cents?|usd|eur|gbp|cad|aud)))(?!\\s+(?:for\\s+)?(?:[\\w'-]+\\s+){0,2}(?:__non_product__|shipping|delivery|postage|tax|taxes)\\b)`,
+    `|(?<!\\b(?:not|never|cannot|without)\\s+(?:ever\\s+|actually\\s+|really\\s+|have\\s+to\\s+|need\\s+to\\s+|having\\s+to\\s+)?)\\b(?:(?:paid|pay|pays|paying|spent|spend|spends|spending|charged)\\s+(?:${PAYMENT_AMOUNT_OR_PRICE}(?:\\s+for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|unit|goods|merch(?:andise)?)))?)|(?:bought|purchased)\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|unit|goods|merch(?:andise)?))\\s+(?:for\\s+${PAYMENT_AMOUNT_OR_PRICE}|at\\s+(?:full|retail|regular|discounted|half)\\s+price)|cost(?:s|ing)?\\s+(?:(?:them|him|her|me|us|the\\s+reviewer)\\s+)?(?:(?:\\p{Sc}|\\b${SAMPLING_ISO_CURRENCY})\\s*${NONZERO_CURRENCY_NUM}|(?:${NONZERO_CURRENCY_NUM}|\\b${SPELLED_AMOUNT_NUM})\\s*${PAYMENT_CURRENCY_UNIT}\\b))(?!\\s+(?:for\\s+)?(?:[\\w'-]+\\s+){0,4}(?:__non_product__|shipping|delivery|postage|tax|taxes)\\b)`,
   "u",
 );
+const OFFERED_ONLY_PROP_RE =
+  /\boffered\b[^.!?]*\b(?:free|complimentary|gifted|samples?|no[- ]cost|no\s+charge)\b/;
+const ACTUAL_RECEIPT_VERB_RE =
+  /\b(?:received|got|accepted|given|sent|shipped|provided|supplied|delivered|mailed|kept|gifted)\b/;
 const NEGATED_OR_PAID_CUE_RE =
   /\b(?:not|never|cannot|no|declined|refused|turned|rejected|paid|pay|pays|paying|spent|spend|spends|spending|charged|bought|purchased|cost|costs|costing)\b/;
 const FREE_PRODUCT_DISCLOSURE_RE =
@@ -166,6 +175,12 @@ function hasValidFreeProductDisclosure(normalizedLower: string): boolean {
     scrubbedProps.some(
       (prop) => NEGATED_OR_PAID_CUE_RE.test(prop) && NEGATED_FREE_PRODUCT_RE.test(prop),
     )
+  ) {
+    return false;
+  }
+  if (
+    scrubbedProps.some((prop) => OFFERED_ONLY_PROP_RE.test(prop)) &&
+    !ACTUAL_RECEIPT_VERB_RE.test(normalizedLower)
   ) {
     return false;
   }

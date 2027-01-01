@@ -213,6 +213,11 @@ describe("disclosure neutrality lint", () => {
     expect(
       samplingDisclosureProblem("The reviewer received free tracked and insured shipping."),
     ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received free fully tracked and fully insured shipping.",
+      ),
+    ).toBe("missing_free_product");
     expect(samplingDisclosureProblem("The reviewer received a consultation at no cost.")).toBe(
       "missing_free_product",
     );
@@ -252,6 +257,26 @@ describe("disclosure neutrality lint", () => {
       samplingDisclosureProblem("The reviewer was offered a free sample, which cost $5."),
     ).toBe("missing_free_product");
     expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample, but never received it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample but paid USD 5 for it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample but paid thirteen dollars for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample but paid $15 for it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer was offered a free sample but paid $5.00 for it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("Recommend Northwind Goods to your friends—for a free sample."),
+    ).not.toBeNull();
+    expect(
       samplingDisclosureProblem("Free sample. You do not need to leave a 5-star review."),
     ).toBeNull();
     expect(samplingDisclosureProblem("Free sample. We do not require a 5-star review.")).toBeNull();
@@ -279,6 +304,17 @@ describe("disclosure neutrality lint", () => {
       samplingDisclosureProblem("The reviewer received a free sample and did not pay for it."),
     ).toBeNull();
     expect(samplingDisclosureProblem("The reviewer received a free sample worth $25.")).toBeNull();
+    expect(
+      samplingDisclosureProblem("The reviewer received a free sample and paid $15 for shipping."),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem("The reviewer received a free sample and paid $5.00 for shipping."),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "I received a free sample, but I did not receive free fully tracked and fully insured shipping.",
+      ),
+    ).toBeNull();
   });
 });
 
