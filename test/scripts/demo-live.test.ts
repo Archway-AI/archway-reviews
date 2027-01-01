@@ -1,8 +1,17 @@
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -43,6 +52,40 @@ async function readBody(req: IncomingMessage): Promise<string> {
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
+}
+
+function findExecutable(name: string): string {
+  for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // continue searching PATH
+    }
+  }
+  throw new Error(`Required executable not found on PATH: ${name}`);
+}
+
+function createJqOnlyBinDir(baseDir: string): string {
+  const binDir = join(baseDir, "jq-only-bin");
+  mkdirSync(binDir, { recursive: true });
+  for (const tool of [
+    "bash",
+    "cat",
+    "curl",
+    "date",
+    "dirname",
+    "grep",
+    "jq",
+    "mktemp",
+    "rm",
+    "tail",
+    "tr",
+  ]) {
+    symlinkSync(findExecutable(tool), join(binDir, tool));
+  }
+  return binDir;
 }
 
 describe("scripts/demo-live.sh", () => {
@@ -364,5 +407,125 @@ describe("scripts/demo-live.sh", () => {
     expect(res.stdout).toContain("44444444-4444-4444-8444-444444444444");
     expect(res.stdout).not.toContain("Live local demo succeeded.");
     expect(res.stdout).not.toContain("reviewIdFound");
+  });
+
+  it("fails closed in the jq fallback path when a published review is absent from GET read-back", async () => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        sendJson(res, 200, { ok: true, db: "ok" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/pk_jq_missing_key_1234/reviews") {
+        sendJson(res, 201, {
+          reviewId: "55555555-5555-4555-8555-555555555555",
+          state: "published",
+        });
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/pk_jq_missing_key_1234/products/prod-001/reviews"
+      ) {
+        sendJson(res, 200, {
+          reviews: [
+            {
+              id: "99999999-9999-4999-8999-999999999999",
+              productId: "prod-001",
+              rating: 5,
+            },
+          ],
+          summary: { count: 1, averageRating: 5 },
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "reviews-demo-jq-missing-"));
+    cleanupPaths.push(dir);
+    const binDir = createJqOnlyBinDir(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, "", "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--public-key",
+        "pk_jq_missing_key_1234",
+      ],
+      {
+        PATH: binDir,
+        HOME: dir,
+        TMPDIR: dir,
+      },
+    );
+    expect(res.code).not.toBe(0);
+    expect(res.stdout).not.toContain("Live local demo succeeded.");
+    expect(res.stdout).not.toContain("reviewIdFound");
+    expect(res.stderr).toContain("55555555-5555-4555-8555-555555555555");
+  });
+
+  it("succeeds in the jq fallback path when the published review is present in GET read-back", async () => {
+    const reviewId = "66666666-6666-4666-8666-666666666666";
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/readyz") {
+        sendJson(res, 200, { ok: true, db: "ok" });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/pk_jq_ok_key_1234/reviews") {
+        sendJson(res, 201, { reviewId, state: "published" });
+        return;
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/pk_jq_ok_key_1234/products/prod-001/reviews"
+      ) {
+        sendJson(res, 200, {
+          reviews: [{ id: reviewId, productId: "prod-001", rating: 5 }],
+          summary: { count: 1, averageRating: 5 },
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "not_found" });
+    });
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+
+    const dir = mkdtempSync(join(tmpdir(), "reviews-demo-jq-ok-"));
+    cleanupPaths.push(dir);
+    const binDir = createJqOnlyBinDir(dir);
+    const envFile = join(dir, ".env");
+    writeFileSync(envFile, "", "utf8");
+
+    const res = await runDemo(
+      [
+        "--env-file",
+        envFile,
+        "--api-url",
+        `http://127.0.0.1:${addr.port}`,
+        "--public-key",
+        "pk_jq_ok_key_1234",
+      ],
+      {
+        PATH: binDir,
+        HOME: dir,
+        TMPDIR: dir,
+      },
+    );
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Live local demo succeeded.");
+    expect(res.stdout).toContain('"reviewIdFound": true');
+    expect(res.stdout).toContain(reviewId);
   });
 });

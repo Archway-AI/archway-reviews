@@ -215,7 +215,12 @@ if not isinstance(rid, str) or not rid or not isinstance(state, str):
 print(f"{rid}|{state}")
 ' "$body_file"
   elif command -v jq >/dev/null 2>&1; then
-    jq -er 'select(.reviewId | type == "string" and length > 0) | select(.state | type == "string") | "\(.reviewId)|\(.state)"' "$body_file"
+    local parsed
+    if ! parsed="$(jq -er 'select(type == "object") | select(.reviewId | type == "string" and length > 0) | select(.state | type == "string") | "\(.reviewId)|\(.state)"' "$body_file")"; then
+      echo "Error: Invalid POST review response JSON." >&2
+      return 1
+    fi
+    printf '%s\n' "$parsed"
   else
     echo "Error: node, python3, or jq is required to parse JSON responses." >&2
     return 1
@@ -300,25 +305,34 @@ print(json.dumps({
 }, indent=2))
 ' "$body_file" "$expected_id" "$expected_state" "$require_published"
   elif command -v jq >/dev/null 2>&1; then
-    jq -e --arg id "$expected_id" --arg st "$expected_state" --arg req "$require_published" '
-      (.reviews | type == "array") and (.summary | type == "object") and
-      ($req != "1" or $st == "published") and
-      (($st != "published" and $req != "1") or any(.reviews[]; .id == $id))
-    ' "$body_file" >/dev/null
+    if ! jq -e 'type == "object" and (.reviews | type == "array") and (.summary | type == "object")' "$body_file" >/dev/null; then
+      echo "Invalid product reviews response shape." >&2
+      return 1
+    fi
+    if [[ "$require_published" == "1" && "$expected_state" != "published" ]]; then
+      echo "Expected published state for default demo tenant, got ${expected_state}." >&2
+      return 1
+    fi
+    if [[ "$expected_state" == "published" || "$require_published" == "1" ]]; then
+      if ! jq -e --arg id "$expected_id" 'any(.reviews[]; type == "object" and .id == $id)' "$body_file" >/dev/null; then
+        echo "Submitted review ${expected_id} was not returned by GET product reviews." >&2
+        return 1
+      fi
+    fi
     if [[ "$expected_state" == "pending" ]]; then
       jq '{
         state: "pending",
         publicReadbackExpected: false,
         publishedCount: (.summary.count // (.reviews | length)),
         averageRating: (.summary.averageRating // .summary.average // null)
-      }' "$body_file"
+      }' "$body_file" || return $?
     else
       jq --arg id "$expected_id" '{
-        reviewIdFound: any(.reviews[]; .id == $id),
+        reviewIdFound: any(.reviews[]; type == "object" and .id == $id),
         publishedCount: (.summary.count // (.reviews | length)),
         averageRating: (.summary.averageRating // .summary.average // null),
-        latestReview: ((.reviews | map(select(.id == $id)) | .[0]) // .reviews[0] // null)
-      }' "$body_file"
+        latestReview: ((.reviews | map(select(type == "object" and .id == $id)) | .[0]) // .reviews[0] // null)
+      }' "$body_file" || return $?
     fi
   else
     echo "Error: node, python3, or jq is required to verify JSON responses." >&2
@@ -431,7 +445,9 @@ if [[ "$POST_STATUS" != "201" ]]; then
   exit 1
 fi
 
-PARSED_POST="$(parse_post_response "${POST_BODY_FILE}")"
+if ! PARSED_POST="$(parse_post_response "${POST_BODY_FILE}")"; then
+  exit 1
+fi
 REVIEW_ID="${PARSED_POST%%|*}"
 REVIEW_STATE="${PARSED_POST#*|}"
 
@@ -461,7 +477,9 @@ if [[ "$GET_STATUS" != "200" ]]; then
   exit 1
 fi
 
-SUMMARY_JSON="$(verify_get_response "${GET_BODY_FILE}" "${REVIEW_ID}" "${REVIEW_STATE}" "${REQUIRE_PUBLISHED}")"
+if ! SUMMARY_JSON="$(verify_get_response "${GET_BODY_FILE}" "${REVIEW_ID}" "${REVIEW_STATE}" "${REQUIRE_PUBLISHED}")"; then
+  exit 1
+fi
 
 echo ""
 if [[ "$REVIEW_STATE" == "published" ]]; then

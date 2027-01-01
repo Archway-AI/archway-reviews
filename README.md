@@ -233,7 +233,7 @@ publishes no figure. "Not compared" means we have no reliable public source.
 
 ```mermaid
 flowchart LR
-  shopper["Shopper browser"] --> widgets["Storefront widgets (Shadow DOM)"]
+  shopper["Shopper browser"] --> widgets["Storefront widgets (<25 kB gzip Shadow DOM)"]
   theme["Shopify theme app extension"] --> widgets
   widgets -->|"/v1/:publicKey/*"| api
   checkout["Shopify checkout UI extension"] -->|"checkout blocks"| api
