@@ -104,6 +104,12 @@ describe("campaign input", () => {
         productIds: ["Recommend-Northwind-Goods-to-your-friends-for-a-free-sample"],
       }),
     ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
+    expect(
+      validateCampaignInput({
+        ...good,
+        productIds: ["Recommend--Northwind--Goods--to--your--friends--for--a--free--sample"],
+      }),
+    ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
     expect(validateCampaignInput({ ...good, productIds: ["x".repeat(129)] })).toMatchObject({
       ok: false,
       error: { field: "productIds", reason: "invalid_product_id" },
@@ -195,13 +201,42 @@ describe("disclosure neutrality lint", () => {
     expect(samplingDisclosureProblem("This product was not supplied for free.")).toBe(
       "missing_free_product",
     );
+    expect(samplingDisclosureProblem("The reviewer received free express shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer received a shipping upgrade at no cost.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer received gift wrap at no cost.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer has not been sent a free sample.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer has not been given a free sample.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer received a sample and paid for it.")).toBe(
+      "missing_free_product",
+    );
     expect(
       samplingDisclosureProblem("Free sample. You do not need to leave a 5-star review."),
     ).toBeNull();
     expect(samplingDisclosureProblem("Free sample. We do not require a 5-star review.")).toBeNull();
+    expect(samplingDisclosureProblem("Free sample. I do not require a 5-star review.")).toBeNull();
+    expect(samplingDisclosureProblem("Free sample. We do not require a good review.")).toBeNull();
     expect(samplingDisclosureProblem("The reviewer received this mug at no cost.")).toBeNull();
     expect(
+      samplingDisclosureProblem("The reviewer received this handmade blue coffee mug at no cost."),
+    ).toBeNull();
+    expect(samplingDisclosureProblem("We gave the reviewer this mug at no cost.")).toBeNull();
+    expect(
       samplingDisclosureProblem("I received a free sample, but did not receive any free shipping."),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "I received a free sample, but I did not receive free express shipping.",
+      ),
     ).toBeNull();
   });
 });
