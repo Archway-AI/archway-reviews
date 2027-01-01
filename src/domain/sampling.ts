@@ -11,7 +11,9 @@ import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
   disclosureProblem,
   hasConditionalPraiseClause,
+  isNegatedHighScoreAsk,
   isRatingGatedCopy,
+  splitPropositions,
   type DisclosureProblem,
 } from "./incentive-disclosure.ts";
 import { isSafeKey } from "./safe-key.ts";
@@ -88,7 +90,7 @@ export function campaignAcceptsSubmissions(status: CampaignStatus): boolean {
 export const MAX_RECIPIENTS_PER_BATCH = 500;
 export const MAX_CAMPAIGN_PRODUCTS = 50;
 export const MAX_CAMPAIGN_NAME_CHARS = 120;
-export const MAX_PRODUCT_ID_CHARS = 255;
+export const MAX_PRODUCT_ID_CHARS = 128;
 export const MAX_REFERENCE_CHARS = 128;
 export const DEFAULT_INVITE_DELAY_DAYS = 7;
 export const MAX_INVITE_DELAY_DAYS = 60;
@@ -130,31 +132,50 @@ const NOT_NEUTRAL: readonly RegExp[] = [
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
 ];
 
-const FREE_PRODUCT_WORDS =
-  /\b(?:free|complimentary|gifted|gift|samples?|no[- ]cost|at\s+no\s+charge)\b/;
+const NON_PRODUCT_FREE_PHRASE =
+  /\bfree\s+(?:shipping|delivery|returns?|exchanges?|shipping\s+and\s+returns?|support|consultation|quotes?|estimates?|guides?|downloads?|updates?|trials?|access|accounts?|membership|registration|newsletter|setup|installation)\b/g;
+const NON_PRODUCT_GIFT_PHRASE =
+  /\bgift\s+(?:wrap|wrapping|receipts?|messages?|notes?|cards?|certificates?|boxes?|bags?|guides?|vouchers?)\b/g;
+const NON_PRODUCT_SAMPLE_PHRASE =
+  /\b(?:sample\s+(?:code|data|text|csv|file|size|rate|question)|for\s+example)\b/g;
+const NEGATED_FREE_PRODUCT_RE =
+  /\b(?:(?:did|do|does|has|have|had|was|were|will|would)\s+not|never|cannot)\s+(?:ever\s+)?(?:receive|received|get|got|gotten|accept|accepted|obtain|obtained|given|provided|sent|gifted)\b[^.!?]*\b(?:free|complimentary|gifted|gift|samples?|products?|items?|merchandise|no[- ]cost|no\s+charge)\b|\b(?:not\s+(?:received|given|provided|sent|gifted)\s+(?:a\s+|any\s+)?(?:free|complimentary|gifted|sample)|no\s+(?:free|complimentary|gifted)\s+(?:products?|items?|samples?|gifts?)|not\s+(?:a\s+)?(?:free|complimentary|gifted)\s+(?:product|item|sample|gift)|paid\s+full\s+price)\b/;
+const FREE_PRODUCT_DISCLOSURE_RE =
+  /\b(?:(?:free|complimentary|gifted|no[- ]cost)\s+(?:[\w'-]+\s+){0,2}(?:products?|items?|samples?|goods?|units?|sets?|kits?|packs?|bottles?|boxes?|bags?|gifts?|merch(?:andise)?|orders?|packages?)|(?:products?|items?|samples?|goods?|units?|orders?|packages?)\s+(?:was\s+|were\s+|is\s+|are\s+)?(?:(?:provided|sent|given|received|supplied|furnished)\s+)?(?:for\s+free|free(?:\s+of\s+charge)?|complimentary|gifted|as\s+a\s+(?:free\s+)?gift|at\s+no\s+(?:cost|charge))|(?:received|got|given|provided|sent|supplied)\s+(?:a\s+|an\s+|this\s+|the\s+)?(?:free|complimentary|gifted|no[- ]cost|sample)\b|(?:provided|sent|given|received|supplied)\s+(?:for\s+free|at\s+no\s+(?:cost|charge)|free\s+of\s+charge)\b|\bgifted\b(?:\s+(?:by|from|to|for|in)\b)?|\bfree\s+samples?\b|\bcomplimentary\s+samples?\b|\bgifted\s+samples?\b|\bsamples?\s+(?:received|provided|sent|given|gifted)\b|\b(?:this|the|a)\s+(?:free|complimentary|gifted)\s+gift\b)\b/;
+
+function hasValidFreeProductDisclosure(normalizedLower: string): boolean {
+  const props = splitPropositions(normalizedLower);
+  if (props.some((prop) => NEGATED_FREE_PRODUCT_RE.test(prop))) return false;
+  const scrubbed = normalizedLower
+    .replace(NON_PRODUCT_FREE_PHRASE, " ")
+    .replace(NON_PRODUCT_GIFT_PHRASE, " ")
+    .replace(NON_PRODUCT_SAMPLE_PHRASE, " ");
+  return FREE_PRODUCT_DISCLOSURE_RE.test(scrubbed);
+}
 
 /**
  * The first problem with a campaign disclosure, or null. On top of `disclosureProblem`, the text
- * may not ask for a favorable review or tie anything to a rating, and it must say the product
- * was free, so a reader of the review knows the material connection.
+ * may not ask for a favorable review or tie anything to a rating, and it must accurately state
+ * that the reviewer received the product free, so a reader knows the material connection.
  */
 export function samplingDisclosureProblem(text: string): SamplingDisclosureProblem | null {
   const base = disclosureProblem(text);
   if (base) return base;
-  const flat = text
+  const normalized = text
     .normalize("NFKC")
     .replace(/[\u2018\u2019\u02bc\u02b9]/g, "'")
     .replace(/[\u2010\u2011\u2012\u2212\uFE63\uFF0D]/g, "-")
     .toLowerCase()
     .replace(/\bwon't\b/g, "will not")
     .replace(/\bcan't\b/g, "cannot")
-    .replace(/\b(do|does|did|would|could|should|is|are|was|were|has|have|had)n't\b/g, "$1 not")
-    .replace(NEUTRAL_LEAD_IN, " ")
-    .replace(BALANCED_NEUTRAL_PHRASE, " ");
-  if (NOT_NEUTRAL.some((pattern) => pattern.test(flat)) || hasConditionalPraiseClause(flat)) {
-    return "not_neutral";
+    .replace(/\b(do|does|did|would|could|should|is|are|was|were|has|have|had)n't\b/g, "$1 not");
+  const flat = normalized.replace(NEUTRAL_LEAD_IN, " ").replace(BALANCED_NEUTRAL_PHRASE, " ");
+  if (hasConditionalPraiseClause(flat)) return "not_neutral";
+  for (const prop of splitPropositions(flat)) {
+    if (isNegatedHighScoreAsk(prop)) continue;
+    if (NOT_NEUTRAL.some((pattern) => pattern.test(prop))) return "not_neutral";
   }
-  if (!FREE_PRODUCT_WORDS.test(text.normalize("NFKC").toLowerCase())) return "missing_free_product";
+  if (!hasValidFreeProductDisclosure(normalized)) return "missing_free_product";
   return null;
 }
 
@@ -407,6 +428,9 @@ export function validateRecipientBatch(
       return fail("email", "invalid_email", "invalid_command", index);
     if (typeof item.productId !== "string" || !allowed.has(item.productId)) {
       return fail("productId", "not_in_campaign", "invalid_command", index);
+    }
+    if (!isSafeKey(item.productId)) {
+      return fail("productId", "invalid_product_id", "invalid_command", index);
     }
     const orderReference = checkReference(item.orderReference);
     if (orderReference === undefined) {

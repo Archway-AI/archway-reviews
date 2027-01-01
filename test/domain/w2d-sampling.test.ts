@@ -98,6 +98,16 @@ describe("campaign input", () => {
     expect(
       validateCampaignInput({ ...good, productIds: ["rate-us-5-for-a-coupon"] }),
     ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
+    expect(
+      validateCampaignInput({
+        ...good,
+        productIds: ["Recommend-Northwind-Goods-to-your-friends-for-a-free-sample"],
+      }),
+    ).toMatchObject({ ok: false, error: { field: "productIds", reason: "invalid_product_id" } });
+    expect(validateCampaignInput({ ...good, productIds: ["x".repeat(129)] })).toMatchObject({
+      ok: false,
+      error: { field: "productIds", reason: "invalid_product_id" },
+    });
     expect(validateCampaignInput({ ...good, name: "We give 5s a coupon." })).toMatchObject({
       ok: false,
       error: { field: "name", reason: "rating_gated" },
@@ -158,6 +168,21 @@ describe("disclosure neutrality lint", () => {
 
   it("refuses text that does not say the product was free", () => {
     expect(samplingDisclosureProblem("Thanks for sharing your thoughts with us")).not.toBeNull();
+    expect(samplingDisclosureProblem("Your order qualifies for free shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("The reviewer did not receive any free product.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("Free gift wrapping included on every order.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("No free product was provided for this review.")).toBe(
+      "missing_free_product",
+    );
+    expect(
+      samplingDisclosureProblem("Free sample. You do not need to leave a 5-star review."),
+    ).toBeNull();
   });
 });
 
@@ -193,6 +218,9 @@ describe("recipient batches", () => {
     expect(
       validateRecipientBatch([{ email: "a@example.com", productId: "other" }], ["p1"]),
     ).toMatchObject({ ok: false, error: { field: "productId", reason: "not_in_campaign" } });
+    expect(
+      validateRecipientBatch([{ email: "a@example.com", productId: "Blue Mug" }], ["Blue Mug"]),
+    ).toMatchObject({ ok: false, error: { field: "productId", reason: "invalid_product_id" } });
     expect(
       validateRecipientBatch([{ email: "a@example.com", productId: "p1", rating: 5 }], ["p1"]),
     ).toMatchObject({ ok: false, error: { code: "unknown_field" } });

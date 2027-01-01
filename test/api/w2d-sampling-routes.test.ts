@@ -315,4 +315,36 @@ describe("public sampling link", () => {
     expect(html).not.toContain("gift card");
     expect(html).toContain("Your item");
   });
+
+  it("renders an actionable 409 unavailable page instead of a broken form when a historical productId is unsubmittable (R27-05)", async () => {
+    const { ReviewError } = await import("../../src/domain/errors.ts");
+    const handler = createPublicSamplingHandler({
+      sampling: {
+        loadSampleForm: async () => {
+          throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+        },
+        submitSample: async () => {
+          throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+        },
+      },
+    });
+    const getRes = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, { headers: { accept: "text/html" } }),
+    );
+    expect(getRes.status).toBe(409);
+    const html = await getRes.text();
+    expect(html).toContain("This sample review link is unavailable");
+    expect(html).toContain("contact the store for a replacement link");
+    expect(html).not.toContain("<form");
+
+    const postRes = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rating: 5, body: "Great item" }),
+      }),
+    );
+    expect(postRes.status).toBe(409);
+    expect(await postRes.json()).toEqual({ error: "illegal_transition" });
+  });
 });

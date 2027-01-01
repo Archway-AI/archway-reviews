@@ -35,6 +35,7 @@ import {
   type RecipientStatus,
   type SamplingValidation,
 } from "../domain/sampling.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { mintSamplingToken, verifySamplingToken } from "../domain/sampling-link.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
@@ -300,9 +301,12 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     return res;
   }
 
-  /** A link works only for an invited or submitted recipient of a running or finished campaign. */
+  /** A link works only for an invited or submitted recipient of a running or finished campaign with a submittable product id. */
   function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
     if (!context || context.productId !== productId) throw new ReviewError("not_found");
+    if (!isSafeKey(context.productId)) {
+      throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+    }
     if (context.status !== "invited" && context.status !== "submitted") {
       throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
     }
@@ -342,6 +346,18 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         claimed.claimToken,
       );
       if (!recipient) return "stale" as const;
+      if (!isSafeKey(recipient.productId)) {
+        await store.markInviteFailed(
+          db,
+          tenantId,
+          recipient.id,
+          "invalid_product_id",
+          null,
+          now,
+          claimed.claimToken,
+        );
+        return "failed" as const;
+      }
       let email: string;
       try {
         email = decryptTenantText(

@@ -262,6 +262,63 @@ describe("sampling invitations", () => {
     const form = await sampling.loadSampleForm(token);
     expect(form.disclosureText).toBe(FREE_PRODUCT_DISCLOSURE_TEXT);
   });
+
+  it("refuses to dispatch or accept historical unsubmittable productIds (R27-05)", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    const [badShipped, badInvited] = await enrollAndShip(sampling, tenantId, campaign.id, [
+      "bad-shipped@example.com",
+      "bad-invited@example.com",
+    ]);
+    const legacyBadProductId = "Blue Mug";
+    await w.pool.query(
+      "update sampling_recipient set product_id = $2 where tenant_id = $1 and id = $3",
+      [tenantId, legacyBadProductId, badShipped!.id],
+    );
+    await w.pool.query(
+      "update sampling_recipient set product_id = $2, status = 'invited', invited_at = $4 where tenant_id = $1 and id = $3",
+      [tenantId, "x".repeat(129), badInvited!.id, w.clock.now()],
+    );
+
+    // Due historical row with an invalid productId fails permanently with zero mail sent.
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({
+      claimed: 1,
+      invited: 0,
+      failed: 1,
+    });
+    expect(mail.sent).toHaveLength(0);
+    const { rows: failedRows } = await w.pool.query<{
+      last_invite_error: string | null;
+      invite_due_at: Date | null;
+    }>(
+      "select last_invite_error, invite_due_at from sampling_recipient where tenant_id = $1 and id = $2",
+      [tenantId, badShipped!.id],
+    );
+    expect(failedRows[0]).toEqual({ last_invite_error: "invalid_product_id", invite_due_at: null });
+
+    // Pre-existing signed token for a 129-char historical productId rejects on both form load and submit.
+    const longToken = mintSamplingToken(
+      keyring,
+      {
+        tenantId,
+        campaignId: campaign.id,
+        recipientId: badInvited!.id,
+        productId: "x".repeat(129),
+      },
+      Math.floor(w.clock.now().getTime() / 1000),
+    );
+    await expect(sampling.loadSampleForm(longToken)).rejects.toMatchObject({
+      code: "illegal_transition",
+      detail: { reason: "invalid_product_id" },
+    });
+    await expect(
+      sampling.submitSample(longToken, { rating: 5, body: "Great item" }),
+    ).rejects.toMatchObject({
+      code: "illegal_transition",
+      detail: { reason: "invalid_product_id" },
+    });
+  });
 });
 
 describe("sampling submissions", () => {

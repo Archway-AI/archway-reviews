@@ -33,9 +33,15 @@ export function unavailableReviewLink(
         : status === 409
           ? "This review is closed"
           : "This link is unavailable";
+  const reason =
+    typeof error.detail === "object" && error.detail !== null && "reason" in error.detail
+      ? error.detail.reason
+      : undefined;
   const hint =
     kind === "sample"
-      ? "The campaign no longer accepts reviews from this link."
+      ? reason === "invalid_product_id"
+        ? "This review link is no longer valid for submission. Please contact the store for a replacement link."
+        : "The campaign no longer accepts reviews from this link."
       : "Open the newest review request email and try its link.";
   return new Response(
     `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${heading}</title><style>${style}</style><main><h1>${heading}</h1><p>${hint}</p></main></html>`,
