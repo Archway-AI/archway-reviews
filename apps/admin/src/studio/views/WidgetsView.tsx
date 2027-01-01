@@ -1363,6 +1363,16 @@ function DisplayTab(props: {
             ]}
             onValueChange={(value) => setEmptyReviews(value === "empty")}
           />
+          <p
+            role="status"
+            aria-label="Review preview"
+            aria-atomic="true"
+            className={emptyExample ? "w-full text-sm text-ds-muted" : "sr-only"}
+          >
+            {emptyExample
+              ? "This example hides the review form, questions and floating tab. Choose Sample reviews to check your layout."
+              : "Showing sample reviews."}
+          </p>
         </div>
       ) : null}
       <WidgetPreview
@@ -1456,7 +1466,7 @@ function DisplayTab(props: {
           <>
             {controls}
             {preview}
-            {surface === "reviews" ? (
+            {surface === "reviews" && !emptyExample ? (
               <p className="text-[13px] leading-[18px] text-ds-muted">
                 The newest reviews always come first, so every rating gets the same place.
               </p>

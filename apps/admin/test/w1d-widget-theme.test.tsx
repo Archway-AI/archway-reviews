@@ -22,11 +22,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function openWidgets(client: Partial<ReviewsAdminClient> = createSampleReviewsAdminClient()) {
+async function openWidgets(
+  client: Partial<ReviewsAdminClient> = createSampleReviewsAdminClient(),
+  tab: "theme" | "display" = "theme",
+) {
   const runtime = {
     ...runtimeFor(client),
     session: sampleStudioSession(),
-    location: { route: "widgets", tab: "theme", focus: false, embedded: false } as const,
+    location: { route: "widgets", tab, focus: false, embedded: false } as const,
   };
   const view = mount(<WidgetsView />, { runtime });
   mounted.push(view.unmount);
@@ -163,6 +166,38 @@ describe("Widgets theme customizer", () => {
       "cards",
     );
     expect(button(root, "Review changes").disabled).toBe(false);
+  });
+
+  it("explains the empty list once and hides the sort note until reviews return", async () => {
+    const root = await openWidgets(undefined, "display");
+    const example = () => root.querySelector<HTMLElement>('[aria-label="Review example"]')!;
+    const status = root.querySelector('[role="status"][aria-label="Review preview"]')!;
+    expect(status.textContent).toBe("Showing sample reviews.");
+    expect(root.textContent).toContain("The newest reviews always come first");
+    click(button(root, "Side by side"));
+    chooseOption(example(), "No published reviews");
+    expect(status.textContent).toContain("hides the review form, questions and floating tab");
+    expect(root.querySelectorAll('[role="status"][aria-label="Review preview"]')).toHaveLength(1);
+    expect(root.textContent).not.toContain("The newest reviews always come first");
+    chooseOption(example(), "Sample reviews");
+    expect(status.textContent).toBe("Showing sample reviews.");
+    expect(root.textContent).toContain("The newest reviews always come first");
+  });
+
+  it("limits the empty example to product reviews in Look", async () => {
+    const root = await openWidgets();
+    const surface = () => root.querySelector<HTMLElement>('[aria-label="Preview element"]')!;
+    const example = () => root.querySelector<HTMLElement>('[aria-label="Review example"]');
+    chooseOption(example()!, "No published reviews");
+    for (const name of ["Star rating", "Order status"]) {
+      chooseOption(surface(), name);
+      expect(example()).toBeNull();
+      expect(root.textContent).not.toContain("No published reviews yet.");
+      expect(root.querySelector('[aria-label="Review preview"]')).toBeNull();
+    }
+    chooseOption(surface(), "Product reviews");
+    expect(preview(root).textContent).toContain("No published reviews yet.");
+    expect(button(root, "Review changes").disabled).toBe(true);
   });
 
   it("switches between desktop, mobile and side by side", async () => {
