@@ -307,6 +307,9 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
   }, [navigate, consoleUrl, setupIncomplete, leave]);
 }
 
+const QUESTION_SEARCH_LIMIT = 50;
+const SEARCH_SCOPE = `Decided reviews, products and the latest ${QUESTION_SEARCH_LIMIT} questions`;
+
 async function searchRecords(
   client: ReviewsAdminClient,
   navigate: ReturnType<typeof useStudio>["navigate"],
@@ -316,7 +319,7 @@ async function searchRecords(
   const [reviews, products, questions] = await Promise.allSettled([
     client.listDecidedReviews({ search: needle, limit: 5 }),
     client.listProducts({ search: needle, limit: 5 }),
-    (questionsPage.current ??= client.listQaQueue({ state: "all", limit: 50 })),
+    (questionsPage.current ??= client.listQaQueue({ state: "all", limit: QUESTION_SEARCH_LIMIT })),
   ]);
 
   if (questions.status === "rejected") questionsPage.current = null;
@@ -508,9 +511,7 @@ export function CommandDialog(props: {
         </div>
         {needle ? (
           <p role="status" className="border-t border-ds-line px-4 py-2 text-xs text-ds-muted">
-            {found?.failed
-              ? "Some records could not be loaded."
-              : "Decided reviews, products and the latest 50 questions"}
+            {found?.failed ? "Some records could not be loaded." : SEARCH_SCOPE}
           </p>
         ) : null}
       </DialogContent>
@@ -808,7 +809,11 @@ function StudioFrame(props: {
           }
           theme={theme}
           email={resolveOperatorEmail(accessToken, consoleFrame)}
-          search={search}
+          search={{
+            label: "Search Reviews",
+            shortcut: "⌘K",
+            groups: [{ heading: SEARCH_SCOPE, onSearchApp: search }],
+          }}
           accountItems={
             signedIn ? [{ label: "Sign out", onSelect: () => leave(() => auth.signOut()) }] : []
           }

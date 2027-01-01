@@ -93,6 +93,7 @@ async function workspace(
   );
   await settle();
   return {
+    client,
     assign,
     discard,
     discardOther,
@@ -182,6 +183,35 @@ it.each([
   expect(discard).toHaveBeenCalledTimes(1);
   expect(assign).toHaveBeenCalledTimes(1);
   expect(assign).toHaveBeenCalledWith(destination);
+});
+
+it("states the question search limit with results, no matches and partial results", async () => {
+  const { client } = await workspace(false, null);
+  const questions = vi.spyOn(client, "listQaQueue");
+  click(document.querySelector('button[aria-label="Search Reviews"]')!);
+  await settle();
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Search Reviews"]')!;
+  const search = async (term: string) => {
+    setValue(input, term);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(document.body.textContent).toContain("latest 50 questions");
+  };
+  await search("kettle");
+  expect(questions).toHaveBeenCalledWith({ state: "all", limit: 50 });
+  const group = document.querySelector('[role="listbox"] [role="group"]')!;
+  const heading = document.getElementById(group.getAttribute("aria-labelledby")!);
+  expect(heading?.textContent).toContain("latest 50 questions");
+  expect(group.querySelector('[role="option"]')?.textContent).not.toContain("latest 50 questions");
+
+  await search("no-such-record-251");
+  expect(document.body.textContent).toContain("No results found.");
+  expect(document.querySelector('[role="listbox"] [role="option"]')).toBeNull();
+
+  questions.mockRejectedValueOnce(new Error("Questions unavailable"));
+  await search("reviews");
+  expect(document.body.textContent).toContain("Some records could not be loaded.");
 });
 
 it("returns directly when the editor is clean", async () => {

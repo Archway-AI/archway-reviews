@@ -4,6 +4,7 @@ import {
   type FrameAction,
   type FrameIconName,
   type FrameNavItem,
+  type GroupedSearch,
 } from "@archwayai/ui/frame";
 import { followFrameAddress, isSameTabClick, useLeaveDraft } from "./DraftGuard.tsx";
 import { ReviewAccessContext } from "./views/reviews/ReviewAccessGate.tsx";
@@ -80,7 +81,7 @@ export function ReviewsFrame(props: {
     onChange: (value: "light" | "dark" | "auto") => void;
   };
   readonly email: string | undefined;
-  readonly search: import("@archwayai/ui/frame").AppSearch["onSearchApp"];
+  readonly search: GroupedSearch;
   readonly accountItems: readonly FrameAction[];
   readonly children: ReactNode;
 }) {
@@ -184,7 +185,7 @@ export function ReviewsFrame(props: {
         ? { back: { label: props.focusBackLabel, href: href(location.route, location.tab) } }
         : {})}
       store={{ kind: "fixed", name: props.storeName ?? tenant.store.name, host: props.host }}
-      search={{ label: "Search Reviews", shortcut: "⌘K", onSearchApp: props.search }}
+      search={props.search}
       account={{
         theme: props.theme,
         ...(props.email ? { email: props.email } : {}),
