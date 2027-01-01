@@ -1463,6 +1463,7 @@ const LEGACY_POSTAL_PLACEHOLDERS = new Set([
   "address on file",
   "on file",
   "n/a",
+  "n a",
   "na",
   "tbd",
   "tba",
@@ -1473,10 +1474,88 @@ const LEGACY_POSTAL_PLACEHOLDERS = new Set([
   "placeholder",
   "not set",
   "not provided",
+  "not available",
+  "not applicable",
   "coming soon",
   "store address",
   "company address",
+  "business address",
+  "mailing address",
+  "postal address",
+  "physical address",
   "your address",
+  "your address here",
+  "address here",
+  "address pending",
+  "address not provided",
+  "address not set",
+  "address not available",
+  "address tbd",
+  "address tba",
+  "to be determined",
+  "to be announced",
+  "to be added",
+  "todo",
+  "fixme",
+]);
+
+/** Words that only form a placeholder when an entire numberless string consists solely of them. */
+const POSTAL_PLACEHOLDER_WORDS = new Set([
+  "address",
+  "postal",
+  "mailing",
+  "physical",
+  "street",
+  "store",
+  "shop",
+  "company",
+  "business",
+  "merchant",
+  "your",
+  "our",
+  "my",
+  "the",
+  "here",
+  "on",
+  "file",
+  "not",
+  "provided",
+  "available",
+  "applicable",
+  "set",
+  "specified",
+  "configured",
+  "entered",
+  "given",
+  "yet",
+  "none",
+  "null",
+  "unknown",
+  "pending",
+  "placeholder",
+  "coming",
+  "soon",
+  "tbd",
+  "tba",
+  "to",
+  "be",
+  "determined",
+  "announced",
+  "added",
+  "updated",
+  "n",
+  "a",
+  "na",
+  "enter",
+  "insert",
+  "add",
+  "put",
+  "todo",
+  "fixme",
+  "required",
+  "missing",
+  "omitted",
+  "redacted",
 ]);
 
 function isLegacyPostalPlaceholder(value: string): boolean {
@@ -1488,7 +1567,12 @@ function isLegacyPostalPlaceholder(value: string): boolean {
   if (!words) return true;
   if (LEGACY_POSTAL_PLACEHOLDERS.has(words)) return true;
   const compact = words.replace(/\s+/g, "");
-  return compact === "na" || compact === "tbd" || compact === "tba";
+  if (compact === "na" || compact === "tbd" || compact === "tba") return true;
+  if (!/\p{N}/u.test(words)) {
+    const tokens = words.split(" ");
+    if (tokens.every((token) => POSTAL_PLACEHOLDER_WORDS.has(token))) return true;
+  }
+  return false;
 }
 
 function isInvalidStoredPostalAddress(value: unknown): boolean {

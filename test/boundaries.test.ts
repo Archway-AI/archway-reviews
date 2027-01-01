@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   checkBoundaries,
+  checkOfflineCliGraph,
   checkRepoBrandCleanRoom,
   checkStudioCleanRoom,
   parseForbiddenBrands,
@@ -92,5 +93,33 @@ describe("boundaries:check", () => {
         (v) => `${v.file}: ${v.specifier}`,
       ),
     ).toEqual(["c.tsx: ../../../test/fixture.ts"]);
+  });
+
+  it("enforces transitive offline CLI zero-dependency isolation", () => {
+    const badCases = [
+      'import { x } from "../api/host-oauth.ts";\nexport const v = x;',
+      'import { x } from "../service/requests.ts";\nexport const v = x;',
+      'import { x } from "../store/db.ts";\nexport const v = x;',
+      'import { x } from "@archwayai/host-kit";\nexport const v = x;',
+      'import "../api/host-oauth.ts";',
+      'import "@archwayai/host-kit";',
+    ];
+    for (const helperBody of badCases) {
+      const files = new Map<string, string>([
+        ["src/cli/reviews-cli-main.ts", 'import "./helper.ts";'],
+        ["src/cli/helper.ts", helperBody],
+      ]);
+      expect(checkOfflineCliGraph(files).length, helperBody).toBeGreaterThan(0);
+    }
+
+    const cleanFiles = new Map<string, string>([
+      [
+        "src/cli/reviews-cli-main.ts",
+        'import { readFileSync } from "node:fs";\nimport { ok } from "../domain/ok.ts";\nexport async function lazy() { return import("./tenant-create.ts"); }\nexport { readFileSync, ok };',
+      ],
+      ["src/domain/ok.ts", "export const ok = true;"],
+      ["src/cli/tenant-create.ts", 'import "pg";'],
+    ]);
+    expect(checkOfflineCliGraph(cleanFiles)).toEqual([]);
   });
 });

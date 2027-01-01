@@ -27,7 +27,7 @@ function* sourceFiles(dir: string): Generator<string> {
   }
 }
 
-function specifiers(source: string): string[] {
+function staticSpecifiers(source: string): string[] {
   const found: string[] = [];
   for (const match of source.matchAll(
     /(?:^|\n)\s*(?:import|export)\b[^;'"]*?\bfrom\s*["']([^"']+)["']/g,
@@ -37,6 +37,11 @@ function specifiers(source: string): string[] {
   for (const match of source.matchAll(/(?:^|\n)\s*import\s*["']([^"']+)["']/g)) {
     found.push(match[1] as string);
   }
+  return found;
+}
+
+function specifiers(source: string): string[] {
+  const found = staticSpecifiers(source);
   for (const match of source.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) {
     found.push(match[1] as string);
   }
@@ -204,6 +209,92 @@ export function checkRepoBrandCleanRoom(
   return violations;
 }
 
+const OFFLINE_CLI_FORBIDDEN_LAYERS = new Set(["api", "service", "store"]);
+
+/**
+ * Pure transitive static import checker over an in-memory map of POSIX repo-relative file paths to
+ * source text. Used directly by unit tests and by `checkOfflineCliIsolation` on disk.
+ */
+export function checkOfflineCliGraph(
+  sources: ReadonlyMap<string, string>,
+  entryRel = "src/cli/reviews-cli-main.ts",
+): Violation[] {
+  const violations: Violation[] = [];
+  const visited = new Set<string>();
+  const queue: string[] = [entryRel];
+
+  while (queue.length > 0) {
+    const relPath = queue.shift() as string;
+    if (visited.has(relPath)) continue;
+    visited.add(relPath);
+    const source = sources.get(relPath);
+    if (source === undefined) continue;
+    for (const specifier of staticSpecifiers(source)) {
+      if (!specifier.startsWith(".")) {
+        if (!specifier.startsWith("node:")) {
+          violations.push({
+            file: relPath,
+            specifier,
+            rule: "offline CLI static graph may not import third-party packages",
+          });
+        }
+        continue;
+      }
+      const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
+        .split(sep)
+        .join("/");
+      const segments = targetRel.split("/");
+      if (segments[0] === "src" && segments[1] && OFFLINE_CLI_FORBIDDEN_LAYERS.has(segments[1])) {
+        violations.push({
+          file: relPath,
+          specifier,
+          rule: "offline CLI static graph may not import api, service, or store modules",
+        });
+        continue;
+      }
+      if (!visited.has(targetRel) && /\.(?:tsx?|mjs|cjs|js)$/.test(targetRel)) {
+        queue.push(targetRel);
+      }
+    }
+  }
+  return violations;
+}
+
+/**
+ * Walks the transitive static import graph rooted at `src/cli/reviews-cli-main.ts` so offline CLI
+ * commands (`migrate preview`, `config validate`, `pack verify`) stay free of third-party packages
+ * and api/service/store modules on bare Node without `node_modules`. Dynamic `import(...)` calls
+ * (such as `tenant-create.ts`) remain allowed.
+ */
+export function checkOfflineCliIsolation(
+  repoRoot: string,
+  entryRel = "src/cli/reviews-cli-main.ts",
+): Violation[] {
+  const sources = new Map<string, string>();
+  const queue: string[] = [entryRel];
+  while (queue.length > 0) {
+    const relPath = queue.shift() as string;
+    if (sources.has(relPath)) continue;
+    let source: string;
+    try {
+      source = readFileSync(join(repoRoot, relPath), "utf8");
+    } catch {
+      continue;
+    }
+    sources.set(relPath, source);
+    for (const specifier of staticSpecifiers(source)) {
+      if (!specifier.startsWith(".")) continue;
+      const targetRel = relative("/", resolve("/", dirname(relPath), specifier))
+        .split(sep)
+        .join("/");
+      if (!sources.has(targetRel) && /\.(?:tsx?|mjs|cjs|js)$/.test(targetRel)) {
+        queue.push(targetRel);
+      }
+    }
+  }
+  return checkOfflineCliGraph(sources, entryRel);
+}
+
 export function checkRepoHygiene(repoRoot: string): Violation[] {
   const violations: Violation[] = [];
 
@@ -301,32 +392,9 @@ export function checkRepoHygiene(repoRoot: string): Violation[] {
     }
   }
 
-  // 7. Offline CLI entrypoints must stay free of static api/service/store imports so commands like
-  //    `node src/cli/reviews-cli-main.ts migrate preview` run on bare Node without `pnpm install`.
-  for (const rel of [
-    "src/cli/reviews-cli.ts",
-    "src/cli/agent-pack.ts",
-    "src/cli/migrate-preview.ts",
-  ]) {
-    const full = join(repoRoot, rel);
-    const source = readFileSync(full, "utf8");
-    for (const match of source.matchAll(
-      /(?:^|\n)\s*(?:import|export)\b[^;'"]*?\bfrom\s*["']([^"']+)["']/g,
-    )) {
-      const specifier = match[1] as string;
-      if (
-        specifier.startsWith("../api/") ||
-        specifier.startsWith("../service/") ||
-        specifier.startsWith("../store/")
-      ) {
-        violations.push({
-          file: rel,
-          specifier,
-          rule: "offline CLI modules may not statically import api, service, or store modules",
-        });
-      }
-    }
-  }
+  // 7. Offline CLI static import graph must stay free of third-party packages and api/service/store
+  //    modules so commands like `node src/cli/reviews-cli-main.ts migrate preview` run without pnpm install.
+  violations.push(...checkOfflineCliIsolation(repoRoot));
 
   // 8. Customer Accounts UI extension solicitation guard must match src/domain/incentive-disclosure.ts
   //    byte-for-byte so server and extension copy guards can never drift apart.

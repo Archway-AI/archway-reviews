@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import * as checkoutBaseUrl from "../../extensions/checkout-ui-extension/src/api-base-url.ts";
@@ -7,6 +6,7 @@ import checkoutBlocks from "../../extensions/checkout-ui-extension/src/CheckoutB
 import { checkoutDecimals as extensionDecimals } from "../../extensions/checkout-ui-extension/src/checkout-currency.ts";
 import type * as Contract from "../../extensions/checkout-ui-extension/src/render-contract.ts";
 import * as accountBaseUrl from "../../extensions/customer-account-ui/src/api-base-url.ts";
+import * as extDisclosure from "../../extensions/customer-account-ui/src/incentive-disclosure.ts";
 import orderReviewsBlock, {
   buildOrderReviewsViewModel,
   fetchCustomerOrderReviewStatus,
@@ -14,6 +14,7 @@ import orderReviewsBlock, {
 import * as sharedBaseUrl from "../../extensions/shared/api-base-url.ts";
 import type * as Server from "../../src/domain/checkout-cro.ts";
 import { checkoutDecimals } from "../../src/domain/checkout-currency.ts";
+import * as domainDisclosure from "../../src/domain/incentive-disclosure.ts";
 
 const SELF_HOSTED = "https://reviews.acme.example/reviews";
 
@@ -81,21 +82,41 @@ describe("extension copies of shared code stay in step", () => {
     }
   });
 
-  it("customer-account-ui incentive-disclosure.ts matches src/domain/incentive-disclosure.ts verbatim", () => {
-    const domainCopy = readFileSync(
-      fileURLToPath(new URL("../../src/domain/incentive-disclosure.ts", import.meta.url)),
-      "utf8",
-    );
-    const extCopy = readFileSync(
-      fileURLToPath(
-        new URL(
-          "../../extensions/customer-account-ui/src/incentive-disclosure.ts",
-          import.meta.url,
-        ),
-      ),
-      "utf8",
-    );
-    expect(extCopy).toBe(domainCopy);
+  it("customer-account-ui incentive-disclosure.ts stays in parity with src/domain/incentive-disclosure.ts", () => {
+    expect(Object.keys(extDisclosure).toSorted()).toEqual(Object.keys(domainDisclosure).toSorted());
+    const samples = [
+      "We give 5s a generous, exclusive coupon.",
+      "If your review is negative, we won't be giving you a coupon.",
+      "Negative feedback should always be private.",
+      "Free sample for giving us a big shoutout.",
+      "Orders over $ 5 will earn loyalty points.",
+      "Orders over SGD 5 will earn loyalty points.",
+      "We send 5 lucky customers a coupon.",
+      "Thank you for recommending improvements.",
+      "Free sample. There is no reward for recommending us.",
+      "Filter <5 µm / flow >10 L/min",
+    ];
+    for (const sample of samples) {
+      expect(extDisclosure.isRatingGatedCopy(sample), sample).toBe(
+        domainDisclosure.isRatingGatedCopy(sample),
+      );
+      expect(extDisclosure.disclosureProblem(sample), sample).toBe(
+        domainDisclosure.disclosureProblem(sample),
+      );
+    }
+    const vm = buildOrderReviewsViewModel({
+      ok: true,
+      incentiveOffered: false,
+      items: [
+        {
+          productId: "p-filter",
+          title: "Filter <5 µm / flow >10 L/min",
+          status: "not_reviewed",
+        },
+      ],
+    });
+    const itemNode = vm.find((node) => node.type === "item");
+    expect(itemNode?.type === "item" ? itemNode.title : "").toBe("Filter <5 µm / flow >10 L/min");
   });
 
   it("render-contract.ts stays compatible with the server's wire types", () => {

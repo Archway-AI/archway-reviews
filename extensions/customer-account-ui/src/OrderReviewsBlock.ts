@@ -193,7 +193,7 @@ export async function fetchCustomerOrderReviewStatus({
 
 function plain(text: string): string {
   return text
-    .replace(/<[^>]*>/g, "")
+    .replace(/(?:<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?\/?>)/g, "")
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .slice(0, 200);

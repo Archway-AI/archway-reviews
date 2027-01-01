@@ -10,6 +10,7 @@ import { isSingleEmailAddress, normalizeEmail } from "./email-address.ts";
 import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
   disclosureProblem,
+  hasConditionalPraiseClause,
   type DisclosureProblem,
 } from "./incentive-disclosure.ts";
 
@@ -112,7 +113,7 @@ const NEUTRAL_LEAD_IN =
 
 /** Balanced sentiment alternatives and full-scale star ranges that are explicitly rating-neutral. */
 const BALANCED_NEUTRAL_PHRASE =
-  /\b(?:(?:from\s+)?(?:0|1|zero|one)\s*(?:[-–—/]|to)\s*(?:5|five)\s*stars?|(?:if|when|whether)\s+(?:your\s+)?(?:reviews?|ratings?|scores?|feedback)(?:\s+(?:or|and)\s+(?:reviews?|ratings?|scores?|feedback))?\s+(?:is|are)\s+(?:(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high))|(?:(?:both|whether)\s+)?(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:(?:both|whether)\s+)?(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high)|(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?)\s+(?:(?:it|this|that|the\s+\w+)\s+)?or\s+(?:didn'?t|don'?t|wouldn'?t|not|hate|hated|dislike|disliked)(?:\s+(?:it|like\s+it|love\s+it))?)\b/gi;
+  /\b(?:(?:from\s+)?(?:0|1|zero|one)\s*(?:[-–—/]|to)\s*(?:5|five)\s*stars?|(?:if|when|whether)\s+(?:your\s+)?(?:reviews?|ratings?|scores?|feedback)(?:\s+(?:or|and)\s+(?:reviews?|ratings?|scores?|feedback))?\s+(?:is|are)\s+(?:(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high))|(?:(?:both|whether)\s+)?(?:positive|favou?rable|good|great|high)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:negative|unfavou?rable|bad|poor|low|critical)|(?:(?:both|whether)\s+)?(?:negative|unfavou?rable|bad|poor|low)(?:\s*,\s*(?:neutral|mixed|average))?\s*,?\s*(?:or|and|&|\/)\s+(?:positive|favou?rable|good|great|high)|(?:love|loved|like|liked|enjoy|enjoyed|recommend(?:ed)?)\s+(?:(?:it|this|that|the\s+\w+)\s+)?or\s+(?:didn'?t|did\s+not|don'?t|do\s+not|wouldn'?t|would\s+not|not|hate|hated|dislike|disliked)(?:\s+(?:it|like\s+it|love\s+it))?)\b/gi;
 
 /**
  * Sampling-specific conditionality beyond the shared `disclosureProblem` guard: forbids tying
@@ -123,8 +124,6 @@ const BALANCED_NEUTRAL_PHRASE =
 const NOT_NEUTRAL: readonly RegExp[] = [
   /(?<!\d\s*[-–—]\s*)\b(?:5|five)[- ]?stars?\b/,
   /\b(?:positive|favou?rable|good|great|glowing|excellent|outstanding|superb|brilliant|phenomenal|exceptional|remarkable|terrific|marvelou?s|splendid|superior|stellar|amazing|awesome|wonderful|fantastic|perfect|flattering|best|top|high|higher|better)(?:\s+|[-–—])(?:(?!(?:or|and|nor|but|not|negative|unfavou?rable|bad|poor|low|critical|neutral|mixed)\b)\w+(?:\s+|[-–—])){0,2}(?:reviews?|ratings?|feedback|stars?|scores?|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|praise)\b/,
-  /\b(?:for|in\s+exchange\s+for|in\s+return\s+for|to\s+(?:get|earn|receive|claim|unlock)|if\s+you\s+(?:leave|give|write|post|submit|share|send)(?:\s+us)?)\s+(?:(?:your|a|an|some|any|our)\s+)?(?:(?!(?:no|not|never|without|negative|bad|poor|low|critical|unfavou?rable|or|and|nor|but|if|when|whether)\b)\p{L}+(?:\s+|[-–—])){0,2}(?:praise|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|kudos|accolades?|raves?)\b/u,
-  /\b(?:for|in\s+exchange\s+for|in\s+return\s+for|by)\s+(?:(?:\p{L}{2,20}ly|really|truly|very)\s+)?(?:recommending|praising|endorsing|complimenting|applauding|promoting|hyping|raving\s+about|singing\s+(?:our|the)\s+praises|shouting\s+(?:us|it|this|our\s+\p{L}+|the\s+\p{L}+)\s+out)(?:\s+(?:us|it|this|that|them|(?:our|the|this|that)\s+\p{L}+))?\b(?![\s,]+(?:o|u|ou|or|oder|of)\s+(?:not|never|negative|bad|poor|low|critical|unfavou?rable))/u,
   /\b(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless|must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to)\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love|praise|endorse)\b/,
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
 ];
@@ -145,9 +144,14 @@ export function samplingDisclosureProblem(text: string): SamplingDisclosureProbl
     .replace(/[\u2018\u2019\u02bc\u02b9]/g, "'")
     .replace(/[\u2010\u2011\u2012\u2212\uFE63\uFF0D]/g, "-")
     .toLowerCase()
+    .replace(/\bwon't\b/g, "will not")
+    .replace(/\bcan't\b/g, "cannot")
+    .replace(/\b(do|does|did|would|could|should|is|are|was|were|has|have|had)n't\b/g, "$1 not")
     .replace(NEUTRAL_LEAD_IN, " ")
     .replace(BALANCED_NEUTRAL_PHRASE, " ");
-  if (NOT_NEUTRAL.some((pattern) => pattern.test(flat))) return "not_neutral";
+  if (NOT_NEUTRAL.some((pattern) => pattern.test(flat)) || hasConditionalPraiseClause(flat)) {
+    return "not_neutral";
+  }
   if (!FREE_PRODUCT_WORDS.test(text.normalize("NFKC").toLowerCase())) return "missing_free_product";
   return null;
 }

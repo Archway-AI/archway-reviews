@@ -616,6 +616,12 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "T.B.D.",
       "Not provided",
       "Not provided.",
+      "Address not provided",
+      "Not available",
+      "Not applicable",
+      "Address pending",
+      "Address on file (TBD)",
+      "Your address here",
       "Store address",
     ]) {
       expect(() =>
@@ -646,6 +652,12 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "T.B.D.",
       "Not provided",
       "Not provided.",
+      "Address not provided",
+      "Not available",
+      "Not applicable",
+      "Address pending",
+      "Address on file (TBD)",
+      "Your address here",
       null,
       "123",
       "   ",
@@ -869,6 +881,20 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Free sample for recommending us.",
       "Free sample in exchange for praising our store.",
       "Free sample for endorsing our product.",
+      // R22: punctuated adjective lists, progressive withholding, reverse when, adverbs/recipient-first diversion, gerund-action praise
+      "We give 5s a generous, exclusive coupon.",
+      "We give 5s a small, personal gift.",
+      "We give 5s a one-time, members-only coupon.",
+      "If your review is negative, we won't be giving you a coupon.",
+      "If you leave a negative review, we won't be sending you a coupon.",
+      "We won't send you a coupon when you leave a negative review.",
+      "Negative feedback should always be private.",
+      "Negative feedback should be kept strictly private.",
+      "Send us negative feedback privately.",
+      "Send our support team negative reviews.",
+      "Free sample for giving us a big shoutout.",
+      "Free sample in exchange for you recommending us.",
+      "Free sample for sharing a quick recommendation.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -931,6 +957,13 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Questions about your order? Email support@example.com or leave an honest review.",
       "We welcome all opinions. Please don't leave a review containing personal information.",
       "We welcome all reviews and follow up on negative reviews by email.",
+      "We send 5 lucky customers a coupon.",
+      "We send 5 randomly selected reviewers a coupon.",
+      "We send 5 customers a gift.",
+      "Thank you for recommending improvements.",
+      "Free sample. There is no reward for recommending us.",
+      "Free sample. We don't ask for any public endorsement.",
+      "Filter <5 µm / flow >10 L/min",
       "Free sample. We welcome positive and negative reviews.",
       "Free sample. Tell us whether you would recommend it or not.",
     ]) {
@@ -945,6 +978,9 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(itemNode?.type === "item" ? itemNode.title : "", `neutral ext title: ${neutral}`).toBe(
         neutral,
       );
+      if (neutral.startsWith("Free sample.")) {
+        expect(samplingDisclosureProblem(neutral), `neutral sampling: ${neutral}`).toBeNull();
+      }
     }
     for (const neutralSample of [
       "Free sample. We welcome positive and negative reviews.",
