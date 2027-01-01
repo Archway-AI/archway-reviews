@@ -8,8 +8,8 @@ import type { Column } from "./charts.tsx";
 
 export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
 
-/** In shadow mode a request counts as sent, but no customer gets it. */
-export const REQUESTS_HELD_BACK = "Shadow mode holds requests back";
+/** The Studio flag does not establish how the server handled a request. */
+export const SHADOW_REQUEST_NOTE = "This count does not confirm delivery.";
 
 export const RANGE_OPTIONS = [
   { value: "30d", label: "Last 30 days" },

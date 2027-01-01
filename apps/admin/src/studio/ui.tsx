@@ -78,11 +78,10 @@ export function ShadowModeBanner(props: { readonly active?: boolean | undefined 
       role="status"
       aria-label="Shadow mode"
       data-shadow-banner=""
-      className="mb-4 flex min-w-0 flex-wrap items-center gap-2.5 rounded-ds-md border border-ds-line bg-ds-subtle px-3.5 py-2 text-xs [overflow-wrap:anywhere]"
+      className={`flex min-w-0 flex-wrap items-center gap-2.5 rounded-ds-md border border-ds-line bg-ds-subtle px-3.5 py-2 text-xs [overflow-wrap:anywhere] ${session.embedded ? "mx-4 mt-4 sm:mx-6" : "mb-4"}`}
     >
       <Badge tone="warn" data-shadow-badge="" className="shrink-0 whitespace-nowrap">
-        <span aria-hidden="true" className="size-1.5 rounded-full bg-ds-warning" />
-        <span>Shadow</span>
+        Shadow
       </Badge>
       <span className="text-ds-muted">{SHADOW_MODE_DESCRIPTION}</span>
     </div>

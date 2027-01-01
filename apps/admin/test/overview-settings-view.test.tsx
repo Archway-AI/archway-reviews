@@ -199,11 +199,19 @@ describe("Overview", () => {
     expect(html).not.toContain("font-mono");
   });
 
-  it("says in shadow mode that requests are held back", () => {
+  it("distinguishes recorded requests from delivery in shadow mode", () => {
     const shadow = runtime({ session: { mode: "live", shadowMode: true } });
     const html = render(<OverviewView />, ready, shadow);
-    expect(html).toContain("Shadow mode holds requests back");
+    expect(html).toContain("Requests marked sent");
+    expect(html).toContain("This count does not confirm delivery.");
     expect(html).not.toContain("17 led to a review");
+    const noRequests: [string, unknown][] = [
+      ["getSetupStatus", status()],
+      ["getAnalytics:30d", { ...analytics, requests: { sent: 0, reviewed: 0, previousSent: 0 } }],
+    ];
+    expect(render(<OverviewView />, noRequests, shadow)).toContain(
+      "No requests marked sent in this period",
+    );
   });
 
   it("keeps the page when the server has no analytics yet", () => {

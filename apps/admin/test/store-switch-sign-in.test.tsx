@@ -127,6 +127,30 @@ function tab(oidc: typeof OIDC | Omit<typeof OIDC, "resource"> = OIDC) {
 }
 
 describe("Console opens Studio for another store than the tab is signed in for", () => {
+  it.each(["", "&store_id=unknown", `&store_id=${STORE_A}&store_id=${STORE_B}`])(
+    "asks for a store instead of adopting the last one on an incomplete organization link (%s)",
+    async (suffix) => {
+      const browser = tab();
+      await browser.signedInFor(STORE_A);
+      const page = await browser.open(`/reviews?org_id=another${suffix}`);
+      expect(
+        page.querySelector("[data-view], [data-sign-in], [data-sign-in-redirecting]"),
+      ).toBeNull();
+      expect(page.querySelector(`a[href="${CONSOLE}/stores"]`)?.textContent).toBe(
+        "Choose a store in Console",
+      );
+    },
+  );
+
+  it("opens a complete Console link for the current store without an extra prompt", async () => {
+    const browser = tab();
+    await browser.signedInFor(STORE_A);
+    const page = await browser.open(`/reviews?org_id=current&store_id=${STORE_A}`);
+    expect(page.querySelector("[data-view]")).not.toBeNull();
+    expect(page.querySelector("[data-auth-screen]")).toBeNull();
+    expect(browser.askedFor()).toBeNull();
+  });
+
   it("asks for that store and shows nothing of the old one meanwhile", async () => {
     const browser = tab();
     await browser.signedInFor(STORE_A);
@@ -135,7 +159,8 @@ describe("Console opens Studio for another store than the tab is signed in for",
 
     expect(browser.askedFor()).toBe(STORE_B);
     expect(page.querySelector("[data-view]")).toBeNull();
-    expect(page.textContent).toContain("Opening Archway Console");
+    expect(page.querySelector("[role=status]")?.textContent).toBe("Opening Reviews…");
+    expect(page.querySelector("button, form, [data-auth-screen]")).toBeNull();
     expect((await browser.comeBack(STORE_B)).querySelector("[data-view]")).not.toBeNull();
   });
 

@@ -1,8 +1,7 @@
 import { ReviewsHeader } from "./views/reviews/ReviewsHeader.tsx";
 import { ArchwayMark } from "@archwayai/ui/brand";
 import { productLabel } from "./views/reviews/product.ts";
-import { DraftNavigation } from "./DraftGuard.tsx";
-import type { UnsavedChangesHandle } from "@archwayai/ui";
+import { createDraftGuard, DraftNavigation, useLeaveDraft } from "./DraftGuard.tsx";
 import { FrameSearchControl } from "@archwayai/ui/frame";
 import {
   Card,
@@ -10,7 +9,6 @@ import {
   CardTitle,
   CardContent,
   Toast,
-  Badge,
   Button,
   Dialog,
   DialogContent,
@@ -24,6 +22,8 @@ import {
   Search,
   Sun,
   Star,
+  Check,
+  Mail,
   Package,
   MessageCircle,
   Reply,
@@ -51,6 +51,7 @@ import {
   addressStoreId,
   extractJwtStoreId,
   isOtherStore,
+  needsStoreChoice,
   planSilentSignIn,
   safeLocalStorage,
   safeGetItem,
@@ -86,6 +87,7 @@ import { ReviewsFrame } from "./ReviewsFrame.tsx";
 import type { StudioSession } from "./session.ts";
 import {
   type ManualSetupStep,
+  moderationCommandLabel,
   applyConfirmation,
   type ConfirmationState,
   syncConfirmations,
@@ -93,12 +95,13 @@ import {
 } from "./setup.ts";
 import { importJobStore } from "./views/importing/job.ts";
 import {
+  findMatchedConsoleStore,
   isShadowModeActive,
   resolveActiveStoreDisplay,
   resolveOperatorDisplayName,
   resolveOperatorEmail,
 } from "./shell-chrome.ts";
-import { useDialogFocus, ShellDisplayContext, useShellDisplay } from "./ui.tsx";
+import { useDialogFocus, ShadowModeBanner, ShellDisplayContext, useShellDisplay } from "./ui.tsx";
 
 declare module "react" {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -212,6 +215,8 @@ interface Command {
 
 function useCommands(setupIncomplete: boolean): readonly Command[] {
   const { navigate, session } = useStudio();
+  const { consoleUrl } = session;
+  const leave = useLeaveDraft();
   return useMemo(() => {
     const sections: Command[] = [];
     for (const route of [...PRIMARY_ROUTE_IDS, ...UTILITY_ROUTE_IDS]) {
@@ -233,14 +238,14 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
     const actions: Command[] = [
       {
         id: "act:queue",
-        icon: <Star size={16} />,
+        icon: <Check size={16} />,
         label: "Moderate pending reviews",
         group: "Actions",
         run: () => navigate("reviews", { tab: "queue" }),
       },
       {
         id: "act:request",
-        icon: <Star size={16} />,
+        icon: <Mail size={16} />,
         label: "Request reviews",
         group: "Actions",
         run: () => navigate("collect"),
@@ -286,20 +291,20 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
             },
           ]
         : []),
-      ...(session.consoleUrl
+      ...(consoleUrl
         ? [
             {
               id: "act:console",
               icon: <ArrowUpRight size={16} />,
               label: "Return to Archway Console",
               group: "Actions" as const,
-              run: () => window.location.assign(session.consoleUrl ?? "/"),
+              run: () => leave(() => window.location.assign(consoleUrl)),
             },
           ]
         : []),
     ];
     return [...sections, ...actions];
-  }, [navigate, session.consoleUrl, setupIncomplete]);
+  }, [navigate, consoleUrl, setupIncomplete, leave]);
 }
 
 async function searchRecords(
@@ -591,7 +596,6 @@ export function allAppsHref(opened: string): string {
 
 function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
   const { session, location, setFocus } = useStudio();
-  const display = useShellDisplay();
   const back = location.focus ? FOCUS_BACK[location.route] : undefined;
   return (
     <header className="archway-shell__header" data-studio-header="embedded">
@@ -616,17 +620,6 @@ function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
         )}
       </div>
       <div className="archway-shell__header-right">
-        {session.mode === "live" && display.shadowMode ? (
-          <Badge tone="warn" data-shadow-badge="" className="shrink-0 whitespace-nowrap">
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-ds-warning" />
-            <span>Shadow</span>
-          </Badge>
-        ) : null}
-        {session.mode === "live" ? (
-          <Badge tone="ok" data-workspace-mode="live">
-            Live store
-          </Badge>
-        ) : null}
         <FrameSearchControl
           appName="Reviews"
           search={{ label: "Search Reviews", shortcut: "⌘K", onOpen: props.onOpenCommands }}
@@ -679,6 +672,7 @@ function StudioFrame(props: {
   const commands = useCommands(progress !== null && !progress.complete);
   const auth = useContext(AuthContext);
   const authStatus = useAuthStatus(auth);
+  const leave = useLeaveDraft();
   const theme = useThemeMode();
   const signedIn = auth?.oidc != null && authStatus === "signed-in";
   const accessToken = signedIn ? auth.getAccessToken() : null;
@@ -708,10 +702,16 @@ function StudioFrame(props: {
     consoleFrame,
     storeId: tokenStoreId,
   });
-  const shellDisplay = useMemo(
-    () => ({ storeName: storeDisplay.name, shadowMode }),
-    [storeDisplay.name, shadowMode],
-  );
+  const missingStore =
+    signedIn &&
+    !session.embedded &&
+    !!tokenStoreId?.trim() &&
+    typeof consoleFrame === "object" &&
+    !findMatchedConsoleStore(consoleFrame, tokenStoreId);
+  const storeName =
+    missingStore && tenant.state !== "verified" ? "Store unconfirmed" : storeDisplay.name;
+  const shellDisplay = useMemo(() => ({ storeName, shadowMode }), [storeName, shadowMode]);
+  const consoleReturn = commands.find((command) => command.id === "act:console");
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -722,6 +722,9 @@ function StudioFrame(props: {
   const { client, navigate } = useStudio();
   const search = useCallback(
     async (query: string, signal: AbortSignal) => {
+      // Keep the store-wide count out of query matching, especially for numeric searches.
+      const resultLabel = (command: Command) =>
+        command.id === "act:queue" ? moderationCommandLabel(command.label, setup) : command.label;
       const needle = query.trim().toLowerCase();
       const matches = commands.filter((c) =>
         needle ? c.label.toLowerCase().includes(needle) : c.group === "Actions",
@@ -735,7 +738,7 @@ function StudioFrame(props: {
           matches.push(...commands.filter((c) => c.group === "Actions" && !matches.includes(c)));
         return matches.map((c, index) => ({
           id: c.id,
-          label: c.label,
+          label: resultLabel(c),
           group: c.group === "Actions" ? "Do" : c.group,
           icon: c.icon ?? <Search size={16} />,
           detail: c.detail,
@@ -749,18 +752,31 @@ function StudioFrame(props: {
       }
       return matches.map((c) => ({
         id: c.id,
-        label: c.label,
+        label: resultLabel(c),
         group: "Do",
         icon: c.icon,
         onSelect: c.run,
       }));
     },
-    [client, navigate, commands],
+    [client, navigate, commands, setup],
   );
   const View = props.views[location.route];
   const openCommands = useCallback(() => setCommandsOpen(true), []);
   const page = (
     <>
+      {missingStore && (
+        <div
+          role="status"
+          className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+        >
+          <p>This store isn’t listed in the Console menu. Check the store before making changes.</p>
+          {consoleReturn && (
+            <Button size="sm" variant="secondary" onClick={consoleReturn.run}>
+              Open Console
+            </Button>
+          )}
+        </div>
+      )}
       <RefreshBanner />
       <Suspense
         key={location.route}
@@ -784,7 +800,7 @@ function StudioFrame(props: {
         <ReviewsFrame
           console={consoleFrame}
           host={storeDisplay.host}
-          storeName={storeDisplay.name}
+          storeName={storeName}
           operatorName={operatorName}
           shadowMode={shadowMode}
           focusBackLabel={
@@ -793,7 +809,9 @@ function StudioFrame(props: {
           theme={theme}
           email={resolveOperatorEmail(accessToken, consoleFrame)}
           search={search}
-          accountItems={signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []}
+          accountItems={
+            signedIn ? [{ label: "Sign out", onSelect: () => leave(() => auth.signOut()) }] : []
+          }
         >
           {page}
         </ReviewsFrame>
@@ -819,6 +837,7 @@ function StudioFrame(props: {
           data-route={location.route}
         >
           {session.shopifyEmbedded ? <ShopifyNavMenu /> : null}
+          <ShadowModeBanner />
           {session.shopifyEmbedded && location.route === "reviews" && location.tab !== "qa" ? (
             <div className="px-6 pt-5 pb-2">
               <ReviewsHeader />
@@ -873,7 +892,7 @@ function AuthScreen(props: {
   readonly centered?: boolean;
   readonly title: string;
   readonly children: ReactNode;
-  readonly gate: "sign-in" | "unauthenticated";
+  readonly gate: "sign-in" | "unauthenticated" | "choose-store";
 }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
@@ -938,6 +957,8 @@ export function SignInScreen(props: {
   const [storageBlocked, setStorageBlocked] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const autoStartedRef = useRef(false);
+  const manualActions = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
 
   useEffect(() => {
     if (plan.action !== "auto_sign_in" || autoStartedRef.current) return;
@@ -966,43 +987,51 @@ export function SignInScreen(props: {
 
   // Back from Console can restore this page as it was, with a sign-in that no longer runs.
   useEffect(() => {
-    if (!autoRedirecting) return;
+    if (!autoRedirecting && !pending) return;
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) window.location.reload();
+      if (!event.persisted) return;
+      // Reload only automatic entry. A person who went back can choose whether to try again.
+      if (autoRedirecting) window.location.reload();
+      else {
+        setPending(false);
+        setStorageBlocked(false);
+        setLocalError(null);
+        setFramed(false);
+      }
     };
     window.addEventListener("pageshow", onPageShow);
     return () => window.removeEventListener("pageshow", onPageShow);
-  }, [autoRedirecting]);
+  }, [autoRedirecting, pending]);
 
-  if (autoRedirecting || pending) {
+  useEffect(() => {
+    if (pending || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    if (document.activeElement === document.body) {
+      manualActions.current?.querySelector("button")?.focus({ preventScroll: true });
+    }
+  }, [pending]);
+
+  // Automatic entry needs no action. Keep the previous store and sign-in controls off screen.
+  if (autoRedirecting) {
     return (
-      <AuthScreen title="Opening Archway Console" gate="sign-in">
-        <p
-          role="status"
-          aria-live="polite"
-          data-sign-in-redirecting=""
-          className="text-sm text-ds-muted"
-        >
-          Use your Console account to open Reviews.
+      <main className="grid min-h-dvh place-items-center bg-ds-background p-5">
+        <p role="status" data-sign-in-redirecting="" className="text-sm text-ds-muted">
+          Opening Reviews…
         </p>
-        <div className="border-t border-ds-line pt-3">
-          <Button disabled variant="secondary">
-            Opening Archway Console…
-          </Button>
-        </div>
-      </AuthScreen>
+      </main>
     );
   }
 
   const reason = plan.action === "manual_sign_in" ? plan.reason : null;
   const isSignedOut = reason === "signed_out";
   const errorText =
-    localError ??
     props.errorMessage ??
     (plan.action === "manual_sign_in" ? plan.message : null) ??
     (props.failed ? "Sign-in didn't finish. Try again." : null);
 
-  const centered = !errorText && !storageBlocked && !framed && !props.storesUrl;
+  const keepReason = !localError || reason === "store_refused" || !!props.storesUrl;
+  const centered = !errorText && !localError && !storageBlocked && !framed && !props.storesUrl;
+
   return (
     <AuthScreen
       centered={centered}
@@ -1020,16 +1049,27 @@ export function SignInScreen(props: {
           ? "Sign in again to keep working on your store."
           : null}
       </p>
-      {errorText ? (
+      {errorText && keepReason ? (
         <p role="alert" data-sign-in-error="" className="text-sm text-ds-danger">
           {errorText}
+        </p>
+      ) : null}
+      {localError ? (
+        <p
+          role="alert"
+          data-sign-in-start-error=""
+          className="text-sm text-ds-danger aria-hidden:invisible"
+          aria-hidden={pending || undefined}
+        >
+          {localError}
         </p>
       ) : null}
       {storageBlocked ? (
         <p
           role="alert"
           data-sign-in-storage=""
-          className="text-[13px] leading-[18px] text-ds-muted"
+          aria-hidden={pending || undefined}
+          className="text-[13px] leading-[18px] text-ds-muted aria-hidden:invisible"
         >
           {STORAGE_BLOCKED_COPY}
         </p>
@@ -1038,10 +1078,11 @@ export function SignInScreen(props: {
         <p role="alert" data-sign-in-framed="" className="text-sm text-ds-foreground">
           Sign-in can't run inside another page.{" "}
           <a
-            href={typeof window === "undefined" ? "/" : window.location.href}
+            href={pending ? undefined : typeof window === "undefined" ? "/" : window.location.href}
+            aria-disabled={pending || undefined}
             target="_blank"
             rel="noopener noreferrer"
-            className="font-medium text-ds-accent underline"
+            className="font-medium text-ds-accent underline aria-disabled:no-underline aria-disabled:opacity-50"
           >
             Open Reviews Studio in a new tab
           </a>
@@ -1049,36 +1090,51 @@ export function SignInScreen(props: {
         </p>
       ) : null}
       <div
-        className={
-          centered ? "w-full" : "flex flex-wrap items-center gap-4 border-t border-ds-line pt-3"
-        }
+        ref={manualActions}
+        className={centered ? "w-full" : "grid gap-2 border-t border-ds-line pt-3"}
       >
+        <span className="sr-only" role="status" data-sign-in-redirecting={pending ? "" : undefined}>
+          {pending ? "Opening Archway Console… Use your Console account to open Reviews." : null}
+        </span>
         <Button
           variant={centered && !props.expired && reason !== "expired" ? "secondary" : "primary"}
-          data-sign-in=""
-          className={props.expired || reason === "expired" ? "min-h-10" : undefined}
+          data-sign-in={pending ? undefined : ""}
+          disabled={pending}
+          className="min-h-11 sm:min-h-10"
           onClick={() => {
+            restoreFocus.current = true;
             setPending(true);
-            setStorageBlocked(false);
-            setLocalError(null);
             void props.auth.signIn().then(
               (result) => {
-                if (result !== "redirected") setPending(false);
+                if (result === "redirected") return;
+                setPending(false);
+                setStorageBlocked(false);
                 setFramed(result === "framed");
+                setLocalError(result === "unavailable" ? "Console sign-in is unavailable." : null);
               },
               (error: unknown) => {
                 setPending(false);
-                if (error instanceof StorageUnavailableError) setStorageBlocked(true);
-                else setLocalError("Console sign-in could not be started. Try again.");
+                setFramed(false);
+                const blocked = error instanceof StorageUnavailableError;
+                setStorageBlocked(blocked);
+                setLocalError(blocked ? null : "Console sign-in could not be started. Try again.");
               },
             );
           }}
         >
-          {props.expired || reason === "expired" ? "Sign in" : "Continue with Archway"}
+          {pending
+            ? "Opening Archway Console…"
+            : props.expired || reason === "expired"
+              ? "Sign in"
+              : "Continue with Archway"}
         </Button>
         {props.storesUrl ? (
           <p className="text-center text-[13px] leading-[18px]">
-            <a href={props.storesUrl} className="font-medium text-ds-muted">
+            <a
+              href={pending ? undefined : props.storesUrl}
+              aria-disabled={pending || undefined}
+              className="inline-flex min-h-11 items-center font-medium text-ds-muted aria-disabled:opacity-50 sm:min-h-10"
+            >
               Choose another store
             </a>
           </p>
@@ -1110,6 +1166,23 @@ export function StudioApp(props: StudioAppProps) {
     gate === "studio" && props.auth?.oidc
       ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
       : null;
+  if (
+    gate === "studio" &&
+    props.auth?.oidc?.resource &&
+    typeof window !== "undefined" &&
+    needsStoreChoice(window.location.search)
+  ) {
+    return (
+      <AuthScreen centered title="Choose a store" gate="choose-store">
+        <p className="text-sm text-ds-muted">
+          This link doesn’t specify a store. Choose one in Console to open its reviews.
+        </p>
+        <a className="font-medium underline" href={new URL("/stores", props.auth.oidc.issuer).href}>
+          Choose a store in Console
+        </a>
+      </AuthScreen>
+    );
+  }
   const requestedStoreId = addressStoreId();
   // Until Console has answered for the named store nothing of the other one shows, or a person
   // works in the wrong store.
@@ -1204,7 +1277,7 @@ function StudioWorkspace(props: StudioAppProps) {
     };
   }, [props.initialLocation, basePath]);
 
-  const guard = useRef<UnsavedChangesHandle>(null);
+  const [guard] = useState(createDraftGuard);
   const commitLocation = useCallback(
     (next: StudioLocation, replace = false) => {
       setLocation(next);
@@ -1227,10 +1300,9 @@ function StudioWorkspace(props: StudioAppProps) {
 
   const go = useCallback(
     (next: StudioLocation, replace = false) => {
-      if (guard.current) guard.current.requestLeave(() => commitLocation(next, replace));
-      else commitLocation(next, replace);
+      guard.requestLeave(() => commitLocation(next, replace));
     },
-    [commitLocation],
+    [commitLocation, guard],
   );
   const follow = (href: string) => {
     const url = new URL(href, window.location.href);

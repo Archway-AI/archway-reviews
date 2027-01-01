@@ -5,6 +5,7 @@ import {
   type FrameIconName,
   type FrameNavItem,
 } from "@archwayai/ui/frame";
+import { followFrameAddress, isSameTabClick, useLeaveDraft } from "./DraftGuard.tsx";
 import { ReviewAccessContext } from "./views/reviews/ReviewAccessGate.tsx";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { addressStoreId } from "./auth.ts";
@@ -40,13 +41,21 @@ function FrameLink({
 }: ComponentProps<"a"> & { readonly href: string }) {
   const { navigate, session } = useStudio();
   const handle = useLinkHandler(navigate);
+  const leave = useLeaveDraft();
+  const absolute = /^https?:\/\//i.test(href);
 
   return (
     <a
       {...rest}
       href={href}
+      data-reviews-address={absolute ? "" : undefined}
       onClick={(event) => {
         onClick?.(event);
+        if (!isSameTabClick(event.nativeEvent, event.currentTarget)) return;
+        if (absolute) {
+          followFrameAddress(event.nativeEvent, event.currentTarget, leave);
+          return;
+        }
         if (!href.startsWith("/")) return;
         const url = new URL(href, window.location.origin);
         const to = resolveStudioLocation(url.pathname, url.search, "", session.basePath ?? "");

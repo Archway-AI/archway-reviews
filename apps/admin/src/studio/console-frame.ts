@@ -1,6 +1,6 @@
 /** The browser half of the shared menu: the one call that reads what Console knows. */
 import type { ConsoleFrame } from "@archwayai/console-kit/frame";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 export const CONSOLE_FRAME_ROUTE = "/api/console/frame";
 
@@ -34,7 +34,9 @@ export type ConsoleFrameState = ConsoleFrame | "loading" | "unavailable" | "none
 
 export function useConsoleFrame(source: ConsoleFrameSource): ConsoleFrameState {
   const { consoleUrl, token, basePath, fetchImpl } = source;
-  const [read, setRead] = useState<ConsoleFrame | "unavailable">();
+  // Hide the old menu on the first render of a new request, before effects run.
+  const request = useMemo(() => Symbol(), [consoleUrl, token, basePath, fetchImpl]);
+  const [read, setRead] = useState<{ request: symbol; frame: ConsoleFrame | "unavailable" }>();
   useEffect(() => {
     if (!consoleUrl || !token) return;
     let current = true;
@@ -45,13 +47,17 @@ export function useConsoleFrame(source: ConsoleFrameSource): ConsoleFrameState {
       ...(fetchImpl ? { fetchImpl } : {}),
     }).then((next) => {
       if (current)
-        setRead(next ? { ...next, links: consoleLinks(consoleUrl, next.links) } : "unavailable");
+        setRead({
+          request,
+          frame: next ? { ...next, links: consoleLinks(consoleUrl, next.links) } : "unavailable",
+        });
     });
     return () => {
       current = false;
     };
-  }, [consoleUrl, token, basePath, fetchImpl]);
-  return consoleUrl && token ? (read ?? "loading") : "none";
+  }, [consoleUrl, token, basePath, fetchImpl, request]);
+  if (!consoleUrl || !token) return "none";
+  return read?.request === request ? read.frame : "loading";
 }
 
 /** Console sends paths in Console. The frame needs whole addresses. */
