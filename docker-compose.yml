@@ -91,7 +91,7 @@ services:
       PORT: 3000
       DATABASE_URL: postgresql://reviews_app:${REVIEWS_APP_PASSWORD:?Run ./scripts/quickstart.sh first}@postgres:5432/${POSTGRES_DB:-reviews}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
-      STUDIO_BASE_URL: ${STUDIO_BASE_URL:-http://localhost:4420}
+      STUDIO_BASE_URL: ${STUDIO_BASE_URL:-http://localhost:4421}
       REQUIRE_STRICT_DB_ROLE: "true"
       ALLOW_IN_MEMORY_MEDIA: "true"
     ports:
@@ -118,10 +118,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4420
-      # Studio boots in interactive sample mode by default. Set REVIEWS_API_URL to an HTTPS or
-      # loopback API origin alongside OIDC or Shopify session auth to connect live data.
+      # Studio boots in interactive sample mode by default (in-memory sample store; changes do not
+      # write to local PostgreSQL). To connect Studio to a live local tenant, run Studio with
+      # REVIEWS_API_URL set to a loopback (http://127.0.0.1:3000) or HTTPS API origin alongside
+      # Console OIDC (CONSOLE_OIDC_*) or Shopify session auth (SHOPIFY_API_KEY).
     ports:
-      - "127.0.0.1:${STUDIO_PORT:-4420}:4420"
+      - "127.0.0.1:${STUDIO_PORT:-4421}:4420"
     healthcheck:
       test:
         [

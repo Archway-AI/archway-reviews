@@ -24,7 +24,7 @@ Yotpo, Judge.me, and Okendo lock review history, moderation queues, and checkout
 ```mermaid
 flowchart LR
   Storefront["Storefront and Checkout (<25 KB Shadow-DOM + Shopify UI)"] -->|Public reads and submissions| API["Reviews API (Node 24, :3000)"]
-  Studio["Reviews Studio (React 19 BFF, :4420)"] -->|Admin and Config-as-Code| API
+  Studio["Reviews Studio (React 19 BFF, :4421)"] -->|Admin and Config-as-Code| API
   Hosts["Shopify Plus and Archway Commerce"] -->|Webhooks and signed checkout render| API
   API -->|app.workspace_id + FORCE RLS| PG["PostgreSQL 18 (reviews_app role)"]
   API -->|Background maintenance| Worker["Outbox, Requests, Feeds and Sync"]
@@ -53,7 +53,7 @@ cd archway-reviews
 ./scripts/quickstart.sh
 ```
 
-3. Start PostgreSQL 18 (`:5442`), migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4420`).
+3. Start PostgreSQL 18 (`:5442`), migrations, least-privilege `reviews_app` grants, API (`:3000`), and Studio (`:4421`).
 
 ```sh
 docker compose up -d --build --wait
@@ -77,7 +77,19 @@ curl -fsS -X POST http://127.0.0.1:3000/v1/<publicKey>/reviews \
 curl -fsS "http://127.0.0.1:3000/v1/<publicKey>/products/prod-001/reviews"
 ```
 
-Open Reviews Studio at `http://localhost:4420` (interactive sample workspace by default).
+Open Reviews Studio at `http://localhost:4421`.
+
+### Sample mode and live local tenants
+
+Docker Compose starts Reviews Studio in interactive sample mode by default because `REVIEWS_API_URL` is unset. In sample mode, Studio serves an in-memory sample store (`pk_sample_fieldwork`) and does not read from or write to your local PostgreSQL instance. The Reviews API at `http://127.0.0.1:3000` is connected to PostgreSQL 18 (`:5442`) immediately.
+
+To switch Studio to a live local tenant, run Studio against a loopback or HTTPS API origin alongside Console OIDC (`CONSOLE_OIDC_ISSUER`, `CONSOLE_OIDC_CLIENT_ID`, `CONSOLE_OIDC_AUDIENCE`) or Shopify session auth (`SHOPIFY_API_KEY`):
+
+```sh
+REVIEWS_API_URL=http://127.0.0.1:3000 PORT=4421 pnpm start:admin
+```
+
+To exercise a provisioned tenant directly against the migrated local database without OIDC, run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm pilot:smoke` or call the Reviews API on `http://127.0.0.1:3000`.
 
 ### Run natively with Node 24
 
