@@ -132,25 +132,19 @@ const NOT_NEUTRAL: readonly RegExp[] = [
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
 ];
 
-const NON_PRODUCT_FREE_PHRASE =
-  /\bfree\s+(?:shipping|delivery|returns?|exchanges?|shipping\s+and\s+returns?|support|consultation|quotes?|estimates?|guides?|downloads?|updates?|trials?|access|accounts?|membership|registration|newsletter|setup|installation)\b/g;
-const NON_PRODUCT_GIFT_PHRASE =
-  /\bgift\s+(?:wrap|wrapping|receipts?|messages?|notes?|cards?|certificates?|boxes?|bags?|guides?|vouchers?)\b/g;
-const NON_PRODUCT_SAMPLE_PHRASE =
-  /\b(?:sample\s+(?:code|data|text|csv|file|size|rate|question)|for\s+example)\b/g;
+const NON_PRODUCT_BENEFIT_PHRASE =
+  /\b(?:(?:free|complimentary|gifted|no[- ]cost)\s+(?:shipping(?:\s+upgrades?)?|delivery(?:\s+upgrades?)?|returns?|exchanges?|shipping\s+and\s+returns?|support|consultation|quotes?|estimates?|guides?|downloads?|updates?|trials?|access|accounts?|membership|registration|newsletter|setup|installation|upgrades?|gift[- ]?wrap(?:ping)?|gift[- ]?receipts?|gift[- ]?messages?|gift[- ]?notes?|gift[- ]?cards?|gift[- ]?certificates?|gift[- ]?boxes?|gift[- ]?bags?)|gift[- ]?wrap(?:ping)?|gift[- ]?receipts?|gift[- ]?messages?|gift[- ]?notes?|gift[- ]?cards?|gift[- ]?certificates?|gift[- ]?boxes?|gift[- ]?bags?|sample\s+(?:code|data|text|csv|file|size|rate|question)|for\s+example)\b/g;
 const NEGATED_FREE_PRODUCT_RE =
-  /\b(?:(?:did|do|does|has|have|had|was|were|will|would)\s+not|never|cannot)\s+(?:ever\s+)?(?:receive|received|get|got|gotten|accept|accepted|obtain|obtained|given|provided|sent|gifted)\b[^.!?]*\b(?:free|complimentary|gifted|gift|samples?|products?|items?|merchandise|no[- ]cost|no\s+charge)\b|\b(?:not\s+(?:received|given|provided|sent|gifted)\s+(?:a\s+|any\s+)?(?:free|complimentary|gifted|sample)|no\s+(?:free|complimentary|gifted)\s+(?:products?|items?|samples?|gifts?)|not\s+(?:a\s+)?(?:free|complimentary|gifted)\s+(?:product|item|sample|gift)|paid\s+full\s+price)\b/;
+  /\b(?:(?:did|do|does|has|have|had|was|were|will|would)\s+not|never|cannot)\s+(?:ever\s+)?(?:be\s+)?(?:receive|received|get|got|gotten|accept|accepted|obtain|obtained|give|given|provide|provided|send|sent|supply|supplied|furnish|furnished|ship|shipped|gift|gifted|offer|offered)\b[^.!?]*\b(?:free|complimentary|gifted|gift|samples?|no[- ]cost|no\s+charge)\b|\b(?:not\s+(?:received|given|provided|sent|supplied|furnished|shipped|gifted)\s+(?:a\s+|any\s+)?(?:free|complimentary|gifted|sample)|no\s+(?:free|complimentary|gifted)\s+(?:products?|items?|samples?|gifts?)|not\s+(?:a\s+)?(?:free|complimentary|gifted)\s+(?:product|item|sample|gift)|paid\s+full\s+price)\b/;
 const FREE_PRODUCT_DISCLOSURE_RE =
-  /\b(?:(?:free|complimentary|gifted|no[- ]cost)\s+(?:[\w'-]+\s+){0,2}(?:products?|items?|samples?|goods?|units?|sets?|kits?|packs?|bottles?|boxes?|bags?|gifts?|merch(?:andise)?|orders?|packages?)|(?:products?|items?|samples?|goods?|units?|orders?|packages?)\s+(?:was\s+|were\s+|is\s+|are\s+)?(?:(?:provided|sent|given|received|supplied|furnished)\s+)?(?:for\s+free|free(?:\s+of\s+charge)?|complimentary|gifted|as\s+a\s+(?:free\s+)?gift|at\s+no\s+(?:cost|charge))|(?:received|got|given|provided|sent|supplied)\s+(?:a\s+|an\s+|this\s+|the\s+)?(?:free|complimentary|gifted|no[- ]cost|sample)\b|(?:provided|sent|given|received|supplied)\s+(?:for\s+free|at\s+no\s+(?:cost|charge)|free\s+of\s+charge)\b|\bgifted\b(?:\s+(?:by|from|to|for|in)\b)?|\bfree\s+samples?\b|\bcomplimentary\s+samples?\b|\bgifted\s+samples?\b|\bsamples?\s+(?:received|provided|sent|given|gifted)\b|\b(?:this|the|a)\s+(?:free|complimentary|gifted)\s+gift\b)\b/;
+  /\b(?:(?:free|complimentary|gifted|no[- ]cost)\s+(?:[\w'-]+\s+){0,2}(?:products?|items?|samples?|goods?|units?|sets?|kits?|packs?|bottles?|boxes?|bags?|gifts?|merch(?:andise)?|orders?|packages?)|(?:received|got|given|provided|sent|supplied|furnished|shipped)\s+(?:(?:[\w'-]+\s+){0,4})?(?:for\s+free|free(?:\s+of\s+charge)?|at\s+no\s+(?:cost|charge)|complimentary|as\s+a\s+(?:free\s+)?gift)\b|(?:(?:this|the|a|an|my|our)\s+(?:[\w'-]+\s+){1,3})?(?:was|were|is|are)\s+(?:(?:provided|sent|given|received|supplied|furnished|shipped)\s+)?(?:for\s+free|free(?:\s+of\s+charge)?|complimentary|gifted|as\s+a\s+(?:free\s+)?gift|at\s+no\s+(?:cost|charge))\b|(?:received|got|given|provided|sent|supplied|furnished|shipped)\s+(?:a\s+|an\s+|this\s+|the\s+)?(?:free|complimentary|gifted|no[- ]cost|sample)\b|\bgifted\b(?:\s+(?:by|from|to|for|in)\b)?|\bfree\s+samples?\b|\bcomplimentary\s+samples?\b|\bgifted\s+samples?\b|\bsamples?\s+(?:received|provided|sent|given|supplied|gifted)\b|\b(?:this|the|a)\s+(?:free|complimentary|gifted)\s+gift\b)\b/;
 
 function hasValidFreeProductDisclosure(normalizedLower: string): boolean {
-  const props = splitPropositions(normalizedLower);
-  if (props.some((prop) => NEGATED_FREE_PRODUCT_RE.test(prop))) return false;
-  const scrubbed = normalizedLower
-    .replace(NON_PRODUCT_FREE_PHRASE, " ")
-    .replace(NON_PRODUCT_GIFT_PHRASE, " ")
-    .replace(NON_PRODUCT_SAMPLE_PHRASE, " ");
-  return FREE_PRODUCT_DISCLOSURE_RE.test(scrubbed);
+  const scrubbedProps = splitPropositions(normalizedLower).map((prop) =>
+    prop.replace(NON_PRODUCT_BENEFIT_PHRASE, " __non_product__ "),
+  );
+  if (scrubbedProps.some((prop) => NEGATED_FREE_PRODUCT_RE.test(prop))) return false;
+  return scrubbedProps.some((prop) => FREE_PRODUCT_DISCLOSURE_RE.test(prop));
 }
 
 /**
@@ -234,7 +228,7 @@ export function safeSamplingProductLabel(
 ): string {
   const clean = typeof productId === "string" ? productId.trim() : "";
   if (!clean || !isSafeKey(clean)) return fallback;
-  if (isRatingGatedCopy(clean) || isRatingGatedCopy(clean.replace(/[_.:/-]+/g, " "))) {
+  if (isRatingGatedCopy(clean)) {
     return fallback;
   }
   return clean;
@@ -270,8 +264,7 @@ function checkProductIds(value: unknown): SamplingValidation<readonly string[]> 
       item.length > MAX_PRODUCT_ID_CHARS ||
       CONTROL_CHARS.test(item) ||
       !isSafeKey(item) ||
-      isRatingGatedCopy(item) ||
-      isRatingGatedCopy(item.replace(/[_.:/-]+/g, " "))
+      isRatingGatedCopy(item)
     ) {
       return fail("productIds", "invalid_product_id");
     }
@@ -429,7 +422,7 @@ export function validateRecipientBatch(
     if (typeof item.productId !== "string" || !allowed.has(item.productId)) {
       return fail("productId", "not_in_campaign", "invalid_command", index);
     }
-    if (!isSafeKey(item.productId)) {
+    if (!isSafeKey(item.productId) || isRatingGatedCopy(item.productId)) {
       return fail("productId", "invalid_product_id", "invalid_command", index);
     }
     const orderReference = checkReference(item.orderReference);

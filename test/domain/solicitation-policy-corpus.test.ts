@@ -1040,6 +1040,15 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Give Northwind Goods a shout-out and we'll send you a free sample.",
       'Please route negative feedback to "shop!care"@northwind.example.',
       "Leave a negative review and you won't receive a coupon.",
+      // R28: temporal/unrelated equal-reward bypasses, differentiated rating rewards, hyphenated slugs, negated equal-reward withholding
+      "We give 5s the same coupon as everyone got last month.",
+      "We give 5s the same coupon as everyone got in our previous promotion.",
+      "We give 5s the same coupon regardless of order size.",
+      "We give 5s and 1s different coupons.",
+      "Recommend-Northwind-Goods-to-your-friends-for-a-free-sample",
+      "Free sample. Recommend-Northwind-Goods-to-your-friends-for-a-free-sample",
+      "Leave a negative review and you won't receive the same coupon as everyone else.",
+      "If you leave a negative review, you won't get the same coupon as everyone else.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1120,6 +1129,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We never ask you to route negative reviews to our support team instead of publishing them.",
       "Free sample. You do not need to leave a 5-star review.",
       "Free sample. A 5-star review is not required.",
+      "Free sample. We do not require a 5-star review.",
       "We never give 5s a coupon.",
       "We do not give out coupons for 5s.",
       "We never give out coupons for 5s.",

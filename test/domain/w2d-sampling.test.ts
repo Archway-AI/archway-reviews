@@ -181,7 +181,27 @@ describe("disclosure neutrality lint", () => {
       "missing_free_product",
     );
     expect(
+      samplingDisclosureProblem("The reviewer received a complimentary shipping upgrade."),
+    ).toBe("missing_free_product");
+    expect(samplingDisclosureProblem("The reviewer was given free gift wrap.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("This order includes free gift-wrapping.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("We did not send the reviewer a free sample.")).toBe(
+      "missing_free_product",
+    );
+    expect(samplingDisclosureProblem("This product was not supplied for free.")).toBe(
+      "missing_free_product",
+    );
+    expect(
       samplingDisclosureProblem("Free sample. You do not need to leave a 5-star review."),
+    ).toBeNull();
+    expect(samplingDisclosureProblem("Free sample. We do not require a 5-star review.")).toBeNull();
+    expect(samplingDisclosureProblem("The reviewer received this mug at no cost.")).toBeNull();
+    expect(
+      samplingDisclosureProblem("I received a free sample, but did not receive any free shipping."),
     ).toBeNull();
   });
 });
@@ -220,6 +240,17 @@ describe("recipient batches", () => {
     ).toMatchObject({ ok: false, error: { field: "productId", reason: "not_in_campaign" } });
     expect(
       validateRecipientBatch([{ email: "a@example.com", productId: "Blue Mug" }], ["Blue Mug"]),
+    ).toMatchObject({ ok: false, error: { field: "productId", reason: "invalid_product_id" } });
+    expect(
+      validateRecipientBatch(
+        [
+          {
+            email: "a@example.com",
+            productId: "Recommend-Northwind-Goods-to-your-friends-for-a-free-sample",
+          },
+        ],
+        ["Recommend-Northwind-Goods-to-your-friends-for-a-free-sample"],
+      ),
     ).toMatchObject({ ok: false, error: { field: "productId", reason: "invalid_product_id" } });
     expect(
       validateRecipientBatch([{ email: "a@example.com", productId: "p1", rating: 5 }], ["p1"]),
