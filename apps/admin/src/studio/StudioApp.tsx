@@ -308,7 +308,9 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
 }
 
 const QUESTION_SEARCH_LIMIT = 50;
-const SEARCH_SCOPE = `Decided reviews, products and the latest ${QUESTION_SEARCH_LIMIT} questions`;
+const SEARCH_RESULT_LIMIT = 5;
+const SEARCH_LENGTH_LIMIT = 120;
+const SEARCH_SCOPE = `Enter 1–${SEARCH_LENGTH_LIMIT} characters for up to ${SEARCH_RESULT_LIMIT} matches each in decided reviews, products and the latest ${QUESTION_SEARCH_LIMIT} questions (text or author).`;
 
 async function searchRecords(
   client: ReviewsAdminClient,
@@ -317,8 +319,8 @@ async function searchRecords(
   questionsPage: { current: ReturnType<typeof client.listQaQueue> | null },
 ) {
   const [reviews, products, questions] = await Promise.allSettled([
-    client.listDecidedReviews({ search: needle, limit: 5 }),
-    client.listProducts({ search: needle, limit: 5 }),
+    client.listDecidedReviews({ search: needle, limit: SEARCH_RESULT_LIMIT }),
+    client.listProducts({ search: needle, limit: SEARCH_RESULT_LIMIT }),
     (questionsPage.current ??= client.listQaQueue({ state: "all", limit: QUESTION_SEARCH_LIMIT })),
   ]);
 
@@ -365,7 +367,7 @@ async function searchRecords(
       .filter((question) =>
         [question.body, question.authorDisplayName].some((v) => v?.toLowerCase().includes(needle)),
       )
-      .slice(0, 5))
+      .slice(0, SEARCH_RESULT_LIMIT))
       rows.push({
         id: "question-" + q.id,
         label: q.body,
@@ -386,6 +388,7 @@ export function CommandDialog(props: {
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const needle = query.trim().toLowerCase();
+  const tooLong = needle.length > SEARCH_LENGTH_LIMIT;
   const { client, navigate } = useStudio();
   // Only questions need a local text match. Reuse one page per open dialog.
   const questionsPage = useRef<ReturnType<typeof client.listQaQueue> | null>(null);
@@ -398,7 +401,7 @@ export function CommandDialog(props: {
     failed: boolean;
   } | null>(null);
   useEffect(() => {
-    if (!props.open || !needle || needle.length > 120) return;
+    if (!props.open || !needle || tooLong) return;
     let live = true;
     const timer = setTimeout(async () => {
       const { rows, failed } = await searchRecords(client, navigate, needle, questionsPage);
@@ -413,7 +416,7 @@ export function CommandDialog(props: {
       live = false;
       clearTimeout(timer);
     };
-  }, [needle, props.open, client, navigate]);
+  }, [needle, tooLong, props.open, client, navigate]);
   const found = needle && results?.query === needle ? results : null;
   const pages = needle
     ? props.commands.filter((c) => c.label.toLowerCase().includes(needle))
@@ -455,7 +458,7 @@ export function CommandDialog(props: {
             aria-controls="studio-command-list"
             aria-activedescendant={matches[cursor] ? `cmd-${matches[cursor].id}` : undefined}
             aria-label="Search Reviews"
-            maxLength={120}
+            maxLength={SEARCH_LENGTH_LIMIT}
             placeholder="Search reviews, products, questions and pages"
             className="min-w-0 flex-1 bg-transparent text-sm text-ds-foreground outline-none"
             value={query}
@@ -485,7 +488,11 @@ export function CommandDialog(props: {
         >
           {matches.length === 0 ? (
             <li className="px-3 py-6 text-center text-sm text-ds-muted">
-              {needle && !found ? "Searching…" : "No matches."}
+              {tooLong
+                ? "Search text is too long. Try a shorter term."
+                : needle && !found
+                  ? "Searching…"
+                  : "No matches."}
             </li>
           ) : (
             matches.map((command, index) => (
@@ -730,7 +737,7 @@ function StudioFrame(props: {
       const matches = commands.filter((c) =>
         needle ? c.label.toLowerCase().includes(needle) : c.group === "Actions",
       );
-      if (needle && needle.length <= 120) {
+      if (needle && needle.length <= SEARCH_LENGTH_LIMIT) {
         const { rows, failed } = await searchRecords(client, navigate, needle, { current: null });
         if (signal.aborted) return [];
         if (failed && !rows.length && !matches.length) throw Error("Search failed");
@@ -740,7 +747,7 @@ function StudioFrame(props: {
         return matches.map((c, index) => ({
           id: c.id,
           label: resultLabel(c),
-          group: c.group === "Actions" ? "Do" : c.group,
+          group: c.group,
           icon: c.icon ?? <Search size={16} />,
           detail: c.detail,
           onSelect: c.run,
@@ -754,7 +761,7 @@ function StudioFrame(props: {
       return matches.map((c) => ({
         id: c.id,
         label: resultLabel(c),
-        group: "Do",
+        group: c.group,
         icon: c.icon,
         onSelect: c.run,
       }));
@@ -812,7 +819,7 @@ function StudioFrame(props: {
           search={{
             label: "Search Reviews",
             shortcut: "⌘K",
-            groups: [{ heading: SEARCH_SCOPE, onSearchApp: search }],
+            groups: [{ heading: `Actions and search. ${SEARCH_SCOPE}`, onSearchApp: search }],
           }}
           accountItems={
             signedIn ? [{ label: "Sign out", onSelect: () => leave(() => auth.signOut()) }] : []

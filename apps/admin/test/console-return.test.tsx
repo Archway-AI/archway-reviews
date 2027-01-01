@@ -185,6 +185,64 @@ it.each([
   expect(assign).toHaveBeenCalledWith(destination);
 });
 
+it("labels search actions and checks records only for 1 to 120 characters", async () => {
+  const { client } = await workspace(false, null);
+  const reviews = vi.spyOn(client, "listDecidedReviews");
+  const products = vi.spyOn(client, "listProducts");
+  const questions = vi.spyOn(client, "listQaQueue");
+  click(document.querySelector('button[aria-label="Search Reviews"]')!);
+  await settle();
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Search Reviews"]')!;
+  const group = document.querySelector('[role="listbox"] [role="group"]')!;
+  const heading = document.getElementById(group.getAttribute("aria-labelledby")!);
+  expect(heading?.textContent).toContain("Actions and search.");
+  expect(group.textContent).toContain("Request reviews");
+  expect(byText(group, "div", "Actions")).toBeTruthy();
+  const query = async (term: string) => {
+    setValue(input, term);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+  };
+  await query("x".repeat(121));
+  expect(document.body.textContent).toContain("Enter 1–120 characters");
+  expect(document.querySelector('[role="listbox"] [role="option"]')).toBeNull();
+  for (const read of [reviews, products, questions]) expect(read).not.toHaveBeenCalled();
+
+  const eligible = "x".repeat(120);
+  await query(eligible);
+  expect(reviews).toHaveBeenCalledWith({ search: eligible, limit: 5 });
+  expect(products).toHaveBeenCalledWith({ search: eligible, limit: 5 });
+  expect(questions).toHaveBeenCalledWith({ state: "all", limit: 50 });
+  await query("x");
+  await query("   ");
+  expect(document.body.textContent).toContain("Request reviews");
+  for (const read of [reviews, products, questions]) expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("keeps search Retry for failed reads without presenting a false empty result", async () => {
+  const { client } = await workspace(false, null);
+  const questions = vi
+    .spyOn(client, "listQaQueue")
+    .mockRejectedValueOnce(new Error("Questions unavailable"));
+  click(document.querySelector('button[aria-label="Search Reviews"]')!);
+  await settle();
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Search Reviews"]')!;
+  setValue(input, "no-such-record-251");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(document.body.textContent).toContain("Could not load");
+  expect(document.body.textContent).not.toContain("No results found.");
+  expect(document.querySelector('[role="listbox"] [role="option"]')).toBeNull();
+  click(byText(document.body, "button", "Retry"));
+  await settle();
+  expect(questions).toHaveBeenCalledTimes(2);
+  expect(input.value).toBe("no-such-record-251");
+  expect(document.body.textContent).toContain("No results found.");
+  expect(document.body.textContent).not.toContain("Could not load");
+});
+
 it("states the question search limit with results, no matches and partial results", async () => {
   const { client } = await workspace(false, null);
   const questions = vi.spyOn(client, "listQaQueue");
@@ -202,12 +260,27 @@ it("states the question search limit with results, no matches and partial result
   expect(questions).toHaveBeenCalledWith({ state: "all", limit: 50 });
   const group = document.querySelector('[role="listbox"] [role="group"]')!;
   const heading = document.getElementById(group.getAttribute("aria-labelledby")!);
-  expect(heading?.textContent).toContain("latest 50 questions");
+  expect(heading?.textContent).toContain("up to 5 matches each in decided reviews, products");
+  expect(heading?.textContent).toContain("latest 50 questions (text or author)");
   expect(group.querySelector('[role="option"]')?.textContent).not.toContain("latest 50 questions");
 
   await search("no-such-record-251");
   expect(document.body.textContent).toContain("No results found.");
   expect(document.querySelector('[role="listbox"] [role="option"]')).toBeNull();
+
+  const [sample] = await createSampleReviewsAdminClient().listQaQueue({ state: "all", limit: 1 });
+  questions.mockResolvedValueOnce(
+    Array.from({ length: 6 }, (_, index) => ({
+      ...sample!,
+      id: `q-${index}`,
+      authorDisplayName: index === 0 ? "Northwind" : null,
+      body: index === 0 ? "Author match" : `Northwind question ${index}`,
+    })),
+  );
+  await search("northwind");
+  expect(document.body.textContent).toContain("Author match");
+  expect(document.body.textContent).toContain("Northwind question 4");
+  expect(document.body.textContent).not.toContain("Northwind question 5");
 
   questions.mockRejectedValueOnce(new Error("Questions unavailable"));
   await search("reviews");
