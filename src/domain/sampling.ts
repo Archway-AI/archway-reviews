@@ -124,7 +124,7 @@ const BALANCED_NEUTRAL_PHRASE =
 const NOT_NEUTRAL: readonly RegExp[] = [
   /(?<!\d\s*[-–—]\s*)\b(?:5|five)[- ]?stars?\b/,
   /\b(?:positive|favou?rable|good|great|glowing|excellent|outstanding|superb|brilliant|phenomenal|exceptional|remarkable|terrific|marvelou?s|splendid|superior|stellar|amazing|awesome|wonderful|fantastic|perfect|flattering|best|top|high|higher|better)(?:\s+|[-–—])(?:(?!(?:or|and|nor|but|not|negative|unfavou?rable|bad|poor|low|critical|neutral|mixed)\b)\w+(?:\s+|[-–—])){0,2}(?:reviews?|ratings?|feedback|stars?|scores?|endorsements?|compliments?|recommendations?|testimonials?|shout[- ]?outs?|praise)\b/,
-  /\b(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless|must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to)\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love|praise|endorse)\b/,
+  /\b(?:(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless)|(?<!\b(?:do\s+not|does\s+not|did\s+not|will\s+not|would\s+not|need\s+not|not|never|no)\s+)(?:must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to))\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love|praise|endorse)\b/,
   /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
 ];
 

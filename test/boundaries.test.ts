@@ -103,6 +103,9 @@ describe("boundaries:check", () => {
       'import { x } from "@archwayai/host-kit";\nexport const v = x;',
       'import "../api/host-oauth.ts";',
       'import "@archwayai/host-kit";',
+      'import "node:fs"; import "@archwayai/host-kit";',
+      'import /* offline */ "../service/requests.ts";',
+      'export * from "@archwayai/host-kit";',
     ];
     for (const helperBody of badCases) {
       const files = new Map<string, string>([

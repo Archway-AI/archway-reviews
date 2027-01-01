@@ -1520,7 +1520,9 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "file",
   "not",
   "provided",
+  "supplied",
   "available",
+  "unavailable",
   "applicable",
   "set",
   "specified",
@@ -1535,6 +1537,9 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "placeholder",
   "coming",
   "soon",
+  "later",
+  "follow",
+  "will",
   "tbd",
   "tba",
   "to",
@@ -1558,9 +1563,14 @@ const POSTAL_PLACEHOLDER_WORDS = new Set([
   "redacted",
 ]);
 
+/** Explicit placeholder phrases/markers that invalidate an address even when digits appear (e.g. "Address TBD 123"). */
+const EXPLICIT_POSTAL_PLACEHOLDER_RE =
+  /\b(?:tbd|tba|n\/a|todo|fixme|placeholder|coming\s+soon|to\s+be\s+(?:determined|announced|added|provided|supplied)|address\s+(?:on\s+file|pending|unavailable|missing|omitted|to\s+follow|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured)|will\s+be\s+(?:provided|supplied|added|updated)))\b/iu;
+
 function isLegacyPostalPlaceholder(value: string): boolean {
-  const words = value
-    .normalize("NFKC")
+  const normalized = value.normalize("NFKC");
+  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(normalized)) return true;
+  const words = normalized
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();

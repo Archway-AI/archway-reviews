@@ -191,9 +191,44 @@ export async function fetchCustomerOrderReviewStatus({
   }
 }
 
+/** Strips real HTML tags and comments (handling quoted attributes with `>`) while keeping math like `<5 µm / >10 L/min`. */
+function stripHtmlTags(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith("<!--", i)) {
+      const end = text.indexOf("-->", i + 4);
+      if (end === -1) break;
+      i = end + 3;
+      continue;
+    }
+    if (text[i] === "<" && /^<\/?[a-zA-Z][a-zA-Z0-9-]*(?=[\s/>])/.test(text.slice(i))) {
+      let j = i + 1;
+      let quote: string | null = null;
+      while (j < text.length) {
+        const ch = text[j] as string;
+        if (quote !== null) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ">") {
+          break;
+        }
+        j += 1;
+      }
+      if (j < text.length && text[j] === ">") {
+        i = j + 1;
+        continue;
+      }
+    }
+    out += text[i] as string;
+    i += 1;
+  }
+  return out;
+}
+
 function plain(text: string): string {
-  return text
-    .replace(/(?:<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?\/?>)/g, "")
+  return stripHtmlTags(text)
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .slice(0, 200);

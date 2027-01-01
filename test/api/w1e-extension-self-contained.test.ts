@@ -113,10 +113,18 @@ describe("extension copies of shared code stay in step", () => {
           title: "Filter <5 µm / flow >10 L/min",
           status: "not_reviewed",
         },
+        {
+          productId: "p-quoted-html",
+          title: '<span title="Flow >10 L/min">Filter <5 µm / flow >10 L/min</span>',
+          status: "not_reviewed",
+        },
       ],
     });
-    const itemNode = vm.find((node) => node.type === "item");
-    expect(itemNode?.type === "item" ? itemNode.title : "").toBe("Filter <5 µm / flow >10 L/min");
+    const items = vm.filter((node) => node.type === "item");
+    expect(items.map((node) => node.title)).toEqual([
+      "Filter <5 µm / flow >10 L/min",
+      "Filter <5 µm / flow >10 L/min",
+    ]);
   });
 
   it("render-contract.ts stays compatible with the server's wire types", () => {
