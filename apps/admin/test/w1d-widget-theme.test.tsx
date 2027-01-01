@@ -134,6 +134,37 @@ describe("Widgets theme customizer", () => {
     ).toBe("left");
   });
 
+  it("previews empty reviews across devices without changing the theme draft", async () => {
+    const root = await openWidgets();
+    const example = () => root.querySelector<HTMLElement>('[aria-label="Review example"]')!;
+    const emptyFrames = () =>
+      [...root.querySelectorAll("[data-preview-frame]")].filter((frame) =>
+        frame.textContent?.includes("No published reviews yet."),
+      );
+    chooseOption(example(), "No published reviews");
+    expect(emptyFrames()).toHaveLength(1);
+    expect(preview(root).textContent).toContain("Customer reviews");
+    expect(root.textContent).not.toContain("With sample reviews");
+    expect(button(root, "Review changes").disabled).toBe(true);
+
+    click(button(root, "Cards"));
+    click(button(root, "Phone"));
+    expect(emptyFrames()).toHaveLength(1);
+    click(button(root, "Side by side"));
+    expect(emptyFrames()).toHaveLength(2);
+    for (const part of ["review", "stars", "ai", "histogram"]) {
+      expect(root.querySelector(`[data-preview-${part}]`)).toBeNull();
+    }
+
+    chooseOption(example(), "Sample reviews");
+    expect(emptyFrames()).toHaveLength(0);
+    expect(root.querySelectorAll("[data-preview-histogram]")).toHaveLength(2);
+    expect(root.querySelector("[data-preview-layout]")?.getAttribute("data-preview-layout")).toBe(
+      "cards",
+    );
+    expect(button(root, "Review changes").disabled).toBe(false);
+  });
+
   it("switches between desktop, mobile and side by side", async () => {
     const root = await openWidgets();
     expect(frames(root)).toEqual(["desktop"]);

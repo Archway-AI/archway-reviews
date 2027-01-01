@@ -353,10 +353,26 @@ const LAYOUT_ITEM: Readonly<Record<WidgetThemeConfig["layout"], CSSProperties>> 
 };
 
 function ReviewsPreview(props: {
+  readonly empty: boolean;
   readonly compact: boolean;
   readonly widgets: WidgetsConfig;
   readonly theme: WidgetThemeConfig;
 }) {
+  const heading = (
+    <h4 className={props.compact ? "text-[15px] font-semibold" : "text-lg font-semibold"}>
+      Customer reviews
+    </h4>
+  );
+  if (props.empty) {
+    return (
+      <div data-preview-surface="reviews" className="min-w-0 space-y-2 p-4">
+        {heading}
+        <p className="text-sm" style={THEMED.muted}>
+          No published reviews yet.
+        </p>
+      </div>
+    );
+  }
   const { widgets, theme } = props;
   const { average, count } = previewSummary();
   const limit = clampPageSize(widgets.pageSize);
@@ -365,9 +381,7 @@ function ReviewsPreview(props: {
   return (
     <div data-preview-surface="reviews" className="min-w-0 space-y-4 p-4">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <h4 className={props.compact ? "text-[15px] font-semibold" : "text-lg font-semibold"}>
-          Customer reviews
-        </h4>
+        {heading}
         <PreviewStars rating={average} starStyle={theme.starStyle} />
         <span className="text-sm tabular-nums" style={THEMED.muted}>
           {average.toFixed(1)} from {count} reviews
@@ -530,6 +544,7 @@ function PreviewFrame(props: {
 /** Storefront preview built only from the draft widget settings and clean-room sample reviews. */
 export function WidgetPreview(props: {
   readonly compact?: boolean;
+  readonly emptyReviews?: boolean;
   readonly widgets: WidgetsConfig;
   readonly device: PreviewDevice;
   readonly surface: PreviewSurface;
@@ -553,9 +568,14 @@ export function WidgetPreview(props: {
         {props.surface === "star_badge" ? (
           <StarBadgePreview theme={theme} />
         ) : (
-          <ReviewsPreview compact={!!props.compact} widgets={props.widgets} theme={theme} />
+          <ReviewsPreview
+            empty={!!props.emptyReviews}
+            compact={!!props.compact}
+            widgets={props.widgets}
+            theme={theme}
+          />
         )}
-        {props.surface === "reviews" && theme.floatingTabEnabled ? (
+        {props.surface === "reviews" && !props.emptyReviews && theme.floatingTabEnabled ? (
           <FloatingTabPreview position={theme.floatingTabPosition} />
         ) : null}
       </div>
@@ -1240,6 +1260,8 @@ function DisplayTab(props: {
   const [draft, setDraft] = useState<WidgetsConfig>(saved);
   const [device, setDevice] = useState<PreviewDevice>("desktop");
   const [surface, setSurface] = useState<PreviewSurface>("reviews");
+  const [emptyReviews, setEmptyReviews] = useState(false);
+  const emptyExample = surface === "reviews" && emptyReviews;
   const [panel, setPanel] = useState(true);
   const display = props.groups === "display";
   const links =
@@ -1327,7 +1349,30 @@ function DisplayTab(props: {
     </div>
   );
   const preview = (
-    <WidgetPreview compact={!display} widgets={draft} device={device} surface={surface} />
+    <>
+      {surface === "reviews" ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="text-sm text-ds-muted">Review example</span>
+          <ToolbarSelect
+            label="Review example"
+            className="min-h-11 w-52 max-w-full sm:min-h-9"
+            value={emptyExample ? "empty" : "sample"}
+            options={[
+              { value: "sample", label: "Sample reviews" },
+              { value: "empty", label: "No published reviews" },
+            ]}
+            onValueChange={(value) => setEmptyReviews(value === "empty")}
+          />
+        </div>
+      ) : null}
+      <WidgetPreview
+        compact={!display}
+        widgets={draft}
+        device={device}
+        surface={surface}
+        emptyReviews={emptyExample}
+      />
+    </>
   );
   return (
     <div
@@ -1418,7 +1463,11 @@ function DisplayTab(props: {
             ) : null}
           </>
         ) : (
-          <SectionCard title="Preview" description="With sample reviews" actions={controls}>
+          <SectionCard
+            title="Preview"
+            description={emptyExample ? undefined : "With sample reviews"}
+            actions={controls}
+          >
             {preview}
           </SectionCard>
         )}
