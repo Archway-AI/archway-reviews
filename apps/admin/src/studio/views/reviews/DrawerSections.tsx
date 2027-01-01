@@ -540,7 +540,7 @@ function changedEmailWarning(attempts: readonly OpenReply[], text: string, to: s
   if (last.to !== to) {
     return last.text === text ? "The address changed." : "The text and address changed.";
   }
-  return "The text changed. The buyer could get two emails.";
+  return "The text changed.";
 }
 
 type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
@@ -826,6 +826,10 @@ export function ReplyComposer(props: {
   const emailNoteId = useId();
   const showEmailNote = !!props.footer && emailed;
   const warnBeforeEmail = emailInDoubt || mayEmailTwice;
+  const privacyNote =
+    emailed && !shownOnSite && warnBeforeEmail
+      ? "Private email does not hide earlier public replies."
+      : null;
   const submit = (
     <>
       <Button
@@ -1109,6 +1113,7 @@ export function ReplyComposer(props: {
           : emailed
             ? "Private email to the buyer only"
             : "Choose where to send this reply"}
+        {!props.footer && privacyNote && `. ${privacyNote}`}
       </p>
       {contentErrorCopy(send.error)?.map((line) => (
         <p key={line} role="alert" className="text-sm text-ds-danger">
@@ -1144,14 +1149,21 @@ export function ReplyComposer(props: {
                   id={emailNoteId}
                   className={`basis-full text-[13px] leading-[18px] ${warnBeforeEmail ? "text-ds-warning" : "text-ds-muted"}`}
                 >
-                  <strong>{shownOnSite ? "Public post and email." : "Private email only."}</strong>
+                  <strong>
+                    {shownOnSite
+                      ? "Public post and email."
+                      : privacyNote
+                        ? "Private email selected."
+                        : "Private email only."}
+                  </strong>
                   {warnBeforeEmail && (
                     <>
                       {" "}
                       Delivery unconfirmed.{" "}
                       {same
                         ? "Sending again retries the same reply."
-                        : changedEmailWarning(openHere, text, to)}{" "}
+                        : `${changedEmailWarning(openHere, text, to)} You could send two emails.`}{" "}
+                      {privacyNote && `${privacyNote} `}
                       {emailInDoubt ? "Use Refresh email status above." : "Check delivery first."}
                     </>
                   )}

@@ -67,6 +67,6 @@ Questions opens on Waiting. When the queue is empty, See all questions clears th
 
 Drag a checkout block within its placement or focus the handle and use the up and down arrow keys. Edit opens the panel. Move up and Move down sit beside Show at checkout.
 
-A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes. Send email is private. Post and email does both. The drawer footer repeats the selected email destination beside the action. When delivery is unconfirmed, it points to the available status check and distinguishes a matching reply from changed text or address without showing the address.
+A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes. Send email is private. Post and email does both. The drawer footer repeats the selected email destination beside the action. When delivery is unconfirmed, it points to the available status check and distinguishes a matching reply from changed text or address without showing the address. A changed or unrecognized attempt warns that two emails could go out. Choosing private email does not hide an earlier public reply.
 
 For questions limited to purchased variants, Product ID and Variant IDs stay visible with their validation errors. The reward card explains a pending or failed review check beside Issue reward. Team reply templates explain an existing draft before the first template. The checkout setup warning shows how to allow another origin.
