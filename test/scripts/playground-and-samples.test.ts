@@ -208,6 +208,29 @@ test("the playground page carries the widget tags and the server's defaults", as
   });
 });
 
+const SNIPPET_TABS = ["HTML", "React / Hydrogen", "Next.js App Router", "cURL API check"];
+// The products `pnpm quickstart` seeds into the local Docker stack (src/service/demo-seed.ts).
+const SEED_PRODUCTS = ["nw-mug", "nw-blanket", "nw-organizer"];
+
+/** The embed panel has one tab and one code block per snippet, plus the local API connect form. */
+function assertDeveloperPanel(page: string): void {
+  const tabs = [...page.matchAll(/role="tab"[^>]*>\s*([^<]+?)\s*<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(tabs, SNIPPET_TABS);
+  for (const id of ["html", "react", "next", "curl"]) {
+    assert.ok(page.includes(`id="panel-${id}"`), `panel-${id}`);
+    assert.ok(page.includes(`id="code-${id}"`), `code-${id}`);
+  }
+  assert.ok(page.includes("Connect to local API"), "connect control");
+  for (const field of ["api", "pk", "product-id"]) assert.ok(page.includes(`id="${field}"`), field);
+  for (const id of SEED_PRODUCTS) assert.ok(page.includes(`<option value="${id}">`), id);
+}
+
+test("the playground page offers four snippet tabs and a local API connect form", async () => {
+  await withPlayground(async (port) => {
+    assertDeveloperPanel((await get(port, "/")).body);
+  });
+});
+
 function pick(config: Record<string, unknown>) {
   return { api: config.api, publicKey: config.publicKey, product: config.product };
 }
@@ -284,6 +307,7 @@ test("the static demo loads only files that sit beside it", () => {
     assert.ok(!lowerPage.includes(marker.toLowerCase()), marker);
   }
   for (const tag of ELEMENT_TAGS) assert.ok(page.includes(`<${tag}`), tag);
+  assertDeveloperPanel(page);
 
   const inline = /<script type="application\/json" id="playground-config">(.*?)<\/script>/s.exec(
     page,

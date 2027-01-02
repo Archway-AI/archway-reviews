@@ -178,6 +178,9 @@
         margin-inline-start: auto;
         align-self: center;
       }
+      .connect-toggle {
+        align-self: center;
+      }
       .btn:hover {
         border-color: var(--bar-muted);
       }
@@ -207,6 +210,16 @@
       .status[data-mode="sample"] {
         --dot: #fbbf24;
       }
+      .status[data-mode="checking"] {
+        --dot: #60a5fa;
+      }
+      .status[data-mode="error"] {
+        --dot: #f87171;
+      }
+      .status[data-mode="live"]::before,
+      .status[data-mode="checking"]::before {
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--dot) 25%, transparent);
+      }
       .status b {
         color: var(--bar-fg);
         font-weight: 500;
@@ -214,6 +227,25 @@
       .status code {
         font-family: var(--mono);
         font-size: 12px;
+      }
+
+      .connect-fields {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.75rem 1rem;
+      }
+      .connect-fields input#product-id {
+        width: 10rem;
+      }
+      .connect-hint {
+        flex-basis: 100%;
+        margin: 0;
+        color: var(--bar-muted);
+      }
+      .connect-hint code {
+        font-family: var(--mono);
+        color: var(--bar-fg);
       }
 
       /* Embed code panel */
@@ -224,6 +256,7 @@
       }
       .tabs {
         display: flex;
+        flex-wrap: wrap;
         gap: 0.25rem;
         border-bottom: 1px solid var(--bar-line);
       }
@@ -590,17 +623,56 @@
         </div>
       </div>
 
-      <form class="toolbar-row" id="connection">
+      <form class="toolbar-row" id="connection" novalidate>
         <p class="status" id="status" data-mode="sample" role="status"></p>
-        <div class="field" data-live-only>
-          <label for="api">API origin</label>
-          <input id="api" type="url" spellcheck="false" autocomplete="off" />
+        <button
+          type="button"
+          class="btn connect-toggle"
+          id="connect-toggle"
+          aria-expanded="false"
+          aria-controls="connect-fields"
+        >
+          Connect to local API
+        </button>
+        <div class="connect-fields" id="connect-fields" hidden>
+          <div class="field">
+            <label for="api">API origin</label>
+            <input id="api" type="url" spellcheck="false" autocomplete="off" required />
+          </div>
+          <div class="field">
+            <label for="pk">Public key</label>
+            <input
+              id="pk"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="pk_..."
+              required
+            />
+          </div>
+          <div class="field">
+            <label for="product-id">Product ID</label>
+            <input
+              id="product-id"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              list="seed-products"
+              placeholder="nw-mug"
+            />
+            <datalist id="seed-products">
+              <option value="nw-mug">Stoneware Pour-Over Mug</option>
+              <option value="nw-blanket">Wool Trail Blanket</option>
+              <option value="nw-organizer">Cedar Desk Organizer</option>
+            </datalist>
+          </div>
+          <button type="submit" class="btn btn-primary">Show live reviews</button>
+          <p class="connect-hint">
+            Start the Docker stack with <code>pnpm quickstart</code>. It prints the demo store's
+            public key. The demo store sells <code>nw-mug</code>, <code>nw-blanket</code> and
+            <code>nw-organizer</code>.
+          </p>
         </div>
-        <div class="field" data-live-only>
-          <label for="pk">Public key</label>
-          <input id="pk" type="text" spellcheck="false" autocomplete="off" placeholder="pk_..." />
-        </div>
-        <button type="submit" class="btn btn-primary" data-live-only>Connect</button>
         <button
           type="button"
           class="btn embed-toggle"
@@ -635,6 +707,28 @@
           >
             React / Hydrogen
           </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-next"
+            aria-controls="panel-next"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Next.js App Router
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-curl"
+            aria-controls="panel-curl"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            cURL API check
+          </button>
         </div>
         <div class="snippet" role="tabpanel" id="panel-html" aria-labelledby="tab-html">
           <pre tabindex="0"><code id="code-html"></code></pre>
@@ -643,6 +737,14 @@
         <div class="snippet" role="tabpanel" id="panel-react" aria-labelledby="tab-react" hidden>
           <pre tabindex="0"><code id="code-react"></code></pre>
           <button type="button" class="btn" data-copy="code-react">Copy</button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-next" aria-labelledby="tab-next" hidden>
+          <pre tabindex="0"><code id="code-next"></code></pre>
+          <button type="button" class="btn" data-copy="code-next">Copy</button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-curl" aria-labelledby="tab-curl" hidden>
+          <pre tabindex="0"><code id="code-curl"></code></pre>
+          <button type="button" class="btn" data-copy="code-curl">Copy</button>
         </div>
         <p class="snippet-note" id="snippet-note"></p>
         <p class="sr-only" aria-live="polite" id="copy-status"></p>
@@ -747,7 +849,7 @@
       ];
       const RTL = new Set(["ar", "he"]);
 
-      // The sample data and the bundled migration CSVs (examples/sample-*.csv) use these IDs.
+      // Sample mode serves these IDs. The bundled migration CSVs (examples/sample-*.csv) use them too.
       const PRODUCTS = [
         {
           id: "8101",
@@ -759,6 +861,7 @@
             "A lightweight, fragrance-free serum with ceramides and squalane that steadies dry, reactive skin. Layers under sunscreen.",
           options: ["30 ml", "60 ml"],
           art: "serum",
+          source: "sample",
         },
         {
           id: "8102",
@@ -770,6 +873,7 @@
             "Heavyweight 480 gsm organic cotton, double-needle seams and a lined hood. Cut roomy for layering.",
           options: ["S", "M", "L", "XL"],
           art: "hoodie",
+          source: "sample",
         },
         {
           id: "8103",
@@ -781,8 +885,48 @@
             "Cedar, smoked birch and a little vanilla, hand-poured into a reusable tin. About 50 hours of burn time.",
           options: ["8 oz", "14 oz"],
           art: "candle",
+          source: "sample",
+        },
+        // `pnpm quickstart` (tenant create --seed-demo) seeds these into the local Docker stack.
+        {
+          id: "nw-mug",
+          title: "Stoneware Pour-Over Mug",
+          handle: "stoneware-pour-over-mug",
+          crumb: "Kitchen",
+          price: "$34.00",
+          blurb:
+            "A wheel-thrown stoneware mug with a built-in pour-over cone. Holds 12 oz and keeps coffee hot longer.",
+          options: ["Clay", "Slate"],
+          art: "mug",
+          source: "seed",
+        },
+        {
+          id: "nw-blanket",
+          title: "Wool Trail Blanket",
+          handle: "wool-trail-blanket",
+          crumb: "Outdoors",
+          price: "$128.00",
+          blurb:
+            "Dense merino and recycled wool, woven tight enough for a damp campsite and soft enough for the couch.",
+          options: ["Harbor", "Moss"],
+          art: "blanket",
+          source: "seed",
+        },
+        {
+          id: "nw-organizer",
+          title: "Cedar Desk Organizer",
+          handle: "cedar-desk-organizer",
+          crumb: "Workspace",
+          price: "$58.00",
+          blurb:
+            "Solid cedar trays for pens, cards and a phone, joined with brass pins and finished in plant oil.",
+          options: ["Natural"],
+          art: "organizer",
+          source: "seed",
         },
       ];
+      const SAMPLE_DEFAULT = "8101";
+      const SEED_DEFAULT = "nw-mug";
 
       const ART = {
         serum:
@@ -791,6 +935,11 @@
           '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M70 40c8 14 52 14 60 0l34 18 18 52-22 8-10-24v86H50V94l-10 24-22-8 18-52z" fill="currentColor" opacity=".2"/><path d="M70 40c4 22 56 22 60 0-10 24-50 24-60 0z" fill="currentColor" opacity=".35"/><rect x="76" y="132" width="48" height="22" rx="4" fill="currentColor" opacity=".16"/></svg>',
         candle:
           '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M100 46c10 12 10 24 0 30-10-6-10-18 0-30z" fill="currentColor" opacity=".55"/><rect x="98" y="74" width="4" height="16" fill="currentColor" opacity=".7"/><rect x="48" y="90" width="104" height="84" rx="10" fill="currentColor" opacity=".2"/><rect x="48" y="90" width="104" height="14" rx="7" fill="currentColor" opacity=".28"/><rect x="72" y="120" width="56" height="30" rx="3" fill="var(--page-bg)" opacity=".9"/></svg>',
+        mug: '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M50 60h92l-8 112H58z" fill="currentColor" opacity=".22"/><rect x="46" y="52" width="100" height="14" rx="7" fill="currentColor" opacity=".32"/><path d="M140 84h14a18 18 0 0 1 0 36h-18" fill="none" stroke="currentColor" stroke-width="10" opacity=".28"/><path d="M92 20c8 8 8 16 0 22M108 24c6 6 6 12 0 16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" opacity=".4"/></svg>',
+        blanket:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><rect x="30" y="50" width="140" height="110" rx="10" fill="currentColor" opacity=".18"/><path d="M30 80h140M30 110h140M30 140h140" stroke="currentColor" stroke-width="6" opacity=".2"/><path d="M70 50v110M130 50v110" stroke="currentColor" stroke-width="4" opacity=".14"/><path d="M40 160v14M60 160v14M80 160v14M100 160v14M120 160v14M140 160v14M160 160v14" stroke="currentColor" stroke-width="3" opacity=".3"/></svg>',
+        organizer:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><rect x="30" y="100" width="140" height="66" rx="6" fill="currentColor" opacity=".22"/><rect x="42" y="70" width="40" height="40" rx="4" fill="currentColor" opacity=".16"/><path d="M54 40l6 44M66 36l2 48M76 44l-4 40" stroke="currentColor" stroke-width="5" stroke-linecap="round" opacity=".4"/><rect x="118" y="58" width="36" height="52" rx="6" fill="currentColor" opacity=".3"/><path d="M78 100v66M122 100v66" stroke="var(--page-bg)" stroke-width="4" opacity=".7"/></svg>',
       };
 
       // Each preset is the same set of --ar-* tokens the page writes on .store (see the CSS above).
@@ -837,7 +986,7 @@
         locale: LOCALES.some(([code]) => code === params.get("locale"))
           ? params.get("locale")
           : "en",
-        product: params.get("product") || server.product || PRODUCTS[0].id,
+        product: params.get("product") || server.product || "",
       };
       const requested = params.get("mode");
       state.mode =
@@ -846,6 +995,13 @@
           : state.publicKey
             ? "live"
             : "sample";
+      // The offline mock API only knows the sample products.
+      if (
+        state.mode === "sample" &&
+        !PRODUCTS.some((p) => p.id === state.product && p.source === "sample")
+      )
+        state.product = SAMPLE_DEFAULT;
+      if (!state.product) state.product = SEED_DEFAULT;
 
       if (!PRODUCTS.some((p) => p.id === state.product))
         PRODUCTS.push({
@@ -857,6 +1013,7 @@
           blurb: "A product from your catalog, loaded by ID from the live Reviews API.",
           options: [],
           art: "serum",
+          source: "custom",
         });
       const product = () => PRODUCTS.find((p) => p.id === state.product);
 
@@ -1006,27 +1163,114 @@
           .join("");
       }
 
-      function renderSnippets() {
-        const p = product();
-        const key =
-          state.mode === "live" && state.publicKey ? state.publicKey : "pk_your_public_key";
-        const api = state.mode === "live" ? state.api : "https://your-reviews-api.example.com";
+      /** `GET /v1/:publicKey/products/:productId/reviews`, the request the widgets send. */
+      function reviewsUrl(api, publicKey, productId) {
+        return (
+          api.replace(/\/+$/, "") +
+          "/v1/" +
+          encodeURIComponent(publicKey) +
+          "/products/" +
+          encodeURIComponent(productId) +
+          "/reviews"
+        );
+      }
+
+      /** The five widgets with the attributes the current settings give them. */
+      function snippetTags(p) {
         const common = { locale: state.locale };
         if (state.preset === "dark") common.theme = "dark";
         const reviews = { "product-id": p.id, "product-name": p.title, ...common };
         if (p.handle) reviews["product-url"] = "/products/" + p.handle;
-        const tags = [
+        return [
           ["archway-star-badge", { "product-id": p.id, href: "#reviews", ...common }],
-          ["archway-reviews", reviews],
+          ["archway-reviews", { id: "reviews", ...reviews }],
           ["archway-reviews-carousel", { scope: "all", "per-view": 3, ...common }],
           ["archway-all-reviews", { scope: "all", "page-size": 6, ...common }],
           ["archway-floating-tab", { position: "right", "product-id": p.id, ...common }],
         ];
+      }
+
+      /** A React component that registers the elements in the browser only. */
+      function componentSource({ p, key, api, next }) {
+        const jsx = (attrs) =>
+          Object.entries(attrs)
+            .map(([name, value]) =>
+              name === "product-id"
+                ? " " + name + "={productId}"
+                : " " + name + "=" + JSON.stringify(String(value)),
+            )
+            .join("");
+        const publicKey = next
+          ? "process.env.NEXT_PUBLIC_ARCHWAY_PUBLIC_KEY ?? " + JSON.stringify(key)
+          : JSON.stringify(key);
+        const apiOrigin = next
+          ? "process.env.NEXT_PUBLIC_ARCHWAY_API_ORIGIN ?? " + JSON.stringify(api)
+          : JSON.stringify(api);
+        return [
+          ...(next ? ["// app/products/[handle]/product-reviews.tsx", '"use client";', ""] : []),
+          'import { useEffect, type CSSProperties } from "react";',
+          'import type {} from "@archwayai/reviews-widgets/react";',
+          "",
+          "const theme = {",
+          ...Object.entries(PRESET_TOKENS[state.preset]).map(
+            ([name, value]) => "  " + JSON.stringify(name) + ": " + JSON.stringify(value) + ",",
+          ),
+          "} as CSSProperties;",
+          "",
+          "export function ProductReviews({ productId = " +
+            JSON.stringify(p.id) +
+            " }: { productId?: string }) {",
+          "  useEffect(() => {",
+          "    // Custom elements exist only in the browser, so the server never imports them.",
+          '    void import("@archwayai/reviews-widgets/elements").then(',
+          "      ({ ArchwayElement, defineArchwayElements }) => {",
+          "        ArchwayElement.defaults = {",
+          "          publicKey: " + publicKey + ",",
+          "          apiOrigin: " + apiOrigin + ",",
+          "        };",
+          "        defineArchwayElements();",
+          "      },",
+          "    );",
+          "  }, []);",
+          "",
+          "  return (",
+          "    <section style={theme}>",
+          ...snippetTags(p).map(([tag, attrs]) => {
+            const a = { ...attrs };
+            if (tag === "archway-reviews") delete a["product-url"];
+            return "      <" + tag + jsx(a) + " />";
+          }),
+          "    </section>",
+          "  );",
+          "}",
+          ...(next
+            ? [
+                "",
+                "// app/products/[handle]/page.tsx is a server component that renders it:",
+                '//   import { ProductReviews } from "./product-reviews";',
+                "//   export default function Page() {",
+                "//     return <ProductReviews productId=" + JSON.stringify(p.id) + " />;",
+                "//   }",
+              ]
+            : []),
+        ].join("\n");
+      }
+
+      function renderSnippets() {
+        const p = product();
+        const live = state.mode === "live" && state.publicKey;
+        const key = live ? state.publicKey : "pk_your_public_key";
+        const api = state.mode === "live" ? state.api : "http://localhost:3000";
+        const tags = snippetTags(p);
+
         const html = [
-          "<!-- Serve archway-reviews.js and archway-reviews-forms.js from the same folder. -->",
-          '<script type="application/json" id="archway-reviews-config">',
-          "  " + JSON.stringify({ publicKey: key, apiOrigin: api }),
+          "<script>",
+          "  window.ArchwayReviewsConfig = {",
+          "    publicKey: " + JSON.stringify(key) + ",",
+          "    apiOrigin: " + JSON.stringify(api) + ",",
+          "  };",
           "</" + "script>",
+          "<!-- Serve archway-reviews.js and archway-reviews-forms.js from the same folder. -->",
           '<script src="/assets/archway-reviews.js" defer></' + "script>",
           "",
           "<style>",
@@ -1045,57 +1289,102 @@
             '     <script type="application/json" data-archway-i18n>. -->',
           );
         $("code-html").textContent = html.join("\n");
+        $("code-react").textContent = componentSource({ p, key, api, next: false });
+        $("code-next").textContent = componentSource({ p, key, api, next: true });
 
-        const jsx = (attrs) =>
-          Object.entries(attrs)
-            .map(([name, value]) =>
-              name === "product-id" ? " " + name + "={productId}" : " " + name + '="' + value + '"',
-            )
-            .join("");
-        const react = [
-          'import { useEffect, type CSSProperties } from "react";',
-          'import type {} from "@archwayai/reviews-widgets/react";',
+        const url = reviewsUrl(api, key, p.id);
+        $("code-curl").textContent = [
+          "# Reviews for " + p.id + ", the same request the widgets send",
+          'curl -s "' + url + '" | jq',
           "",
-          "const theme = {",
-          ...Object.entries(PRESET_TOKENS[state.preset]).map(
-            ([name, value]) => '  "' + name + '": ' + JSON.stringify(value) + ",",
-          ),
-          "} as CSSProperties;",
+          "# Only the rating summary",
+          'curl -s "' + url + '?limit=1" | jq .summary',
           "",
-          'export function ProductReviews({ productId = "' +
-            p.id +
-            '" }: { productId?: string }) {',
-          "  useEffect(() => {",
-          '    void import("@archwayai/reviews-widgets/elements").then(',
-          "      ({ ArchwayElement, defineArchwayElements }) => {",
-          "        ArchwayElement.defaults = {",
-          "          publicKey: " + JSON.stringify(key) + ",",
-          "          apiOrigin: " + JSON.stringify(api) + ",",
-          "        };",
-          "        defineArchwayElements();",
-          "      },",
-          "    );",
-          "  }, []);",
-          "",
-          "  return (",
-          "    <section style={theme}>",
-          ...tags.map(([tag, attrs]) => {
-            const a = { ...attrs };
-            if (tag === "archway-reviews") delete a["product-url"];
-            return "      <" + tag + jsx(a) + " />";
-          }),
-          "    </section>",
-          "  );",
-          "}",
-        ];
-        $("code-react").textContent = react.join("\n");
+          "# Is the API up?",
+          'curl -s "' + api.replace(/\/+$/, "") + '/readyz"',
+        ].join("\n");
 
         const note = $("snippet-note");
         note.replaceChildren(
           "Reflects the current theme, locale and product. ",
-          state.mode === "live"
+          live
             ? "Uses your live API origin and public key."
-            : "Sample mode shows placeholder credentials. Switch to Live API to fill in yours.",
+            : "Sample mode fills in a placeholder public key. Connect to your local API to use yours.",
+        );
+      }
+
+      /* ---------- Connection ---------- */
+      function setStatus(mode, label, detail) {
+        const status = $("status");
+        status.dataset.mode = mode;
+        const b = document.createElement("b");
+        b.textContent = label;
+        const code = document.createElement("code");
+        code.textContent = detail;
+        status.replaceChildren(b, " ", code);
+      }
+
+      function openConnect(open, focus = true) {
+        $("connect-fields").hidden = !open;
+        $("connect-toggle").setAttribute("aria-expanded", String(open));
+        if (open && focus) ($("pk").value ? $("product-id") : $("pk")).focus();
+      }
+
+      /** Asks the live API for the current product, so the status says whether it answers. */
+      async function checkLiveApi() {
+        const p = product();
+        const stackHint = [
+          "Start the local stack with ",
+          { code: "pnpm quickstart" },
+          " (or ",
+          { code: "docker compose up -d" },
+          "), then check ",
+          { code: state.api.replace(/\/+$/, "") + "/readyz" },
+          ".",
+        ];
+        let res;
+        try {
+          res = await fetch(reviewsUrl(state.api, state.publicKey, p.id) + "?limit=1", {
+            headers: { accept: "application/json" },
+            cache: "no-store",
+          });
+        } catch {
+          setStatus("error", "Live API unreachable", state.api);
+          openConnect(true, false);
+          notice("Could not reach " + state.api, [stackHint], {
+            label: "Use sample data instead",
+            run: () => reloadWith({ mode: "sample" }),
+          });
+          return;
+        }
+        if (!res.ok) {
+          setStatus("error", "Live API answered " + res.status, state.api);
+          openConnect(true, false);
+          notice("The live API refused this request (HTTP " + res.status + ")", [
+            [
+              "Check the public key and product ID. ",
+              { code: "pnpm quickstart" },
+              " prints the demo store's public key, and the demo store sells ",
+              { code: "nw-mug" },
+              ", ",
+              { code: "nw-blanket" },
+              " and ",
+              { code: "nw-organizer" },
+              ".",
+            ],
+          ]);
+          return;
+        }
+        const body = await res.json().catch(() => null);
+        const count = Number(body?.summary?.count ?? 0);
+        setStatus(
+          "live",
+          "Connected to live API",
+          state.api +
+            " · " +
+            (count === 0
+              ? "no published reviews for " + p.id + " yet"
+              : count + (count === 1 ? " review" : " reviews") + " for " + p.id),
         );
       }
 
@@ -1112,8 +1401,24 @@
           void render();
         });
 
+        // Sample mode lists what the mock API serves. Live mode adds the Docker demo store first.
         const select = $("product");
-        for (const p of PRODUCTS) select.append(new Option(p.title + " (" + p.id + ")", p.id));
+        const groups =
+          state.mode === "live"
+            ? [
+                ["seed", "Docker demo store"],
+                ["custom", "Your catalog"],
+                ["sample", "Migration CSV samples"],
+              ]
+            : [["sample", "Sample data"]];
+        for (const [source, label] of groups) {
+          const items = PRODUCTS.filter((p) => p.source === source);
+          if (!items.length) continue;
+          const group = document.createElement("optgroup");
+          group.label = label;
+          for (const p of items) group.append(new Option(p.title + " (" + p.id + ")", p.id));
+          select.append(group);
+        }
         select.value = state.product;
         select.addEventListener("change", () => {
           state.product = select.value;
@@ -1130,25 +1435,48 @@
 
         for (const input of document.querySelectorAll('input[name="mode"]')) {
           input.checked = input.value === state.mode;
-          input.addEventListener("change", () => reloadWith({ mode: input.value }));
+          input.addEventListener("change", () => {
+            if (input.value === "sample") return reloadWith({ mode: "sample" });
+            if (state.publicKey) return reloadWith({ mode: "live" });
+            // Live mode needs a public key first, so ask for one and stay on sample data.
+            document.querySelector('input[name="mode"][value="sample"]').checked = true;
+            openConnect(true);
+          });
         }
 
         $("api").value = state.api;
         $("pk").value = state.publicKey;
+        $("product-id").value = state.mode === "live" ? state.product : "";
+        $("connect-toggle").textContent =
+          state.mode === "live" ? "Edit connection" : "Connect to local API";
+        $("connect-toggle").addEventListener("click", () =>
+          openConnect($("connect-fields").hidden),
+        );
         $("connection").addEventListener("submit", (event) => {
           event.preventDefault();
-          reloadWith({ mode: "live", api: $("api").value.trim(), publicKey: $("pk").value.trim() });
+          const api = $("api");
+          const pk = $("pk");
+          let origin = null;
+          try {
+            const url = new URL(api.value.trim());
+            if (url.protocol === "http:" || url.protocol === "https:") origin = url.origin;
+          } catch {}
+          api.setCustomValidity(origin ? "" : "Enter an http:// or https:// origin.");
+          pk.setCustomValidity(pk.value.trim() ? "" : "Paste the public key from your store.");
+          if (!$("connection").reportValidity()) return;
+          reloadWith({
+            mode: "live",
+            api: origin,
+            publicKey: pk.value.trim(),
+            product: $("product-id").value.trim() || SEED_DEFAULT,
+          });
         });
-        for (const el of document.querySelectorAll("[data-live-only]"))
-          el.hidden = state.mode !== "live";
+        for (const input of [$("api"), $("pk")])
+          input.addEventListener("input", () => input.setCustomValidity(""));
+        openConnect(state.mode === "live" && !state.publicKey, false);
 
-        const status = $("status");
-        status.dataset.mode = state.mode;
-        const label = document.createElement("b");
-        label.textContent = state.mode === "live" ? "Live API" : "Sample data";
-        const detail = document.createElement("code");
-        detail.textContent = state.mode === "live" ? state.api : "offline mock API, no network";
-        status.replaceChildren(label, " ", detail);
+        if (state.mode === "live") setStatus("checking", "Connecting to live API", state.api);
+        else setStatus("sample", "Offline sample mode", "built-in mock API, no network");
 
         const toggle = $("embed-toggle");
         toggle.addEventListener("click", () => {
@@ -1170,10 +1498,16 @@
         for (const tab of tabs) {
           tab.addEventListener("click", () => selectTab(tab));
           tab.addEventListener("keydown", (event) => {
-            const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-            if (!step) return;
+            const index = tabs.indexOf(tab);
+            const next = {
+              ArrowRight: (index + 1) % tabs.length,
+              ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+              Home: 0,
+              End: tabs.length - 1,
+            }[event.key];
+            if (next === undefined) return;
             event.preventDefault();
-            selectTab(tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length]);
+            selectTab(tabs[next]);
           });
         }
 
@@ -1229,6 +1563,11 @@
           run: () => reloadWith({ mode: "sample" }),
         };
         if (!server.widgetsBuilt) {
+          setStatus(
+            "error",
+            "Widget bundle not built",
+            server.buildCommand || "pnpm build:widgets",
+          );
           notice(
             "The widget bundle is not built yet",
             [
@@ -1243,11 +1582,12 @@
           return;
         }
         if (!state.publicKey) {
+          setStatus("error", "Public key needed", state.api);
           notice(
             "Live mode needs a storefront public key",
             [
               [
-                "Enter it above, add ",
+                "Paste it above, add ",
                 { code: "?pk=pk_..." },
                 " to the URL, or restart the server with ",
                 { code: "--public-key pk_..." },
@@ -1265,6 +1605,7 @@
         config.textContent = JSON.stringify({ publicKey: state.publicKey, apiOrigin: state.api });
         document.head.append(config);
         loadScript(server.bundlePath || "widgets/archway-reviews.js");
+        void checkLiveApi();
       }
 
       start();
