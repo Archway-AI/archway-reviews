@@ -27,6 +27,7 @@ import {
 } from "../../src/domain/reviews-profile.ts";
 import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
+  SAMPLING_DISCLOSURE_PRESETS,
   safeSamplingProductLabel,
   samplingDisclosureProblem,
   validateCampaignInput,
@@ -233,7 +234,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
     },
   );
 
-  it("blocks R16-04 favorable sampling disclosures while preserving balanced neutral alternatives", () => {
+  it("blocks R16-04 favorable sampling disclosures and accepts only vetted presets", () => {
     const prohibitedSampling = [
       "Free sample for a great product review.",
       "Free sample. Send us a glowing product review.",
@@ -272,16 +273,37 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(email.text).not.toContain(disclosure);
     }
 
-    const balancedSampling = [
+    // Balanced prose is still not a vetted free-product disclosure: only catalog presets are.
+    const balancedProse = [
       "Free sample. Get a coupon if you love it or don't—every opinion counts.",
       "Free sample. Rate us from one to five stars.",
       "Free sample. If your review is positive or negative, you get 10% off.",
       "Free sample. If your review or rating is positive or negative, you get 10% off.",
       "Free sample. We welcome positive and negative reviews.",
       "We welcome all opinions on this free sample. Please don't leave a review containing personal information.",
-      FREE_PRODUCT_DISCLOSURE_TEXT,
     ];
-    for (const disclosure of balancedSampling) {
+    for (const disclosure of balancedProse) {
+      expect(samplingDisclosureProblem(disclosure), disclosure).toBe(
+        "unapproved_disclosure_template",
+      );
+      expect(
+        validateCampaignInput({
+          name: "Spring Seeding",
+          productIds: ["prod-1"],
+          disclosureText: disclosure,
+        }).ok,
+        disclosure,
+      ).toBe(false);
+      const email = sampleInvitationEmail(
+        disclosure,
+        "https://reviews.example/v1/sample/tok",
+        "123 Main St, Austin, TX 78701",
+      );
+      expect(email.text).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+      expect(email.text).not.toContain(disclosure);
+    }
+
+    for (const disclosure of Object.values(SAMPLING_DISCLOSURE_PRESETS)) {
       expect(samplingDisclosureProblem(disclosure), disclosure).toBeNull();
       expect(
         validateCampaignInput({
@@ -1395,7 +1417,10 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         neutral,
       );
       if (/free\s+sample/i.test(neutral)) {
-        expect(samplingDisclosureProblem(neutral), `neutral sampling: ${neutral}`).toBeNull();
+        // Neutral copy is fine in a request, but only a catalog preset is a sampling disclosure.
+        expect(samplingDisclosureProblem(neutral), `neutral sampling: ${neutral}`).toBe(
+          "unapproved_disclosure_template",
+        );
         expect(
           validateCampaignInput({
             name: "Test Campaign",
@@ -1404,13 +1429,16 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
             inviteDelayDays: 7,
           }).ok,
           `neutral campaign: ${neutral}`,
-        ).toBe(true);
+        ).toBe(false);
         const invite = sampleInvitationEmail(
           neutral,
           "https://reviews.example/v1/sample/tok",
           "123 Main St, Austin, TX 78701",
         );
-        expect(invite.text, `neutral invite text: ${neutral}`).toContain(neutral);
+        expect(invite.text, `neutral invite text: ${neutral}`).toContain(
+          FREE_PRODUCT_DISCLOSURE_TEXT,
+        );
+        expect(invite.text, `neutral invite text: ${neutral}`).not.toContain(neutral);
       }
     }
     for (const neutralSample of [
@@ -1421,10 +1449,9 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Free sample. Tell us whether you would recommend it or not.",
       "Free sample. Tell us if you recommend Northwind Goods or not.",
     ]) {
-      expect(
-        samplingDisclosureProblem(neutralSample),
-        `neutral sampling: ${neutralSample}`,
-      ).toBeNull();
+      expect(samplingDisclosureProblem(neutralSample), `neutral sampling: ${neutralSample}`).toBe(
+        "unapproved_disclosure_template",
+      );
     }
     // Separator-joined hostile product IDs must be rejected on campaign, recipient, and label surfaces (R30-04).
     for (const hostileId of [

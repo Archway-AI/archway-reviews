@@ -10,7 +10,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac, emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { FREE_PRODUCT_DISCLOSURE_TEXT, isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
+import { isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   SAMPLING_EMAIL_RETENTION_DAYS,
@@ -22,9 +22,9 @@ import {
   campaignTransition,
   canRecipientTransition,
   isCampaignAction,
+  normalizeSamplingDisclosure,
   safeSamplingCampaignName,
   safeSamplingProductLabel,
-  samplingDisclosureProblem,
   validateCampaignInput,
   validateCampaignPatch,
   validateRecipientBatch,
@@ -202,8 +202,7 @@ const escapeHtml = (text: string): string =>
   );
 
 export function sampleInvitationEmail(disclosure: string, url: string, postal: string) {
-  const safeDisclosure =
-    samplingDisclosureProblem(disclosure) === null ? disclosure : FREE_PRODUCT_DISCLOSURE_TEXT;
+  const safeDisclosure = normalizeSamplingDisclosure(disclosure);
   const safePostal = postal && !isRatingGatedCopy(postal) ? postal : "";
   const neutral = "Share what you honestly think. Any rating is welcome.";
   return {
@@ -244,6 +243,51 @@ function checkedPage(page: { limit?: number; offset?: number } | undefined, fall
 /** The key of the one review a recipient may own. The unique index on it makes a race converge. */
 const samplingOrderKey = (recipientId: string): string => `sampling:${recipientId}`;
 
+async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
+  const state = await lockTenantState(db, tenantId);
+  if (!state) throw new ReviewError("not_found");
+  if (state !== "active")
+    throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+}
+
+async function viewsFor(
+  db: Parameters<typeof store.readCampaignMetricInputs>[0],
+  tenantId: string,
+  campaigns: readonly store.CampaignRow[],
+): Promise<CampaignView[]> {
+  const inputs = await store.readCampaignMetricInputs(
+    db,
+    tenantId,
+    campaigns.map((c) => c.id),
+  );
+  return campaigns.map((campaign) => {
+    const m = inputs.get(campaign.id);
+    return {
+      ...campaign,
+      metrics: campaignMetrics(
+        m?.counts ?? { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+        m?.ratingSum ?? 0,
+        m?.ratingCount ?? 0,
+      ),
+    };
+  });
+}
+
+/** A link works only for an invited or submitted recipient of a running or finished campaign with a submittable product id. */
+function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
+  if (!context || context.productId !== productId) throw new ReviewError("not_found");
+  if (!isSafeKey(context.productId)) {
+    throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+  }
+  if (context.status !== "invited" && context.status !== "submitted") {
+    throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
+  }
+  if (!campaignAcceptsSubmissions(context.campaignStatus)) {
+    throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
+  }
+  return context;
+}
+
 export function createSamplingService(deps: SamplingServiceDeps): SamplingService {
   const {
     pool,
@@ -258,36 +302,6 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
   } = deps;
   const baseUrl = trimTrailingSlashes(deps.appBaseUrl);
 
-  async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
-    const state = await lockTenantState(db, tenantId);
-    if (!state) throw new ReviewError("not_found");
-    if (state !== "active")
-      throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
-  }
-
-  async function viewsFor(
-    db: Parameters<typeof store.readCampaignMetricInputs>[0],
-    tenantId: string,
-    campaigns: readonly store.CampaignRow[],
-  ): Promise<CampaignView[]> {
-    const inputs = await store.readCampaignMetricInputs(
-      db,
-      tenantId,
-      campaigns.map((c) => c.id),
-    );
-    return campaigns.map((campaign) => {
-      const m = inputs.get(campaign.id);
-      return {
-        ...campaign,
-        metrics: campaignMetrics(
-          m?.counts ?? { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
-          m?.ratingSum ?? 0,
-          m?.ratingCount ?? 0,
-        ),
-      };
-    });
-  }
-
   function verifyToken(token: string) {
     const res = verifySamplingToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
     if (!res.ok) {
@@ -299,21 +313,6 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       );
     }
     return res;
-  }
-
-  /** A link works only for an invited or submitted recipient of a running or finished campaign with a submittable product id. */
-  function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
-    if (!context || context.productId !== productId) throw new ReviewError("not_found");
-    if (!isSafeKey(context.productId)) {
-      throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
-    }
-    if (context.status !== "invited" && context.status !== "submitted") {
-      throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
-    }
-    if (!campaignAcceptsSubmissions(context.campaignStatus)) {
-      throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
-    }
-    return context;
   }
 
   async function sendInvite(
@@ -455,10 +454,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     );
     const rawFromName = policy.senderName ?? "Store Reviews";
     const fromName = isRatingGatedCopy(rawFromName) ? "Store Reviews" : rawFromName;
-    const safeDisclosure =
-      samplingDisclosureProblem(recipient.disclosureText) === null
-        ? recipient.disclosureText
-        : FREE_PRODUCT_DISCLOSURE_TEXT;
+    const safeDisclosure = normalizeSamplingDisclosure(recipient.disclosureText);
     const fromDomain =
       policy.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN;
     const postal = policy.postalAddress ?? "";
@@ -832,10 +828,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         );
         return {
           productId: safeSamplingProductLabel(context.productId),
-          disclosureText:
-            samplingDisclosureProblem(context.disclosureText) === null
-              ? context.disclosureText
-              : FREE_PRODUCT_DISCLOSURE_TEXT,
+          disclosureText: normalizeSamplingDisclosure(context.disclosureText),
           campaignName: safeSamplingCampaignName(context.campaignName),
         };
       });
