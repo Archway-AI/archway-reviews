@@ -149,6 +149,12 @@ async function checksValidated(pool: pg.Pool) {
   return rows;
 }
 
+const newStore = (currencyCode: string): Store => ({
+  tenantId: randomUUID(),
+  reviewId: randomUUID(),
+  currencyCode,
+});
+
 describe("populated 0070 database upgrading through 0077 and 0080 (incentive amount units)", () => {
   const adminUrl = inject("pgAdminUrl");
   const name = `upg77_${randomBytes(6).toString("hex")}`;
@@ -159,18 +165,13 @@ describe("populated 0070 database upgrading through 0077 and 0080 (incentive amo
   let after0077: Awaited<ReturnType<typeof footprint>> = [];
   let checksAfter0077: Awaited<ReturnType<typeof checksValidated>> = [];
   let checksAfter0080: Awaited<ReturnType<typeof checksValidated>> = [];
-  const store = (currencyCode: string): Store => ({
-    tenantId: randomUUID(),
-    reviewId: randomUUID(),
-    currencyCode,
-  });
-  const usd = store("USD");
+  const usd = newStore("USD");
   // ISO 4217 gives HUF and COP 2 decimals, though Intl shows them with none.
-  const huf = store("HUF");
-  const cop = store("COP");
-  const jpy = store("JPY");
-  const kwd = store("KWD");
-  const iqd = store("IQD");
+  const huf = newStore("HUF");
+  const cop = newStore("COP");
+  const jpy = newStore("JPY");
+  const kwd = newStore("KWD");
+  const iqd = newStore("IQD");
   const percent = { tenantId: randomUUID(), reviewId: randomUUID() };
   // ¥10.50 off over ¥20.50, saved in hundredths: no whole number of yen reads the same.
   const jpyFraction = { tenantId: randomUUID() };
@@ -379,7 +380,7 @@ describe("populated 0070 database upgrading through 0077 and 0080 (incentive amo
     expect(rest.at(-1)).toBe(VALIDATE);
     for (const file of rest) {
       if (file === UPGRADE) before0077 = await footprint(pool);
-      upgraded.push(...(await applyMigrations(pool, (name) => name === file)));
+      upgraded.push(...(await applyMigrations(pool, (candidate) => candidate === file)));
       if (file === UPGRADE) {
         after0077 = await footprint(pool);
         checksAfter0077 = await checksValidated(pool);
@@ -504,7 +505,7 @@ describe("populated 0070 database upgrading through 0077 and 0080 (incentive amo
   it.each(["JPY", "KWD", "IQD"])(
     "refuses a program in %s written after 0080 without amount_unit_scale, as a legacy row",
     async (currencyCode) => {
-      const late = store(currencyCode);
+      const late = newStore(currencyCode);
       await seedTenant(late.tenantId);
       await seedPublishedReview(late.tenantId, late.reviewId);
       await pool.query(

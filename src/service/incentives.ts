@@ -418,12 +418,12 @@ export function createSessionShopifyCouponProvider(deps: {
     },
     async createSingleUseCoupon(input) {
       const session = await beforeDiscountRequest(async () => {
-        const session = await requireSession(input.tenantId);
+        const resolved = await requireSession(input.tenantId);
         if (input.rewardType === "fixed_amount_off") {
-          requireShopCurrency(await shopCurrency(session), input.currencyCode);
+          requireShopCurrency(await shopCurrency(resolved), input.currencyCode);
         }
         requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
-        return session;
+        return resolved;
       });
       const base = {
         title: `Review thank-you ${input.code}`,
@@ -504,6 +504,12 @@ function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | 
   return new Date(now.getTime() + delaySec * 1000);
 }
 
+/** The loyalty connector that can award points: enabled and holding a credential. */
+async function readyLoyaltyConnector(db: Db, tenantId: string) {
+  const connector = await getConnector(db, tenantId, "loyalty");
+  return connector?.enabled && connector.hasCredential ? connector : null;
+}
+
 export function createIncentiveService(deps: {
   pool: pg.Pool;
   clock: Clock;
@@ -548,11 +554,6 @@ export function createIncentiveService(deps: {
    * FTC disclosure stamp and the queued award commit together or not at all. The award carries
    * references only; the delivery engine sends it to the merchant's loyalty platform later.
    */
-  /** The loyalty connector that can award points: enabled and holding a credential. */
-  async function readyLoyaltyConnector(db: Db, tenantId: string) {
-    const connector = await getConnector(db, tenantId, "loyalty");
-    return connector?.enabled && connector.hasCredential ? connector : null;
-  }
   async function awardPoints(
     db: Db,
     tenantId: string,

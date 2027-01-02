@@ -93,6 +93,19 @@ const percent = {
 
 type Program = IncentiveProgramInput;
 
+/** The incentive_program section for `p`, in Config v1's spelling. */
+const section = (p: Program) => ({
+  enabled: p.enabled,
+  reward_type: p.rewardType,
+  reward_value: p.rewardValue,
+  currency_code: p.currencyCode,
+  min_order_cents: p.minOrderCents,
+  code_prefix: p.codePrefix,
+  expires_in_days: p.expiresInDays,
+  require_media: p.requireMedia,
+  disclosure_text: p.disclosureText,
+});
+
 interface Rig {
   readonly app: ReturnType<typeof composeReviewsApp>;
   readonly handler: (request: Request) => Promise<Response>;
@@ -219,6 +232,38 @@ describe("coupon offers follow what the store can issue (R41)", () => {
     );
   }
 
+  const enabledRows = async (tenantId: string) =>
+    (
+      await w.pool.query("select 1 from incentive_program where tenant_id = $1 and enabled", [
+        tenantId,
+      ])
+    ).rows.length;
+
+  /** A USD shop whose `failing` request answers 503 while `down.value` holds. */
+  function flakyShop(failing: string, sent: string[], down = { value: true }) {
+    return createSessionShopifyCouponProvider({
+      clock: w.clock,
+      resolveShopSession: async () => ({
+        graphqlEndpoint: "https://shop.example.org/graphql",
+        accessToken: "fixture",
+      }),
+      fetchImpl: async (_, init) => {
+        const body = String(init?.body);
+        sent.push(body);
+        if (down.value && body.includes(failing)) return new Response("busy", { status: 503 });
+        return Response.json({
+          data: {
+            shop: { currencyCode: "USD" },
+            discountCodeBasicCreate: {
+              codeDiscountNode: { id: "gid://shopify/DiscountCodeNode/1" },
+              userErrors: [],
+            },
+          },
+        });
+      },
+    });
+  }
+
   /** A POST a signed-in lead makes through the admin proxy. */
   function adminPost(r: Rig, tenantId: string, path: string, body: unknown) {
     const rawBody = JSON.stringify(body);
@@ -248,6 +293,26 @@ describe("coupon offers follow what the store can issue (R41)", () => {
         },
       }),
     );
+  }
+
+  /** A live apply over HTTP of the store's own export with `p` as its incentive program. */
+  async function applyProgram(r: Rig, tenantId: string, p: Program) {
+    const exported = await r.app.configV1.exportConfigV1(tenantId, lead);
+    const config = {
+      ...exported.config,
+      resources: { ...exported.config.resources, incentive_program: section(p) },
+    };
+    const plan = await r.app.configV1.diffConfigV1(tenantId, config);
+    expect(plan.has_changes).toBe(true);
+    const dry = await r.app.configV1.applyConfigV1(tenantId, lead, config);
+    expect(dry).toMatchObject({ dry_run: true, applied: false });
+    const response = await adminPost(r, tenantId, "/v1/config/apply", {
+      config,
+      dry_run: false,
+      expected_revision: plan.base_revision,
+      plan_hash: plan.plan_hash,
+    });
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
 
   /** What each shopper surface promises right now. */
@@ -395,18 +460,6 @@ describe("coupon offers follow what the store can issue (R41)", () => {
   });
 
   describe("Config v1 apply enables only coupons the provider can create (R41-P2-01)", () => {
-    /** The incentive_program section for `p`, in Config v1's spelling. */
-    const section = (p: Program) => ({
-      enabled: p.enabled,
-      reward_type: p.rewardType,
-      reward_value: p.rewardValue,
-      currency_code: p.currencyCode,
-      min_order_cents: p.minOrderCents,
-      code_prefix: p.codePrefix,
-      expires_in_days: p.expiresInDays,
-      require_media: p.requireMedia,
-      disclosure_text: p.disclosureText,
-    });
     const points = {
       ...percent,
       rewardType: "loyalty_points",
@@ -417,33 +470,6 @@ describe("coupon offers follow what the store can issue (R41)", () => {
         requireMedia: false,
       }),
     } as const;
-
-    /** A live apply over HTTP of the store's own export with `p` as its incentive program. */
-    async function applyProgram(r: Rig, tenantId: string, p: Program) {
-      const exported = await r.app.configV1.exportConfigV1(tenantId, lead);
-      const config = {
-        ...exported.config,
-        resources: { ...exported.config.resources, incentive_program: section(p) },
-      };
-      const plan = await r.app.configV1.diffConfigV1(tenantId, config);
-      expect(plan.has_changes).toBe(true);
-      const dry = await r.app.configV1.applyConfigV1(tenantId, lead, config);
-      expect(dry).toMatchObject({ dry_run: true, applied: false });
-      const response = await adminPost(r, tenantId, "/v1/config/apply", {
-        config,
-        dry_run: false,
-        expected_revision: plan.base_revision,
-        plan_hash: plan.plan_hash,
-      });
-      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
-    }
-
-    const enabledRows = async (tenantId: string) =>
-      (
-        await w.pool.query("select 1 from incentive_program where tenant_id = $1 and enabled", [
-          tenantId,
-        ])
-      ).rows.length;
 
     it("refuses a USD amount off on a JPY shop as the program save does, naming the shop currency", async () => {
       const r = rig(w, shopifyProvider(w, "JPY", []));
@@ -520,31 +546,6 @@ describe("coupon offers follow what the store can issue (R41)", () => {
   });
 
   describe("a Shopify request that fails with HTTP 503 (R41-P2-02)", () => {
-    /** A USD shop whose `failing` request answers 503 while `down.value` holds. */
-    function flakyShop(failing: string, sent: string[], down = { value: true }) {
-      return createSessionShopifyCouponProvider({
-        clock: w.clock,
-        resolveShopSession: async () => ({
-          graphqlEndpoint: "https://shop.example.org/graphql",
-          accessToken: "fixture",
-        }),
-        fetchImpl: async (_, init) => {
-          const body = String(init?.body);
-          sent.push(body);
-          if (down.value && body.includes(failing)) return new Response("busy", { status: 503 });
-          return Response.json({
-            data: {
-              shop: { currencyCode: "USD" },
-              discountCodeBasicCreate: {
-                codeDiscountNode: { id: "gid://shopify/DiscountCodeNode/1" },
-                userErrors: [],
-              },
-            },
-          });
-        },
-      });
-    }
-
     it("settles a create whose shop currency read failed, since no discount was sent, and issues on retry", async () => {
       const sent: string[] = [];
       const down = { value: true };
