@@ -646,13 +646,22 @@ describe("public read API", () => {
     });
     expect(renderedHeaderSplit.html).not.toContain("5 for a coupon.");
     expect(renderedHeaderSplit.text).not.toContain("5 for a coupon.");
+    // Beside a reward the merchant half of the split never renders (R43), and the offered
+    // program's facts, which every send passes, replace the legacy disclosure fragment.
     const renderedSmsSplit = renderSmsRequestText({
       template: "{{link}} Rate us",
       storeName: "Mug Co",
       link: "https://reviews.example/v1/collect/t",
       incentiveDisclosure: "5 for a coupon.",
       incentiveRewardType: "loyalty_points",
+      incentiveFacts: {
+        rewardType: "loyalty_points",
+        rewardValue: 250,
+        currencyCode: null,
+        requireMedia: false,
+      },
     });
+    expect(renderedSmsSplit).not.toContain("Rate us");
     expect(renderedSmsSplit).not.toContain("5 for a coupon.");
     expect(renderedSmsSplit).toContain("loyalty points");
     const renderedSms = renderSmsRequestText({

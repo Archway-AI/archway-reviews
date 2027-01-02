@@ -3,7 +3,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
-import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  renderVettedSolicitationTemplate,
+} from "../../src/domain/email-template.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { MAX_EVIDENCE_DISPLAY_CHARS } from "../../src/domain/reasons.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
@@ -669,12 +672,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
   });
 
   it("decodes the request email preview and test send", async () => {
+    // This store offers a reward, so only a vetted draft is shown as written (R43).
+    const draft = renderVettedSolicitationTemplate("en", "quick_check_in").email;
     const preview = await same(
-      client.previewRequestEmail({
-        emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Review now" },
-      }),
+      client.previewRequestEmail({ emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ...draft } }),
     );
-    expect(preview.html).toContain("Review now");
+    expect(preview.html).toContain(draft.ctaLabel);
     const sent = await same(
       client.sendTestRequestEmail({ to: "staff@example.com", step: "reminder" }),
     );

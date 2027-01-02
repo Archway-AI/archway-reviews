@@ -295,14 +295,14 @@ describe("incentive disclosure in rendered requests", () => {
 
   it("keeps the disclosure in its own SMS block", () => {
     const text = renderSmsRequestText({
-      template: "Share your honest thoughts {{link}}",
+      template: "{{storeName}}: How was your order? Share your honest review: {{link}}",
       storeName: "Northwind Goods",
       link: "https://reviews.example/v1/collect/t",
       incentiveDisclosure: disclosure,
       incentiveRewardType: "percentage_off",
     });
     expect(text).toBe(
-      `Share your honest thoughts https://reviews.example/v1/collect/t\n\n${disclosure}\nReply STOP to opt out.`,
+      `Northwind Goods: How was your order? Share your honest review: https://reviews.example/v1/collect/t\n\n${disclosure}\nReply STOP to opt out.`,
     );
   });
 

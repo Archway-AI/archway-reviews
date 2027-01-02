@@ -3,7 +3,10 @@ import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminEmailTemplatesHandler } from "../../src/api/email-templates.ts";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
-import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  VETTED_SOLICITATION_TEMPLATES,
+} from "../../src/domain/email-template.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -245,6 +248,38 @@ describe("admin review request email preview and test send", () => {
     } finally {
       entitlements.incentiveCoupons = true;
     }
+  });
+
+  it("previews custom copy without a reward and only vetted copy beside one (R43)", async () => {
+    const tenant = await tenantWithPolicy({
+      heading: "Our founder reads every note",
+      introBody: "Tell us about your order in your own words.",
+      accentColor: "#AA3300",
+    });
+    type Email = { subject: string; html: string; text: string };
+    const preview = async (body: unknown = {}) =>
+      (await (await call(PREVIEW, { as: "lead", tenant, body })).json()) as Email;
+
+    const unrewarded = await preview();
+    expect(unrewarded.html).toContain("Our founder reads every note");
+
+    await incentives.upsertProgram(tenant, incentiveProgram, lead);
+    const rewarded = await preview();
+    expect(rewarded.html).not.toContain("Our founder reads every note");
+    expect(rewarded.text).not.toContain("Tell us about your order in your own words.");
+    expect(rewarded.html).toContain(DEFAULT_EMAIL_TEMPLATE.heading);
+    expect(rewarded.html).toContain(DEFAULT_EMAIL_TEMPLATE.introBody);
+    expect(rewarded.html).toContain("#AA3300");
+    expect(rewarded.html).toContain("thank-you reward");
+
+    const es = VETTED_SOLICITATION_TEMPLATES.es.honest_feedback;
+    const spanish = await preview({
+      locale: "es",
+      emailTemplate: { heading: "Cuéntanos lo que quieras" },
+    });
+    expect(spanish.html).not.toContain("Cuéntanos lo que quieras");
+    expect(spanish.html).toContain(es.heading);
+    expect(spanish.subject).toBe(es.subjectTemplate.replace("{{storeName}}", "Fieldwork Goods"));
   });
 
   it("sends a [Test] email as transactional mail for a lead or moderator", async () => {

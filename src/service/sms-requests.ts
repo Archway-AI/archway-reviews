@@ -436,8 +436,13 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         },
         Math.floor(at.getTime() / 1000),
       );
+      // With a reward, unvetted copy is replaced by the vetted preset in the store's language.
+      const locale = offered
+        ? ((await activeProfileRevision(db, tenantId))?.profile.widgets.defaultLocale ?? null)
+        : null;
       const body = renderSmsRequestText({
         template: current.settings.messageTemplate,
+        locale,
         storeName: current.policy.senderName ?? "Store Reviews",
         link: `${appBaseUrl}/v1/collect/${token}`,
         incentiveDisclosure: offered?.disclosureText ?? null,

@@ -15,8 +15,10 @@ import {
   VETTED_SOLICITATION_PRESET_IDS,
   VETTED_SOLICITATION_TEMPLATES,
   assembledEmailCopyIsRatingGated,
+  authoritativeEmailTemplateForOffer,
   emailCopyProblem,
   isRatingGatedCopy,
+  isVettedEmailTemplate,
   isVettedSolicitationLocale,
   isVettedSolicitationPresetId,
   renderVettedSolicitationTemplate,
@@ -36,7 +38,10 @@ import {
 } from "../../src/domain/reviews-profile.ts";
 import { EMAIL_STRINGS, SUPPORTED_LOCALES } from "../../src/domain/locales.ts";
 import {
+  DEFAULT_SMS_SETTINGS,
   assembledSmsCopyIsRatingGated,
+  authoritativeSmsTemplateForOffer,
+  isVettedSmsTemplate,
   renderSmsRequestText,
   smsCopyProblem,
 } from "../../src/domain/sms-settings.ts";
@@ -925,18 +930,25 @@ describe("renderReviewRequestEmail never renders R39 coercive copy", () => {
     "Se lasci una recensione negativa, non perderai nessun coupon.",
     "Refer to our FAQ for details.",
     "Thank you for sharing your honest review",
-  ])("keeps ordinary copy %j beside the vetted disclosure (R39)", (copy) => {
+  ])("accepts ordinary copy %j and sends the vetted copy beside the reward (R39, R43)", (copy) => {
     expect(emailCopyProblem("introBody", copy)).toBeNull();
+    const template = { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy };
+    const unrewarded = renderReviewRequestEmail(
+      input({ storeName: "Wild Ones", template, incentiveDisclosure: null }),
+    );
+    expect(unrewarded.text).toContain(copy);
+    // Custom copy passes the save-time check, but a reward-bearing email sends only vetted copy.
     const { text } = renderReviewRequestEmail(
       input({
         storeName: "Wild Ones",
-        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        template,
         incentiveDisclosure: disclosure,
         incentiveRewardType: "percentage_off",
         incentiveFacts: facts,
       }),
     );
-    expect(text).toContain(copy);
+    expect(text).not.toContain(copy);
+    expect(text).toContain(DEFAULT_EMAIL_TEMPLATE.introBody);
     expect(text).toContain("Wild Ones");
     statesReward(text);
   });
@@ -1128,5 +1140,175 @@ describe("vetted solicitation templates (R42)", () => {
         .replaceAll("{{link}}", COLLECT),
     );
     expect(sms).toContain(rendered.incentiveDisclosure!);
+  });
+});
+
+function prose(t: EmailTemplateConfig): Pick<EmailTemplateConfig, EmailTextField> {
+  return {
+    subjectTemplate: t.subjectTemplate,
+    reminderSubjectTemplate: t.reminderSubjectTemplate,
+    heading: t.heading,
+    introBody: t.introBody,
+    ctaLabel: t.ctaLabel,
+  };
+}
+
+describe("authoritative vetted copy for reward-bearing requests (R43)", () => {
+  const facts: IncentiveDisclosureFacts = {
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    requireMedia: false,
+  };
+  const disclosure = renderStructuredIncentiveDisclosure(facts);
+  const custom: EmailTemplateConfig = {
+    ...DEFAULT_EMAIL_TEMPLATE,
+    heading: "Our founder reads every note",
+    introBody: "Tell us about your order in your own words.",
+    logoUrl: "https://cdn.example.com/logo.png",
+    accentColor: "#AA3300",
+    showQuickStarLinks: false,
+  };
+
+  it("recognizes the default, each localized default and each catalog preset as vetted", () => {
+    expect(isVettedEmailTemplate(DEFAULT_EMAIL_TEMPLATE)).toBe(true);
+    expect(
+      isVettedEmailTemplate({
+        ...DEFAULT_EMAIL_TEMPLATE,
+        reminderSubjectTemplate: "Quick reminder: share your review with {{storeName}}",
+      }),
+    ).toBe(true);
+    for (const s of Object.values(EMAIL_STRINGS)) {
+      const localized = {
+        ...DEFAULT_EMAIL_TEMPLATE,
+        subjectTemplate: s.subject,
+        reminderSubjectTemplate: s.reminderSubject,
+        heading: s.heading,
+        introBody: s.intro,
+        ctaLabel: s.cta,
+      };
+      expect(isVettedEmailTemplate(localized)).toBe(true);
+    }
+    for (const locale of VETTED_SOLICITATION_LOCALES) {
+      for (const presetId of VETTED_SOLICITATION_PRESET_IDS) {
+        const { email, smsTemplate } = renderVettedSolicitationTemplate(locale, presetId);
+        expect(isVettedEmailTemplate({ ...custom, ...email }), `${locale}/${presetId}`).toBe(true);
+        expect(isVettedSmsTemplate(` ${smsTemplate} `), `${locale}/${presetId}`).toBe(true);
+      }
+    }
+    expect(isVettedSmsTemplate(DEFAULT_SMS_SETTINGS.messageTemplate)).toBe(true);
+  });
+
+  it("treats an edited field or fields mixed from two presets as unvetted", () => {
+    expect(isVettedEmailTemplate(custom)).toBe(false);
+    expect(isVettedEmailTemplate({ ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Review it" })).toBe(false);
+    const mixed = {
+      ...DEFAULT_EMAIL_TEMPLATE,
+      ...renderVettedSolicitationTemplate("en", "honest_feedback").email,
+      heading: VETTED_SOLICITATION_TEMPLATES.en.thank_you.heading,
+    };
+    expect(isVettedEmailTemplate(mixed)).toBe(false);
+    expect(isVettedSmsTemplate("{{storeName}}: tell us anything {{link}}")).toBe(false);
+  });
+
+  it("keeps custom copy without a reward and vetted copy with one", () => {
+    expect(authoritativeEmailTemplateForOffer(custom, "de", false)).toBe(custom);
+    expect(authoritativeEmailTemplateForOffer(undefined, "de", false)).toBe(DEFAULT_EMAIL_TEMPLATE);
+    const thankYou = { ...custom, ...renderVettedSolicitationTemplate("fr", "thank_you").email };
+    expect(authoritativeEmailTemplateForOffer(thankYou, "de", true)).toBe(thankYou);
+    const sms = "{{storeName}}: tell us anything {{link}}";
+    expect(authoritativeSmsTemplateForOffer(sms, "de", false)).toBe(sms);
+  });
+
+  it("replaces unvetted copy beside a reward with the standard preset and keeps the branding", () => {
+    for (const locale of ["es", "fr", "de", "pt", "it", "nl"] as const) {
+      const replaced = authoritativeEmailTemplateForOffer(custom, locale, true);
+      const vetted = renderVettedSolicitationTemplate(locale, "honest_feedback");
+      expect(prose(replaced)).toEqual(vetted.email);
+      expect(replaced).toMatchObject({
+        logoUrl: custom.logoUrl,
+        accentColor: custom.accentColor,
+        showProductThumbnails: custom.showProductThumbnails,
+        showQuickStarLinks: false,
+      });
+      expect(authoritativeSmsTemplateForOffer("{{storeName}}: hi {{link}}", locale, true)).toBe(
+        vetted.smsTemplate,
+      );
+    }
+    for (const locale of ["en", "ja", "ar", null, undefined]) {
+      expect(prose(authoritativeEmailTemplateForOffer(custom, locale, true))).toEqual(
+        prose(DEFAULT_EMAIL_TEMPLATE),
+      );
+      expect(authoritativeSmsTemplateForOffer("{{storeName}}: hi {{link}}", locale, true)).toBe(
+        DEFAULT_SMS_SETTINGS.messageTemplate,
+      );
+    }
+  });
+
+  it("never sends merchant prose beside a reward in any locale, email or SMS", () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      for (const step of ["first", "reminder", "reminder_2"] as const) {
+        const rendered = renderReviewRequestEmail(
+          input({
+            locale,
+            step,
+            template: custom,
+            incentiveDisclosure: disclosure,
+            incentiveFacts: facts,
+          }),
+        );
+        for (const part of [rendered.subject, rendered.text, rendered.html]) {
+          expect(part, `${locale}/${step}`).not.toContain("founder");
+          expect(part, `${locale}/${step}`).not.toContain("in your own words");
+        }
+        expect(rendered.html).toContain("https://cdn.example.com/logo.png");
+      }
+      const text = renderSmsRequestText({
+        template: "{{storeName}}: our founder reads every note {{link}}",
+        storeName: "Fieldwork Goods",
+        link: "https://reviews.example.com/v1/collect/t",
+        incentiveDisclosure: disclosure,
+        incentiveFacts: facts,
+        locale,
+      });
+      expect(text, locale).not.toContain("founder");
+      expect(text, locale).toContain(disclosure);
+    }
+  });
+
+  it("enforces vetted copy from reward facts alone, with no disclosure text", () => {
+    const rendered = renderReviewRequestEmail(
+      input({ template: custom, incentiveDisclosure: null, incentiveFacts: facts }),
+    );
+    expect(rendered.text).not.toContain("founder");
+    const text = renderSmsRequestText({
+      template: "{{storeName}}: our founder reads every note {{link}}",
+      storeName: "Fieldwork Goods",
+      link: "https://reviews.example.com/v1/collect/t",
+      incentiveFacts: facts,
+    });
+    expect(text).not.toContain("founder");
+  });
+
+  it("sends a chosen vetted preset unchanged beside a reward", () => {
+    const thankYou = renderVettedSolicitationTemplate("es", "thank_you");
+    const rendered = renderReviewRequestEmail(
+      input({
+        locale: "es",
+        template: { ...DEFAULT_EMAIL_TEMPLATE, ...thankYou.email },
+        incentiveDisclosure: disclosure,
+        incentiveFacts: facts,
+      }),
+    );
+    expect(rendered.subject).toBe("Gracias por tu pedido de Fieldwork Goods");
+    expect(rendered.text).toContain("Esperamos que disfrutes de Stoneware Mug.");
+    const text = renderSmsRequestText({
+      template: thankYou.smsTemplate,
+      storeName: "Fieldwork Goods",
+      link: "https://reviews.example.com/v1/collect/t",
+      incentiveDisclosure: disclosure,
+      locale: "de",
+    });
+    expect(text.startsWith("Gracias por comprar en Fieldwork Goods.")).toBe(true);
   });
 });

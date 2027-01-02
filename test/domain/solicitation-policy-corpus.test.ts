@@ -1559,13 +1559,10 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
             postalAddress: "123 Main St, Austin, TX 78701",
             unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
           });
-          expect(rendered.text, `rendered intro preserved (${itemTitle}): ${sender}`).toContain(
-            sender,
-          );
-          expect(
-            rendered.html,
-            `rendered html intro preserved (${itemTitle}): ${sender}`,
-          ).toContain(sender);
+          // Without a reward the merchant's intro is sent; beside one only vetted copy is (R43).
+          const intro = disclosure === null ? sender : DEFAULT_EMAIL_TEMPLATE.introBody;
+          expect(rendered.text, `rendered intro (${itemTitle}): ${sender}`).toContain(intro);
+          expect(rendered.html, `rendered html intro (${itemTitle}): ${sender}`).toContain(intro);
         }
       }
     }
@@ -1602,8 +1599,9 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
           incentiveDisclosure: smsDisclosure,
           incentiveRewardType: "percentage_off",
         });
+        // The config is valid, but a reward-bearing text sends only the vetted body (R43).
         expect(renderedSms, `rendered sms body: ${smsTemplate}`).toContain(
-          smsTemplate
+          DEFAULT_SMS_SETTINGS.messageTemplate
             .replace("{{storeName}}", "Northwind Goods")
             .replace("{{link}}", "https://reviews.example/v1/collect/tok"),
         );

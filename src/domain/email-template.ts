@@ -469,7 +469,10 @@ export interface ReviewRequestEmailInput {
   /** The hosted form for the order: `/v1/collect/:token`, or a preview address. */
   readonly collectUrl: string;
   readonly items: readonly EmailItem[];
-  /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
+  /**
+   * The enabled incentive program's FTC disclosure, or null when no reward is offered. With a
+   * reward, copy outside the vetted catalog is replaced (`authoritativeEmailTemplateForOffer`).
+   */
   readonly incentiveDisclosure: string | null;
   /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
   readonly incentiveRewardType?: string | null;
@@ -618,8 +621,14 @@ function copy(value: string, english: string, localized: string): string {
 }
 
 export function renderReviewRequestEmail(input: ReviewRequestEmailInput): RenderedEmail {
-  const t = resolveEmailTemplate(input.template);
   const locale = input.locale ?? DEFAULT_LOCALE;
+  const facts = input.incentiveFacts ?? null;
+  const rawDisclosure = input.incentiveDisclosure?.trim() || null;
+  const t = authoritativeEmailTemplateForOffer(
+    resolveEmailTemplate(input.template),
+    locale,
+    rawDisclosure !== null || facts !== null,
+  );
   const dir = localeDirection(locale);
   const s = EMAIL_STRINGS[locale];
   const rawStoreName = oneLine(input.storeName);
@@ -669,8 +678,6 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
     fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values),
     s.cta,
   );
-  const facts = input.incentiveFacts ?? null;
-  const rawDisclosure = input.incentiveDisclosure?.trim() || null;
   let disclosure = rawDisclosure
     ? normalizeIncentiveDisclosureForReward(rawDisclosure, facts ?? input.incentiveRewardType)
     : null;
@@ -1076,5 +1083,84 @@ export function renderVettedSolicitationTemplate(
     email,
     smsTemplate,
     incentiveDisclosure: facts ? renderStructuredIncentiveDisclosure(facts) : null,
+  };
+}
+
+/** The preset a reward-bearing request falls back to when its copy is not vetted. */
+export const STANDARD_VETTED_SOLICITATION_PRESET: VettedSolicitationPresetId = "honest_feedback";
+
+type EmailProse = Pick<EmailTemplateConfig, EmailTextField>;
+
+function emailProseKey(prose: EmailProse): string {
+  const reminder = prose.reminderSubjectTemplate.trim();
+  return [
+    prose.subjectTemplate.trim(),
+    reminder === LEGACY_REMINDER_SUBJECT ? DEFAULT_REMINDER_SUBJECT : reminder,
+    prose.heading.trim(),
+    prose.introBody.trim(),
+    prose.ctaLabel.trim(),
+  ].join("\u0000");
+}
+
+let vettedEmailProseKeys: ReadonlySet<string> | undefined;
+
+/**
+ * Every email copy set the product wrote: the default, its translation in each locale (which the
+ * renderer substitutes for the default) and each vetted catalog preset.
+ */
+function vettedEmailProse(): ReadonlySet<string> {
+  return (vettedEmailProseKeys ??= new Set([
+    emailProseKey(DEFAULT_EMAIL_TEMPLATE),
+    ...Object.values(EMAIL_STRINGS).map((s) =>
+      emailProseKey({
+        subjectTemplate: s.subject,
+        reminderSubjectTemplate: s.reminderSubject,
+        heading: s.heading,
+        introBody: s.intro,
+        ctaLabel: s.cta,
+      }),
+    ),
+    ...VETTED_SOLICITATION_LOCALES.flatMap((locale) =>
+      VETTED_SOLICITATION_PRESET_IDS.map((presetId) =>
+        emailProseKey(renderVettedSolicitationTemplate(locale, presetId).email),
+      ),
+    ),
+  ]));
+}
+
+/**
+ * Whether every copy field of `template` is one product-written set: the default, a localized
+ * default, or a vetted catalog preset. Fields from different sets, or any edited field, are not.
+ */
+export function isVettedEmailTemplate(template: EmailTemplateConfig): boolean {
+  return vettedEmailProse().has(emailProseKey(template));
+}
+
+/**
+ * The template a review request renders with. Without a reward the merchant's copy stands (the
+ * solicitation guard still screens it). With a reward, only vetted copy may sit beside the offer:
+ * a vetted template is kept, and any other has its copy fields replaced with the standard preset
+ * for `locale` (the default for English and for locales outside the catalog, which the renderer
+ * translates), so no merchant prose reaches a buyer next to a reward in any language. Logo,
+ * accent color and layout switches are kept.
+ */
+export function authoritativeEmailTemplateForOffer(
+  template: EmailTemplateConfig | undefined,
+  locale: string | null | undefined,
+  hasIncentive: boolean,
+): EmailTemplateConfig {
+  const base = template ?? DEFAULT_EMAIL_TEMPLATE;
+  if (!hasIncentive || isVettedEmailTemplate(base)) return base;
+  const prose: EmailProse =
+    isVettedSolicitationLocale(locale) && locale !== DEFAULT_LOCALE
+      ? renderVettedSolicitationTemplate(locale, STANDARD_VETTED_SOLICITATION_PRESET).email
+      : DEFAULT_EMAIL_TEMPLATE;
+  return {
+    ...base,
+    subjectTemplate: prose.subjectTemplate,
+    reminderSubjectTemplate: prose.reminderSubjectTemplate,
+    heading: prose.heading,
+    introBody: prose.introBody,
+    ctaLabel: prose.ctaLabel,
   };
 }

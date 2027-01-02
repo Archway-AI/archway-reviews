@@ -7,6 +7,13 @@
  * TCPA floor of no texts from 21:00 through 08:00 local time.
  */
 import {
+  STANDARD_VETTED_SOLICITATION_PRESET,
+  VETTED_SOLICITATION_LOCALES,
+  VETTED_SOLICITATION_PRESET_IDS,
+  VETTED_SOLICITATION_TEMPLATES,
+  isVettedSolicitationLocale,
+} from "./email-template.ts";
+import {
   isCatalogIncentiveDisclosure,
   isRatingGatedCopy,
   joinDisclosureBlock,
@@ -15,6 +22,7 @@ import {
   renderFallbackIncentiveDisclosure,
   type IncentiveDisclosureFacts,
 } from "./incentive-disclosure.ts";
+import { DEFAULT_LOCALE, type Locale } from "./locales.ts";
 
 export const SMS_PROVIDERS = ["capture", "twilio", "campaigns", "shadow_sink"] as const;
 
@@ -348,12 +356,47 @@ export interface RenderSmsRequestInput {
    * fallback, so the reward value and the photo or video requirement survive it.
    */
   readonly incentiveFacts?: IncentiveDisclosureFacts | null;
+  /** The store's language. With a reward, copy outside the vetted catalog is replaced in it. */
+  readonly locale?: Locale | null;
+}
+
+let vettedSmsTemplates: ReadonlySet<string> | undefined;
+
+/** The default SMS body or a vetted catalog preset in any language, compared trimmed. */
+export function isVettedSmsTemplate(messageTemplate: string): boolean {
+  vettedSmsTemplates ??= new Set([
+    DEFAULT_SMS_SETTINGS.messageTemplate,
+    ...VETTED_SOLICITATION_LOCALES.flatMap((locale) =>
+      VETTED_SOLICITATION_PRESET_IDS.map(
+        (presetId) => VETTED_SOLICITATION_TEMPLATES[locale][presetId].smsTemplate,
+      ),
+    ),
+  ]);
+  return vettedSmsTemplates.has(messageTemplate.trim());
+}
+
+/**
+ * The SMS body a review request renders with. Without a reward the merchant's body stands (the
+ * solicitation guard still screens it). With a reward, a vetted body is kept and any other is
+ * replaced with the standard vetted preset for `locale`, or the default body for English and
+ * locales outside the catalog, so no merchant prose reaches a buyer next to a reward.
+ */
+export function authoritativeSmsTemplateForOffer(
+  messageTemplate: string,
+  locale: string | null | undefined,
+  hasIncentive: boolean,
+): string {
+  if (!hasIncentive || isVettedSmsTemplate(messageTemplate)) return messageTemplate;
+  return isVettedSolicitationLocale(locale) && locale !== DEFAULT_LOCALE
+    ? VETTED_SOLICITATION_TEMPLATES[locale][STANDARD_VETTED_SOLICITATION_PRESET].smsTemplate
+    : DEFAULT_SMS_SETTINGS.messageTemplate;
 }
 
 /**
  * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure as its own block
  * (after a blank line) when a reward is offered, and the opt-out line. Neither comes from the
- * template.
+ * template, and with a reward the template itself must be vetted
+ * (`authoritativeSmsTemplateForOffer`).
  */
 export function renderSmsRequestText(input: RenderSmsRequestInput): string {
   const rawStoreName = oneLine(input.storeName);
@@ -361,9 +404,16 @@ export function renderSmsRequestText(input: RenderSmsRequestInput): string {
     storeName: rawStoreName && !isRatingGatedCopy(rawStoreName) ? rawStoreName : "our store",
     link: input.link,
   };
-  const template = isRatingGatedCopy(input.template)
+  const facts = input.incentiveFacts ?? null;
+  const rawDisclosure = oneLine(input.incentiveDisclosure ?? "");
+  const offeredTemplate = authoritativeSmsTemplateForOffer(
+    input.template,
+    input.locale,
+    rawDisclosure !== "" || facts !== null,
+  );
+  const template = isRatingGatedCopy(offeredTemplate)
     ? DEFAULT_SMS_SETTINGS.messageTemplate
-    : input.template;
+    : offeredTemplate;
   let body = fillSmsPlaceholders(template, values);
   if (isRatingGatedCopy(body)) {
     body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, values);
@@ -374,8 +424,6 @@ export function renderSmsRequestText(input: RenderSmsRequestInput): string {
       });
     }
   }
-  const facts = input.incentiveFacts ?? null;
-  const rawDisclosure = oneLine(input.incentiveDisclosure ?? "");
   let disclosure = rawDisclosure
     ? normalizeIncentiveDisclosureForReward(rawDisclosure, facts ?? input.incentiveRewardType)
     : "";

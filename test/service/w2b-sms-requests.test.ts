@@ -9,7 +9,11 @@ import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentive-program.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
-import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { VETTED_SOLICITATION_TEMPLATES } from "../../src/domain/email-template.ts";
+import {
+  DEFAULT_REVIEWS_PROFILE,
+  REVIEWS_PROFILE_SCHEMA_VERSION,
+} from "../../src/domain/reviews-profile.ts";
 import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
 import type { AiFetch } from "../../src/service/ai-providers.ts";
 import { createRequestService } from "../../src/service/requests.ts";
@@ -311,6 +315,53 @@ describe("SMS requests (W2-B)", () => {
 
     expect(body(plain).split("\n").slice(1)).toEqual([SMS_OPT_OUT_LINE]);
     expect(claims(plain)).toMatchObject({ ok: true, offer: null });
+  });
+
+  it("texts custom copy without a reward and the vetted body in the store's language with one (R43)", async () => {
+    const sms = new CaptureSmsProvider();
+    const requests = requestService(sms);
+    const custom = "{{storeName}}: our founder reads every note, so tell us anything: {{link}}";
+    const german = {
+      ...smsPolicy({ messageTemplate: custom }),
+      widgets: { ...DEFAULT_REVIEWS_PROFILE.widgets, defaultLocale: "de" as const },
+    };
+    const rewarded = await tenantWith(german);
+    const plain = await tenantWith(german);
+    await withTenantTransaction(w.pool, rewarded, (db) =>
+      upsertProgram(
+        db,
+        rewarded,
+        {
+          enabled: true,
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          currencyCode: null,
+          minOrderCents: null,
+          codePrefix: "THANKS",
+          expiresInDays: 30,
+          requireMedia: false,
+          disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+        },
+        w.clock.now(),
+      ),
+    );
+    await deliver(requests, rewarded, "o-reward");
+    await deliver(requests, plain, "o-plain");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+
+    const firstLine = (tenantId: string) =>
+      sms.sent.find((m) => m.tenantId === tenantId)!.body.split("\n")[0]!;
+    expect(firstLine(plain)).toMatch(
+      /^Test Store: our founder reads every note, so tell us anything: https:\/\/reviews\.example\.com\/v1\/collect\//,
+    );
+    const [before] = VETTED_SOLICITATION_TEMPLATES.de.honest_feedback.smsTemplate
+      .replace("{{storeName}}", "Test Store")
+      .split("{{link}}");
+    expect(firstLine(rewarded).startsWith(`${before}https://reviews.example.com/v1/collect/`)).toBe(
+      true,
+    );
+    expect(firstLine(rewarded)).not.toContain("founder");
   });
 
   it("keeps the reward value and media requirement in the email when the store name collides", async () => {

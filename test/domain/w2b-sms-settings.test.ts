@@ -65,18 +65,19 @@ describe("smsDelayHoursAfterEmail", () => {
 });
 
 describe("renderSmsRequestText incentive disclosure", () => {
+  // A reward-bearing text sends only vetted copy (R43), so the layout is checked on the default body.
   const input = {
-    template: OLD_ROW.messageTemplate,
+    template: DEFAULT_SMS_SETTINGS.messageTemplate,
     storeName: "Mug Co",
     link: "https://reviews.example.com/v1/collect/t",
   };
+  const body =
+    "Mug Co: how was your recent order? Share your honest review: https://reviews.example.com/v1/collect/t";
 
   it("adds the offered program's disclosure as its own block above the opt-out line", () => {
     expect(
       renderSmsRequestText({ ...input, incentiveDisclosure: DEFAULT_INCENTIVE_DISCLOSURE_TEXT }),
-    ).toBe(
-      `Mug Co: share your honest review: https://reviews.example.com/v1/collect/t\n\n${DEFAULT_INCENTIVE_DISCLOSURE_TEXT}\n${SMS_OPT_OUT_LINE}`,
-    );
+    ).toBe(`${body}\n\n${DEFAULT_INCENTIVE_DISCLOSURE_TEXT}\n${SMS_OPT_OUT_LINE}`);
   });
 
   it("flattens the disclosure to one line", () => {
@@ -85,7 +86,7 @@ describe("renderSmsRequestText incentive disclosure", () => {
       incentiveDisclosure: "  Coupon for any honest review,\n positive or negative. ",
     });
     expect(text.split("\n")).toEqual([
-      "Mug Co: share your honest review: https://reviews.example.com/v1/collect/t",
+      body,
       "",
       "Coupon for any honest review, positive or negative.",
       SMS_OPT_OUT_LINE,
@@ -333,14 +334,15 @@ describe("SMS never renders R39 coercive copy", () => {
     "Bij een negatieve beoordeling blijf je niet zonder korting.",
     "Refer back to your order email.",
     "Send your mom a thoughtful mug",
-  ])("keeps ordinary copy %j beside the vetted disclosure (R39)", (copy) => {
+  ])("accepts ordinary copy %j and sends the vetted body beside the reward (R39, R43)", (copy) => {
     const messageTemplate = `{{storeName}}: ${copy} {{link}}`;
     const issues: string[] = [];
     parseSmsSettings({ ...OLD_ROW, messageTemplate }, undefined, "sms", issues);
     expect(issues).toEqual([]);
+    // Custom copy passes the save-time check, but a reward-bearing text sends only vetted copy.
     const text = render(messageTemplate, "Brave Ones");
-    expect(text).toContain(copy);
-    expect(text.startsWith("Brave Ones: ")).toBe(true);
+    expect(text).not.toContain(copy);
+    expect(text.startsWith("Brave Ones: how was your recent order?")).toBe(true);
     statesReward(text);
   });
 });
@@ -455,16 +457,17 @@ describe("SMS never renders R41 solicitation copy (R42)", () => {
     "Valora tu compra de 1 a 5 estrellas.",
     "Bewerte uns mit 1 bis 5 Sternen.",
     "Use your link below to leave a review.",
-  ])("keeps ordinary copy %j with and without a reward (R41)", (copy) => {
+  ])("keeps ordinary copy %j without a reward and the vetted body with one (R41, R43)", (copy) => {
     const messageTemplate = `{{storeName}}: ${copy} {{link}}`;
     const issues: string[] = [];
     parseSmsSettings({ ...OLD_ROW, messageTemplate }, undefined, "sms", issues);
     expect(issues).toEqual([]);
-    for (const withReward of [false, true]) {
-      const text = render(messageTemplate, withReward, "Little Ones");
-      expect(text, `reward: ${withReward}`).toContain(copy);
-      expect(text.startsWith("Little Ones: ")).toBe(true);
-      if (withReward) statesReward(text);
-    }
+    const unrewarded = render(messageTemplate, false, "Little Ones");
+    expect(unrewarded).toContain(copy);
+    expect(unrewarded.startsWith("Little Ones: ")).toBe(true);
+    const rewarded = render(messageTemplate, true, "Little Ones");
+    expect(rewarded).not.toContain(copy);
+    expect(rewarded.startsWith("Little Ones: how was your recent order?")).toBe(true);
+    statesReward(rewarded);
   });
 });

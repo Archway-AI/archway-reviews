@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { resolveEntitlements, type TenantEntitlements } from "../../src/domain/billing.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW, MAX_IMAGE_BYTES } from "../../src/domain/media-upload.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -204,8 +205,10 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     await enableIncentive(tenantId);
     const { message, html } = await sendEmail(tenantId, "ord-email");
 
-    expect(message.subject).toBe("Your Test Store order: how did it go?");
-    expect(html).toContain("Tell us about your order");
+    // Beside a reward only vetted copy is sent (R43); the profile's branding is kept.
+    expect(message.subject).toBe("How was your order from Test Store?");
+    expect(html).not.toContain("Tell us about your order");
+    expect(html).toContain(DEFAULT_EMAIL_TEMPLATE.heading);
     expect(html).toContain('src="https://cdn.example.com/logo.png"');
     expect(html).toContain("#0F766E");
     expect(html).toContain("Tea Kettle");
@@ -233,7 +236,10 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
     const { id: off } = await w.tenant();
     await applyPolicy(off);
     await enableIncentive(off, { enabled: false });
-    expect((await sendEmail(off, "ord-off")).html).not.toContain(DISCLOSURE);
+    const unrewarded = await sendEmail(off, "ord-off");
+    expect(unrewarded.html).not.toContain(DISCLOSURE);
+    expect(unrewarded.message.subject).toBe("Your Test Store order: how did it go?");
+    expect(unrewarded.html).toContain("Tell us about your order");
 
     const { id: lapsed } = await w.tenant();
     await applyPolicy(lapsed);
