@@ -1002,37 +1002,50 @@ const isPreviewRow = (row: unknown): row is { row: number; action: string } =>
       row.rating >= 1 &&
       row.rating <= 5));
 
+/** The records one request sent: the server numbers them `offset + 1` to `offset + records`. */
+interface SentRecords {
+  readonly offset: number;
+  readonly records: number;
+}
+
 /**
- * `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview): one row per record of
- * the part, each under its own row number. A part of `records` records has 1 to `records` rows.
+ * `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview): at most one row per
+ * record sent, each under that record's own number, and at least one row when any record was sent.
  */
 const isImportPreview = (
   body: unknown,
-  records: number,
+  { offset, records }: SentRecords,
 ): body is { id: string; rows: { action: string }[] } =>
   isPlainObject(body) &&
   isNonBlankString(body.id) &&
   Array.isArray(body.rows) &&
   body.rows.every(isPreviewRow) &&
+  body.rows.every(({ row }) => row > offset && row <= offset + records) &&
   new Set(body.rows.map(({ row }) => row)).size === body.rows.length &&
-  body.rows.length <= records &&
   (records === 0 || body.rows.length > 0);
 
 /**
- * Whether a receipt's counts nest as `importCsvStream` in `src/service/importers.ts` counts them.
- * Each row lands in one outcome (created, merged, tombstoneSkipped, unmapped), so those add up to
- * at most `total`. Each new review is published or queued. Conflicts and re-moderation items come
- * from merged rows. An absent outcome bounds its parts by `total`. Picture and video links are
- * counted per link, and a row can carry several, so they have no bound.
+ * Whether a receipt's counts nest as `importCsvStream` in `src/service/importers.ts` counts them
+ * for a part of `records` records. Each record is one row of `total`. Each row lands in at most
+ * one outcome (created, merged, tombstoneSkipped, unmapped), so those add up to at most `total`.
+ * Each new review is either published or queued, so when a receipt gives `created` and both, they
+ * add up to it. Conflicts and re-moderation items come from merged rows. An absent outcome bounds
+ * its parts by `total`. Picture and video links are counted per link, and a row can carry several,
+ * so they have no bound.
  */
-function countsAddUp(counts: Readonly<Record<string, number>>): boolean {
+function countsAddUp(counts: Readonly<Record<string, number>>, records: number): boolean {
   const n = (key: string) => counts[key] ?? 0;
   const total = n("total");
   const created = counts.created ?? total;
   const merged = counts.merged ?? total;
+  const landed = n("publishedOnImport") + n("queuedForModeration");
+  const partitioned = ["created", "publishedOnImport", "queuedForModeration"].every((key) =>
+    Object.hasOwn(counts, key),
+  );
   return (
+    total <= records &&
     n("created") + n("merged") + n("tombstoneSkipped") + n("unmapped") <= total &&
-    n("publishedOnImport") + n("queuedForModeration") <= created &&
+    (partitioned ? landed === created : landed <= created) &&
     n("remoderationOpened") <= merged &&
     n("conflictsOpened") <= merged &&
     n("conflicts") <= merged &&
@@ -1043,13 +1056,14 @@ function countsAddUp(counts: Readonly<Record<string, number>>): boolean {
 /** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`, all counts. */
 const isImportReceipt = (
   body: unknown,
+  { records }: SentRecords,
 ): body is { batchId: string; counts: Record<string, number> } =>
   isPlainObject(body) &&
   isNonBlankString(body.batchId) &&
   isPlainObject(body.counts) &&
   isCount(body.counts.total) &&
   Object.values(body.counts).every(isCount) &&
-  countsAddUp(body.counts as Record<string, number>);
+  countsAddUp(body.counts as Record<string, number>, records);
 
 /** Adds up `counts` across receipts. */
 function sumCounts(all: readonly Readonly<Record<string, number>>[]): Record<string, number> {
@@ -1114,6 +1128,10 @@ async function migrateImport(
   const receipts: unknown[] = [];
   let skippedParts = 0;
   for (const { payload, part } of parts) {
+    const sent: SentRecords = {
+      offset: part?.offset ?? 0,
+      records: part?.rows ?? Math.max(0, csvRecordEnds(payload).length - 1),
+    };
     const res = await fetchJson(
       fetchImpl,
       `${baseUrl}/v1/admin/imports${dryRun ? "/preview" : ""}`,
@@ -1133,10 +1151,7 @@ async function migrateImport(
       compact,
       env,
       {
-        accepts: dryRun
-          ? (body) =>
-              isImportPreview(body, part?.rows ?? Math.max(0, csvRecordEnds(payload).length - 1))
-          : isImportReceipt,
+        accepts: (body) => (dryRun ? isImportPreview(body, sent) : isImportReceipt(body, sent)),
       },
     );
     if (!res.ok) {

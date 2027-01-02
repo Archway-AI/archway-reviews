@@ -532,9 +532,9 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     id: "p",
     rows: rows.map((row) => ({ ...preview.rows[0], row })),
   });
-  /** A preview route answering rows 1 to `n`. */
-  const previewRoute = (n: number) =>
-    jsonRoute(200, previewOf(Array.from({ length: n }, (_, i) => i + 1)));
+  /** A preview route answering rows `offset + 1` to `offset + n`, as the server numbers a part. */
+  const previewRoute = (n: number, offset = 0) =>
+    jsonRoute(200, previewOf(Array.from({ length: n }, (_, i) => offset + i + 1)));
 
   const MALFORMED_PREVIEWS = [
     '{"id":"","rows":[null]}',
@@ -618,8 +618,9 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
   ])("accepts a receipt whose counts add up: %j", async (counts) => {
     const receipt = { batchId: "ok", counts };
     const api = await rawApi({ "/v1/admin/imports": jsonRoute(200, receipt) });
+    // Six records, so a receipt may count up to six rows.
     const result = await runCliProcess(
-      ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],
+      ["migrate", "import", csvFile(longExport(6)), "--url", api.url, "--json"],
       { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
     );
     expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
@@ -634,7 +635,10 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
       });
 
     const fits = await rawApi({
-      "/v1/admin/imports/preview": [previewRoute(IMPORT_PART_ROWS), previewRoute(10)],
+      "/v1/admin/imports/preview": [
+        previewRoute(IMPORT_PART_ROWS),
+        previewRoute(10, IMPORT_PART_ROWS),
+      ],
     });
     const ok = await run(fits);
     expect(ok.exitCode).toBe(CLI_EXIT_CODES.OK);
@@ -645,7 +649,10 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
 
     // The second part sent 10 records, so an 11-row preview of it is not its preview.
     const over = await rawApi({
-      "/v1/admin/imports/preview": [previewRoute(IMPORT_PART_ROWS), previewRoute(11)],
+      "/v1/admin/imports/preview": [
+        previewRoute(IMPORT_PART_ROWS),
+        previewRoute(11, IMPORT_PART_ROWS),
+      ],
     });
     const refused = await run(over);
     expect(over.seen).toHaveLength(2);
