@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminEmailTemplatesHandler } from "../../src/api/email-templates.ts";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
@@ -219,7 +220,10 @@ describe("admin review request email preview and test send", () => {
 
   it("adds the incentive disclosure only for an enabled program on an entitled plan", async () => {
     const tenant = await tenantWithPolicy();
-    const marker = "Reward terms: unique-disclosure-marker.";
+    const marker = renderStructuredIncentiveDisclosure({
+      ...incentiveProgram,
+      presetId: "concise",
+    });
     const none = ((await (await call(PREVIEW, { as: "lead", tenant })).json()) as { html: string })
       .html;
     expect(none).not.toContain("thank-you reward");
@@ -503,6 +507,21 @@ describe("admin review request email preview and test send", () => {
   });
 });
 
+const authenticate = async (req: Request): Promise<AdminAuthContext | null> => {
+  const tenantId = req.headers.get("x-test-tenant");
+  return tenantId ? { tenantId, actor: lead } : null;
+};
+
+function testSend(handler: (request: Request) => Promise<Response>, tenant: string) {
+  return handler(
+    new Request(`https://reviews.example.com${TEST_SEND}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-tenant": tenant },
+      body: JSON.stringify({ to: "owner@example.com" }),
+    }),
+  );
+}
+
 describe("test send held to the tenant senderAdapter and provider errors", () => {
   let w: World;
   beforeAll(async () => {
@@ -510,10 +529,17 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
   });
   afterAll(() => w.close());
 
-  const authenticate = async (req: Request): Promise<AdminAuthContext | null> => {
-    const tenantId = req.headers.get("x-test-tenant");
-    return tenantId ? { tenantId, actor: lead } : null;
-  };
+  const failingWith = (error: Error) =>
+    createAdminEmailTemplatesHandler({
+      pool: w.pool,
+      core: w.core,
+      sender: {
+        send: async () => {
+          throw error;
+        },
+      },
+      authenticate,
+    });
 
   async function tenantWithAdapter(
     senderAdapter: "capture" | "resend" | "ses_tenant" | "campaigns",
@@ -532,16 +558,6 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     };
     await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
     return id;
-  }
-
-  function testSend(handler: (request: Request) => Promise<Response>, tenant: string) {
-    return handler(
-      new Request(`https://reviews.example.com${TEST_SEND}`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-test-tenant": tenant },
-        body: JSON.stringify({ to: "owner@example.com" }),
-      }),
-    );
   }
 
   it("never hands a capture or mismatched tenant's test send to the live provider", async () => {
@@ -713,17 +729,6 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
 
   it("answers Campaigns refusals and upstream failures without a 500", async () => {
     const tenant = await tenantWithAdapter("capture");
-    const failingWith = (error: Error) =>
-      createAdminEmailTemplatesHandler({
-        pool: w.pool,
-        core: w.core,
-        sender: {
-          send: async () => {
-            throw error;
-          },
-        },
-        authenticate,
-      });
 
     const suppressed = await testSend(
       failingWith(new CampaignsMailSuppressedError("unsubscribed")),

@@ -11,7 +11,10 @@ import {
   DEFAULT_EMAIL_TEMPLATE,
   renderReviewRequestEmail,
 } from "../../src/domain/email-template.ts";
-import { DEFAULT_SAFE_INCENTIVE_DISCLOSURE } from "../../src/domain/incentive-disclosure.ts";
+import {
+  DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+  renderStructuredIncentiveDisclosure,
+} from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import {
   DEFAULT_REVIEWS_PROFILE,
@@ -911,7 +914,12 @@ describe("public read API", () => {
         ...base.resources,
         incentive_program: {
           ...base.resources.incentive_program,
-          disclosure_text: "Receive 10% off after sharing an honest review.",
+          disclosure_text: renderStructuredIncentiveDisclosure({
+            rewardType: "percentage_off",
+            rewardValue: 10,
+            requireMedia: false,
+            presetId: "concise",
+          }),
         },
       },
     }));

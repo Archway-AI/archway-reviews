@@ -300,7 +300,7 @@ describe("SMS requests (W2-B)", () => {
       );
 
     const lines = body(rewarded).split("\n");
-    expect(lines.slice(1)).toEqual([DEFAULT_INCENTIVE_DISCLOSURE_TEXT, SMS_OPT_OUT_LINE]);
+    expect(lines.slice(1)).toEqual(["", DEFAULT_INCENTIVE_DISCLOSURE_TEXT, SMS_OPT_OUT_LINE]);
     expect(claims(rewarded)).toMatchObject({ ok: true, offer: invitationOffer(program) });
 
     expect(body(plain).split("\n").slice(1)).toEqual([SMS_OPT_OUT_LINE]);

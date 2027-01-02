@@ -7,6 +7,7 @@ import {
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { decryptTenantText, derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
@@ -113,8 +114,12 @@ function buildFullConfigFixture(shopDomain: string) {
         code_prefix: "NORTH15",
         expires_in_days: 30,
         require_media: false,
-        disclosure_text:
-          "Reviewer received a thank-you coupon for an honest review (equal reward for all ratings).",
+        disclosure_text: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 15,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       },
       product_review_groups: [
         {

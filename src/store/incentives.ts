@@ -27,18 +27,29 @@ export async function getProgramWithRepairStatus(
   db: Db,
   tenantId: string,
   lock?: "share",
-): Promise<{ readonly program: IncentiveProgram; readonly disclosureRepaired: boolean } | null> {
+): Promise<{
+  readonly program: IncentiveProgram;
+  readonly disclosureRepaired: boolean;
+  /** The row's text before normalization, so a merchant fragment that combined with it can be repaired too. */
+  readonly storedDisclosureText: string;
+} | null> {
   const { rows } = await db.query<IncentiveProgram>(
     `select ${PROGRAM_COLUMNS} from incentive_program where tenant_id = $1${lock === "share" ? " for share" : ""}`,
     [tenantId],
   );
   const row = rows[0];
   if (!row) return null;
-  const disclosureText = normalizeIncentiveDisclosureForReward(row.disclosureText, row.rewardType);
+  const disclosureText = normalizeIncentiveDisclosureForReward(row.disclosureText, {
+    rewardType: row.rewardType,
+    rewardValue: row.rewardValue,
+    currencyCode: row.currencyCode,
+    requireMedia: row.requireMedia,
+  });
   const disclosureRepaired = disclosureText !== row.disclosureText;
   return {
     program: disclosureRepaired ? { ...row, disclosureText } : row,
     disclosureRepaired,
+    storedDisclosureText: row.disclosureText,
   };
 }
 

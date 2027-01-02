@@ -2,6 +2,7 @@ import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -33,7 +34,12 @@ const PROGRAM = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Equal thank-you coupon for every 1-5 star review.",
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: false,
+    presetId: "standard",
+  }),
 };
 const TARGET = {
   partner: "walmart",

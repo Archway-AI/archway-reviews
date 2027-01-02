@@ -4,6 +4,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { resolveEntitlements, type TenantEntitlements } from "../../src/domain/billing.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW, MAX_IMAGE_BYTES } from "../../src/domain/media-upload.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -25,7 +26,12 @@ import { createWorld, DAY, lead, type World } from "../support/world.ts";
 const APP = "https://reviews.example.com";
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const HOSTILE = `"><img src=x onerror=alert(1)>`;
-const DISCLOSURE = "We send a thank-you coupon to every reviewer who leaves an honest review.";
+const DISCLOSURE = renderStructuredIncentiveDisclosure({
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  requireMedia: true,
+  presetId: "media_required",
+});
 
 class HtmlCaptureMailProvider extends CaptureMailProvider {
   readonly htmls: string[] = [];
@@ -265,7 +271,15 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
       if (scenario === "changed")
         await createIncentiveService({ pool: w.pool, clock: w.clock }).upsertProgram(
           id,
-          { ...program, rewardValue: 20 },
+          {
+            ...program,
+            rewardValue: 20,
+            disclosureText: renderStructuredIncentiveDisclosure({
+              ...program,
+              rewardValue: 20,
+              presetId: "media_required",
+            }),
+          },
           lead,
         );
       if (scenario === "disabled") await enableIncentive(id, { enabled: false });
@@ -315,7 +329,11 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
           {
             ...program,
             rewardType: "loyalty_points",
-            disclosureText: "A photo review qualifies for points regardless of its rating.",
+            disclosureText: renderStructuredIncentiveDisclosure({
+              ...program,
+              rewardType: "loyalty_points",
+              presetId: "media_required",
+            }),
           },
           lead,
         );

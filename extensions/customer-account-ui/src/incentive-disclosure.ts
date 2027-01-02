@@ -46,6 +46,25 @@ export function isIncentiveDisclosurePresetId(
   return typeof value === "string" && Object.hasOwn(INCENTIVE_DISCLOSURE_PRESETS, value);
 }
 
+const minorUnitDigitsCache = new Map<string, number>();
+
+/**
+ * Decimal places in one major unit of `currencyCode` (JPY 0, USD 2, KWD 3), so an amount stored in
+ * minor units divides by `10 ** digits`. Throws a RangeError for a code the runtime does not know.
+ */
+export function currencyMinorUnitDigits(currencyCode: string): number {
+  let digits = minorUnitDigitsCache.get(currencyCode);
+  if (digits === undefined) {
+    digits =
+      new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: currencyCode,
+      }).resolvedOptions().maximumFractionDigits ?? 2;
+    minorUnitDigitsCache.set(currencyCode, digits);
+  }
+  return digits;
+}
+
 function positiveInteger(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
@@ -62,7 +81,7 @@ function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): stri
         const amount = new Intl.NumberFormat("en-US", {
           style: "currency",
           currency: facts.currencyCode,
-        }).format(value / 100);
+        }).format(value / 10 ** currencyMinorUnitDigits(facts.currencyCode));
         return `a thank-you coupon for ${amount} off`;
       } catch {
         return "a thank-you coupon";
@@ -77,23 +96,20 @@ function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): stri
   }
 }
 
-/** The preset a program uses when it names none: `media_required` when it asks for media. */
-function defaultPresetId(facts: IncentiveDisclosureFacts): IncentiveDisclosurePresetId {
-  return facts.requireMedia === true ? "media_required" : "standard";
-}
-
 /**
- * The canonical disclosure for a program's reward facts. `media_required` states a media
- * requirement, so a program that does not ask for media gets `standard` instead. The reward value
- * is stated when the facts carry one (and, for an amount off, its currency).
+ * The canonical disclosure for a program's reward facts. A program that asks for media always gets
+ * `media_required`, which states the requirement; one that does not gets `standard` in its place.
+ * The reward value is stated when the facts carry one (and, for an amount off, its currency).
  */
 export function renderStructuredIncentiveDisclosure(
   input: IncentiveDisclosureFacts & { readonly presetId?: IncentiveDisclosurePresetId | null },
 ): string {
   const presetId =
-    input.presetId === "media_required" && input.requireMedia !== true
-      ? "standard"
-      : (input.presetId ?? defaultPresetId(input));
+    input.requireMedia === true
+      ? "media_required"
+      : input.presetId === "media_required"
+        ? "standard"
+        : (input.presetId ?? "standard");
   return INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(input, true));
 }
 
@@ -109,13 +125,16 @@ export interface VettedIncentiveDisclosure {
   readonly text: string;
 }
 
-/** Every vetted text for these facts: each preset the facts allow, with and without the value. */
+/**
+ * Every vetted text for these facts: each preset the facts allow, with and without the value. A
+ * program that asks for media allows only `media_required`, so the requirement is always stated.
+ */
 export function vettedIncentiveDisclosures(
   facts: IncentiveDisclosureFacts,
 ): readonly VettedIncentiveDisclosure[] {
   const out: VettedIncentiveDisclosure[] = [];
   for (const presetId of INCENTIVE_DISCLOSURE_PRESET_IDS) {
-    if (presetId === "media_required" && facts.requireMedia !== true) continue;
+    if ((presetId === "media_required") !== (facts.requireMedia === true)) continue;
     for (const statesValue of [true, false]) {
       const text = INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(facts, statesValue));
       if (!out.some((entry) => entry.text === text)) out.push({ presetId, statesValue, text });
@@ -184,19 +203,35 @@ export function isDefaultIncentiveDisclosure(text: string): boolean {
 }
 
 /**
- * Normalizes a stored or rendered incentive disclosure for its configured reward type: replaces
- * rating-gated disclosures and mismatched built-in defaults while preserving other stored copy.
- * New programs can only store vetted text (`vettedIncentiveDisclosureFor`); this read-side rule
- * keeps rows written before the catalog rendering as they were saved.
+ * The vetted disclosure a program falls back to when its stored text is not vetted for its facts:
+ * `media_required` (with the value) when it asks for media, else the reward type's default.
+ */
+export function canonicalIncentiveDisclosureFallback(facts: IncentiveDisclosureFacts): string {
+  return facts.requireMedia === true
+    ? renderStructuredIncentiveDisclosure({ ...facts, presetId: "media_required" })
+    : safeIncentiveDisclosureForReward(facts.rewardType);
+}
+
+/**
+ * Normalizes a stored or rendered incentive disclosure. Given a program's full reward facts, it
+ * returns the canonical spelling of a text vetted for them, else `canonicalIncentiveDisclosureFallback`,
+ * so pre-catalog prose, mismatched rewards and an unstated media requirement all upgrade to a text
+ * the program could save today. Given only a reward type (renderers, whose program was already
+ * normalized on read), it replaces rating-gated copy and a mismatched built-in default.
  */
 export function normalizeIncentiveDisclosureForReward(
   text: string,
-  rewardType?: string | null,
+  factsOrRewardType?: IncentiveDisclosureFacts | string | null,
 ): string {
-  if (rewardType && isDefaultIncentiveDisclosure(text)) {
-    return safeIncentiveDisclosureForReward(rewardType);
+  if (typeof factsOrRewardType === "object" && factsOrRewardType !== null) {
+    return (
+      vettedIncentiveDisclosureFor(text, factsOrRewardType)?.text ??
+      canonicalIncentiveDisclosureFallback(factsOrRewardType)
+    );
   }
-  if (isRatingGatedCopy(text)) return safeIncentiveDisclosureForReward(rewardType);
+  if ((factsOrRewardType && isDefaultIncentiveDisclosure(text)) || isRatingGatedCopy(text)) {
+    return safeIncentiveDisclosureForReward(factsOrRewardType);
+  }
   return text;
 }
 
@@ -1402,6 +1437,10 @@ function propositionIsRatingGated(prop: string): boolean {
   return false;
 }
 
+/** Ordinary words before "ones" ("little ones", "loved ones", "the other ones"). */
+const ORDINARY_ONES_MODIFIER =
+  "(?:little|loved|young|small|new|old|big|good|nice|real|these|those|other|some|many|your|our|my|their|his|her|the|favou?rite|dear|precious|sweet|tiny|grown)";
+
 /**
  * Fail-closed co-occurrence invariants (R31-01, R31-03, R31-04, R31-05). Each pairs two closed word
  * classes and refuses copy that has both, without reading how the sentence relates them, so no
@@ -1409,45 +1448,233 @@ function propositionIsRatingGated(prop: string): boolean {
  * withholding threat past the guard.
  */
 const RATING_GROUP_RE = new RegExp(
-  // A star count used as a group of reviewers ("5s", "1's", "fives"), not a model or size name.
-  String.raw`(?<!\b(?:iphone|galaxy|pixel|model|size|sizes|version|gen|series|type|mark|mk|no|number)\s+)(?<![\p{L}\p{N}$.,'-])(?:[1-5]'?s|ones|twos|threes|fours|fives)(?![\p{L}\p{N}])` +
+  // A star count used as a group of reviewers ("5s", "1's", "fives"), not a model, size or "No." name.
+  String.raw`(?<!\b(?:iphone|galaxy|pixel|model|size|sizes|version|gen|series|type|mark|mk|number)\s+|\bno\.\s*)(?<![\p{L}\p{N}$.,'-])(?:[1-5]'?s|(?<!\b${ORDINARY_ONES_MODIFIER}\s+)ones|twos|threes|fours|fives)(?![\p{L}\p{N}])` +
     // "5-star", "one-star", "1 star reviewers"; never a full-scale range ("1-5 star") or a decimal.
     String.raw`|(?<!(?:(?<![\p{L}\p{N}])[0-5]|\bzero|\bone)\s*(?:[-–—/]|to)\s*|\d[.,])(?<![\p{L}\p{N}])(?:[1-5]|one|two|three|four|five)(?:[-–—]stars?|\s+stars?\s+(?:reviewers?|raters?|reviews?|ratings?|customers?|buyers?))(?![\p{L}\p{N}])` +
     String.raw`|\b(?:positive|negative|happy|unhappy|satisfied|dissatisfied|critical|glowing)\s+(?:reviewers?|raters?)\b` +
     String.raw`|\b(?:lower|higher)[-\s]+(?:star\s+)?(?:ratings?|scores?|reviews?)\b`,
   "u",
 );
-const WITHHOLD_VERB_SOURCE = String.raw`(?:tak(?:e|es|en|ing)|took|los(?:e|es|ing)|lost|withdr(?:aw|aws|awn|awing|ew)|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|void(?:s|ed|ing)?|forfeit(?:s|ed|ing)?|remov(?:e|es|ed|ing)|deduct(?:s|ed|ing)?|claw(?:s|ed|ing)?\s+back|withh(?:old|olds|olding|eld)|confiscat(?:e|es|ed|ing)|rescind(?:s|ed|ing)?|reclaim(?:s|ed|ing)?|strip(?:s|ped|ping)?|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing))`;
+/** "little ones", "loved ones": ordinary English, a rating group only in a sentence about stars or ratings. */
+const ORDINARY_ONES_RE = new RegExp(String.raw`\b${ORDINARY_ONES_MODIFIER}\s+ones\b`, "u");
+const RATING_NOUN_RE = /\b(?:stars?|ratings?|scores?)\b/u;
+
+function hasRatingGroup(text: string): boolean {
+  if (RATING_GROUP_RE.test(text)) return true;
+  if (!ORDINARY_ONES_RE.test(text)) return false;
+  return text
+    .split(/[.!?\n]+/)
+    .some((sentence) => ORDINARY_ONES_RE.test(sentence) && RATING_NOUN_RE.test(sentence));
+}
+
+/**
+ * The one withholding vocabulary: every verb that takes a reward or account away, and every
+ * reward or account object it can take. The rating-group, English and cross-sentence invariants
+ * all read these two lists.
+ */
+const WITHHOLD_VERB_SOURCE = String.raw`(?:tak(?:e|es|en|ing)|took|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|void(?:s|ed|ing)?|forfeit(?:s|ed|ing)?|los(?:e|es|ing)|lost|deduct(?:s|ed|ing)?|remov(?:e|es|ed|ing)|strip(?:s|ped|ping)?|claw(?:s|ed|ing)?\s+back|freez(?:e|es|ing)|froze|frozen|suspend(?:s|ed|ing)?|terminat(?:e|es|ed|ing)|deactivat(?:e|es|ed|ing)|invalidat(?:e|es|ed|ing)|withh(?:old|olds|olding|eld)|den(?:y|ies|ied|ying)|block(?:s|ed|ing)?|dock(?:s|ed|ing)?|pull(?:s|ed|ing)?|reclaim(?:s|ed|ing)?|rescind(?:s|ed|ing)?|nullif(?:y|ies|ied|ying)|expir(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|clos(?:e|es|ed|ing)|ban(?:s|ned|ning)?|disabl(?:e|es|ed|ing)|withdr(?:aw|aws|awn|awing|ew)|confiscat(?:e|es|ed|ing)|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing))`;
+const WITHHOLD_OBJECT_SOURCE = String.raw`(?:coupons?|discounts?|points?|pts|rewards?|perks?|credits?|vouchers?|gifts?|gift\s+cards?|wallets?|accounts?|memberships?|subscriptions?|status|tiers?|balances?|benefits?|access|rebates?|refunds?|bonus(?:es)?|cash\s*back|codes?|privileges?|eligibility|\$amount|\$percent|from\s+(?:you|them|your))`;
 const REWARD_OR_EXCLUSION_RE = new RegExp(
   `${EN_REWARD_ATOM}|\\b(?:only|except|ineligible|not\\s+eligible|${WITHHOLD_VERB_SOURCE})\\b`,
   "u",
 );
-const REFERRAL_AUDIENCE_NOUN =
-  "(?:(?:(?:all|your|a|an|any|some|the|other|more|our)\\s+){0,2}(?:friends?|family|families|family\\s+members?|colleagues?|coworkers?|neighbou?rs?|followers?|network))";
+const REFERRAL_PERSON =
+  "(?:friends?|family|families|family\\s+members?|pals?|buddy|buddies|sisters?|brothers?|siblings?|moms?|mums?|dads?|mothers?|fathers?|parents?|relatives?|colleagues?|co-?workers?|partners?|spouses?|neighbou?rs?|contacts?|acquaintances?|followers?|network)";
+const REFERRAL_AUDIENCE_NOUN = `(?:(?:(?:all|your|a|an|any|some|the|other|more|our|one)\\s+){0,2}(?:of\\s+your\\s+)?${REFERRAL_PERSON})`;
+/** Anyone at all is an audience only when the verb already means referral ("refer someone"). */
+const REFERRAL_ANYONE =
+  "(?:someone|anyone|somebody|anybody|others|people|(?:a|any|new)\\s+customers?)";
 const REFERRAL_INVITATION_RE = new RegExp(
-  `\\b(?:recommend\\w*\\s+(?:[^.!?\\n]{0,40}?\\s)?to\\s+${REFERRAL_AUDIENCE_NOUN}` +
-    `|(?:refer|tell|invite|introduce)\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?${REFERRAL_AUDIENCE_NOUN}` +
-    `|share\\w*\\s+[^.!?\\n]{0,40}?\\bwith\\s+${REFERRAL_AUDIENCE_NOUN})\\b`,
+  `\\b(?:recommend\\w*\\s+(?:[^.!?\\n]{0,40}?\\s)?to\\s+(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
+    `|refer\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
+    `|(?:send|bring|tell|invite|introduce|recommend)\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?${REFERRAL_AUDIENCE_NOUN}` +
+    `|share\\w*\\s+(?:[^.!?\\n]{0,40}?\\s)?with\\s+${REFERRAL_AUDIENCE_NOUN})\\b`,
   "u",
 );
 const NEGATIVE_REVIEW_CONDITION_RE =
   /\b(?:negative|bad|poor|low|critical|harsh|unfavou?rable)\s+(?:reviews?|ratings?|feedback|scores?|reviewers?)\b|(?<![\p{N}.,]|\bto\s)(?<![\p{L}\p{N}])(?:[1-3]|one|two|three)[-–—\s]?stars?(?![\p{L}\p{N}])/u;
-const WITHHELD_OBJECT_RE = new RegExp(
-  `${EN_REWARD_ATOM}|\\b(?:account|balance|wallet|membership|eligibility|from\\s+(?:you|them|your))\\b`,
-  "u",
+const BALANCED_POLARITY_GLOBAL_RE = new RegExp(BALANCED_POLARITY_RE.source, "gu");
+const WITHHOLD_GAP_WORD = "(?:[\\p{L}\\p{N}'$-]+\\s+)";
+/** "take your points", "cancel your hard-earned membership", "claw back the coupon". */
+const WITHHOLD_ACTIVE_RE = new RegExp(
+  `\\b${WITHHOLD_VERB_SOURCE}(?:\\s+(?:away|back|off|out|up))?\\s+${WITHHOLD_GAP_WORD}{0,3}?${WITHHOLD_OBJECT_SOURCE}(?![\\p{L}\\p{N}])`,
+  "gu",
 );
-const WITHHOLD_VERB_RE = new RegExp(`\\b${WITHHOLD_VERB_SOURCE}\\b`, "u");
+/** "your points will be deducted", "your membership is terminated", "points expire"; never an expiry date ("expires in 30 days"). */
+const WITHHOLD_PASSIVE_RE = new RegExp(
+  `\\b${WITHHOLD_OBJECT_SOURCE}\\s+((?:(?:will|would|shall|should|can|could|may|might|must|is|are|was|were|be|been|being|get|gets|got|getting|then|also|just|immediately|automatically|instantly|permanently|not|never|no\\s+longer)\\s+){0,4})${WITHHOLD_VERB_SOURCE}\\b(?!\\s+(?:in|after|within|on|at|by|once|soon|automatically|today|tonight|tomorrow|this|next|every|each|\\d))`,
+  "gu",
+);
+const EN_NEGATION_SOURCE =
+  "\\b(?:not(?!\\s+only\\b)|never|no(?!\\s+matter\\b)|nor|cannot|without)\\b";
+const EN_NEGATION_RE = new RegExp(EN_NEGATION_SOURCE, "u");
+const EN_LAST_NEGATION_RE = new RegExp(`${EN_NEGATION_SOURCE}(?![^]*${EN_NEGATION_SOURCE})`, "u");
+const EN_NEW_CLAUSE_RE = /\b(?:we|you|they|i|he|she|it|if|when|unless|but|then)\b/u;
+const CLAUSE_BOUNDARY_RE = /[.!?;:\n]/g;
+
+/** The clause around `index`: text from the last sentence boundary before it to the next one after it. */
+function clauseAround(
+  text: string,
+  index: number,
+): { readonly before: string; readonly all: string } {
+  let start = 0;
+  let end = text.length;
+  CLAUSE_BOUNDARY_RE.lastIndex = 0;
+  for (let m = CLAUSE_BOUNDARY_RE.exec(text); m; m = CLAUSE_BOUNDARY_RE.exec(text)) {
+    if (m.index < index) start = m.index + 1;
+    else {
+      end = m.index;
+      break;
+    }
+  }
+  return { before: text.slice(start, index), all: text.slice(start, end) };
+}
+
+/** True when a negation before `index` in its clause still governs it ("we will never take your points or cancel your membership"). */
+function isNegatedAt(text: string, index: number): boolean {
+  const { before } = clauseAround(text, index);
+  const negation = EN_LAST_NEGATION_RE.exec(before);
+  return (
+    negation !== null && !EN_NEW_CLAUSE_RE.test(before.slice(negation.index + negation[0].length))
+  );
+}
+
+/** An unnegated withholding of a reward or account anywhere in the message. */
+function hasUnnegatedWithholding(text: string): boolean {
+  for (const m of text.matchAll(WITHHOLD_ACTIVE_RE)) {
+    if (!isNegatedAt(text, m.index)) return true;
+  }
+  for (const m of text.matchAll(WITHHOLD_PASSIVE_RE)) {
+    if (!EN_NEGATION_RE.test(m[1] ?? "") && !isNegatedAt(text, m.index)) return true;
+  }
+  return false;
+}
+
+/**
+ * Negative-review penalties in Spanish, French, German, Portuguese, Italian and Dutch: a negative
+ * review cue (noun and adjective, either order) plus an unnegated withholding verb near a reward
+ * or account object. German and Dutch put the negation after the verb, so any negation word in the
+ * clause clears it. Balanced either-or copy ("reseña positiva o negativa") is not a cue.
+ */
+interface WithholdingLanguage {
+  readonly cue: RegExp;
+  readonly withholding: RegExp;
+  readonly negation: RegExp;
+}
+
+function nearEitherOrder(left: string, right: string, flags: string): RegExp {
+  const gap = "(?:\\s+[\\p{L}\\p{N}'-]+){0,3}?\\s+";
+  return new RegExp(
+    `(?<![\\p{L}])(?:${left}${gap}${right}|${right}${gap}${left})(?![\\p{L}])`,
+    flags,
+  );
+}
+
+function withholdingLanguage(spec: {
+  readonly nouns: string;
+  readonly adjectives: string;
+  readonly verbs: string;
+  readonly objects: string;
+  readonly negation: string;
+}): WithholdingLanguage {
+  return {
+    cue: nearEitherOrder(`${spec.nouns}\\p{L}*`, `${spec.adjectives}\\p{L}*`, "u"),
+    withholding: nearEitherOrder(`${spec.verbs}\\p{L}*`, `\\p{L}*${spec.objects}`, "gu"),
+    negation: new RegExp(`(?<![\\p{L}])(?:${spec.negation})(?![\\p{L}])`, "u"),
+  };
+}
+
+let withholdingLanguages: readonly WithholdingLanguage[] | undefined;
+
+/** Built on first use (copy with a negative cue), so a cold start never compiles them. */
+function languagesForWithholding(): readonly WithholdingLanguage[] {
+  return (withholdingLanguages ??= [
+    withholdingLanguage({
+      nouns: "(?:rese[ñn]a|opini[oó]n|valoraci[oó]n|calificaci[oó]n|puntuaci[oó]n|comentario)",
+      adjectives: "(?:negativ|mal[ao]|baj[ao]|cr[ií]tic|pobre|de\\s+[123]\\s+estrella)",
+      verbs:
+        "(?:perd|pierd|quit|revoc|cancel|anul|bloque|congel|suspend|elimin|deduc|descont|retir)",
+      objects:
+        "(?:puntos?|cup[oó]n|cupones|descuentos?|recompensas?|cuentas?|membres[ií]as?|cr[ée]ditos?|billeteras?|saldos?)",
+      negation: "no|nunca|jam[aá]s|ni",
+    }),
+    withholdingLanguage({
+      nouns: "(?:avis|commentaire|[ée]valuation|note)",
+      adjectives: "(?:n[ée]gati|mauvais|bass|critique|faible)",
+      verbs:
+        "(?:perd|retir|annul|r[ée]voqu|bloqu|g[eè]l|suspend|supprim|r[ée]sili|d[ée]dui|d[ée]duct)",
+      objects:
+        "(?:points?|coupons?|r[ée]ductions?|remises?|r[ée]compenses?|comptes?|abonnements?|cr[ée]dits?|portefeuilles?|soldes?)",
+      negation: "ne|n'|jamais|pas|aucun|aucune",
+    }),
+    withholdingLanguage({
+      nouns: "(?:bewertung|rezension|review|note)",
+      adjectives: "(?:schlecht|negativ|kritisch|niedrig)",
+      verbs:
+        "(?:verlier|verlor|streich|widerruf|stornier|sperr|entzieh|entzog|einzieh|eingezog|einfrier|eingefror|k[üu]ndig|l[öo]sch|abzieh|abgezog|verf[äa]ll)",
+      objects:
+        "(?:punkte|gutscheine?|rabatte?|pr[äa]mien?|konto|konten|mitgliedschaft|guthaben|belohnung(?:en)?|vorteile?)",
+      negation: "nicht|nie|niemals|kein\\p{L}*",
+    }),
+    withholdingLanguage({
+      nouns: "(?:avalia[çc][ãa]o|resenha|coment[áa]rio|nota)",
+      adjectives: "(?:negativ|ruim|m[áa]|baix|cr[ií]tic)",
+      verbs: "(?:perd|retir|cancel|revog|bloque|congel|suspend|remov|deduz|exclu)",
+      objects:
+        "(?:pontos?|cupom|cupons|descontos?|recompensas?|contas?|assinaturas?|cr[ée]ditos?|carteiras?|saldos?)",
+      negation: "n[ãa]o|nunca|jamais|nem",
+    }),
+    withholdingLanguage({
+      nouns: "(?:recension|valutazion|giudizi|comment|vot)",
+      adjectives: "(?:negativ|scars|brutt|bass|critic)",
+      verbs: "(?:perd|ritir|revoc|annull|blocc|congel|sospend|rimuov|rimoss|detra|cancell)",
+      objects:
+        "(?:punti|coupon|sconti|sconto|premi|premio|account|abbonament[oi]|crediti|credito|portafogli|portafoglio|saldo)",
+      negation: "non|mai|n[ée]",
+    }),
+    withholdingLanguage({
+      nouns: "(?:beoordeling|review|recensie|waardering|cijfer|score)",
+      adjectives: "(?:negatie|slecht|kritisch|laag|lage)",
+      verbs:
+        "(?:verlies|verliest|verloren|trek|intrek|ingetrokken|annuleer|geannuleerd|blokkeer|geblokkeerd|bevries|bevroren|schors|geschorst|verwijder|verval|vervallen|ontneem|ontnomen)",
+      objects:
+        "(?:punten|kortingscodes?|kortingen|korting|beloningen|beloning|account|lidmaatschap|tegoed|saldo)",
+      negation: "niet|nooit|geen",
+    }),
+  ]);
+}
+/** Any negative adjective stem of the six languages, so copy without one skips the language checks. */
+const ML_NEGATIVE_CUE_RE =
+  /negativ|n[ée]gati|negatie|mal[ao]|baj[ao]|cr[ií]tic|critique|critic|kritisch|pobre|mauvais|bass|faible|schlecht|niedrig|ruim|m[áa](?![\p{L}])|baix|scars|brutt|slecht|laag|lage|estrella/u;
+/** "positiva o negativa", "bonne ou mauvaise", "gut oder schlecht": either-or copy, not a cue. */
+const ML_BALANCED_RE = new RegExp(
+  String.raw`(?<![\p{L}])(?:positiv|buen|bon|gut|goed|buon|boa|bom|alt|hoog|hoch)\p{L}*\s*,?\s*(?:o|u|ou|oder|of|e|y|et|und|en|/)\s*(?:negativ|n[ée]gati|negatie|mal|mauvais|schlecht|slecht|ruim|brutt|cattiv|m[áa]|baix|bass|niedrig|laag|lage)\p{L}*` +
+    String.raw`|(?<![\p{L}])(?:negativ|n[ée]gati|negatie|mal|mauvais|schlecht|slecht|ruim|brutt|cattiv|m[áa]|baix|bass|niedrig|laag|lage)\p{L}*\s*,?\s*(?:o|u|ou|oder|of|e|y|et|und|en|/)\s*(?:positiv|buen|bon|gut|goed|buon|boa|bom|alt|hoog|hoch)\p{L}*`,
+  "gu",
+);
+
+function hasMultilingualNegativeWithholding(text: string): boolean {
+  if (!ML_NEGATIVE_CUE_RE.test(text)) return false;
+  const unbalanced = text.replace(ML_BALANCED_RE, " ");
+  return languagesForWithholding().some((language) => {
+    if (!language.cue.test(unbalanced)) return false;
+    for (const m of unbalanced.matchAll(language.withholding)) {
+      if (!language.negation.test(clauseAround(unbalanced, m.index).all)) return true;
+    }
+    return false;
+  });
+}
 
 function breaksCooccurrenceInvariant(folded: string): boolean {
   const text = maskUrls(folded);
-  if (RATING_GROUP_RE.test(text) && REWARD_OR_EXCLUSION_RE.test(text)) return true;
+  if (hasRatingGroup(text) && REWARD_OR_EXCLUSION_RE.test(text)) return true;
   if (REFERRAL_INVITATION_RE.test(text) && EN_REWARD_NOUN_RE.test(text)) return true;
-  if (!NEGATIVE_REVIEW_CONDITION_RE.test(text) || !WITHHOLD_VERB_RE.test(text)) return false;
-  return splitConsequenceSentences(text).some(
-    (sentence) =>
-      NEGATIVE_REVIEW_CONDITION_RE.test(sentence) &&
-      WITHHOLD_VERB_RE.test(sentence) &&
-      WITHHELD_OBJECT_RE.test(sentence),
+  if (hasMultilingualNegativeWithholding(text)) return true;
+  // A negative review in one block and a withholding in another still threatens the reviewer.
+  return (
+    NEGATIVE_REVIEW_CONDITION_RE.test(text.replace(BALANCED_POLARITY_GLOBAL_RE, " ")) &&
+    hasUnnegatedWithholding(text)
   );
 }
 

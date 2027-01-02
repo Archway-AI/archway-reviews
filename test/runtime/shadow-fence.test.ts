@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createIncentiveService } from "../../src/service/incentives.ts";
@@ -362,7 +363,12 @@ describe("Reviews shadow fence intercepts all external writes with 0 live calls"
           codePrefix: "SHADOW",
           expiresInDays: 14,
           requireMedia: false,
-          disclosureText: "Reviewer received a discount code for leaving an honest review.",
+          disclosureText: renderStructuredIncentiveDisclosure({
+            rewardType: "percentage_off",
+            rewardValue: 10,
+            requireMedia: false,
+            presetId: "standard",
+          }),
         },
         lead,
       );

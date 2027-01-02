@@ -21,8 +21,8 @@ import {
 import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
+  canonicalIncentiveDisclosureFallback,
   normalizeIncentiveDisclosureForReward,
-  safeIncentiveDisclosureForReward,
 } from "../domain/incentive-disclosure.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
@@ -130,10 +130,12 @@ export async function readCurrentConfigInTx(
   let incentiveConfig = incentiveRow
     ? incentiveProgramFromDomain({
         ...incentiveRow,
-        disclosureText: normalizeIncentiveDisclosureForReward(
-          incentiveRow.disclosureText,
-          incentiveRow.rewardType,
-        ),
+        disclosureText: normalizeIncentiveDisclosureForReward(incentiveRow.disclosureText, {
+          rewardType: incentiveRow.rewardType,
+          rewardValue: incentiveRow.rewardValue,
+          currencyCode: incentiveRow.currencyCode,
+          requireMedia: incentiveRow.requireMedia,
+        }),
       })
     : DEFAULT_INCENTIVE_PROGRAM_V1;
 
@@ -143,22 +145,30 @@ export async function readCurrentConfigInTx(
   // v1 apply persists coupled repairs atomically instead of letting historical fragments resurface.
   let exportedRequestPolicy = profile.requestPolicy;
   if (incentiveConfig.enabled) {
-    const originalDisclosure = incentiveConfig.disclosure_text;
+    // The stored text counts too: a legacy disclosure replaced on read must not leave behind the
+    // merchant fragment it combined with.
+    const disclosures = [
+      ...new Set([incentiveConfig.disclosure_text, incentiveFound?.storedDisclosureText ?? ""]),
+    ].filter(Boolean);
     const emailTpl = exportedRequestPolicy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
     const smsSettings = exportedRequestPolicy.sms;
-    const emailCollides = assembledEmailCopyIsRatingGated(
-      emailTpl,
-      exportedRequestPolicy.senderName,
-      null,
-      originalDisclosure,
-      exportedRequestPolicy.postalAddress,
+    const emailCollides = disclosures.some((disclosure) =>
+      assembledEmailCopyIsRatingGated(
+        emailTpl,
+        exportedRequestPolicy.senderName,
+        null,
+        disclosure,
+        exportedRequestPolicy.postalAddress,
+      ),
     );
     const smsCollides = Boolean(
       smsSettings &&
-      assembledSmsCopyIsRatingGated(
-        smsSettings.messageTemplate,
-        exportedRequestPolicy.senderName,
-        originalDisclosure,
+      disclosures.some((disclosure) =>
+        assembledSmsCopyIsRatingGated(
+          smsSettings.messageTemplate,
+          exportedRequestPolicy.senderName,
+          disclosure,
+        ),
       ),
     );
     if (emailCollides) {
@@ -176,7 +186,12 @@ export async function readCurrentConfigInTx(
       requestPolicyRepaired = true;
     }
     if (emailCollides || smsCollides) {
-      const safeDisclosure = safeIncentiveDisclosureForReward(incentiveConfig.reward_type);
+      const safeDisclosure = canonicalIncentiveDisclosureFallback({
+        rewardType: incentiveConfig.reward_type,
+        rewardValue: incentiveConfig.reward_value,
+        currencyCode: incentiveConfig.currency_code,
+        requireMedia: incentiveConfig.require_media,
+      });
       incentiveProgramRepaired = true;
       if (safeDisclosure !== incentiveConfig.disclosure_text) {
         incentiveConfig = { ...incentiveConfig, disclosure_text: safeDisclosure };

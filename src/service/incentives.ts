@@ -10,6 +10,7 @@ import {
 } from "../domain/email-template.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { currencyMinorUnitDigits } from "../domain/incentive-disclosure.ts";
 import { couponEmail } from "../domain/incentive-program.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
@@ -42,6 +43,12 @@ import {
 import { archwayContextHeaders } from "./mail-providers.ts";
 import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
+
+/** A minor-unit amount as the decimal string Shopify expects ("5.00" USD, "1" JPY, "1.000" KWD). */
+function majorUnitAmount(minorUnits: number, currencyCode: string | null): string {
+  const digits = currencyCode ? currencyMinorUnitDigits(currencyCode) : 2;
+  return (minorUnits / 10 ** digits).toFixed(digits);
+}
 
 interface CouponInput {
   tenantId: string;
@@ -163,7 +170,12 @@ export function createShopifyDiscountCouponProvider(deps: {
         ...(input.minOrderCents
           ? {
               minimumRequirement: {
-                subtotal: { greaterThanOrEqualToSubtotal: (input.minOrderCents / 100).toFixed(2) },
+                subtotal: {
+                  greaterThanOrEqualToSubtotal: majorUnitAmount(
+                    input.minOrderCents,
+                    input.currencyCode,
+                  ),
+                },
               },
             }
           : {}),
@@ -183,7 +195,7 @@ export function createShopifyDiscountCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: (input.rewardValue / 100).toFixed(2),
+                amount: majorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };
@@ -295,7 +307,12 @@ export function createSessionShopifyCouponProvider(deps: {
         ...(input.minOrderCents
           ? {
               minimumRequirement: {
-                subtotal: { greaterThanOrEqualToSubtotal: (input.minOrderCents / 100).toFixed(2) },
+                subtotal: {
+                  greaterThanOrEqualToSubtotal: majorUnitAmount(
+                    input.minOrderCents,
+                    input.currencyCode,
+                  ),
+                },
               },
             }
           : {}),
@@ -317,7 +334,7 @@ export function createSessionShopifyCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: (input.rewardValue / 100).toFixed(2),
+                amount: majorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };

@@ -5,6 +5,8 @@ import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { fetchCustomerOrderReviewStatus } from "../../extensions/customer-account-ui/src/OrderReviewsBlock.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { validateReviewsConfigV1 } from "../../src/domain/config-v1.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -152,7 +154,12 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         codePrefix: "HONEST",
         expiresInDays: 30,
         requireMedia: true,
-        disclosureText: "Equal thank-you coupon for every 1-5 star review with media.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 15,
+          requireMedia: true,
+          presetId: "media_required",
+        }),
       };
       const programPath = "/v1/admin/incentives/program";
       const putProgram = (input: unknown) => {
@@ -633,7 +640,12 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           codePrefix: "LIVE",
           expiresInDays: 14,
           requireMedia: false,
-          disclosureText: "Equal thank-you coupon for honest reviews across all ratings.",
+          disclosureText: renderStructuredIncentiveDisclosure({
+            rewardType: "percentage_off",
+            rewardValue: 10,
+            requireMedia: false,
+            presetId: "standard",
+          }),
         },
         lead,
       );
@@ -644,6 +656,67 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       await expect(noShopDeps.incentives.issueForReview(t.id, reviewId)).rejects.toMatchObject({
         code: "invalid_command",
         detail: { reason: "coupon_provider_unavailable" },
+      });
+    } finally {
+      await w.close();
+    }
+  });
+  it("upgrades a legacy incentive row on export and always lets it be disabled (R37-05, R37-06)", async () => {
+    const w = await createWorld();
+    try {
+      const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock, {
+        confirmOrderOwnership: async () => true,
+        couponProvider: createMemoryCouponProvider(),
+      });
+      const app = createReviewsAppHandler(deps);
+      const tenant = await deps.core.createTenant({
+        host: "shopify",
+        shopKey: "w5-legacy.myshopify.com",
+      });
+      const legacy = "Reviewer received a coupon for sharing an honest review.";
+      const canonical = renderStructuredIncentiveDisclosure({
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        requireMedia: true,
+        presetId: "media_required",
+      });
+      await w.pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+            code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'percentage_off', 10, null, null, 'REV10', 30, true, $2, now())`,
+        [tenant.id, legacy],
+      );
+
+      const configV1 = deps.configV1!;
+      const exported = await configV1.exportConfigV1(tenant.id);
+      expect(exported.config.resources.incentive_program.disclosure_text).toBe(canonical);
+      expect(validateReviewsConfigV1(exported.config)).toMatchObject({ valid: true, issues: [] });
+      expect((await configV1.diffConfigV1(tenant.id, exported.config)).has_changes).toBe(false);
+
+      const path = "/v1/admin/incentives/program";
+      const body = JSON.stringify({
+        enabled: false,
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        currencyCode: null,
+        minOrderCents: null,
+        codePrefix: "REV10",
+        expiresInDays: 30,
+        requireMedia: true,
+        disclosureText: legacy,
+      });
+      const res = await app(
+        new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+          method: "PUT",
+          headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), body),
+          body,
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
+        enabled: false,
+        disclosureText: canonical,
       });
     } finally {
       await w.close();

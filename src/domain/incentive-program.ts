@@ -2,11 +2,12 @@ import { ReviewError } from "./errors.ts";
 import {
   DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
   INCENTIVE_REWARD_TYPES,
+  canonicalIncentiveDisclosureFallback,
+  currencyMinorUnitDigits,
   disclosureProblem,
   isDefaultIncentiveDisclosure,
   isIncentiveDisclosurePresetId,
   renderStructuredIncentiveDisclosure,
-  safeIncentiveDisclosureForReward,
   vettedIncentiveDisclosureFor,
   type IncentiveDisclosureFacts,
   type IncentiveRewardType,
@@ -103,13 +104,14 @@ export function isSupportedCurrencyCode(code: string): boolean {
   return currencies.has(code);
 }
 
-function money(cents: number, currencyCode: string | null): string {
+/** An amount in the currency's minor units (cents, yen, fils), formatted in its major unit. */
+function money(minorUnits: number, currencyCode: string | null): string {
   if (currencyCode && currencies.has(currencyCode)) {
     return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
-      cents / 100,
+      minorUnits / 10 ** currencyMinorUnitDigits(currencyCode),
     );
   }
-  return (cents / 100).toFixed(2);
+  return (minorUnits / 100).toFixed(2);
 }
 
 /** "10% off", "$10.00 off", "Free shipping" or "1,500 points". */
@@ -237,6 +239,7 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
   if (typeof requireMedia !== "boolean") invalid("requireMedia");
   const disclosure = resolveDisclosureText(
     { rewardType, rewardValue, currencyCode, requireMedia },
+    enabled,
     raw.disclosurePresetId,
     disclosureText,
   );
@@ -256,11 +259,15 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
 /**
  * The disclosure a program stores: always a vetted catalog text for its own reward facts. A
  * `disclosurePresetId` renders one; a `disclosureText` must spell one (a built-in default of any
- * reward type is mapped to this reward's default). Rating-gated copy is refused as
- * `rating_gated_incentive_forbidden`; any other prose as `unapproved_disclosure_template`.
+ * reward type is mapped to this reward's canonical text). Chosen wording must state a media
+ * requirement when there is one (`media_requirement_undisclosed`) and only then (`media_not_required`).
+ * Rating-gated copy is refused as `rating_gated_incentive_forbidden`; any other prose as
+ * `unapproved_disclosure_template`, except on a disabled program, whose pre-catalog wording is
+ * replaced with the canonical text so turning a legacy program off always succeeds.
  */
 function resolveDisclosureText(
   facts: IncentiveDisclosureFacts,
+  enabled: boolean,
   presetId: unknown,
   text: unknown,
 ): string {
@@ -271,10 +278,11 @@ function resolveDisclosureText(
         reason: "unknown_preset",
       });
     }
-    if (presetId === "media_required" && facts.requireMedia !== true) {
+    if ((presetId === "media_required") !== (facts.requireMedia === true)) {
       throw new ReviewError("invalid_command", {
         field: "disclosurePresetId",
-        reason: "media_not_required",
+        reason:
+          facts.requireMedia === true ? "media_requirement_undisclosed" : "media_not_required",
       });
     }
     const rendered = renderStructuredIncentiveDisclosure({ ...facts, presetId });
@@ -290,13 +298,24 @@ function resolveDisclosureText(
     return rendered;
   }
   if (typeof text !== "string") invalid("disclosureText");
-  if (isDefaultIncentiveDisclosure(text)) return safeIncentiveDisclosureForReward(facts.rewardType);
   const vetted = vettedIncentiveDisclosureFor(text, facts);
   if (vetted) return vetted.text;
   const problem = disclosureProblem(text);
   if (problem === "rating_gated")
     throw new ReviewError("invalid_command", { reason: "rating_gated_incentive_forbidden" });
   if (problem) invalid("disclosureText");
+  // A disabled program shows no disclosure, and a built-in default is the system's placeholder,
+  // not the merchant's wording, so both become the canonical text for these facts.
+  if (!enabled || isDefaultIncentiveDisclosure(text)) {
+    return canonicalIncentiveDisclosureFallback(facts);
+  }
+  const requireMedia = facts.requireMedia === true;
+  if (vettedIncentiveDisclosureFor(text, { ...facts, requireMedia: !requireMedia })) {
+    throw new ReviewError("invalid_command", {
+      field: "disclosureText",
+      reason: requireMedia ? "media_requirement_undisclosed" : "media_not_required",
+    });
+  }
   throw new ReviewError("invalid_command", {
     field: "disclosureText",
     reason: "unapproved_disclosure_template",

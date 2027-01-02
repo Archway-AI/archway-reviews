@@ -1890,12 +1890,18 @@ function restatedIncentiveDisclosure(
     requireMedia: base.require_media,
   });
   if (!stored) return base.disclosure_text;
+  // Turning on a media requirement moves the preset to `media_required`, stating the value, so
+  // the disclosure always says a photo or video is asked for.
+  const requireMedia = merged.require_media === true;
+  const upgraded = requireMedia && stored.presetId !== "media_required";
   const facts = {
     rewardType: merged.reward_type,
     rewardValue:
-      stored.statesValue && typeof merged.reward_value === "number" ? merged.reward_value : null,
+      (stored.statesValue || upgraded) && typeof merged.reward_value === "number"
+        ? merged.reward_value
+        : null,
     currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
-    requireMedia: merged.require_media === true,
+    requireMedia,
   };
   return renderStructuredIncentiveDisclosure({ ...facts, presetId: stored.presetId });
 }
@@ -1989,7 +1995,11 @@ function parseIncentiveProgramV1(
               ? `incentive_program.${field} must be null for loyalty_points; send "${field}": null to clear the current value`
               : reason === "unapproved_disclosure_template"
                 ? `incentive_program.disclosure_text must be a vetted disclosure for this reward: ${incentiveDisclosureExamples(mergedSnake)}`
-                : `Invalid incentive_program field (${field ?? error.code})`,
+                : reason === "media_requirement_undisclosed"
+                  ? `incentive_program.disclosure_text must state the photo or video requirement: ${incentiveDisclosureExamples(mergedSnake)}`
+                  : reason === "media_not_required"
+                    ? `incentive_program.disclosure_text states a photo or video requirement that require_media does not set: ${incentiveDisclosureExamples(mergedSnake)}`
+                    : `Invalid incentive_program field (${field ?? error.code})`,
       });
       return base;
     }
@@ -3641,7 +3651,13 @@ export function getReviewsConfigJsonSchema() {
               code_prefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
               expires_in_days: { type: "integer", minimum: 1, maximum: 365 },
               require_media: { type: "boolean" },
-              disclosure_text: { type: "string", minLength: 8, maxLength: 240 },
+              disclosure_text: {
+                type: "string",
+                minLength: 8,
+                maxLength: 240,
+                description:
+                  "Vetted FTC 16 CFR 465 catalog disclosure matching the configured reward facts (INCENTIVE_DISCLOSURE_PRESETS).",
+              },
             },
             allOf: [
               {

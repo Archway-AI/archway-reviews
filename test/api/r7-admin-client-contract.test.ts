@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { MAX_EVIDENCE_DISPLAY_CHARS } from "../../src/domain/reasons.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -534,7 +535,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
         codePrefix: "THANKS",
         expiresInDays: 30,
         requireMedia: false,
-        disclosureText: "Equal thank-you coupon for every 1-5 star review.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       }),
     );
     await same(client.getIncentiveProgram());

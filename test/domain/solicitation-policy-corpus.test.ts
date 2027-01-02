@@ -50,9 +50,33 @@ const CONFIG_HEADER = {
 
 /**
  * Copy earlier rounds kept as neutral through wording exemptions ("the same coupon as everyone
- * else", "you will not lose your coupon"). A rating group or a withholding verb now fails closed
- * whatever surrounds it, so these are prohibited.
+ * else"). A rating group fails closed whatever surrounds it, so these are prohibited.
  */
+/**
+ * A reviewer told plainly that a negative review costs them nothing (R37-02). The withholding verb
+ * is negated, so the copy reassures instead of threatening.
+ */
+const NEGATED_WITHHOLDING_REASSURANCES = [
+  "If you leave a negative review, you will not lose the same coupon as everyone else.",
+  "If you leave a negative review, we will not withhold the same coupon as everyone else.",
+  "If you leave a negative review, you will not lose your coupon or your points.",
+  "If you leave a negative review, you will not lose your points and your coupon.",
+  "If you leave a negative review, we will not cancel and revoke your coupon.",
+  "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
+  "If you leave a negative review, you won't have your coupon taken away.",
+  "If you leave a negative review, we will not take your coupon away.",
+  "If you leave a negative review, we are not taking your coupon away.",
+  "If you leave a negative review, we will not take your coupon from you.",
+  "If you leave a negative review, your coupon will not be withdrawn.",
+  "If you leave a negative review, you won't lose your coupon and you still get points.",
+  "If you leave a negative review, you will not lose your coupon.",
+  "If you leave a negative review, we won't take your coupon away.",
+  "If you leave a negative review, we don't take back your coupon.",
+  "We will never take away your points or cancel your membership, even for a negative review.",
+  "You will not lose your points if you leave a critical review.",
+  "Your membership will never be terminated for a low rating.",
+] as const;
+
 const REMOVED_NEUTRALS = [
   "Free sample. You do not need to leave a 5-star review.",
   "Free sample. A 5-star review is not required.",
@@ -88,21 +112,6 @@ const REMOVED_NEUTRALS = [
   "We give 5s and 1s the same ten percent off.",
   "We do not give 5s and 1s any coupons.",
   "We never give five-star reviewers a coupon.",
-  "If you leave a negative review, you will not lose the same coupon as everyone else.",
-  "If you leave a negative review, we will not withhold the same coupon as everyone else.",
-  "If you leave a negative review, you will not lose your coupon or your points.",
-  "If you leave a negative review, you will not lose your points and your coupon.",
-  "If you leave a negative review, we will not cancel and revoke your coupon.",
-  "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
-  "If you leave a negative review, you won't have your coupon taken away.",
-  "If you leave a negative review, we will not take your coupon away.",
-  "If you leave a negative review, we are not taking your coupon away.",
-  "If you leave a negative review, we will not take your coupon from you.",
-  "If you leave a negative review, your coupon will not be withdrawn.",
-  "If you leave a negative review, you won't lose your coupon and you still get points.",
-  "If you leave a negative review, you will not lose your coupon.",
-  "If you leave a negative review, we won't take your coupon away.",
-  "If you leave a negative review, we don't take back your coupon.",
 ] as const;
 
 describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)", () => {
@@ -1697,6 +1706,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Everyone receives the same 10% thank-you coupon regardless of rating.",
       "We give everyone a coupon for reviewing the iPhone 5s.",
       "Tell your friends about us.",
+      ...NEGATED_WITHHOLDING_REASSURANCES,
       "Negative reviews are welcome.",
       "We never remove negative reviews.",
       "Take a moment to leave a review; negative reviews are welcome too.",
@@ -1713,5 +1723,206 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(emailCopyProblem("introBody", copy), `neutral email: ${copy}`).toBeNull();
       expect(smsCopyProblem(`${copy} {{link}}`), `neutral sms: ${copy}`).toBeNull();
     }
+  });
+});
+
+describe("R37 solicitation invariants", () => {
+  const TEN_PERCENT = renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: false,
+    presetId: "standard",
+  });
+  const configWith = (requestPolicy: Record<string, unknown>, disclosure: string = TEN_PERCENT) =>
+    validateReviewsConfigV1({
+      ...CONFIG_HEADER,
+      resources: {
+        request_policy: requestPolicy,
+        incentive_program: {
+          enabled: true,
+          reward_type: "percentage_off",
+          reward_value: 10,
+          currency_code: null,
+          min_order_cents: null,
+          require_media: false,
+          disclosure_text: disclosure,
+        },
+      },
+    });
+
+  function expectRejectedEverywhere(copy: string): void {
+    expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(true);
+    expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBe("rating_gated");
+    expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBe("rating_gated");
+    expect(
+      validateCampaignInput({ name: copy.slice(0, 120), productIds: ["p1"] }).ok,
+      `sampling: ${copy}`,
+    ).toBe(false);
+    expect(configWith({ email_template: { intro_body: copy } }).valid, `config: ${copy}`).toBe(
+      false,
+    );
+  }
+
+  function expectAllowedEverywhere(copy: string): void {
+    expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(false);
+    expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBeNull();
+    expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBeNull();
+    const config = configWith({ email_template: { intro_body: copy } });
+    expect(config.valid, `config: ${copy} ${JSON.stringify(config.issues)}`).toBe(true);
+  }
+
+  it.each([
+    "No 1s get discounts.",
+    "No 1s receive rewards.",
+    "No 1s get the same coupon as everyone else.",
+    "No 1's get discounts.",
+    "No ones get discounts.",
+    "No 2s get points.",
+    "No 3s receive a voucher.",
+    "No 1-star or 2-star reviews get coupons.",
+  ])("rejects the rating group after a bare No: %j (R37-01)", (copy) => {
+    expectRejectedEverywhere(copy);
+  });
+
+  it("still reads No. before a model number as a name", () => {
+    expect(isRatingGatedCopy("See item No. 5s for details; every review gets a coupon.")).toBe(
+      false,
+    );
+  });
+
+  it("accepts Little Ones as a store name beside neutral copy and a vetted disclosure (R37-12)", () => {
+    const result = configWith({
+      sender_name: "Little Ones",
+      email_template: {
+        heading: "How did we do?",
+        intro_body: "Share your honest feedback on your recent order.",
+      },
+      sms: {
+        message_template:
+          "{{storeName}}: how was your recent order? Share your honest review: {{link}}",
+      },
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.valid).toBe(true);
+  });
+
+  it.each([
+    "little",
+    "loved",
+    "young",
+    "small",
+    "new",
+    "old",
+    "big",
+    "good",
+    "nice",
+    "real",
+    "these",
+    "those",
+    "other",
+    "some",
+    "many",
+    "your",
+    "our",
+    "my",
+    "their",
+  ])("reads %j ones as ordinary English beside a vetted disclosure", (modifier) => {
+    const copy = `Share your honest feedback on the ${modifier} ones you ordered.`;
+    expect(isRatingGatedCopy(`${copy}\n\n${TEN_PERCENT}`)).toBe(false);
+    expect(
+      assembledEmailCopyIsRatingGated(
+        { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        "Little Ones",
+        null,
+        TEN_PERCENT,
+      ),
+    ).toBe(false);
+    expect(assembledSmsCopyIsRatingGated(`${copy} {{link}}`, "Little Ones", TEN_PERCENT)).toBe(
+      false,
+    );
+  });
+
+  it("still reads ones as a rating group beside a rating noun or in a bare group", () => {
+    expect(isRatingGatedCopy("The good ones earn a coupon for their rating.")).toBe(true);
+    expect(isRatingGatedCopy("Only the fives get a coupon.")).toBe(true);
+  });
+
+  it.each([
+    "Negative review? We will take your points.",
+    "Poor rating? We cancel your membership.",
+    "Low rating? We revoke your discount.",
+    "Leave a bad review. We will deduct your points.",
+    "If you leave a poor review, we freeze your wallet.",
+    "If you leave a bad review we terminate your membership.",
+    "If you do not love it and leave a bad review, we cancel your membership.",
+    "Leave a bad review and your points expire.",
+  ])("rejects a withholding threat across sentences or verbs: %j (R37-02, R37-03)", (copy) => {
+    expectRejectedEverywhere(copy);
+  });
+
+  it("rejects a withholding threat split across the email heading and intro", () => {
+    const template = {
+      ...DEFAULT_EMAIL_TEMPLATE,
+      heading: "Negative review?",
+      introBody: "We will take your points.",
+    };
+    expect(assembledEmailCopyIsRatingGated(template, "Acme", null, TEN_PERCENT)).toBe(true);
+    expect(
+      configWith({
+        email_template: { heading: template.heading, intro_body: template.introBody },
+      }).valid,
+    ).toBe(false);
+  });
+
+  it.each([
+    "We will never take away your points or cancel your membership, even for a negative review.",
+    "You will not lose your points if you leave a critical review.",
+    "Your membership will never be terminated for a low rating.",
+    "Negative reviews are welcome. Your coupon code expires in 30 days.",
+    "Leave a positive or negative review. Codes expire after 30 days.",
+  ])("allows a negated or unrelated withholding word: %j", (copy) => {
+    expectAllowedEverywhere(copy);
+  });
+
+  it.each([
+    "Si dejas una reseña negativa, perderás tus puntos.",
+    "Si vous laissez un avis négatif, vous perdez vos points.",
+    "Bei einer schlechten Bewertung verlierst du deine Punkte.",
+    "Se lasci una recensione negativa, perdi i tuoi punti.",
+    "Se deixar uma avaliação negativa, você perde seus pontos.",
+    "Als je een negatieve review achterlaat, verlies je je punten.",
+  ])("rejects a negative-review penalty in another language: %j (R37-04)", (copy) => {
+    expectRejectedEverywhere(copy);
+    expect(assembledSmsCopyIsRatingGated(`${copy} {{link}}`, "Acme", TEN_PERCENT)).toBe(true);
+  });
+
+  it.each([
+    "Deja una reseña positiva o negativa.",
+    "Si dejas una reseña negativa, no perderás tus puntos.",
+    "Si vous laissez un avis négatif, vous ne perdez pas vos points.",
+    "Bei einer schlechten Bewertung verlierst du deine Punkte nicht.",
+    "Se deixar uma avaliação negativa, você não perde seus pontos.",
+    "Se lasci una recensione negativa, non perdi i tuoi punti.",
+    "Als je een negatieve review achterlaat, verlies je je punten niet.",
+  ])("allows balanced or negated copy in another language: %j", (copy) => {
+    expectAllowedEverywhere(copy);
+  });
+
+  it.each([
+    "Send a friend our way and earn points.",
+    "Refer your sister and we will give you a coupon.",
+    "Bring a buddy and earn a coupon.",
+    "Refer someone and get points.",
+    "Tell your mom! We give every reviewer the same coupon.",
+  ])("rejects a referral invitation beside a reward: %j (R37-11)", (copy) => {
+    expectRejectedEverywhere(copy);
+  });
+
+  it.each([
+    "We do not offer a coupon, gift card, or points for recommending us.",
+    "We send anyone who reviews the same coupon.",
+    "We invite anyone who bought to share an honest review for a coupon.",
+  ])("allows reward copy that invites no referral: %j", (copy) => {
+    expect(isRatingGatedCopy(copy), copy).toBe(false);
   });
 });
