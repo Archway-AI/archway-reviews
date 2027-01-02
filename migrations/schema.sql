@@ -2690,7 +2690,7 @@ CREATE TABLE public.incentive_issuance (
     revocation_next_attempt_at timestamp with time zone,
     emailed_at timestamp with time zone,
     unresolved_creates bigint DEFAULT 0 NOT NULL,
-    amount_unit_scale text DEFAULT 'iso4217_minor'::text NOT NULL,
+    amount_unit_scale text DEFAULT 'legacy_hundredths'::text NOT NULL,
     min_order_cents integer,
     min_order_snapshotted boolean DEFAULT false NOT NULL,
     CONSTRAINT incentive_issuance_amount_unit_scale_check CHECK ((amount_unit_scale = ANY (ARRAY['legacy_hundredths'::text, 'iso4217_minor'::text]))),
@@ -2704,7 +2704,7 @@ ALTER TABLE ONLY public.incentive_issuance FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.incentive_issuance IS 'Issued discount coupon codes and redemption linkage for incentivized reviews.';
 
-COMMENT ON COLUMN public.incentive_issuance.amount_unit_scale IS 'The unit of reward_value for an amount off, copied from the program when the coupon was reserved. No coupon is created from a legacy_hundredths reservation in a currency with other than 2 decimals.';
+COMMENT ON COLUMN public.incentive_issuance.amount_unit_scale IS 'The unit of reward_value for an amount off, copied from the program when the coupon was reserved, and legacy_hundredths for a row written without it. No coupon is created from a legacy_hundredths reservation in a currency with other than 2 decimals.';
 
 COMMENT ON COLUMN public.incentive_issuance.min_order_cents IS 'The minimum order reserved with the coupon, in the unit of amount_unit_scale. Null is no minimum.';
 
@@ -2722,7 +2722,7 @@ CREATE TABLE public.incentive_program (
     require_media boolean DEFAULT false NOT NULL,
     disclosure_text text NOT NULL,
     updated_at timestamp with time zone NOT NULL,
-    amount_unit_scale text DEFAULT 'iso4217_minor'::text NOT NULL,
+    amount_unit_scale text DEFAULT 'legacy_hundredths'::text NOT NULL,
     CONSTRAINT incentive_program_amount_unit_scale_check CHECK ((amount_unit_scale = ANY (ARRAY['legacy_hundredths'::text, 'iso4217_minor'::text]))),
     CONSTRAINT incentive_program_code_prefix_check CHECK ((code_prefix ~ '^[A-Z0-9]{2,12}$'::text)),
     CONSTRAINT incentive_program_expires_in_days_check CHECK (((expires_in_days >= 1) AND (expires_in_days <= 365))),
@@ -2735,7 +2735,7 @@ ALTER TABLE ONLY public.incentive_program FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.incentive_program IS 'Tenant-scoped review incentive program rules and coupon templates.';
 
-COMMENT ON COLUMN public.incentive_program.amount_unit_scale IS 'The unit of reward_value and min_order_cents for an amount off: iso4217_minor (the currency''s minor unit) or legacy_hundredths (hundredths of the major unit, written before 0077). No coupon is issued from a legacy_hundredths program in a currency with other than 2 decimals.';
+COMMENT ON COLUMN public.incentive_program.amount_unit_scale IS 'The unit of reward_value and min_order_cents for an amount off: iso4217_minor (the currency''s minor unit) or legacy_hundredths (hundredths of the major unit, written before 0077, and the default for a row written without it). No coupon is issued from a legacy_hundredths program in a currency with other than 2 decimals.';
 
 CREATE TABLE public.integration_connector (
     id uuid DEFAULT gen_random_uuid() NOT NULL,

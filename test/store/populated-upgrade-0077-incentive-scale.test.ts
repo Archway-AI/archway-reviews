@@ -1,8 +1,11 @@
-// Populated upgrade rehearsal for 0077: a database at 0076 holds incentive programs and pending
-// coupon reservations that Studio saved in hundredths whatever the currency. After 0077 a USD
-// program still issues the same coupon, while JPY and KWD amounts, which read 100 or 10 times too
-// large or small in minor units, stay marked legacy_hundredths and issue nothing until the merchant
-// saves the program again. Every currency Intl gives other than 2 decimals is caught.
+// Populated upgrade rehearsal for 0077 and 0080: a database at 0070 holds incentive programs and
+// pending coupon reservations that Studio saved in hundredths whatever the currency, and upgrades
+// through 0080, each migration in its own transaction. 0077 only changes the catalog: it rewrites
+// and updates no row, adds its checks NOT VALID and keeps legacy_hundredths as the default, and 0080
+// validates the checks. A legacy row in a 2-decimal currency (USD, and HUF and COP, which Intl
+// shows without decimals) or one that is not an amount off issues as before. An amount off in
+// every currency ISO 4217 gives other than 2 decimals (JPY, KWD, IQD) issues nothing until the
+// merchant saves the program again, and so does any row written later without the column.
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -10,8 +13,11 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import type { AdminIncentiveProgramInput } from "../../apps/admin/src/client.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
-import { currencyMinorUnitDigits } from "../../src/domain/incentive-disclosure.ts";
-import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import {
+  currencyMinorUnitDigits,
+  renderStructuredIncentiveDisclosure,
+} from "../../src/domain/incentive-disclosure.ts";
+import { isProgramOfferable } from "../../src/domain/incentive-program.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -20,11 +26,18 @@ import {
   createShopifyDiscountCouponProvider,
 } from "../../src/service/incentives.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import { getProgram } from "../../src/store/incentives.ts";
 import { reviewsAppPool, TestPool } from "../support/db.ts";
 import { lead } from "../support/world.ts";
 
 const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
+const BASE = "0070_";
 const UPGRADE = "0077_incentive_minor_unit_scale.sql";
+const VALIDATE = "0080_validate_incentive_minor_unit_scale.sql";
+const SCALE_CHECKS = [
+  "incentive_issuance_amount_unit_scale_check",
+  "incentive_program_amount_unit_scale_check",
+];
 const clock = { now: () => new Date() };
 const DAY = 86_400_000;
 const adminSecret = randomSecret();
@@ -112,14 +125,52 @@ interface Store {
   readonly currencyCode: string;
 }
 
-describe("populated 0076 database upgrading through 0077 (incentive amount units)", () => {
+/** What a migration touched: each row's xmin, which an UPDATE replaces, and each table's file. */
+async function footprint(pool: pg.Pool) {
+  const { rows } = await pool.query<{ rel: string; file: string; xmins: string[] }>(
+    `select c.relname as rel, c.relfilenode::text as file,
+            case c.relname
+              when 'incentive_program' then array(select xmin::text from incentive_program order by tenant_id)
+              else array(select xmin::text from incentive_issuance order by id)
+            end as xmins
+     from pg_class c
+     where c.relnamespace = 'public'::regnamespace
+       and c.relname in ('incentive_program', 'incentive_issuance')
+     order by 1`,
+  );
+  return rows;
+}
+
+async function checksValidated(pool: pg.Pool) {
+  const { rows } = await pool.query<{ conname: string; convalidated: boolean }>(
+    "select conname, convalidated from pg_constraint where conname = any($1) order by 1",
+    [SCALE_CHECKS],
+  );
+  return rows;
+}
+
+describe("populated 0070 database upgrading through 0077 and 0080 (incentive amount units)", () => {
   const adminUrl = inject("pgAdminUrl");
   const name = `upg77_${randomBytes(6).toString("hex")}`;
   let pool: pg.Pool;
   let app: pg.Pool | undefined;
-  const usd: Store = { tenantId: randomUUID(), reviewId: randomUUID(), currencyCode: "USD" };
-  const jpy: Store = { tenantId: randomUUID(), reviewId: randomUUID(), currencyCode: "JPY" };
-  const kwd: Store = { tenantId: randomUUID(), reviewId: randomUUID(), currencyCode: "KWD" };
+  let upgraded: string[] = [];
+  let before0077: Awaited<ReturnType<typeof footprint>> = [];
+  let after0077: Awaited<ReturnType<typeof footprint>> = [];
+  let checksAfter0077: Awaited<ReturnType<typeof checksValidated>> = [];
+  let checksAfter0080: Awaited<ReturnType<typeof checksValidated>> = [];
+  const store = (currencyCode: string): Store => ({
+    tenantId: randomUUID(),
+    reviewId: randomUUID(),
+    currencyCode,
+  });
+  const usd = store("USD");
+  // ISO 4217 gives HUF and COP 2 decimals, though Intl shows them with none.
+  const huf = store("HUF");
+  const cop = store("COP");
+  const jpy = store("JPY");
+  const kwd = store("KWD");
+  const iqd = store("IQD");
   const percent = { tenantId: randomUUID(), reviewId: randomUUID() };
   // ¥10.50 off over ¥20.50, saved in hundredths: no whole number of yen reads the same.
   const jpyFraction = { tenantId: randomUUID() };
@@ -253,11 +304,11 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
     url.pathname = `/${name}`;
     pool = new TestPool({ connectionString: url.toString(), max: 4 });
 
-    // Stage 1: the production database at 0076.
-    const historical = await applyMigrations(pool, (file) => file < UPGRADE);
-    expect(historical.at(-1)).toBe("0076_oss_r6_lifecycle_hardening.sql");
+    // Stage 1: the production database at 0070.
+    const historical = await applyMigrations(pool, (file) => file < "0071");
+    expect(historical.at(-1)?.startsWith(BASE)).toBe(true);
 
-    // Stage 2: rows 0076-era Studio saved. $5.00 is 500, ¥100.00 is 10000, KWD 100.00 is 10000.
+    // Stage 2: rows pre-0077 Studio saved. $5.00 is 500, ¥100.00 is 10000, KWD 100.00 is 10000.
     await seedProgramAndReservation(usd, {
       rewardType: "fixed_amount_off",
       rewardValue: 500,
@@ -276,6 +327,23 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
       currencyCode: "KWD",
       minOrderCents: null,
     });
+    await seedProgramAndReservation(iqd, {
+      rewardType: "fixed_amount_off",
+      rewardValue: 10_000,
+      currencyCode: "IQD",
+      minOrderCents: null,
+    });
+    for (const [twoDecimal, currencyCode] of [
+      [huf, "HUF"],
+      [cop, "COP"],
+    ] as const) {
+      await seedProgramAndReservation(twoDecimal, {
+        rewardType: "fixed_amount_off",
+        rewardValue: 50_000,
+        currencyCode,
+        minOrderCents: 100_000,
+      });
+    }
     await seedProgramAndReservation(percent, {
       rewardType: "percentage_off",
       rewardValue: 10,
@@ -303,10 +371,21 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
       );
     }
 
-    // Stage 3: the upgrade and the grant script a deploy runs after migrating.
-    expect(await applyMigrations(pool, (file) => file === UPGRADE)).toEqual([UPGRADE]);
-    // The migrations after it, so today's code finds the schema it reads.
-    await applyMigrations(pool, (file) => file > UPGRADE);
+    // Stage 3: every migration from 0071 through 0080, each alone in its own transaction, then the
+    // grant script a deploy runs after migrating.
+    const rest = readdirSync(MIGRATIONS_DIR)
+      .filter((file) => /^\d{4}_.*\.sql$/.test(file) && file >= "0071")
+      .toSorted();
+    expect(rest.at(-1)).toBe(VALIDATE);
+    for (const file of rest) {
+      if (file === UPGRADE) before0077 = await footprint(pool);
+      upgraded.push(...(await applyMigrations(pool, (name) => name === file)));
+      if (file === UPGRADE) {
+        after0077 = await footprint(pool);
+        checksAfter0077 = await checksValidated(pool);
+      }
+    }
+    checksAfter0080 = await checksValidated(pool);
     app = await reviewsAppPool(pool);
   }, 300_000);
 
@@ -319,47 +398,63 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
     await admin.end();
   });
 
-  it("marks hundredths legacy exactly where they read differently in minor units", async () => {
-    expect(await scales(usd.tenantId)).toEqual({
-      program: "iso4217_minor",
-      reservations: ["iso4217_minor"],
-    });
-    expect(await scales(percent.tenantId)).toEqual({
-      program: "iso4217_minor",
-      reservations: ["iso4217_minor"],
-    });
-    for (const store of [jpy, kwd]) {
-      expect(await scales(store.tenantId), store.currencyCode).toEqual({
+  it("applies 0071 through 0080 in order, each in its own transaction", () => {
+    expect(upgraded).toHaveLength(10);
+    expect(upgraded[0]?.startsWith("0071_")).toBe(true);
+    expect(upgraded.slice(-4)).toEqual([
+      UPGRADE,
+      "0078_incentive_issuance_min_order.sql",
+      "0079_validate_incentive_issuance_min_order.sql",
+      VALIDATE,
+    ]);
+  });
+
+  it("changes only the catalog in 0077: no table rewritten, no row updated", () => {
+    expect(before0077.map((table) => table.xmins.length)).toEqual([7, sweep.length + 8]);
+    expect(after0077).toEqual(before0077);
+  });
+
+  it("adds the scale checks NOT VALID in 0077 and validates them in 0080", () => {
+    expect(checksAfter0077).toEqual(
+      SCALE_CHECKS.map((conname) => ({ conname, convalidated: false })),
+    );
+    expect(checksAfter0080).toEqual(
+      SCALE_CHECKS.map((conname) => ({ conname, convalidated: true })),
+    );
+  });
+
+  it("keeps every pre-0077 row, and any row written without the column, legacy_hundredths", async () => {
+    const { rows } = await pool.query<{ table: string; fallback: string }>(
+      `select table_name as table, column_default as fallback from information_schema.columns
+       where table_schema = 'public' and column_name = 'amount_unit_scale' order by 1`,
+    );
+    expect(rows).toEqual([
+      { table: "incentive_issuance", fallback: "'legacy_hundredths'::text" },
+      { table: "incentive_program", fallback: "'legacy_hundredths'::text" },
+    ]);
+    for (const seeded of [usd, huf, cop, percent, jpy, kwd, iqd]) {
+      expect(await scales(seeded.tenantId)).toEqual({
         program: "legacy_hundredths",
         reservations: ["legacy_hundredths"],
       });
     }
   });
 
-  it("leaves no currency with other than 2 decimals marked as minor units", async () => {
-    const { rows } = await pool.query<{ currency: string; scale: string }>(
-      `select currency_code as currency, amount_unit_scale as scale
-       from incentive_program where tenant_id = any($1::uuid[])`,
-      [sweep.map((store) => store.tenantId)],
+  it("offers a legacy program exactly where its currency has 2 ISO 4217 decimals", async () => {
+    const refused = new Set<string>();
+    for (const { tenantId, currencyCode } of sweep) {
+      const program = await withTenantTransaction(app!, tenantId, (db) => getProgram(db, tenantId));
+      expect(program?.amountUnitScale).toBe("legacy_hundredths");
+      if (!isProgramOfferable({ ...program!, enabled: true })) refused.add(currencyCode);
+    }
+    expect([...refused].toSorted()).toEqual(
+      sweep
+        .map((entry) => entry.currencyCode)
+        .filter((code) => currencyMinorUnitDigits(code) !== 2)
+        .toSorted(),
     );
-    expect(rows).toHaveLength(sweep.length);
-    const wrong = rows.filter(
-      ({ currency, scale }) =>
-        (currencyMinorUnitDigits(currency) !== 2) !== (scale === "legacy_hundredths"),
-    );
-    expect(wrong).toEqual([]);
-    expect(rows.filter((row) => row.scale === "legacy_hundredths").length).toBeGreaterThan(30);
-  });
-
-  it("saves every new program and reservation in minor units", async () => {
-    const { rows } = await pool.query<{ table: string; fallback: string }>(
-      `select table_name as table, column_default as fallback from information_schema.columns
-       where table_schema = 'public' and column_name = 'amount_unit_scale' order by 1`,
-    );
-    expect(rows).toEqual([
-      { table: "incentive_issuance", fallback: "'iso4217_minor'::text" },
-      { table: "incentive_program", fallback: "'iso4217_minor'::text" },
-    ]);
+    for (const code of ["JPY", "KWD", "IQD", "CLP", "BHD", "ISK"]) expect(refused).toContain(code);
+    for (const code of ["USD", "HUF", "COP", "IDR", "EUR"]) expect(refused).not.toContain(code);
   });
 
   // 0078 guesses no minimum for a reservation made before it, so the USD one, whose amounts read
@@ -373,22 +468,76 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
     expect(shop.requests()).toBe(0);
   });
 
-  it("issues a new USD reservation from the upgraded program as $5.00 off with its $25.00 minimum", async () => {
-    const reviewId = randomUUID();
-    await seedPublishedReview(usd.tenantId, reviewId);
-    const shop = shopify("USD");
-    const result = await shop.service.issueForReview(usd.tenantId, reviewId);
-    expect(result).toMatchObject({ issued: true, alreadyIssued: false });
-    expect(shop.discounts).toHaveLength(1);
-    expect(shop.discounts[0]).toMatchObject({
-      customerGets: { value: { discountAmount: { amount: "5.00" } } },
-      minimumRequirement: { subtotal: { greaterThanOrEqualToSubtotal: "25.00" } },
-    });
-  });
+  it.each([
+    ["USD 5.00 off over 25.00", usd, "USD", { discountAmount: { amount: "5.00" } }, "25.00"],
+    [
+      "HUF 500.00 off over 1000.00",
+      huf,
+      "HUF",
+      { discountAmount: { amount: "500.00" } },
+      "1000.00",
+    ],
+    [
+      "COP 500.00 off over 1000.00",
+      cop,
+      "COP",
+      { discountAmount: { amount: "500.00" } },
+      "1000.00",
+    ],
+    ["10% off over 50.00", percent, "USD", { percentage: 0.1 }, "50.00"],
+  ] as const)(
+    "issues a new reservation from a legacy program that reads the same in minor units: %s",
+    async (_label, seeded, shopCurrency, value, minimum) => {
+      const reviewId = randomUUID();
+      await seedPublishedReview(seeded.tenantId, reviewId);
+      const shop = shopify(shopCurrency);
+      const result = await shop.service.issueForReview(seeded.tenantId, reviewId);
+      expect(result).toMatchObject({ issued: true, alreadyIssued: false });
+      expect(shop.discounts).toHaveLength(1);
+      expect(shop.discounts[0]).toMatchObject({
+        customerGets: { value },
+        minimumRequirement: { subtotal: { greaterThanOrEqualToSubtotal: minimum } },
+      });
+    },
+  );
+
+  it.each(["JPY", "KWD", "IQD"])(
+    "refuses a program in %s written after 0080 without amount_unit_scale, as a legacy row",
+    async (currencyCode) => {
+      const late = store(currencyCode);
+      await seedTenant(late.tenantId);
+      await seedPublishedReview(late.tenantId, late.reviewId);
+      await pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, code_prefix,
+            expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'fixed_amount_off', 10000, $2, 'THANKS', 30, false, $3, now())`,
+        [
+          late.tenantId,
+          currencyCode,
+          renderStructuredIncentiveDisclosure({
+            rewardType: "fixed_amount_off",
+            rewardValue: 10_000,
+            currencyCode,
+            presetId: "standard",
+          }),
+        ],
+      );
+      expect((await scales(late.tenantId))?.program).toBe("legacy_hundredths");
+      const shop = shopify(currencyCode);
+      await expect(shop.service.issueForReview(late.tenantId, late.reviewId)).rejects.toMatchObject(
+        {
+          detail: { reason: "legacy_currency_amount_reconciliation_required", currencyCode },
+        },
+      );
+      expect(shop.requests()).toBe(0);
+    },
+  );
 
   it.each([
     ["JPY", jpy],
     ["KWD", kwd],
+    ["IQD", iqd],
   ] as const)(
     "refuses the %s reservation before any Shopify call and leaves it pending",
     async (currencyCode, store) => {
@@ -533,6 +682,7 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
 
   it("lets reviews_app read the scale only inside its tenant", async () => {
     expect(await scaleSeenBy(app!, kwd.tenantId)).toEqual([{ scale: "legacy_hundredths" }]);
-    expect(await scaleSeenBy(app!, usd.tenantId)).toEqual([{ scale: "iso4217_minor" }]);
+    // Saved again through the app in the test above.
+    expect(await scaleSeenBy(app!, jpy.tenantId)).toEqual([{ scale: "iso4217_minor" }]);
   });
 });

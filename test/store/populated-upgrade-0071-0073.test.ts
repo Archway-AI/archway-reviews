@@ -23,6 +23,7 @@ const UPGRADE = [
   "0077_incentive_minor_unit_scale.sql",
   "0078_incentive_issuance_min_order.sql",
   "0079_validate_incentive_issuance_min_order.sql",
+  "0080_validate_incentive_minor_unit_scale.sql",
 ] as const;
 const T0 = new Date("2026-05-01T12:00:00Z");
 
@@ -314,6 +315,7 @@ describe("populated 0070 database upgrading through 0071, 0072, 0073, 0074, 0075
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0077_"))));
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0078_"))));
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0079_"))));
+    upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0080_"))));
     expect(upgraded).toEqual(UPGRADE);
     app = await reviewsAppPool(pool);
   }, 300_000);
