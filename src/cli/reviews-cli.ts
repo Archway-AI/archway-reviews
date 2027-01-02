@@ -2249,51 +2249,167 @@ const JSON_SCHEMA_TYPES: ReadonlySet<unknown> = new Set([
 
 /** How deep a remote tool's schema may nest. The shipped tools nest 5 deep. */
 const MAX_JSON_SCHEMA_DEPTH = 12;
+/** How many schemas one remote tool's schema may hold in all, so a wide one cannot stall the CLI. */
+const MAX_JSON_SCHEMA_NODES = 1000;
 
 /** A list with no repeats whose every item passes `item`. */
 const isUniqueList = (value: unknown, item: (entry: unknown) => boolean): value is unknown[] =>
   Array.isArray(value) && value.every(item) && new Set(value).size === value.length;
 
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+const isString = (value: unknown): value is string => typeof value === "string";
+/** Property names: a list of non-blank strings with no repeats. */
+const isNameList = (value: unknown) => isUniqueList(value, isNonBlankString);
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+function compiles(pattern: string, flags: string): boolean {
+  try {
+    return new RegExp(pattern, flags) instanceof RegExp;
+  } catch {
+    return false;
+  }
+}
+
+/** An ECMA-262 regular expression, the dialect JSON Schema names for `pattern`. */
+const isRegExpSource = (value: unknown): value is string =>
+  typeof value === "string" && (compiles(value, "u") || compiles(value, ""));
+
+/** Lower and upper bounds that must not cross when a schema gives both. */
+const JSON_SCHEMA_BOUNDS = [
+  ["minLength", "maxLength"],
+  ["minItems", "maxItems"],
+  ["minProperties", "maxProperties"],
+  ["minContains", "maxContains"],
+  ["minimum", "maximum"],
+] as const;
+
 /**
- * A JSON Schema node whose keywords are well formed, checked through every nested schema. A
- * keyword this does not know passes, as JSON Schema ignores it.
+ * Whether a JSON Schema is well formed under Draft 2020-12 and Draft-07, checked through every
+ * nested schema: each subschema keyword holds a schema or a boolean (or a non-empty list or a map
+ * of them), `patternProperties` keys and `pattern` compile as regular expressions, counts are whole
+ * numbers of zero or more, numeric bounds are finite, `multipleOf` is above zero, paired bounds do
+ * not cross, and names, strings and flags have their types. It checks structure only: it does not
+ * resolve `$ref`, check `format` names, or prove a schema can be satisfied. Draft-04's boolean
+ * `exclusiveMinimum` and `exclusiveMaximum` fail. A keyword this does not know passes, as JSON
+ * Schema ignores it, and its contents are not read. Schemas may nest `MAX_JSON_SCHEMA_DEPTH` deep
+ * and hold `MAX_JSON_SCHEMA_NODES` object schemas in all.
  */
-function isValidJsonSchemaNode(node: unknown, depth = 0): boolean {
-  if (depth > MAX_JSON_SCHEMA_DEPTH || !isPlainObject(node)) return false;
-  const schema = (value: unknown) => isValidJsonSchemaNode(value, depth + 1);
-  const schemaOrBoolean = (value: unknown) => typeof value === "boolean" || schema(value);
-  const schemaList = (value: unknown) =>
-    Array.isArray(value) && value.length > 0 && value.every(schema);
-  const schemaMap = (value: unknown) => isPlainObject(value) && Object.values(value).every(schema);
-  // Pairs, not an object literal: an object with a `then` key is a thenable.
-  const keywords: readonly (readonly [string, (value: unknown) => boolean])[] = [
-    [
-      "type",
-      (value) =>
-        JSON_SCHEMA_TYPES.has(value) ||
-        (isUniqueList(value, (type) => JSON_SCHEMA_TYPES.has(type)) && value.length > 0),
-    ],
-    ["properties", schemaMap],
-    ["required", (value) => isUniqueList(value, isNonBlankString)],
-    ["items", (value) => schemaOrBoolean(value) || schemaList(value)],
-    ["additionalProperties", schemaOrBoolean],
-    ["enum", (value) => Array.isArray(value) && value.length > 0],
-    ["anyOf", schemaList],
-    ["oneOf", schemaList],
-    ["allOf", schemaList],
-    ["not", schema],
-    ["if", schema],
-    ["then", schema],
-    ["else", schema],
-    ["$defs", schemaMap],
-    ["definitions", schemaMap],
-  ];
-  return keywords.every(([keyword, valid]) => node[keyword] === undefined || valid(node[keyword]));
+function isValidJsonSchema(root: unknown): boolean {
+  let nodes = 0;
+  const isSchema = (node: unknown, depth: number): boolean => {
+    if (isBoolean(node)) return true;
+    if (depth > MAX_JSON_SCHEMA_DEPTH || !isPlainObject(node)) return false;
+    if (++nodes > MAX_JSON_SCHEMA_NODES) return false;
+    const schema = (value: unknown) => isSchema(value, depth + 1);
+    const schemaList = (value: unknown) =>
+      Array.isArray(value) && value.length > 0 && value.every(schema);
+    const schemaMap = (value: unknown) =>
+      isPlainObject(value) && Object.values(value).every(schema);
+    // Pairs, not an object literal: an object with a `then` key is a thenable.
+    const keywords: readonly (readonly [string, (value: unknown) => boolean])[] = [
+      [
+        "type",
+        (value) =>
+          JSON_SCHEMA_TYPES.has(value) ||
+          (isUniqueList(value, (type) => JSON_SCHEMA_TYPES.has(type)) && value.length > 0),
+      ],
+      ["enum", (value) => Array.isArray(value) && value.length > 0],
+      ["required", isNameList],
+      [
+        "dependentRequired",
+        (value) => isPlainObject(value) && Object.values(value).every(isNameList),
+      ],
+      [
+        "dependencies",
+        (value) =>
+          isPlainObject(value) &&
+          Object.values(value).every((dep) => schema(dep) || isNameList(dep)),
+      ],
+      ["properties", schemaMap],
+      [
+        "patternProperties",
+        (value) => schemaMap(value) && Object.keys(value as object).every(isRegExpSource),
+      ],
+      ["$defs", schemaMap],
+      ["definitions", schemaMap],
+      ["dependentSchemas", schemaMap],
+      ["allOf", schemaList],
+      ["anyOf", schemaList],
+      ["oneOf", schemaList],
+      ["prefixItems", schemaList],
+      ["items", (value) => schema(value) || schemaList(value)],
+      ...(
+        [
+          "additionalItems",
+          "additionalProperties",
+          "unevaluatedItems",
+          "unevaluatedProperties",
+          "contains",
+          "propertyNames",
+          "not",
+          "if",
+          "then",
+          "else",
+          "contentSchema",
+        ] as const
+      ).map((keyword) => [keyword, schema] as const),
+      ...(
+        [
+          "minLength",
+          "maxLength",
+          "minItems",
+          "maxItems",
+          "minProperties",
+          "maxProperties",
+          "minContains",
+          "maxContains",
+        ] as const
+      ).map((keyword) => [keyword, isCount] as const),
+      ...(["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] as const).map(
+        (keyword) => [keyword, isFiniteNumber] as const,
+      ),
+      ["multipleOf", (value) => isFiniteNumber(value) && value > 0],
+      ["pattern", isRegExpSource],
+      ["$ref", isNonBlankString],
+      ["$dynamicRef", isNonBlankString],
+      ["format", isNonBlankString],
+      ...(
+        [
+          "$id",
+          "$schema",
+          "$anchor",
+          "$dynamicAnchor",
+          "$comment",
+          "title",
+          "description",
+          "contentEncoding",
+          "contentMediaType",
+        ] as const
+      ).map((keyword) => [keyword, isString] as const),
+      ...(["uniqueItems", "readOnly", "writeOnly", "deprecated"] as const).map(
+        (keyword) => [keyword, isBoolean] as const,
+      ),
+      ["examples", Array.isArray],
+      ["$vocabulary", (value) => isPlainObject(value) && Object.values(value).every(isBoolean)],
+    ];
+    return (
+      keywords.every(([keyword, valid]) => node[keyword] === undefined || valid(node[keyword])) &&
+      JSON_SCHEMA_BOUNDS.every(
+        ([low, high]) =>
+          node[low] === undefined ||
+          node[high] === undefined ||
+          (node[low] as number) <= (node[high] as number),
+      )
+    );
+  };
+  return isSchema(root, 0);
 }
 
 /** A tool's `inputSchema` as MCP requires it: an object schema, well formed all the way down. */
 const isValidMcpInputSchema = (schema: unknown) =>
-  isPlainObject(schema) && schema.type === "object" && isValidJsonSchemaNode(schema);
+  isPlainObject(schema) && schema.type === "object" && isValidJsonSchema(schema);
 
 /** An entry of a remote `tools/list`: a named tool with a valid `inputSchema`, as MCP requires. */
 const isRemoteMcpTool = (value: unknown) =>

@@ -67,6 +67,12 @@ const rowsOf = (part: SentPart | undefined, records: number) => {
   return Array.from({ length: part?.rows ?? records }, (_, i) => offset + i + 1);
 };
 
+/** A receipt for a part counting `extra` rows more than it sent. */
+const receipt = (part: SentPart | undefined, extra: number) => ({
+  batchId: `b${part?.offset}`,
+  counts: { total: part!.rows + extra, created: part!.rows + extra },
+});
+
 /** A Yotpo export of `rows` records. */
 function longYotpo(rows: number): string {
   const header = readFileSync(YOTPO, "utf8").split("\n")[0]!;
@@ -129,10 +135,6 @@ describe("migrate import receipts", () => {
 
   it("bounds each part's receipt by the records that part sent", async () => {
     const file = longYotpo(IMPORT_PART_ROWS + 10);
-    const receipt = (part: SentPart | undefined, extra: number) => ({
-      batchId: `b${part?.offset}`,
-      counts: { total: part!.rows + extra, created: part!.rows + extra },
-    });
     const fits = await migrate(file, await importApi((part) => receipt(part, 0)));
     expect(fits.exitCode).toBe(CLI_EXIT_CODES.OK);
     expect(JSON.parse(fits.stdout).counts).toEqual({
