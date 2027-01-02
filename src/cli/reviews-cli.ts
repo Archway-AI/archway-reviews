@@ -48,7 +48,12 @@ import {
   type MigrationPreview,
 } from "./migrate-preview.ts";
 
-export const CLI_VERSION = "0.1.0" as const;
+/** The package version, read from `package.json` so a release bump reaches `--version`. */
+export const CLI_VERSION: string = (
+  JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
 export const CLI_SCHEMA_VERSION = "1" as const;
 
 export const CLI_EXIT_CODES = {
@@ -980,7 +985,7 @@ const PREVIEW_ACTIONS: ReadonlySet<unknown> = new Set([
 const isNullableString = (value: unknown) => value === null || typeof value === "string";
 
 /** One PreviewRow of `src/service/importers.ts`. */
-const isPreviewRow = (row: unknown): row is { action: string } =>
+const isPreviewRow = (row: unknown): row is { row: number; action: string } =>
   isPlainObject(row) &&
   typeof row.row === "number" &&
   Number.isSafeInteger(row.row) &&
@@ -988,7 +993,8 @@ const isPreviewRow = (row: unknown): row is { action: string } =>
   PREVIEW_ACTIONS.has(row.action) &&
   typeof row.reason === "string" &&
   isNullableString(row.productId) &&
-  (row.sourceVariantId === undefined || isNullableString(row.sourceVariantId)) &&
+  Object.hasOwn(row, "sourceVariantId") &&
+  isNullableString(row.sourceVariantId) &&
   typeof row.privateReply === "boolean" &&
   (row.rating === null ||
     (typeof row.rating === "number" &&
@@ -996,12 +1002,43 @@ const isPreviewRow = (row: unknown): row is { action: string } =>
       row.rating >= 1 &&
       row.rating <= 5));
 
-/** `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview). */
-const isImportPreview = (body: unknown): body is { id: string; rows: { action: string }[] } =>
+/**
+ * `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview): one row per record of
+ * the part, each under its own row number. A part of `records` records has 1 to `records` rows.
+ */
+const isImportPreview = (
+  body: unknown,
+  records: number,
+): body is { id: string; rows: { action: string }[] } =>
   isPlainObject(body) &&
   isNonBlankString(body.id) &&
   Array.isArray(body.rows) &&
-  body.rows.every(isPreviewRow);
+  body.rows.every(isPreviewRow) &&
+  new Set(body.rows.map(({ row }) => row)).size === body.rows.length &&
+  body.rows.length <= records &&
+  (records === 0 || body.rows.length > 0);
+
+/**
+ * Whether a receipt's counts nest as `importCsvStream` in `src/service/importers.ts` counts them.
+ * Each row lands in one outcome (created, merged, tombstoneSkipped, unmapped), so those add up to
+ * at most `total`. Each new review is published or queued. Conflicts and re-moderation items come
+ * from merged rows. An absent outcome bounds its parts by `total`. Picture and video links are
+ * counted per link, and a row can carry several, so they have no bound.
+ */
+function countsAddUp(counts: Readonly<Record<string, number>>): boolean {
+  const n = (key: string) => counts[key] ?? 0;
+  const total = n("total");
+  const created = counts.created ?? total;
+  const merged = counts.merged ?? total;
+  return (
+    n("created") + n("merged") + n("tombstoneSkipped") + n("unmapped") <= total &&
+    n("publishedOnImport") + n("queuedForModeration") <= created &&
+    n("remoderationOpened") <= merged &&
+    n("conflictsOpened") <= merged &&
+    n("conflicts") <= merged &&
+    n("repliesDropped") <= total
+  );
+}
 
 /** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`, all counts. */
 const isImportReceipt = (
@@ -1011,7 +1048,8 @@ const isImportReceipt = (
   isNonBlankString(body.batchId) &&
   isPlainObject(body.counts) &&
   isCount(body.counts.total) &&
-  Object.values(body.counts).every(isCount);
+  Object.values(body.counts).every(isCount) &&
+  countsAddUp(body.counts as Record<string, number>);
 
 /** Adds up `counts` across receipts. */
 function sumCounts(all: readonly Readonly<Record<string, number>>[]): Record<string, number> {
@@ -1094,7 +1132,12 @@ async function migrateImport(
       },
       compact,
       env,
-      { accepts: dryRun ? isImportPreview : isImportReceipt },
+      {
+        accepts: dryRun
+          ? (body) =>
+              isImportPreview(body, part?.rows ?? Math.max(0, csvRecordEnds(payload).length - 1))
+          : isImportReceipt,
+      },
     );
     if (!res.ok) {
       if (parts.length > 1 && !dryRun && res.status === 409 && alreadyImported(res.result)) {
@@ -2179,17 +2222,63 @@ interface RemoteMcp {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-/** A tool's `inputSchema` as MCP requires it: an object schema whose parts are well formed. */
+const JSON_SCHEMA_TYPES: ReadonlySet<unknown> = new Set([
+  "object",
+  "array",
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "null",
+]);
+
+/** How deep a remote tool's schema may nest. The shipped tools nest 5 deep. */
+const MAX_JSON_SCHEMA_DEPTH = 12;
+
+/** A list with no repeats whose every item passes `item`. */
+const isUniqueList = (value: unknown, item: (entry: unknown) => boolean): value is unknown[] =>
+  Array.isArray(value) && value.every(item) && new Set(value).size === value.length;
+
+/**
+ * A JSON Schema node whose keywords are well formed, checked through every nested schema. A
+ * keyword this does not know passes, as JSON Schema ignores it.
+ */
+function isValidJsonSchemaNode(node: unknown, depth = 0): boolean {
+  if (depth > MAX_JSON_SCHEMA_DEPTH || !isPlainObject(node)) return false;
+  const schema = (value: unknown) => isValidJsonSchemaNode(value, depth + 1);
+  const schemaOrBoolean = (value: unknown) => typeof value === "boolean" || schema(value);
+  const schemaList = (value: unknown) =>
+    Array.isArray(value) && value.length > 0 && value.every(schema);
+  const schemaMap = (value: unknown) => isPlainObject(value) && Object.values(value).every(schema);
+  // Pairs, not an object literal: an object with a `then` key is a thenable.
+  const keywords: readonly (readonly [string, (value: unknown) => boolean])[] = [
+    [
+      "type",
+      (value) =>
+        JSON_SCHEMA_TYPES.has(value) ||
+        (isUniqueList(value, (type) => JSON_SCHEMA_TYPES.has(type)) && value.length > 0),
+    ],
+    ["properties", schemaMap],
+    ["required", (value) => isUniqueList(value, isNonBlankString)],
+    ["items", (value) => schemaOrBoolean(value) || schemaList(value)],
+    ["additionalProperties", schemaOrBoolean],
+    ["enum", (value) => Array.isArray(value) && value.length > 0],
+    ["anyOf", schemaList],
+    ["oneOf", schemaList],
+    ["allOf", schemaList],
+    ["not", schema],
+    ["if", schema],
+    ["then", schema],
+    ["else", schema],
+    ["$defs", schemaMap],
+    ["definitions", schemaMap],
+  ];
+  return keywords.every(([keyword, valid]) => node[keyword] === undefined || valid(node[keyword]));
+}
+
+/** A tool's `inputSchema` as MCP requires it: an object schema, well formed all the way down. */
 const isValidMcpInputSchema = (schema: unknown) =>
-  isPlainObject(schema) &&
-  schema.type === "object" &&
-  (schema.properties === undefined ||
-    (isPlainObject(schema.properties) && Object.values(schema.properties).every(isPlainObject))) &&
-  (schema.required === undefined ||
-    (Array.isArray(schema.required) && schema.required.every(isNonBlankString))) &&
-  (schema.additionalProperties === undefined ||
-    typeof schema.additionalProperties === "boolean" ||
-    isPlainObject(schema.additionalProperties));
+  isPlainObject(schema) && schema.type === "object" && isValidJsonSchemaNode(schema);
 
 /** An entry of a remote `tools/list`: a named tool with a valid `inputSchema`, as MCP requires. */
 const isRemoteMcpTool = (value: unknown) =>

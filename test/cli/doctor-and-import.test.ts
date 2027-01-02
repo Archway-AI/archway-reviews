@@ -503,6 +503,18 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     '{"batchId":"b1","counts":{"total":1,"merged":true}}',
     '{"batchId":"b1","counts":{"total":1,"merged":{}}}',
     '{"batchId":"b1","counts":{"created":1}}',
+    // Counts one run cannot produce: more outcomes than rows, or a part larger than its outcome.
+    '{"batchId":"ok","counts":{"total":0,"created":1}}',
+    '{"batchId":"ok","counts":{"total":2,"created":2,"merged":2}}',
+    '{"batchId":"ok","counts":{"total":2,"created":1,"publishedOnImport":2}}',
+    '{"batchId":"ok","counts":{"total":3,"created":1,"merged":1,"unmapped":1,"tombstoneSkipped":1}}',
+    '{"batchId":"ok","counts":{"total":2,"created":2,"publishedOnImport":1,"queuedForModeration":2}}',
+    '{"batchId":"ok","counts":{"total":1,"queuedForModeration":2}}',
+    '{"batchId":"ok","counts":{"total":2,"merged":1,"conflicts":2}}',
+    '{"batchId":"ok","counts":{"total":2,"merged":1,"remoderationOpened":2}}',
+    '{"batchId":"ok","counts":{"total":2,"merged":1,"conflictsOpened":2}}',
+    '{"batchId":"ok","counts":{"total":1,"conflicts":2}}',
+    '{"batchId":"ok","counts":{"total":1,"repliesDropped":2}}',
   ];
 
   it.each(MALFORMED_RECEIPTS)("exits 1 when the import receipt is %s", async (body) => {
@@ -515,6 +527,15 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     expect(JSON.parse(result.stdout).error.code).toBe("UNEXPECTED_RESPONSE");
   });
 
+  /** A preview whose rows carry these row numbers. */
+  const previewOf = (rows: readonly number[]) => ({
+    id: "p",
+    rows: rows.map((row) => ({ ...preview.rows[0], row })),
+  });
+  /** A preview route answering rows 1 to `n`. */
+  const previewRoute = (n: number) =>
+    jsonRoute(200, previewOf(Array.from({ length: n }, (_, i) => i + 1)));
+
   const MALFORMED_PREVIEWS = [
     '{"id":"","rows":[null]}',
     '{"id":"p1","rows":[null]}',
@@ -524,6 +545,10 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     '{"id":7,"rows":[]}',
     '{"id":"p","rows":[{}]}',
     '{"id":"p","rows":[{"action":"oops"}]}',
+    // YOTPO_CSV has 2 records: its preview has 1 or 2 rows, each under its own number.
+    JSON.stringify(previewOf([])),
+    JSON.stringify(previewOf([1, 1])),
+    JSON.stringify(previewOf([1, 2, 3])),
     ...[
       { row: 0 },
       { row: 1.5 },
@@ -535,6 +560,7 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
       { productId: 7 },
       { productId: undefined },
       { sourceVariantId: 7 },
+      { sourceVariantId: undefined },
       { privateReply: "no" },
       { privateReply: undefined },
       { rating: 3.5 },
@@ -569,6 +595,65 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     );
     expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
     expect(JSON.parse(result.stdout).error.code).toBe("UNEXPECTED_RESPONSE");
+  });
+
+  it.each([
+    { total: 2, created: 2, publishedOnImport: 2, mediaNotImported: 6 },
+    { total: 1, created: 1, queuedForModeration: 1, videosNotImported: 4 },
+    {
+      total: 6,
+      created: 2,
+      publishedOnImport: 1,
+      queuedForModeration: 1,
+      merged: 2,
+      remoderationOpened: 2,
+      conflictsOpened: 2,
+      conflicts: 1,
+      tombstoneSkipped: 1,
+      unmapped: 1,
+      mediaNotImported: 20,
+      videosNotImported: 9,
+      repliesDropped: 6,
+    },
+  ])("accepts a receipt whose counts add up: %j", async (counts) => {
+    const receipt = { batchId: "ok", counts };
+    const api = await rawApi({ "/v1/admin/imports": jsonRoute(200, receipt) });
+    const result = await runCliProcess(
+      ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],
+      { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+    );
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(result.stdout).counts).toEqual(counts);
+  });
+
+  it("bounds each part's preview by the records that part sent", async () => {
+    const text = longExport(IMPORT_PART_ROWS + 10);
+    const run = (api: { url: string }) =>
+      runCliProcess(["migrate", "import", csvFile(text), "--url", api.url, "--dry-run", "--json"], {
+        env: { REVIEWS_ADMIN_TOKEN: TOKEN },
+      });
+
+    const fits = await rawApi({
+      "/v1/admin/imports/preview": [previewRoute(IMPORT_PART_ROWS), previewRoute(10)],
+    });
+    const ok = await run(fits);
+    expect(ok.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(ok.stdout).counts).toEqual({
+      rows: IMPORT_PART_ROWS + 10,
+      create: IMPORT_PART_ROWS + 10,
+    });
+
+    // The second part sent 10 records, so an 11-row preview of it is not its preview.
+    const over = await rawApi({
+      "/v1/admin/imports/preview": [previewRoute(IMPORT_PART_ROWS), previewRoute(11)],
+    });
+    const refused = await run(over);
+    expect(over.seen).toHaveLength(2);
+    expect(refused.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+    expect(JSON.parse(refused.stdout).error).toMatchObject({
+      code: "UNEXPECTED_RESPONSE",
+      details: { parts: 2, parts_sent: 1 },
+    });
   });
 
   it("accepts a receipt whose counts are all zero", async () => {

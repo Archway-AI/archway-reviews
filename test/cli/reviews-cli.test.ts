@@ -233,9 +233,11 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     const ver = await runReviewsCli(["--version", "--json", "--compact"]);
     expect(ver.exitCode).toBe(CLI_EXIT_CODES.OK);
     expect(ver.stdout.trim()).not.toContain("\n");
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     expect(JSON.parse(ver.stdout)).toMatchObject({
       schema_version: "1",
       name: "archway-reviews",
+      version: pkg.version,
       config_schema: REVIEWS_CONFIG_SCHEMA_ID,
     });
 
@@ -942,7 +944,7 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     }
   });
 
-  it.each([
+  it.each<[string, unknown]>([
     ["null", [null]],
     ["a number", [123]],
     ["an empty object", [{}]],
@@ -976,6 +978,48 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
       [{ name: "remote_tool", inputSchema: { type: "object", additionalProperties: "nope" } }],
     ],
     ["one bad entry among good ones", [{ name: "ok", inputSchema: { type: "object" } }, null]],
+    ...(
+      [
+        ["a numeric property type", { properties: { id: { type: 42 } } }],
+        ["an unknown property type", { properties: { id: { type: "text" } } }],
+        ["an empty type list", { properties: { id: { type: [] } } }],
+        ["a repeated type", { properties: { id: { type: ["string", "string"] } } }],
+        ["a nested numeric required", { properties: { filter: { type: "object", required: 12 } } }],
+        ["a repeated required name", { required: ["id", "id"] }],
+        [
+          "a nested repeated required name",
+          { properties: { nested: { type: "object", required: ["a", "a"] } } },
+        ],
+        ["numeric array items", { properties: { tags: { type: "array", items: 123 } } }],
+        [
+          "a bad tuple item",
+          { properties: { pair: { type: "array", items: [{ type: "string" }, 1] } } },
+        ],
+        [
+          "a bad nested additionalProperties",
+          { properties: { map: { type: "object", additionalProperties: { type: 1 } } } },
+        ],
+        ["an empty enum", { properties: { kind: { enum: [] } } }],
+        ["an empty oneOf", { properties: { id: { oneOf: [] } } }],
+        ["a bad anyOf branch", { properties: { id: { anyOf: [{ type: "string" }, "x"] } } }],
+        ["a bad allOf branch", { allOf: [{ required: [1] }] }],
+        ["a bad not", { properties: { id: { not: { type: 7 } } } }],
+        // Parsed, as an object literal with a `then` key is a thenable.
+        ["a bad then", JSON.parse('{"if":{"type":"object"},"then":{"required":"id"}}')],
+        ["a bad $defs entry", { $defs: { id: { type: "uuid" } } }],
+        ["a bad definitions entry", { definitions: { id: null } }],
+        [
+          "nesting deeper than 12",
+          Array.from({ length: 13 }).reduce<Record<string, unknown>>(
+            (inner) => ({ type: "object", properties: { next: inner } }),
+            { type: "string" },
+          ),
+        ],
+      ] as const
+    ).map(([label, schema]): [string, unknown] => [
+      label,
+      [{ name: "remote_tool", inputSchema: { type: "object", ...schema } }],
+    ]),
   ])("refuses a remote tools/list whose tools hold %s", async (_label, tools) => {
     const api = await startFakeApi({
       "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
@@ -997,8 +1041,52 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     }
   });
 
+  it("relays a remote tools/list of every shipped tool, schemas unchanged", async () => {
+    const tools = REVIEWS_MCP_TOOLS.map(({ name, description, inputSchema }) => ({
+      name,
+      description,
+      inputSchema,
+    }));
+    expect(tools).toHaveLength(42);
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools } });
+    } finally {
+      await api.close();
+    }
+  });
+
   it("relays a remote tools/list whose tools carry an object inputSchema", async () => {
     const tools = [
+      {
+        name: "reviews_nested",
+        inputSchema: {
+          type: "object",
+          properties: {
+            filter: {
+              type: "object",
+              properties: { tags: { type: "array", items: { type: "string" } } },
+              required: ["tags"],
+              additionalProperties: false,
+            },
+            pair: { type: "array", items: [{ type: "string" }, { type: ["integer", "null"] }] },
+            kind: { enum: ["a", "b"] },
+            id: { anyOf: [{ type: "string" }, { $ref: "#/$defs/id" }], not: { type: "null" } },
+          },
+          $defs: { id: { type: "integer", minimum: 1 } },
+          if: { required: ["kind"] },
+          ...JSON.parse('{"then":{"required":["id"]}}'),
+          else: { properties: { id: { type: "string" } } },
+          allOf: [{ type: "object" }],
+          oneOf: [{ required: ["filter"] }, { required: ["pair"] }],
+        },
+      },
       { name: "reviews_a", inputSchema: { type: "object" } },
       {
         name: "remote_tool",
