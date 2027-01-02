@@ -30,6 +30,7 @@ import {
 import {
   invitationOffer,
   isProgramOfferable,
+  matchesInvitationOffer,
   type CanOfferProgram,
   type IncentiveProgram,
   type InvitationOffer,
@@ -91,7 +92,7 @@ async function offeredProgram(
 ) {
   if (!isProgramOfferable(program) || !allowsCapability(entitlements, "incentiveCoupons"))
     return null;
-  if (promised !== undefined && promised?.ref !== invitationOffer(program).ref) return null;
+  if (promised !== undefined && !matchesInvitationOffer(promised?.ref, program)) return null;
   if (canOfferProgram && !(await canOfferProgram(program.tenantId, program))) return null;
   return program;
 }
@@ -917,7 +918,9 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const matches =
           !existing ||
           (!existing.awardBlocked &&
-            (existing.offerRef === null ? claims.offer === undefined : existing.offerRef === ref));
+            (existing.offerRef === null
+              ? claims.offer === undefined
+              : incentive !== null && matchesInvitationOffer(existing.offerRef, incentive)));
         return {
           lineItemId: item.lineItemId,
           productId: item.productId,

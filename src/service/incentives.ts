@@ -26,6 +26,7 @@ import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
   invitationOffer,
+  matchesInvitationOffer,
   validateIncentiveProgramInput,
   type IncentiveIssuance,
   type IncentiveProgram,
@@ -809,7 +810,7 @@ export function createIncentiveService(deps: {
           }
           // Even submission and photo jobs may run after the merchant enables
           // or changes a program. Only a manual award can omit the original terms.
-          if (trigger !== undefined && review.offerRef !== invitationOffer(program).ref) {
+          if (trigger !== undefined && !matchesInvitationOffer(review.offerRef, program)) {
             return { done: true, result: { issued: false, reason: "offer_changed" } };
           }
           // Optional uploads cannot revive a refused job or mail a manually issued code.
@@ -855,7 +856,7 @@ export function createIncentiveService(deps: {
           }
           if (
             review.awardBlocked ||
-            (review.offerRef !== null && review.offerRef !== invitationOffer(program).ref)
+            (review.offerRef !== null && !matchesInvitationOffer(review.offerRef, program))
           ) {
             return { done: true, result: { issued: false, reason: "offer_changed" } };
           }
@@ -979,7 +980,7 @@ export function createIncentiveService(deps: {
             else if (
               (trigger !== undefined && dispatch.offerRef === null) ||
               invitationOffer(dispatch).ref !== prep.reservation.programRef ||
-              (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
+              (dispatch.offerRef !== null && !matchesInvitationOffer(dispatch.offerRef, dispatch))
             )
               reason = "offer_changed";
           }
@@ -1353,7 +1354,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       // A workflow may resume an issue step completed before the program changed.
       if (trigger === "media_attached" && (!isProgramOfferable(program) || !program.requireMedia))
         return { reason: "media_not_required" } as const;
-      if (!isProgramOfferable(program) || invitationOffer(program).ref !== issuance.offerRef) {
+      if (!isProgramOfferable(program) || !matchesInvitationOffer(issuance.offerRef, program)) {
         return { reason: "offer_changed" } as const;
       }
       const toEmail = decryptTenantText(

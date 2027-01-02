@@ -1,6 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { ReviewError } from "./errors.ts";
 import {
+  INCENTIVE_DISCLOSURE_PRESET_IDS,
+  renderStructuredIncentiveDisclosure,
+} from "./incentive-disclosure.ts";
+import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   INCENTIVE_PREFIX_PATTERN,
   MAX_FIXED_AMOUNT_OFF_CENTS,
@@ -46,9 +50,7 @@ export interface InvitationOffer {
   readonly ref: string;
 }
 
-// Keep terms out of URLs. Compare values, since edits can share a timestamp and
-// saving the same program again does not change the offer.
-export function invitationOffer(program: IncentiveProgram): InvitationOffer {
+function termsRef(program: IncentiveProgram, disclosureText: string): string {
   const terms = [
     program.tenantId,
     program.rewardType,
@@ -58,12 +60,67 @@ export function invitationOffer(program: IncentiveProgram): InvitationOffer {
     program.codePrefix,
     program.expiresInDays,
     program.requireMedia,
-    program.disclosureText,
+    disclosureText,
   ];
+  return createHash("sha256").update(JSON.stringify(terms)).digest("base64url");
+}
+
+// Keep terms out of URLs. Compare values, since edits can share a timestamp and
+// saving the same program again does not change the offer.
+export function invitationOffer(program: IncentiveProgram): InvitationOffer {
   return {
     kind: program.rewardType === "loyalty_points" ? "points" : "coupon",
-    ref: createHash("sha256").update(JSON.stringify(terms)).digest("base64url"),
+    ref: termsRef(program, program.disclosureText),
   };
+}
+
+/** Built-in disclosures older releases stored, before they stated the reward's minimum order. */
+const PRE_MINIMUM_DEFAULT_DISCLOSURES = [
+  "Reviewer received a thank-you coupon after submitting an honest review.",
+  "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).",
+  "Reviewer received a thank-you reward after submitting an honest review.",
+  "Reviewer received a thank-you coupon for submitting a review with photos or video (equal reward for all ratings).",
+];
+
+/**
+ * The disclosures a link for `program` was signed with before disclosures stated a minimum order.
+ * Only the wording differs: every term the offer hashes is the program's own.
+ */
+function preMinimumDisclosures(program: IncentiveProgram): Set<string> {
+  const texts = new Set(PRE_MINIMUM_DEFAULT_DISCLOSURES);
+  for (const rewardValue of [program.rewardValue, null]) {
+    for (const presetId of INCENTIVE_DISCLOSURE_PRESET_IDS) {
+      texts.add(
+        renderStructuredIncentiveDisclosure({
+          rewardType: program.rewardType,
+          rewardValue,
+          currencyCode: program.currencyCode,
+          requireMedia: program.requireMedia,
+          presetId,
+        }),
+      );
+    }
+  }
+  texts.add(program.disclosureText.replace(/ on orders of .+? or more/, ""));
+  return texts;
+}
+
+/**
+ * Whether a buyer promised `offerRef` is promised `program` as it is now. A link signed before
+ * disclosures stated the minimum order still matches an unchanged program; a change to any reward
+ * term matches nothing.
+ */
+export function matchesInvitationOffer(
+  offerRef: string | null | undefined,
+  program: IncentiveProgram,
+): boolean {
+  if (!offerRef) return false;
+  if (offerRef === invitationOffer(program).ref) return true;
+  if (program.minOrderCents === null) return false;
+  for (const text of preMinimumDisclosures(program)) {
+    if (termsRef(program, text) === offerRef) return true;
+  }
+  return false;
 }
 
 export interface IncentiveIssuance {

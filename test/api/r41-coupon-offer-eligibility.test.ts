@@ -13,6 +13,7 @@ import {
 } from "../../src/domain/collection-link.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import type { IncentiveProgramInput } from "../../src/domain/incentive-program.ts";
+import { invitationOffer } from "../../src/domain/incentives.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -543,5 +544,114 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       await r.app.incentives.upsertProgram(s.tenantId, withMinimum, lead);
       expect(await observe(r, s, withMinimum)).toEqual(everythingOffered);
     });
+  });
+
+  describe("a link signed before disclosures stated the minimum order (R41-P1-02)", () => {
+    const withMinimum = {
+      ...usdFixed,
+      rewardValue: 10_000,
+      minOrderCents: 20_000,
+      disclosureText: renderStructuredIncentiveDisclosure({
+        rewardType: "fixed_amount_off",
+        rewardValue: 10_000,
+        currencyCode: "USD",
+        minOrderCents: 20_000,
+        requireMedia: false,
+      }),
+    } as const;
+    // What an older release stored for this program and hashed into the links it signed.
+    const earlierDisclosures = {
+      "the R40 render with the value": renderStructuredIncentiveDisclosure({
+        rewardType: "fixed_amount_off",
+        rewardValue: 10_000,
+        currencyCode: "USD",
+        requireMedia: false,
+      }),
+      "the earlier built-in default":
+        "Reviewer received a thank-you coupon after submitting an honest review.",
+    };
+
+    /**
+     * A store whose program an earlier release saved with `signedText`, a link that release signed
+     * for it, and then the program as `stored` now.
+     */
+    async function earlierLink(signedText: string, stored: Program) {
+      const coupons = createMemoryCouponProvider();
+      const r = rig(w, coupons);
+      const s = await shop(r);
+      const signed = { ...withMinimum, disclosureText: signedText };
+      await insertEnabled(s.tenantId, { ...stored, disclosureText: signedText });
+      const token = mintCollectionLinkToken(
+        r.app.keyring,
+        {
+          tenantId: s.tenantId,
+          requestId: randomUUID(),
+          orderId: s.orderId,
+          offer: invitationOffer({ ...signed, tenantId: s.tenantId, updatedAt: new Date(0) }),
+          boundIdentity: { customerId: s.customerId, emailHmac: null },
+        },
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+      return { r, s, coupons, token };
+    }
+
+    async function submitAndAward(link: Awaited<ReturnType<typeof earlierLink>>) {
+      const submitted = await link.r.app.collection.submitByToken(link.token, {
+        productId: "prod-1",
+        rating: 2,
+        body: "The handle chipped in the first week.",
+      });
+      await link.r.app.requests.processDueJobs("w");
+      await link.r.app.incentiveAutomation!.processDueJobs("w");
+      const couponEmails = link.r.mail.payloads.filter(
+        (m) => m.workspaceId === link.s.tenantId && m.subject.includes("coupon"),
+      );
+      return { submitted, couponEmails };
+    }
+
+    it.each(Object.entries(earlierDisclosures))(
+      "still offers and awards the unchanged 100 USD off a 200 USD order to a link signed with %s",
+      async (_label, signedText) => {
+        const link = await earlierLink(signedText, withMinimum);
+        const program = await link.r.app.incentives.getProgram(link.s.tenantId);
+        expect(program.disclosureText).toContain("on orders of $200.00 or more");
+        const form = await link.r.app.collection.loadFormByToken(link.token);
+        expect(form.incentiveDisclosure).toBe(program.disclosureText);
+        expect(form.items.map((item) => item.incentiveEligible)).toEqual([true]);
+        if (signedText === earlierDisclosures["the R40 render with the value"])
+          expect(form.incentiveDisclosure).toContain("$100.00 off on orders of $200.00 or more");
+
+        const { submitted, couponEmails } = await submitAndAward(link);
+        expect(submitted).toMatchObject({ created: true, incentiveStatus: "offered" });
+        expect(link.coupons.issued).toMatchObject([
+          { rewardType: "fixed_amount_off", rewardValue: 10_000, minOrderCents: 20_000 },
+        ]);
+        expect(couponEmails).toHaveLength(1);
+        expect(couponEmails[0]!.text).toContain("Minimum order: $200.00");
+      },
+    );
+
+    it.each([
+      ["the reward", { rewardValue: 5_000 }],
+      ["the minimum order", { minOrderCents: 10_000 }],
+      ["the minimum order to none", { minOrderCents: null }],
+    ] as const)(
+      "offers and awards nothing once %s changed after the link was signed",
+      async (_label, change) => {
+        const signedText = earlierDisclosures["the R40 render with the value"];
+        const link = await earlierLink(signedText, { ...withMinimum, ...change });
+        const form = await link.r.app.collection.loadFormByToken(link.token);
+        expect(form.incentiveDisclosure).toBeNull();
+        expect(form.items.map((item) => item.incentiveEligible)).toEqual([false]);
+
+        const { submitted, couponEmails } = await submitAndAward(link);
+        expect(submitted).toMatchObject({ created: true, incentiveStatus: "unavailable" });
+        expect(
+          await link.r.app.incentives.issueForReview(link.s.tenantId, submitted.reviewId),
+        ).toEqual({ issued: false, reason: "offer_changed" });
+        expect(link.coupons.issued).toEqual([]);
+        expect(couponEmails).toEqual([]);
+      },
+    );
   });
 });
