@@ -637,7 +637,9 @@ async function fetchJson(
   compact: boolean,
   env: CliEnv,
   { caller = "person", accepts }: FetchJsonOptions = {},
-): Promise<{ ok: true; body: unknown; response: Response } | { ok: false; result: CliResult }> {
+): Promise<
+  { ok: true; body: unknown; response: Response } | { ok: false; status: number; result: CliResult }
+> {
   let auth: Record<string, string>;
   try {
     auth = authHeaders(env, caller, {
@@ -649,6 +651,7 @@ async function fetchJson(
     if (!(error instanceof AdminAuthConfigError)) throw error;
     return {
       ok: false,
+      status: 0,
       result: errorEnvelope(CLI_EXIT_CODES.AUTH, "AUTH_CONFIG", error.message, compact),
     };
   }
@@ -663,6 +666,7 @@ async function fetchJson(
   } catch (error) {
     return {
       ok: false,
+      status: 0,
       result: errorEnvelope(
         CLI_EXIT_CODES.UPSTREAM,
         "UPSTREAM_ERROR",
@@ -680,7 +684,11 @@ async function fetchJson(
     body = undefined;
   }
   if (!response.ok) {
-    return { ok: false, result: mapHttpErrorToCli(response.status, body ?? null, compact) };
+    return {
+      ok: false,
+      status: response.status,
+      result: mapHttpErrorToCli(response.status, body ?? null, compact),
+    };
   }
   // A proxy or a wrong URL can answer 200 with an HTML page: that is never a receipt.
   const route = `${init.method ?? "GET"} ${new URL(url).pathname}`;
@@ -695,6 +703,7 @@ async function fetchJson(
   if (unexpected) {
     return {
       ok: false,
+      status: response.status,
       result: errorEnvelope(
         CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
         "UNEXPECTED_RESPONSE",
@@ -917,34 +926,35 @@ function csvRecordEnds(text: string): number[] {
 /**
  * Splits a CSV export at record ends into parts of at most `maxRows` rows and `maxBytes` bytes of
  * rows, each with the header record first. A file that fits goes up whole and byte for byte, so
- * the server still knows it from an earlier import. `fileId` is the SHA-256 of the whole file, the
- * id Studio gives the same file.
+ * the server still knows it from an earlier import. `fileId` is the SHA-256 of the whole file, BOM
+ * included, the id Studio gives the same file. The parts leave out a leading BOM, as Studio's
+ * `TextDecoder` does, so both send the same bytes.
  */
 export function splitCsvForImport(
   text: string,
   maxRows = IMPORT_PART_ROWS,
   maxBytes = IMPORT_PART_BYTES,
 ): readonly CsvImportPart[] {
-  const ends = csvRecordEnds(text);
-  const of = Math.max(0, ends.length - 1);
-  if (of === 0 || (of <= maxRows && Buffer.byteLength(text) <= maxBytes))
-    return [{ payload: text }];
   const fileId = createHash("sha256").update(text).digest("hex");
-  const header = text.slice(0, ends[0]);
+  const csv = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const ends = csvRecordEnds(csv);
+  const of = Math.max(0, ends.length - 1);
+  if (of === 0 || (of <= maxRows && Buffer.byteLength(csv) <= maxBytes)) return [{ payload: csv }];
+  const header = csv.slice(0, ends[0]);
   const parts: CsvImportPart[] = [];
   let first = 1;
   let held = 0;
   const close = (next: number) => {
     const rows = next - first;
     parts.push({
-      payload: header + text.slice(ends[first - 1], ends[next - 1]),
+      payload: header + csv.slice(ends[first - 1], ends[next - 1]),
       part: { offset: first - 1, rows, of, fileId },
     });
     first = next;
     held = 0;
   };
   for (let record = 1; record <= of; record++) {
-    const bytes = Buffer.byteLength(text.slice(ends[record - 1], ends[record]));
+    const bytes = Buffer.byteLength(csv.slice(ends[record - 1], ends[record]));
     if (record > first && (record - first === maxRows || held + bytes > maxBytes)) close(record);
     held += bytes;
   }
@@ -952,18 +962,29 @@ export function splitCsvForImport(
   return parts;
 }
 
+const isNonBlankString = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+
+/** A count in a receipt: a whole number, zero or more. */
+const isCount = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
 /** `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview). */
 const isImportPreview = (body: unknown): body is { id: string; rows: unknown[] } =>
-  isPlainObject(body) && typeof body.id === "string" && Array.isArray(body.rows);
+  isPlainObject(body) &&
+  isNonBlankString(body.id) &&
+  Array.isArray(body.rows) &&
+  body.rows.every(isPlainObject);
 
 /** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`. */
 const isImportReceipt = (
   body: unknown,
 ): body is { batchId: string; counts: Record<string, unknown> } =>
   isPlainObject(body) &&
-  typeof body.batchId === "string" &&
+  isNonBlankString(body.batchId) &&
   isPlainObject(body.counts) &&
-  typeof body.counts.total === "number";
+  isCount(body.counts.total) &&
+  Object.values(body.counts).every((value) => typeof value !== "number" || isCount(value));
 
 /** Adds up the numbers in `counts` across receipts. */
 function sumCounts(all: readonly Readonly<Record<string, unknown>>[]): Record<string, number> {
@@ -1052,7 +1073,7 @@ async function migrateImport(
       { accepts: dryRun ? isImportPreview : isImportReceipt },
     );
     if (!res.ok) {
-      if (parts.length > 1 && !dryRun && alreadyImported(res.result)) {
+      if (parts.length > 1 && !dryRun && res.status === 409 && alreadyImported(res.result)) {
         skippedParts++;
         continue;
       }
@@ -2134,6 +2155,13 @@ interface RemoteMcp {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
+/** An entry of a remote `tools/list`: a named tool, its optional fields well typed. */
+const isRemoteMcpTool = (value: unknown) =>
+  isPlainObject(value) &&
+  isNonBlankString(value.name) &&
+  (value.description === undefined || typeof value.description === "string") &&
+  (value.inputSchema === undefined || isPlainObject(value.inputSchema));
+
 /** A JSON-RPC answer from the API: a result object, or an error object. */
 const isRpcAnswer = (body: unknown) =>
   isPlainObject(body) && (isPlainObject(body.result) || isPlainObject(body.error));
@@ -2161,7 +2189,7 @@ async function callRemoteMcp(
       accepts: (body) =>
         method === "tools/list"
           ? isPlainObject(body) && isPlainObject(body.result)
-            ? Array.isArray(body.result.tools)
+            ? Array.isArray(body.result.tools) && body.result.tools.every(isRemoteMcpTool)
             : isRpcAnswer(body)
           : isRpcAnswer(body),
     },
