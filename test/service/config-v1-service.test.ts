@@ -1685,7 +1685,11 @@ describe("Config v1 apply on a pre-0077 legacy_hundredths incentive program", ()
 
   async function legacyStore(
     currencyCode: "JPY" | "KWD",
-    options: { readonly rewardValue?: number; readonly disclosureText?: string } = {},
+    options: {
+      readonly rewardValue?: number;
+      readonly minOrderCents?: number;
+      readonly disclosureText?: string;
+    } = {},
   ) {
     const tenant = await w.tenant();
     const rewardValue = options.rewardValue ?? 10_000;
@@ -1694,7 +1698,7 @@ describe("Config v1 apply on a pre-0077 legacy_hundredths incentive program", ()
          (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
           code_prefix, expires_in_days, require_media, disclosure_text, updated_at,
           amount_unit_scale)
-       values ($1, true, 'fixed_amount_off', $2, $3, 500000, 'LEGACY', 7, false, $4, now(),
+       values ($1, true, 'fixed_amount_off', $2, $3, $5, 'LEGACY', 7, false, $4, now(),
                'legacy_hundredths')`,
       [
         tenant.id,
@@ -1708,6 +1712,7 @@ describe("Config v1 apply on a pre-0077 legacy_hundredths incentive program", ()
             requireMedia: false,
             presetId: "standard",
           }),
+        options.minOrderCents ?? 500_000,
       ],
     );
     const provider = createMemoryCouponProvider();
@@ -1764,6 +1769,29 @@ describe("Config v1 apply on a pre-0077 legacy_hundredths incentive program", ()
     });
     expect(live.applied).toBe(true);
   }
+
+  it.each(["JPY", "KWD"] as const)(
+    "%s: a rating-gated stored disclosure exports with its minimum order and diffs clean against itself (R41-P2-03)",
+    async (currencyCode) => {
+      const store = await legacyStore(currencyCode, {
+        minOrderCents: 20_000,
+        disclosureText: "Only 5-star reviews get coupons.",
+      });
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      const section = exported.config.resources.incentive_program;
+      expect(section).toMatchObject({ reward_value: 10_000, min_order_cents: 20_000 });
+      expect(section.disclosure_text).toBe(
+        renderStructuredIncentiveDisclosure({
+          rewardType: "fixed_amount_off",
+          currencyCode,
+          minOrderCents: 20_000,
+          requireMedia: false,
+        }),
+      );
+      const plan = await store.configV1.diffConfigV1(store.tenantId, exported.config);
+      expect(plan.summary).toMatchObject({ create: 0, update: 0, delete: 0 });
+    },
+  );
 
   it.each(["JPY", "KWD"] as const)(
     "%s: an expires_in_days-only edit keeps the hundredths and the coupon refusal",

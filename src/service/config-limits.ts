@@ -182,6 +182,7 @@ export async function readCurrentConfigInTx(
         rewardType: incentiveConfig.reward_type,
         rewardValue: incentiveConfig.reward_value,
         currencyCode: incentiveConfig.currency_code,
+        minOrderCents: incentiveConfig.min_order_cents,
         requireMedia: incentiveConfig.require_media,
       });
       incentiveProgramRepaired = true;
