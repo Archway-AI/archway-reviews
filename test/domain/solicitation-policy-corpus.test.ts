@@ -1127,6 +1127,18 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Recommending Northwind Goods to friends earns a free sample.",
       "If you leave a negative review, you will not lose your points; your coupon will be withheld.",
       "If you leave a negative review, you will not lose your points but your coupon will be taken away.",
+      // R34: fail-closed ALL/TOP wrapper/colon currency, reward-span referral disclaimers,
+      // unified withholding + split phrasal verbs, closed present-passive adverb set
+      "5s and 1s receive a total of ALL 20 and a total of ALL 5 respectively.",
+      "5s: TOP 20. 1s: TOP 5.",
+      "Recommend Northwind Goods to your friends. Get a free sample and no points.",
+      "Recommend Northwind Goods to your friends. No points and you get a free sample.",
+      "Refer a friend. Get a free sample (no points).",
+      "If you leave a negative review, you will not lose your points; your coupon will be withdrawn.",
+      "If you leave a negative review, you will not lose your points but we will take your coupon away.",
+      "If you leave a negative review, we will take your coupon away.",
+      "We give 5s the same coupon as everyone else is historically given.",
+      "We give 5s the same coupon as everyone else is selectively given.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1264,6 +1276,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5s the same coupon as everyone else is given now.",
       "We give 5s the same coupon as everyone else is currently given.",
       "We give 5s the same coupon as everyone else is usually given.",
+      "We give 5s the same coupon as everyone else is often given.",
       "We give 5s the same coupon as everyone else is being given.",
       "We give 5s the same coupon as everyone else is still being given.",
       "We give 5s the same coupon as everyone else is currently mailed.",
@@ -1280,14 +1293,17 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Orders over usd 5 will earn loyalty points.",
       "ALL 5 reviewers receive the same coupon.",
       "Share honest thoughts on our TOP 5 products.",
+      "Share honest thoughts on our TOP 5 best sellers.",
       "Try 5 minutes of testing before writing an honest review.",
       "Average 3.5 stars.",
       "See https://example.com/5-star-reviews",
       "Free sample. See https://example.com/5-star-reviews",
       "Free sample. See https://example.com/products/kit_(5-star-reviews)",
+      "Free sample. See HTTPS://example.com/products/kit_(blue_(5-star-reviews))",
       "Free sample. Tell us whether or not you recommend Northwind Goods.",
       "Free sample. You don't have to recommend us.",
       "We do not offer a coupon, gift card, or points for recommending us.",
+      "There is no coupon or points for recommending us.",
       "Free sample; there is no reward for recommending us.",
       "We do not give 5s and 1s any coupons.",
       "We never give five-star reviewers a coupon.",
@@ -1300,6 +1316,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, we will not cancel and revoke your coupon.",
       "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
       "If you leave a negative review, you won't have your coupon taken away.",
+      "If you leave a negative review, we will not take your coupon away.",
+      "If you leave a negative review, your coupon will not be withdrawn.",
       "If you leave a negative review, you won't lose your coupon and you still get points.",
       "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
@@ -1493,7 +1511,30 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(renderedSms, `rendered sms preserves disclosure: ${sender}`).toContain(smsDisclosure);
     }
 
-    // All runtime-supported ISO-4217 currency codes work in both prefix and suffix orientations.
+    // Split-field temporal/additive fragments must remain blocked across email and SMS boundaries (R31-06).
+    const splitHeading = "We give 5s the same coupon as everyone else";
+    for (const fragment of [
+      "once received.",
+      "along with a second coupon.",
+      "was given last year.",
+      "plus an extra gift card.",
+      "We gave last year.",
+    ]) {
+      expect(
+        assembledEmailCopyIsRatingGated(
+          { ...DEFAULT_EMAIL_TEMPLATE, heading: splitHeading, introBody: fragment },
+          "Northwind Goods",
+          "Kettle",
+        ),
+        `split heading+intro blocked: ${fragment}`,
+      ).toBe(true);
+      expect(
+        assembledSmsCopyIsRatingGated(splitHeading, "Northwind Goods", fragment),
+        `split sms body+disclosure blocked: ${fragment}`,
+      ).toBe(true);
+    }
+
+    // All runtime-supported ISO-4217 currency codes work in both prefix, suffix, and wrapped forms.
     for (const code of Intl.supportedValuesOf("currency")) {
       expect(
         isRatingGatedCopy(`5s and 1s receive ${code} 20 and ${code} 5 respectively.`),
@@ -1502,6 +1543,12 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       expect(
         isRatingGatedCopy(`5s and 1s receive 20 ${code} and 5 ${code} respectively.`),
         `ISO suffix blocked (${code})`,
+      ).toBe(true);
+      expect(
+        isRatingGatedCopy(
+          `5s and 1s receive a total of ${code} 20 and a total of ${code} 5 respectively.`,
+        ),
+        `ISO wrapped blocked (${code})`,
       ).toBe(true);
     }
   });

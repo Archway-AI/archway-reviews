@@ -374,6 +374,90 @@ describe("disclosure neutrality lint", () => {
         "The reviewer received a free sample and paid $15 for shipping & the item.",
       ),
     ).toBe("missing_free_product");
+    expect(samplingDisclosureProblem("I was given a coupon. See HTTPS://example.com/gifted")).toBe(
+      "missing_free_product",
+    );
+    expect(
+      samplingDisclosureProblem(
+        "I was given a coupon. See https://example.com/kit_(blue_(gifted))",
+      ),
+    ).toBe("missing_free_product");
+    expect(samplingDisclosureProblem("The reviewer received free tracked+insured shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received free fully tracked + fully insured shipping.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample but received this coupon instead.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample and accepted it, but delivery was unsuccessful.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample and accepted it, but it is still in transit.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer received a free sample but paid exactly $15 for it."),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample but paid an extra $15 for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample but paid a total of ALL 5 for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping as well as the item.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping and both items.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping and two items.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping + the product.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "Free sample. See HTTPS://example.com/products/kit_(blue_(5-star-reviews))",
+      ),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid exactly $15 for shipping.",
+      ),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping + handling.",
+      ),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping and wrote an honest review.",
+      ),
+    ).toBeNull();
     expect(
       samplingDisclosureProblem(
         "Free sample. See https://example.com/products/kit_(5-star-reviews)",
