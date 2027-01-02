@@ -20,6 +20,7 @@ const UPGRADE = [
   "0074_oss_r4_gates.sql",
   "0075_oss_r5_hardening.sql",
   "0076_oss_r6_lifecycle_hardening.sql",
+  "0077_incentive_minor_unit_scale.sql",
 ] as const;
 const T0 = new Date("2026-05-01T12:00:00Z");
 const PRODUCT = "gid://shopify/Product/7001";
@@ -300,6 +301,7 @@ describe("populated 0070 database upgrading through 0071, 0072, 0073, 0074, 0075
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0075_"))));
     await seed0075FlowDeliveries(pool);
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0076_"))));
+    upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0077_"))));
     expect(upgraded).toEqual(UPGRADE);
     app = await reviewsAppPool(pool);
   }, 300_000);

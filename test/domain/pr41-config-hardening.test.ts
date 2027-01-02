@@ -58,6 +58,25 @@ const group = {
 };
 const withGroup = applied(base, { product_review_groups: [group] });
 
+function alternateMediaDisclosure(
+  current: ReviewsConfigDocumentV1,
+  program: Pick<
+    ReviewsConfigDocumentV1["resources"]["incentive_program"],
+    "reward_type" | "reward_value" | "currency_code" | "require_media"
+  >,
+) {
+  const specific = renderStructuredIncentiveDisclosure({
+    rewardType: program.reward_type,
+    rewardValue: program.reward_value,
+    currencyCode: program.currency_code,
+    requireMedia: program.require_media,
+    presetId: "media_required",
+  });
+  return specific === current.resources.incentive_program.disclosure_text
+    ? INCENTIVE_DISCLOSURE_PRESETS.media_required("a thank-you coupon")
+    : specific;
+}
+
 describe("config diff risk", () => {
   it.each([
     ["a larger reward", withIncentive, { incentive_program: { ...incentive, reward_value: 15 } }],
@@ -120,25 +139,6 @@ describe("config diff risk", () => {
     const plan = diffReviewsConfigV1(current, doc(resources));
     expect(plan.risk.level, plan.risk.reasons.join("; ")).toBe("high");
   });
-
-  const alternateMediaDisclosure = (
-    current: ReviewsConfigDocumentV1,
-    program: Pick<
-      ReviewsConfigDocumentV1["resources"]["incentive_program"],
-      "reward_type" | "reward_value" | "currency_code" | "require_media"
-    >,
-  ) => {
-    const specific = renderStructuredIncentiveDisclosure({
-      rewardType: program.reward_type,
-      rewardValue: program.reward_value,
-      currencyCode: program.currency_code,
-      requireMedia: program.require_media,
-      presetId: "media_required",
-    });
-    return specific === current.resources.incentive_program.disclosure_text
-      ? INCENTIVE_DISCLOSURE_PRESETS.media_required("a thank-you coupon")
-      : specific;
-  };
 
   it("keeps a harmless incentive copy change below high", () => {
     const plan = diffReviewsConfigV1(

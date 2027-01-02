@@ -6806,6 +6806,10 @@
           "disclosureText": {
             "type": "string"
           },
+          "amountUnitScale": {
+            "enum": ["legacy_hundredths", "iso4217_minor"],
+            "description": "Unit scale of rewardValue and minOrderCents. Pre-0077 non-2-decimal rows stay legacy_hundredths until re-saved."
+          },
           "updatedAt": {
             "type": "string",
             "format": "date-time"

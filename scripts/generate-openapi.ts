@@ -2116,6 +2116,11 @@ const SCHEMAS: Record<string, JsonObject> = {
       expiresInDays: { type: "integer", minimum: 1, maximum: 365 },
       requireMedia: { type: "boolean" },
       disclosureText: stringSchema,
+      amountUnitScale: {
+        enum: ["legacy_hundredths", "iso4217_minor"],
+        description:
+          "Unit scale of rewardValue and minOrderCents. Pre-0077 non-2-decimal rows stay legacy_hundredths until re-saved.",
+      },
       updatedAt: { type: "string", format: "date-time" },
     },
     [
