@@ -1,8 +1,8 @@
 # Reviews verification notes
 
-These notes record how Archway Reviews checks parity with Yotpo, Judge.me and Okendo, how reply and escalation commands behave under retries, and what the database measurements showed. Measurements come from earlier revisions on shared machines. Rerun the commands before you rely on a number. Current measurements are in [docs/benchmarks.md](benchmarks.md).
+These notes record how Archway Reviews checks parity with Yotpo, Judge.me and Okendo, how reply and escalation commands behave under retries, and what the database measurements showed. Measurements come from earlier revisions on shared machines. Rerun the commands before you rely on a number. Current measurements are in [docs/benchmarks.md](../benchmarks.md).
 
-Related evidence: [mixed-load inbox results and request reports](inbox-tail-and-request-outcomes.md), [cold import planning](cold-import-followup.md), [recovery, reminder and delivery evidence](collection-evidence.md), [recurring fit reports](reviews-intelligence-followup.md), [identity and content reconciliation](migration-rehearsal.md#identity-checks-on-26-december-2026) and [storefront disclosures](storefront-trust.md).
+Related evidence: [mixed-load inbox results and request reports](inbox-tail-and-request-outcomes.md), [cold import planning](cold-import-followup.md), [recovery, reminder and delivery evidence](collection-evidence.md), [recurring fit reports](reviews-intelligence-followup.md), [identity and content reconciliation](../migration-rehearsal.md#identity-checks-on-26-december-2026) and [storefront disclosures](storefront-trust.md).
 
 ## Comparison register
 
@@ -15,12 +15,12 @@ node scripts/reviews-scorecard.ts Yotpo Premium US "Shopify Plus" "$build" > "$o
 node scripts/reviews-scorecard.ts --matrix unverified "$build" > "$out/reviews-comparisons.json"
 ```
 
-The [task list](../scripts/reviews-scorecard.ts) expands the [42 groups in the parity checklist](reviews-parity.md) to 229 checks, including provider lifecycle stages. Every plan gets the same checklist on Shopify Plus and Archway Commerce. The public reference set has 12 plans: [Yotpo Free, Starter, Pro, Premium and Enterprise](https://www.yotpo.com/pricing/reviews/), [Judge.me Free and Awesome](https://judge.me/pricing) and [Okendo Essentials, Growth, Power, Advanced and Enterprise](https://okendo.io/pricing/). The [Okendo Enterprise specification](https://okendo.io/enterprise-plan-specifications/) supplies more feature references. The matrix has 5,496 rows: 229 checks for each of 12 plans on 2 hosts. Review regional, legacy and negotiated entitlements with account owners. A feature family the vendor does not mention can still be supported.
+The [task list](../../scripts/reviews-scorecard.ts) expands the [42 groups in the parity checklist](../reviews-parity.md) to 229 checks, including provider lifecycle stages. Every plan gets the same checklist on Shopify Plus and Archway Commerce. The public reference set has 12 plans: [Yotpo Free, Starter, Pro, Premium and Enterprise](https://www.yotpo.com/pricing/reviews/), [Judge.me Free and Awesome](https://judge.me/pricing) and [Okendo Essentials, Growth, Power, Advanced and Enterprise](https://okendo.io/pricing/). The [Okendo Enterprise specification](https://okendo.io/enterprise-plan-specifications/) supplies more feature references. The matrix has 5,496 rows: 229 checks for each of 12 plans on 2 hosts. Review regional, legacy and negotiated entitlements with account owners. A feature family the vendor does not mention can still be supported.
 
 The matrix includes task-specific public restrictions when available. For example, [Judge.me external widgets](https://judge.me/help/en/articles/8394958-platform-independent-widgets) still need a Shopify store, and [Okendo Storefront MCP](https://support.okendo.io/en/articles/18626252-getting-started-with-the-okendo-storefront-mcp) covers public reads. [Yotpo Walmart syndication](https://support.yotpo.com/docs/walmart-syndication) is a paid add-on with separate moderation. A public comparison never gives permission to disclose a held item, send a message or turn on a destination.
 
 - **Implemented** refers to the current group description and its limits. A documented vendor family only identifies a comparison to attempt.
-- **Tested locally** requires a dated receipt for that build. The [file references](../scripts/reviews-reference-plans.ts) point to narrower synthetic cases. The generator cannot certify an arbitrary commit and leaves test outcomes blank.
+- **Tested locally** requires a dated receipt for that build. The [file references](../../scripts/reviews-reference-plans.ts) point to narrower synthetic cases. The generator cannot certify an arbitrary commit and leaves test outcomes blank.
 - **Independent verification** requires a separate reviewer and evidence for the exact task, plan, region and host. Code review and repeated synthetic tests do not fill this field.
 - **Blocked** applies to every cross-product comparison until a licensed account, confirmed entitlement and authorized host fixture are available. Use the single-account mode to record owner, fixture, date, observation and sanitized evidence. Keep failed and unverified tasks visible. Do not divide rows passed by rows generated to claim parity.
 
@@ -33,7 +33,7 @@ A buyer reply email goes out at most once, across timeouts and retries.
 3. A lead can export the filtered list with **Export review index** or `GET /v1/admin/reviews?export=rows` with decided filters and no pagination. The JSON contains only `id`, `productId`, `rating`, `revisionN`, `state`, `subjectKind` and `submittedAt`. A result over 5,000 rows or 1.5 MiB fails without truncation. A changed total requires a refresh. Equal counts alone cannot prove unchanged membership between requests.
 4. Saved views exclude search text. Cross-page updates of notes, tags, self-assignment and escalation do not publish reviews. Pending moderation stays rating-blind.
 
-Migrations `0049_reply_templates.sql`, `0050_reply_command.sql` and `0060_reply_email_status.sql` add reply templates, the command receipt and the email status column. The app role gets only column-level `UPDATE` on `email_status`. Reapply [app grants](../scripts/grant-app-role.sql) after migrating.
+Migrations `0049_reply_templates.sql`, `0050_reply_command.sql` and `0060_reply_email_status.sql` add reply templates, the command receipt and the email status column. The app role gets only column-level `UPDATE` on `email_status`. Reapply [app grants](../../scripts/grant-app-role.sql) after migrating.
 
 ### Escalate a pending review
 
@@ -47,7 +47,7 @@ To reproduce the query measurement, set `REVIEWS_QUEUE_BENCH=1` and run `pnpm te
 
 The decided-review inbox reads its first page with an indexed decision probe and a combined page query. The previous path sent six application statements per page. The current path sends three. Broader distinct scans failed the plan check on a store that dominates the table. UUID range batching added work. Neither alternative shipped.
 
-[`test/store/inbox-benchmark.test.ts`](../test/store/inbox-benchmark.test.ts) runs both paths against the same app-role fixtures, checks that every page matches and records plan root nodes, buffer counts, timings and process measurements. Set `REVIEWS_INBOX_BASELINE` to a clean checkout of the earlier revision, then run `pnpm test --silent=false --maxWorkers=1 test/store/inbox-benchmark.test.ts`.
+[`test/store/inbox-benchmark.test.ts`](../../test/store/inbox-benchmark.test.ts) runs both paths against the same app-role fixtures, checks that every page matches and records plan root nodes, buffer counts, timings and process measurements. Set `REVIEWS_INBOX_BASELINE` to a clean checkout of the earlier revision, then run `pnpm test --silent=false --maxWorkers=1 test/store/inbox-benchmark.test.ts`.
 
 Reported: 1,000 measured pairs for the 100-row first page on a 10,000-review store, on a shared machine.
 
@@ -60,7 +60,7 @@ Every page matched. The current path was faster in 802 of 1,000 pairs, with a me
 
 ## Other measured tradeoffs
 
-- **Rust for rating reconciliation.** The [paired reconciliation experiment](migration-rehearsal.md#rating-reconciliation-in-rust-and-typescript) matched all 108 comparisons. With 10,000 subjects the Rust child process took 15.993 ms median, including transfer and startup, against 6.334 ms for TypeScript. The importer keeps TypeScript here.
+- **Rust for rating reconciliation.** The [paired reconciliation experiment](../migration-rehearsal.md#rating-reconciliation-in-rust-and-typescript) matched all 108 comparisons. With 10,000 subjects the Rust child process took 15.993 ms median, including transfer and startup, against 6.334 ms for TypeScript. The importer keeps TypeScript here.
 - **Reply receipts.** Under RLS, 125 measured internal replies per path gave p50, p95 and p99 of 0.509, 1.160 and 1.561 ms for the legacy path, 0.567, 1.204 and 1.911 ms for a claimed command and 0.578, 1.523 and 2.429 ms for a duplicate conflict. The extra receipt pays for duplicate protection. No external mail was timed.
 - **Width evidence.** The revised fit extractor matched all 51 development labels and 21 reviewer cases. All 72 are development examples, not an independent test set. 100 comparisons of 1,000 reviews without PostgreSQL measured p50, p95 and p99 of 0.885, 16.00 and 37.34 ms. Run `node scripts/fit-evidence-benchmark.ts` to repeat it.
 
@@ -68,7 +68,7 @@ Every page matched. The current path was faster in 802 of 1,000 pairs, with a me
 
 A large synthetic Yotpo import reconciled its 100,001 IDs and raw star counts, then its published rating export ran for 324 seconds before it was canceled. Statistics on the disposable tables refreshed after that statement started. There was no lock wait at the observation points.
 
-The [regression fixture](../test/store/ratings-cold-plan.test.ts) reproduces the excess work before explicit analysis. Run `pnpm test --silent=false --maxWorkers=1 test/store/ratings-cold-plan.test.ts test/store/product-rating-summary.test.ts`. It uses the restricted application role, 4,000 mixed histories, independent expected counts and actual plan rows multiplied by loops. The work estimate adds rows removed by filters and join filters across plan nodes, so it can exceed the number of reviews. Times are single observations from a shared machine.
+The [regression fixture](../../test/store/ratings-cold-plan.test.ts) reproduces the excess work before explicit analysis. Run `pnpm test --silent=false --maxWorkers=1 test/store/ratings-cold-plan.test.ts test/store/product-rating-summary.test.ts`. It uses the restricted application role, 4,000 mixed histories, independent expected counts and actual plan rows multiplied by loops. The work estimate adds rows removed by filters and join filters across plan nodes, so it can exceed the number of reviews. Times are single observations from a shared machine.
 
 | Query                                                  | Estimated plan rows processed | Buffer hits plus reads | Database ms |
 | ------------------------------------------------------ | ----------------------------: | ---------------------: | ----------: |
@@ -79,7 +79,7 @@ The [regression fixture](../test/store/ratings-cold-plan.test.ts) reproduces the
 | Exact decided revision, before analysis                |                        27,256 |                 20,624 |       11.68 |
 | Exact decided revision, after analysis                 |                        24,896 |                 20,411 |       10.13 |
 
-**Selected query.** The [decided review store](../src/store/decided-reviews.ts) probes the unique `(review_id, n)` key and checks the tenant on the join. PostgreSQL row security still applies. The inner lookup has a one-row limit to keep a tenant-wide bitmap out of the repeated key probe. The rating filter, histogram, row export and bulk preview use the exact decided revision. On the cold fixture the index processed 27,180 plan rows in 11.51 ms and the bulk preview processed 27,983 in 11.53 ms. The [two-tenant regression](../test/store/decided-publication.test.ts) covers shared tags and operator IDs, revision two with a newer pending edit, an in-range stale rating and a missing revision. The [published rating check](../scripts/check-published-ratings.sql) still compares stored summaries at cutover.
+**Selected query.** The [decided review store](../../src/store/decided-reviews.ts) probes the unique `(review_id, n)` key and checks the tenant on the join. PostgreSQL row security still applies. The inner lookup has a one-row limit to keep a tenant-wide bitmap out of the repeated key probe. The rating filter, histogram, row export and bulk preview use the exact decided revision. On the cold fixture the index processed 27,180 plan rows in 11.51 ms and the bulk preview processed 27,983 in 11.53 ms. The [two-tenant regression](../../test/store/decided-publication.test.ts) covers shared tags and operator IDs, revision two with a newer pending edit, an in-range stale rating and a missing revision. The [published rating check](../../scripts/check-published-ratings.sql) still compares stored summaries at cutover.
 
 A missing revision once produced an inbox page with a total of one and no items. The service now fails the request if its raw row count differs from the expected window. Stop a cutover on any unexplained count difference.
 
@@ -98,4 +98,4 @@ All six synthetic imports reconciled the IDs, visible text, product and rating b
 | Commerce | Judge.me |  23,017 / 13,522 | 2,172 / 3,698 |  2,299 / 2,205 |       536 |     443 |             26 / 14 |  435,824 |
 | Commerce | Okendo   |  11,099 / 12,489 | 4,505 / 4,004 |  2,683 / 2,495 |       670 |     416 |              23 / 6 |  437,376 |
 
-The first Shopify Yotpo import took 136.74 seconds, several times the others. The [first-load diagnostic](migration-rehearsal.md#first-load-diagnostic) tracks that variability. Run `REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/large-migration.test.ts` to repeat the rehearsal.
+The first Shopify Yotpo import took 136.74 seconds, several times the others. The [first-load diagnostic](../migration-rehearsal.md#first-load-diagnostic) tracks that variability. Run `REVIEWS_LARGE_REHEARSAL=1 pnpm test --silent=false --maxWorkers=1 test/service/large-migration.test.ts` to repeat the rehearsal.

@@ -4,7 +4,7 @@ The first fix limited parent reads on a new PostgreSQL 18.4 connection. Alternat
 
 ## What changed
 
-The [importer](../src/service/importers.ts) inserts up to 500 reviews in a transaction, followed by revisions, references, publication decisions and other dependent rows. PostgreSQL checks the parent for each foreign key. Before table statistics exist, a connection can cache a plan that scans a tenant's email index for each review ID. The first diagnostic observed 4,500 probes of `review_tenant_email` across the first slice's writes. They fetched 1,127,250 entries.
+The [importer](../../src/service/importers.ts) inserts up to 500 reviews in a transaction, followed by revisions, references, publication decisions and other dependent rows. PostgreSQL checks the parent for each foreign key. Before table statistics exist, a connection can cache a plan that scans a tenant's email index for each review ID. The first diagnostic observed 4,500 probes of `review_tenant_email` across the first slice's writes. They fetched 1,127,250 entries.
 
 In `6524116` the importer requested transaction-local custom plans until it had created 500 reviews. The next slice then used the existing unique `(tenant_id, id)` index on a fresh connection. Disabling bitmap scans in a separate experiment left the costly lookups intact. The initial fix missed connections that had cached the broad plan before the import began.
 
@@ -18,7 +18,7 @@ The first slice still incurs broad probes. Physical emptiness is a performance h
 
 ## Check the mechanism
 
-Use disposable PostgreSQL 18 and the normal frozen workspace installation. The [regression](../test/service/import-fk-plan.test.ts) measures the difference in backend table and index tuple counters around the actual outbox insert, excluding the other writes. The [15,001-row profile](../test/service/migration-cold-write.test.ts) executes each profiled insert once with EXPLAIN ANALYZE and has the fixture owner analyze the parent table after batch 12.
+Use disposable PostgreSQL 18 and the normal frozen workspace installation. The [regression](../../test/service/import-fk-plan.test.ts) measures the difference in backend table and index tuple counters around the actual outbox insert, excluding the other writes. The [15,001-row profile](../../test/service/migration-cold-write.test.ts) executes each profiled insert once with EXPLAIN ANALYZE and has the fixture owner analyze the parent table after batch 12.
 
 ```sh
 unset TEST_DATABASE_URL
@@ -32,7 +32,7 @@ REVIEWS_COLD_WRITE_PROFILE=1 pnpm test --silent=false --maxWorkers=1 \
 | Second              |                1,501,000 |                    2,000 |
 | Third               |                2,501,000 |                    2,000 |
 
-The first measured run of the longer profile on the revised code took 5.569 ms at the median for all 2,000 parent checks in an outbox batch before analysis. The repeat took 5.301 ms. After analysis the medians were 5.656 and 5.403 ms. The first batch in the first run still spent 192.462 ms in these checks. Both runs verified 15,001 reviews and 60,004 jobs. The [earlier diagnostic](migration-rehearsal.md#first-load-diagnostic) used different machine loads.
+The first measured run of the longer profile on the revised code took 5.569 ms at the median for all 2,000 parent checks in an outbox batch before analysis. The repeat took 5.301 ms. After analysis the medians were 5.656 and 5.403 ms. The first batch in the first run still spent 192.462 ms in these checks. Both runs verified 15,001 reviews and 60,004 jobs. The [earlier diagnostic](../migration-rehearsal.md#first-load-diagnostic) used different machine loads.
 
 ## Alternating pooled connections
 

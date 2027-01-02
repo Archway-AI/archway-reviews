@@ -1,6 +1,6 @@
 # Reconcile a review ledger against an offline import snapshot
 
-Use the [post-import verifier](../scripts/reconcile-review-ledger.ts) to
+Use the [post-import verifier](../../scripts/reconcile-review-ledger.ts) to
 compare the [approved source comparison](yotpo-overlap.md) with completed
 CSV batches and current reviews. The verifier reads the two files again
 because ledger positions alone cannot identify a review in PostgreSQL.
@@ -40,7 +40,7 @@ tenant-scoped, read-only, repeatable-read transaction.
 
 With Node 24, import the module from the repository root. Supply the existing
 offline application-role pool, reviewed scope and two bounded byte pairs.
-The [executable fixture](../test/service/reconcile-review-ledger.test.ts)
+The [executable fixture](../../test/service/reconcile-review-ledger.test.ts)
 shows how to exercise the same entry point with synthetic records.
 
 ```ts
@@ -136,7 +136,7 @@ Use this comparison only when the merchant can supply a private, reviewed annota
 | `["returns","priority"]` | Expect exactly these tags in either order                     |
 | Malformed or oversized   | Hold a linked review for investigation                        |
 
-For example, encode the last nonempty array as `"[""returns"",""priority""]"` inside a CSV row. The trimmed cell may contain at most 4,096 UTF-8 bytes and twelve distinct entries. Each tag must already satisfy the [team tag rules](../src/domain/review-follow-up.ts). Use lowercase, NFC text beginning with a letter, with a maximum of 32 UTF-16 code units. Later characters may include letters, marks, digits, underscores and hyphens.
+For example, encode the last nonempty array as `"[""returns"",""priority""]"` inside a CSV row. The trimmed cell may contain at most 4,096 UTF-8 bytes and twelve distinct entries. Each tag must already satisfy the [team tag rules](../../src/domain/review-follow-up.ts). Use lowercase, NFC text beginning with a letter, with a maximum of 32 UTF-16 code units. Later characters may include letters, marks, digits, underscores and hyphens.
 
 Use the final row when present, even when its annotation is blank. An identity omitted from the final file uses its baseline row. A valid declaration counts toward `privateTagChecks` only on an eligible, uniquely mapped review of the same origin. A disagreement increments `privateTagDifferences`. Invalid nonblank declarations on linked reviews increment `unresolvedPrivateTags`. Either discrepancy requires review. Check `sharedTargets` for aliases, including other sources. Erased and missing records cannot establish a match. Use the existing holds for mapping or origin conflicts.
 
@@ -187,7 +187,7 @@ cannot prove which attempt created a row or who approved it. Consequently
 `coverageVerified`, `sourceAccountVerified` and `historicalRowOutcomesVerified`
 remain false. A false `needsReview` means these checks found no discrepancy.
 No result authorizes a write, publication, customer contact, cutover or
-rollback. Preserve the [pilot gates](pilot-cutover-runbook.md).
+rollback. Preserve the [pilot gates](../pilot-cutover-runbook.md).
 
 ## Reproduce the measurement
 

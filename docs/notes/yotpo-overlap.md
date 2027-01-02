@@ -1,6 +1,6 @@
 # Compare successive review exports before cutover
 
-Use the [local comparison](../scripts/compare-review-exports.ts) on two review CSV exports from the same vendor, account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
+Use the [local comparison](../../scripts/compare-review-exports.ts) on two review CSV exports from the same vendor, account, host and store. Run it on a trusted machine inside the store's retention boundary. Keep the CSV files, receipts and discrepancy report there. The tool reads files sequentially. It cannot publish, send, modify a database or fetch a vendor export.
 
 ## Collect evidence
 
@@ -29,7 +29,7 @@ node scripts/compare-review-exports.ts first.json first.csv final.json final.csv
 
 Exit 2 also covers failure to write the report. Discard partial output and resolve the destination problem before running the same comparison again.
 
-Both receipts must declare the same vendor. Choose the export shape that matches the [importer](../src/domain/csv-vendors.ts).
+Both receipts must declare the same vendor. Choose the export shape that matches the [importer](../../src/domain/csv-vendors.ts).
 
 | Vendor field | Review identity | Review text            | Visibility columns                  |
 | ------------ | --------------- | ---------------------- | ----------------------------------- |
@@ -102,10 +102,10 @@ preview, import outcomes and operator decisions.
 - Exit 2 means incompatible receipts, malformed or unsupported data, mismatched counts or digests, duplicate identities, or another input failure. Correct the source evidence before comparing again. No partial report is emitted.
 - Exit 1 requires review. The report partitions each file into unchanged, changed and unpaired records. It gives at most 25 examples by one-based nonblank data row, excluding the header. It compares normalized column names and every trimmed cell. A changed field name or metadata value can also flag a row.
 - `onlyInBaseline` means unobserved in the later export. Never delete on that basis. `deletionLabels` counts literal deleted or removed statuses in the final file, including sparse removal rows. Separate positive or unknown deletion flags such as `is_deleted` require manual reconciliation.
-- `publishedToHeld` and `heldToPublished` compare the CSV normalizer’s projected statuses, including disclosure holds. A non-public status includes a pending or hidden review. `unresolvedRows` separately counts flagged row occurrences across both inputs. Two distinct labels such as `published` and `approved` on one row require manual review but do not alone constitute a visibility change. Conflicting Yotpo scores or missing, unknown or contradictory permissions for a nonempty reply also require review. An explicitly private reply stays private. Equivalent scores such as `1` and `1.0` in two columns are consistent. Studio and the importer reject a Yotpo row with a valid Review Score but an inconsistent secondary rating. The importer reports `score_conflict`. A private or ambiguous permission in another supported reply column prevents release. A field from another vendor cannot grant permission on its own. Verify the actual vendor visibility separately. A visibility change can open a moderation item. A same-ID edit can leave the original public revision intact. Use the [two-host regression](../test/service/yotpo-delta.test.ts) as an example.
+- `publishedToHeld` and `heldToPublished` compare the CSV normalizer’s projected statuses, including disclosure holds. A non-public status includes a pending or hidden review. `unresolvedRows` separately counts flagged row occurrences across both inputs. Two distinct labels such as `published` and `approved` on one row require manual review but do not alone constitute a visibility change. Conflicting Yotpo scores or missing, unknown or contradictory permissions for a nonempty reply also require review. An explicitly private reply stays private. Equivalent scores such as `1` and `1.0` in two columns are consistent. Studio and the importer reject a Yotpo row with a valid Review Score but an inconsistent secondary rating. The importer reports `score_conflict`. A private or ambiguous permission in another supported reply column prevents release. A field from another vendor cannot grant permission on its own. Verify the actual vendor visibility separately. A visibility change can open a moderation item. A same-ID edit can leave the original public revision intact. Use the [two-host regression](../../test/service/yotpo-delta.test.ts) as an example.
 - Exit 0 means the comparator found no differences or flagged holds requiring review. `coverageVerified` always remains false. The receipts are operator assertions. They cannot establish account ownership, file completeness, late-arriving records or the last customer submission time. The creation date in a CSV cannot serve as an edit watermark.
 
-Keep the [cutover gates](pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
+Keep the [cutover gates](../pilot-cutover-runbook.md#5-migrate-live-reviews), including waiting at least 24 hours after the last source submission, Q&A reconciliation, independent counts, authorizations and the rollback plan. Even an unchanged comparison does not authorize switching.
 
 ## Separate email-only responses
 
@@ -187,7 +187,7 @@ reply from another row in the same slice. It never emails the reply or
 replaces an operator edit. A rejected row cannot create a review, a reference
 or a reply.
 
-With [migration 0056](../migrations/0056_import_reply_restrictions.sql),
+With [migration 0056](../../migrations/0056_import_reply_restrictions.sql),
 a rejected copy can restrict a reply in another part or later upload.
 The server stores three 32-byte fingerprints per distinct restriction. One
 binds the tenant, source and source ID. The second binds that fingerprint
@@ -230,7 +230,7 @@ reference and a later blank alias against controls with another product,
 text or known variant. Verify that no email was sent and no permission
 record survived the failed transaction. Resume using the original bytes and
 part offset, check the final ledger and confirm the private replies stayed
-hidden. The regression is in [deferred-score-restriction.test.ts](../test/service/deferred-score-restriction.test.ts).
+hidden. The regression is in [deferred-score-restriction.test.ts](../../test/service/deferred-score-restriction.test.ts).
 
 The importer rechecks saved restrictions after taking the store and erasure
 locks. A new alias in an unseen file or later multipart request falls outside
@@ -263,8 +263,8 @@ against the original source. Keep all references for a review together and
 retain every restriction. Check already committed slices before resuming.
 Do not separate a private correction from a public proposal to fit the limit.
 
-Run the [alias checks](../test/service/legacy-reply-permissions.test.ts) and
-[interruption checks](../test/service/deferred-score-restriction.test.ts)
+Run the [alias checks](../../test/service/legacy-reply-permissions.test.ts) and
+[interruption checks](../../test/service/deferred-score-restriction.test.ts)
 on a disposable database. Use the large rehearsal below with the additional
 filter `counts identical score vetoes once` for the 150,501-row repeated-copy
 case. It must finish with one saved restriction and a single private reply.
@@ -278,7 +278,7 @@ Five alternating pairs on the shared Apple M6 compared the stream-only behavior 
 ### Upgrade and recovery
 
 Pause imports and erasure workers. Apply 0056 in order with the migration
-owner, reapply [runtime grants](../scripts/grant-app-role.sql), then update
+owner, reapply [runtime grants](../../scripts/grant-app-role.sql), then update
 all readers and writers together. The runtime role cannot update permissions.
 It can remove them only for a tombstoned source reference or during shop
 redaction. Review erasure clears linked fingerprints before removing external

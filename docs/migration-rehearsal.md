@@ -126,7 +126,7 @@ The regression bound allows 20 page visits per requested ID plus one per seeded 
 
 ### Two-host repeat
 
-The [26 December verification](reviews-resumption.md#verification-on-26-december-2026) covers the subsequent cold query regression, the exact revision lookup, reply withdrawal and the final six scale cases.
+The [26 December verification](notes/reviews-resumption.md#verification-on-26-december-2026) covers the subsequent cold query regression, the exact revision lookup, reply withdrawal and the final six scale cases.
 
 On 25 December the expanded fixture passed all 12 cases in 345.63 seconds. Both hosts ran three transaction recovery tests and three scale tests. This run used the scenario changes committed in `9b886d9`. It exercised tenant host configuration in the local service with generated exports and a local product resolver. It did not access an installed store. Other work ran on the same machine.
 
@@ -235,7 +235,7 @@ experiment excludes database time, file parsing and compilation, and makes no cl
 about a persistent worker, Wasm or other import stages. No production path calls
 the benchmark.
 
-For standalone JSON files, use the [separate command benchmark](rating-files.md).
+For standalone JSON files, use the [separate command benchmark](notes/rating-files.md).
 It includes file parsing, inventory, output and process startup for both engines.
 
 ## Release gates still open

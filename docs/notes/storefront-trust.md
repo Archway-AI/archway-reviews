@@ -12,7 +12,7 @@ Each applicable badge stays visible in a native `summary`. Enter or Space opens 
 | `insiderLabel` is present                                           | Separate employee or affiliation badge. The reviewer is connected to the brand.                                                                             |
 | `incentiveDisclosed` is true or `incentiveDisclosure` contains text | Separate incentive badge. The free product disclosure retains the explicit exchange for an honest review. A general incentive never implies a free product. |
 
-The [public projection](../src/service/public-reads.ts) supplies the flags and labels. A purchase link can include a [matched imported order](../src/service/canonical-import.ts). The widget has no evidence of the issuing platform, verification method or rating conditions for a particular review. It makes no third-party certification claim. It reads no private order or identity fields. Hiding the verified badge leaves both disclosures in place. It never changes review selection, ratings, ordering or JSON-LD.
+The [public projection](../../src/service/public-reads.ts) supplies the flags and labels. A purchase link can include a [matched imported order](../../src/service/canonical-import.ts). The widget has no evidence of the issuing platform, verification method or rating conditions for a particular review. It makes no third-party certification claim. It reads no private order or identity fields. Hiding the verified badge leaves both disclosures in place. It never changes review selection, ratings, ordering or JSON-LD.
 
 ## Carousel selection
 

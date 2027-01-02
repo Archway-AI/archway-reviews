@@ -6,7 +6,7 @@ A gallery with no media stays hidden. Empty product, all-reviews and floating dr
 
 ## Reproduction
 
-Run from the repository root with the pinned Node runtime and installed dependencies. The [browser verifier](../packages/reviews-widgets/scripts/verify-gallery.mjs) needs Playwright Core and Chromium. If needed, supply the installed locations through `PLAYWRIGHT_CORE_PATH` and `CHROMIUM_PATH`. An optional output directory argument saves focused gallery screenshots.
+Run from the repository root with the pinned Node runtime and installed dependencies. The [browser verifier](../../packages/reviews-widgets/scripts/verify-gallery.mjs) needs Playwright Core and Chromium. If needed, supply the installed locations through `PLAYWRIGHT_CORE_PATH` and `CHROMIUM_PATH`. An optional output directory argument saves focused gallery screenshots.
 
 ```sh
 repo-run pnpm build:widgets --check

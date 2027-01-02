@@ -446,17 +446,17 @@ runner from one revision with the grants or processes from another.
 
 1. Verify a restorable backup and compare the migration ledger with the checkout. Pause imports,
    checkout experiment writers, erasure workers, question and moderation writes, publication, offers and delivery. Reconcile
-   [outstanding coupons and jobs](reviews-acceptance.md#reconcile-pending-coupons). Keep previous
+   [outstanding coupons and jobs](notes/reviews-acceptance.md#reconcile-pending-coupons). Keep previous
    provider ownership intact. Use captured or disabled senders.
-2. Follow the [answer inventory and rollback rules](collection-and-queue-upgrade.md#rollout-and-rollback)
-   and the [private reply upgrade procedure](yotpo-overlap.md#upgrade-and-recovery). Preserve
+2. Follow the [answer inventory and rollback rules](notes/collection-and-queue-upgrade.md#rollout-and-rollback)
+   and the [private reply upgrade procedure](notes/yotpo-overlap.md#upgrade-and-recovery). Preserve
    evidence for previously rejected exports and unknown historical permissions.
 3. Use the authorized migration owner to run the existing runner in order through 0076.
    Apply the matching [application grants](../scripts/grant-app-role.sql) only after the final
    migration. Check the restricted runtime role, including the reply and collection commands
-   and private reply permissions. Follow the [checkout upgrade](checkout-measurement.md). Verify readiness and both public read paths before resuming.
+   and private reply permissions. Follow the [checkout upgrade](notes/checkout-measurement.md). Verify readiness and both public read paths before resuming.
 4. Upgrade workers, API, hosted pages and Studio together. On failure keep affected paths paused.
-   Keep [separate approval for later media](later-media.md) active on all moderation writers.
+   Keep [separate approval for later media](notes/later-media.md) active on all moderation writers.
    Earlier readers may disclose protected answers and earlier writers may ignore reply restrictions.
    Keep the ledger and use a compatible forward correction. Reversing [writer ownership](#rollback)
    is a separate operation. A clean local replay alone cannot qualify a populated production upgrade.
@@ -594,7 +594,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
    `widgets.metafieldSyncEnabled = false` by exporting it again. Keep external providers
    disconnected during rehearsal. The rating switch does not pause other worker operations.
 2. Export reviews from the previous vendor. Record independent source totals by product, visibility and star rating before relying on the file. For Yotpo, collect Q&A separately and plan a final overlapping export at least 24 hours after the last source submission. For Judge.me, split exports at the 100,000-review file limit. For Okendo, compare attributes, incentives, variants and video separately.
-   [Compare both Yotpo exports](yotpo-overlap.md) and investigate changed records and explicit removal labels. An omitted review alone cannot establish deletion.
+   [Compare both Yotpo exports](notes/yotpo-overlap.md) and investigate changed records and explicit removal labels. An omitted review alone cannot establish deletion.
 3. In Catalog & feeds → Import, check the preview against those totals. Resolve missing publication flags, private reply visibility, unreadable records, dates and omitted disclosures before sending data. The preview is advisory. It cannot validate product matches, tombstones, remote media or prior imports. Log aggregate discrepancies only.
    Select **Check against store** and save the row report. Compare all parts against the independent source total. A repeated item across parts can merge at import. Resolve ambiguous product IDs and validate variant mappings first. [Eligible rating-only rows](reviews-integration.md#import-safeguards) contribute published stars without invented review text. Check text feeds separately. Stop if any discrepancy is unexplained.
 4. Import at `/v1/admin/imports`.

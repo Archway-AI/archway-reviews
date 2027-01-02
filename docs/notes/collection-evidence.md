@@ -1,12 +1,12 @@
 # Review request and hosted form evidence
 
-Local run on 25 December 2026, based on `402ddd3`. All destinations were synthetic. The release gates in [Reviews parity](reviews-parity.md) still apply.
+Local run on 25 December 2026, based on `402ddd3`. All destinations were synthetic. The release gates in [Reviews parity](../reviews-parity.md) still apply.
 
 ## Changing an active sequence
 
 An accepted email can start a reminder only when the sending policy planned one and the current policy still permits it. The new row records the current settings version and wait. Pausing email or SMS, switching off SMS or reducing the reminder cap before provider acknowledgement can prevent the next step. A later increase cannot add a reminder to a first text that had none planned. The email sender receipt and workflow checkpoint both record the planned successor. A recovered email must name the exact next step. Older incomplete email or SMS receipts and SMS idempotency rows without evidence of a planned reminder skip that follow-up. Terminal SMS workflows clear the stored phone. This does not change existing queued dates or recall accepted deliveries.
 
-The [sequence tests](../test/service/request-sequence.test.ts) use synthetic mail and SMS capture on both host settings. They cover updated templates, delayed receipts, duplicate opt-outs, a restored older dispatch result and an unaffected store. Run with `REVIEWS_SEQUENCE_BENCH=1` to measure three delivery batches and 101 idempotent profile retries per host. Provider delivery and mobile carrier behavior remain unverified.
+The [sequence tests](../../test/service/request-sequence.test.ts) use synthetic mail and SMS capture on both host settings. They cover updated templates, delayed receipts, duplicate opt-outs, a restored older dispatch result and an unaffected store. Run with `REVIEWS_SEQUENCE_BENCH=1` to measure three delivery batches and 101 idempotent profile retries per host. Provider delivery and mobile carrier behavior remain unverified.
 
 ## What the tests establish
 
@@ -204,7 +204,7 @@ The query-count check guards against per-line queries. It includes transaction c
 
 ## When review acceptance races dispatch
 
-The [early receipt fixture](../test/service/request-early-receipt.test.ts) pauses the synthetic sender before transport and again after the provider begins accepting a request. It covers both Shopify and Commerce. There is no live account or delivery claim in these checks.
+The [early receipt fixture](../../test/service/request-early-receipt.test.ts) pauses the synthetic sender before transport and again after the provider begins accepting a request. It covers both Shopify and Commerce. There is no live account or delivery claim in these checks.
 
 - A signed-link acceptance on a claimed first request can stamp its earliest submission time while it stays scheduled. Only a confirmed sender result can advance that invitation. Refusal clears provisional attribution. Cancellation remains terminal even after the provider has accepted a message.
 - The final checks for email and SMS now consider a signed-link review of another eligible product on this order, including one outside the rendered product limit. A review from a different tenant or an erased review cannot satisfy this condition. Neither channel gains permission to send.
@@ -219,13 +219,13 @@ pnpm test --maxWorkers=1 --silent=false test/service/request-early-receipt.test.
 
 ## Split shipments and refunds
 
-The [signed webhook tests](../test/service/requests-and-host.test.ts) use synthetic Shopify and Archway Commerce shops, isolated PostgreSQL and an in-memory mail capture. A shipment used to set the delivery timestamp for the entire order. Even an explicit partial fulfillment could start the fallback timer if the order listed a shipment.
+The [signed webhook tests](../../test/service/requests-and-host.test.ts) use synthetic Shopify and Archway Commerce shops, isolated PostgreSQL and an in-memory mail capture. A shipment used to set the delivery timestamp for the entire order. Even an explicit partial fulfillment could start the fallback timer if the order listed a shipment.
 
 The receiver now compares one delivered shipment with every stored order line and quantity under the order lock. The line order can differ. A subset, a short quantity, duplicate IDs or an empty list cannot start a request. A delivery without a line list works only for one line of one unit. For compatibility with the two synthetic host formats, the parser assumes one unit when a fresh order or delivery line omits quantity. Older stored lines without a quantity cannot prove delivery. Neither can an invalid quantity, a missing line ID or an order whose parser discarded a line. A cancelled or voided shipment report cannot establish delivery. These checks rely on the host supplying the complete order and cannot detect lines omitted upstream without any indication.
 
-The [Shopify shell test](../test/api/shopify-shell-bridge.test.ts) and both direct host fixtures cover a partial fulfillment that adds a second product and withdraws marketing consent. The service records those changes before the next delivery. A fulfillment snapshot cannot restore consent on a previously declined order. An event with no line list leaves the previous lines intact. If a supplied list has no usable lines, the service preserves existing display items and invalidates shipment coverage.
+The [Shopify shell test](../../test/api/shopify-shell-bridge.test.ts) and both direct host fixtures cover a partial fulfillment that adds a second product and withdraws marketing consent. The service records those changes before the next delivery. A fulfillment snapshot cannot restore consent on a previously declined order. An event with no line list leaves the previous lines intact. If a supplied list has no usable lines, the service preserves existing display items and invalidates shipment coverage.
 
-The [consent replay fixture](../test/support/fulfillment-consent.ts) sends the same signed scenarios through both direct hosts and the Shopify shell. A matching fulfillment that omits email or SMS consent keeps that channel’s previous value. An SMS withdrawal before, during or after scheduling clears the saved phone and leaves email eligibility unchanged. An email withdrawal does not disable a previously authorized text. A replacement customer receives neither channel’s permission from the previous recipient. These checks use the subscribed-only policy and synthetic destinations during allowed hours. They do not verify live host consent propagation.
+The [consent replay fixture](../../test/support/fulfillment-consent.ts) sends the same signed scenarios through both direct hosts and the Shopify shell. A matching fulfillment that omits email or SMS consent keeps that channel’s previous value. An SMS withdrawal before, during or after scheduling clears the saved phone and leaves email eligibility unchanged. An email withdrawal does not disable a previously authorized text. A replacement customer receives neither channel’s permission from the previous recipient. These checks use the subscribed-only policy and synthetic destinations during allowed hours. They do not verify live host consent propagation.
 
 The service does not add separate shipment notifications together. It waits for a single matching delivery or an order with `fulfillment_status` set to `fulfilled` on `orders/fulfilled`. An array of shipments alone no longer starts the fallback timer. This can delay or prevent a request if the host omits full status. An explicit cancellation or void still stops collection. In these tests the first matching delivery starts a seven-day timer, and full fulfillment starts a fourteen-day fallback. Replays of the same shipment leave the original schedule intact.
 

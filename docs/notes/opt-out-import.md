@@ -76,7 +76,7 @@ already started delivery. There is no bulk undo or opt-in operation here.
 Retain suppressions through rollback and reconcile with the restored sender
 before resuming. Verify the pending invitation queue, order ownership,
 outstanding offers and single-sender handoff separately using the
-[pilot runbook](pilot-cutover-runbook.md).
+[pilot runbook](../pilot-cutover-runbook.md).
 
 ## Local verification
 

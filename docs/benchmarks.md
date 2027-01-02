@@ -134,7 +134,7 @@ To rebuild the module you need Rust 1.95.0 with the `wasm32-unknown-unknown` tar
 
 `tools/reviews-ratings` is a native Rust command-line tool, not WebAssembly. It compares rating
 export files during a migration and explains a difference in one product's star buckets.
-[docs/rating-files.md](rating-files.md) shows how to use it. CI runs its tests with:
+[docs/rating-files.md](notes/rating-files.md) shows how to use it. CI runs its tests with:
 
 ```sh
 cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml
@@ -193,5 +193,5 @@ These scripts measure narrower paths. Each one prints its own environment with i
 - `scripts/fit-evidence-benchmark.ts` times the fit evidence extractor without PostgreSQL.
 
 Reported: [docs/migration-rehearsal.md](migration-rehearsal.md) and
-[docs/reviews-resumption.md](reviews-resumption.md) record earlier import rehearsals of 100,001
+[docs/reviews-resumption.md](notes/reviews-resumption.md) record earlier import rehearsals of 100,001
 synthetic reviews per vendor and inbox latency comparisons, each with its revision and machine.

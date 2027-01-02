@@ -17,7 +17,7 @@ Manual product sync is separate. In a live store it can replace a Shopify metafi
 
 ## Upgrade and recovery
 
-Apply [migration 0067](../migrations/0067_shop_intake_recent.sql) before enabling the endpoint, following the existing migration gate. For a large table, have the database owner review capacity and schedule the following exact prebuild outside a transaction on the approved target.
+Apply [migration 0067](../../migrations/0067_shop_intake_recent.sql) before enabling the endpoint, following the existing migration gate. For a large table, have the database owner review capacity and schedule the following exact prebuild outside a transaction on the approved target.
 
 ```sql
 create index concurrently shop_intake_recent

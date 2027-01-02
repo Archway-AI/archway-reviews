@@ -1,16 +1,16 @@
 # Inbox latency and request outcomes
 
-These are local synthetic results from 26 December 2026. Keep pilot, production and live comparison gates open. See the [earlier six-to-three statement change](reviews-resumption.md#verification-on-26-december-2026) and [comparison register](reviews-parity.md).
+These are local synthetic results from 26 December 2026. Keep pilot, production and live comparison gates open. See the [earlier six-to-three statement change](reviews-resumption.md#verification-on-26-december-2026) and [comparison register](../reviews-parity.md).
 
 ## Inbox
 
 `ae2bc66` changes the search and rating paths. Counting already requires the effective revision. PostgreSQL materializes matching IDs and timestamps for the count and ordered slice in one statement. Only the bounded page of IDs crosses the connection. The remaining statements load those reviews and flags under the same repeatable-read snapshot. The default list still avoids revisions in its count. Publication of a replacement revision between selection and hydration affects the next read.
 
-On 10,000 reviews with 8,500 effective decisions, the production role visited 8,500 revision rows to count and 8,525 to load a 25-row filtered page before the change. Afterward it visited 8,500 and 25. The [plan test](../test/store/decided-reviews-perf.test.ts) checks both terms, result equality and the empty page beyond the last result. The [race test](../test/service/r1-decided-flags-and-qa-all.test.ts) publishes an edit on a separate connection. Blanket membership and alternate decision counts failed the dense-store scan check or increased median time despite fewer buffer hits. They are excluded.
+On 10,000 reviews with 8,500 effective decisions, the production role visited 8,500 revision rows to count and 8,525 to load a 25-row filtered page before the change. Afterward it visited 8,500 and 25. The [plan test](../../test/store/decided-reviews-perf.test.ts) checks both terms, result equality and the empty page beyond the last result. The [race test](../../test/service/r1-decided-flags-and-qa-all.test.ts) publishes an edit on a separate connection. Blanket membership and alternate decision counts failed the dense-store scan check or increased median time despite fewer buffer hits. They are excluded.
 
 ### Mixed reads and edits
 
-The [harness](../test/store/inbox-mixed.test.ts) compares against `278f790b7e65b95eabeb02c6fcd73d33d9fed8a6`. It imports code from a trusted checkout. Use a disposable local PostgreSQL 18 instance and the workspace's frozen dependencies.
+The [harness](../../test/store/inbox-mixed.test.ts) compares against `278f790b7e65b95eabeb02c6fcd73d33d9fed8a6`. It imports code from a trusted checkout. Use a disposable local PostgreSQL 18 instance and the workspace's frozen dependencies.
 
 ```sh
 unset TEST_DATABASE_URL
@@ -38,7 +38,7 @@ The fixture observed 216.14 seconds for the paired batches, 3.74 seconds of Node
 
 ### Scheduled arrivals with bounded admission
 
-The [scheduled test](../test/store/inbox-arrivals.test.ts) compares the original six page statements at `402ddd3b` with three at `f58440b8`. Use clean trusted checkouts, matching frozen dependencies and disposable PostgreSQL 18. This separate run used Node 24.24.0 on the Mini. Host load varied from 4.48 to 19.68 at block end.
+The [scheduled test](../../test/store/inbox-arrivals.test.ts) compares the original six page statements at `402ddd3b` with three at `f58440b8`. Use clean trusted checkouts, matching frozen dependencies and disposable PostgreSQL 18. This separate run used Node 24.24.0 on the Mini. Host load varied from 4.48 to 19.68 at block end.
 
 ```sh
 env -u TEST_DATABASE_URL REVIEWS_INBOX_BASELINE=/path/to/trusted/402ddd3 \
@@ -66,7 +66,7 @@ The 24 blocks used 2.63 seconds of Node CPU and peaked at 202,576 KiB process RS
 
 ### Check repeated scheduled runs
 
-Save the complete standard output of each successful mode 1 run in a separate private file. Include `--no-color` in the Vitest command. Check the exit status and signed revisions separately. The [arrival report](../scripts/inbox-arrivals.ts) validates the recorded measurements. It cannot attest the process that produced a log.
+Save the complete standard output of each successful mode 1 run in a separate private file. Include `--no-color` in the Vitest command. Check the exit status and signed revisions separately. The [arrival report](../../scripts/inbox-arrivals.ts) validates the recorded measurements. It cannot attest the process that produced a log.
 
 ```sh
 node scripts/inbox-arrivals.ts run-1.log run-2.log run-3.log
@@ -82,7 +82,7 @@ On December 27 the Mini ran `e16c408f` against `402ddd3b`. At 80 arrivals per se
 
 ### Recheck the six-to-three statement change
 
-The separate [first-page test](../test/store/inbox-benchmark.test.ts) compared the original integration revision `402ddd3` to `e704f0e` during the combined PostgreSQL run. Each case has 125 paired observations. Run the analyzer against the unabridged Vitest log. It checks contiguous pair numbers and statement counts, then attributes the actual nearest-rank p99 request. It does not add independently sorted percentiles.
+The separate [first-page test](../../test/store/inbox-benchmark.test.ts) compared the original integration revision `402ddd3` to `e704f0e` during the combined PostgreSQL run. Each case has 125 paired observations. Run the analyzer against the unabridged Vitest log. It checks contiguous pair numbers and statement counts, then attributes the actual nearest-rank p99 request. It does not add independently sorted percentiles.
 
 ```sh
 unset TEST_DATABASE_URL
@@ -132,7 +132,7 @@ Keep the statement reduction and the smaller revision scan. The 40k concurrent 1
 
 ## Request reporting
 
-[Analytics](../apps/admin/src/studio/views/AnalyticsView.tsx) shows two order cohorts and a product breakdown. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. The schedule and outcomes exports each have one aggregate row. Each export includes the interval and the counts from its table. No names, addresses, search terms, order IDs or free text are exported.
+[Analytics](../../apps/admin/src/studio/views/AnalyticsView.tsx) shows two order cohorts and a product breakdown. The selected period starts at midnight UTC on the first included date and ends at the measurement instant. All time has no lower bound. The schedule and outcomes exports each have one aggregate row. Each export includes the interval and the counts from its table. No names, addresses, search terms, order IDs or free text are exported.
 
 - **Request schedule** follows the first due time. It excludes undated rows and reminders. Sent, skipped, failed and unconfirmed partition the due orders. Late sends are also in sent. Skipped reflects a recorded exclusion and can include a cancellation that raced delivery.
 - **Request outcomes** follows the first accepted send. A provisional timestamp alone does not qualify. First sends and both sent reminders contribute at most one report of each event per order. Events before their own send or after the cutoff are excluded. Reports may be missing or overlap. One failed attempt and one delivery can belong to the same order.
@@ -140,11 +140,11 @@ Keep the statement reduction and the smaller revision scan. The 40k concurrent 1
 
 **Products reviewed after a request** ranks up to five exact product IDs from submitted orders in the first-send cohort. It includes a product only when a non-erased review from a signed request link was submitted between the first send and the measurement instant. It excludes sampling and imported reviews. Each row counts distinct orders for that product. Publication is the number and share of those orders with a currently published review for the product. One order can appear under several products. Keep the overall order counts separate.
 
-Ties use byte order on the original IDs. The CSV prefixes the key with `product:` so spreadsheet software treats numeric IDs and leading minus signs as text. Only [supported product keys](../src/domain/safe-key.ts) appear in the breakdown. The table and export are absent when there are no eligible products or the server omits the field.
+Ties use byte order on the original IDs. The CSV prefixes the key with `product:` so spreadsheet software treats numeric IDs and leading minus signs as text. Only [supported product keys](../../src/domain/safe-key.ts) appear in the breakdown. The table and export are absent when there are no eligible products or the server omits the field.
 
 A scheduled line can change before dispatch. A buyer can review items beyond the message preview. The order history does not establish which product invitations were sent, how many were opened or whether an email or SMS caused a submission.
 
-The [service](../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
+The [service](../../src/service/analytics.ts) reads a single read-only tenant snapshot. A [regression](../../test/service/analytics.test.ts) prevents pending send claims, impossible timestamps, reminder duplication and unrelated tenants from changing the denominator. A response from an older server can omit the new sections. The Studio client rejects invalid counts or a mismatched date range.
 
 ```sh
 unset TEST_DATABASE_URL
@@ -152,7 +152,7 @@ REVIEWS_COHORT_PROFILE=1 pnpm test --maxWorkers=1 --silent=false \
   test/store/request-cohort.test.ts test/service/analytics.test.ts
 ```
 
-The [benchmark](../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. These measurements predate product rows. Run the same command with `REVIEWS_COHORT_PROFILE=products` for a second workload with 1,251 product IDs and half the reviews on one ID. The plan runs separately after the timed requests. Product invitation rates, variant, channel and locale drilldowns and full provider reconciliation remain open.
+The [benchmark](../../test/store/request-cohort.test.ts) uses 10,000 first sends, 8,333 reminder records, 6,667 distinct responding orders and 2,500 published signed-link reviews. It measures one application connection, including transaction setup and commit. After one warmup, 100 samples gave 174.93 / 273.11 / 291.52 ms. Five analytics statements exclude connection control and the service's installation check. These measurements predate product rows. Run the same command with `REVIEWS_COHORT_PROFILE=products` for a second workload with 1,251 product IDs and half the reviews on one ID. The plan runs separately after the timed requests. Product invitation rates, variant, channel and locale drilldowns and full provider reconciliation remain open.
 
 ## Empty pages after a deep offset
 

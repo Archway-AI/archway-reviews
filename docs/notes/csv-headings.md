@@ -1,6 +1,6 @@
 # Spanish column names for review imports
 
-Choose the original provider in Studio. Use a comma-separated UTF-8 file. Keep the original export and check its review counts, visibility, disclosures and reply permissions before importing. The [mapping](../src/domain/csv-headings.ts) covers a synthetic Spanish template. Real vendor export generations, installed stores and independent native-language review remain unverified.
+Choose the original provider in Studio. Use a comma-separated UTF-8 file. Keep the original export and check its review counts, visibility, disclosures and reply permissions before importing. The [mapping](../../src/domain/csv-headings.ts) covers a synthetic Spanish template. Real vendor export generations, installed stores and independent native-language review remain unverified.
 
 | Spanish heading         | Yotpo                 | Judge.me        | Okendo           |
 | ----------------------- | --------------------- | --------------- | ---------------- |

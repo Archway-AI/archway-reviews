@@ -24,7 +24,7 @@ for run in 1 2 3; do
 done
 ```
 
-The [browser check](../packages/reviews-widgets/scripts/verify-media-recovery.mjs) loads the shipped script with a local theme dictionary. It intercepts every request and serves two synthetic reviews one at a time. Each keyboard path requires exactly four reads for initial load, sorting, filtering and clearing. The final query must match the sorted query before filtering. Every subsequent pair of actions requires two reads.
+The [browser check](../../packages/reviews-widgets/scripts/verify-media-recovery.mjs) loads the shipped script with a local theme dictionary. It intercepts every request and serves two synthetic reviews one at a time. Each keyboard path requires exactly four reads for initial load, sorting, filtering and clearing. The final query must match the sorted query before filtering. Every subsequent pair of actions requires two reads.
 
 ## Local timings in milliseconds
 
@@ -47,7 +47,7 @@ The product and all-reviews summaries, cards, rating filter chips, badges and fl
 
 Shopify supplies these strings through the existing app embed. On a headless page, merge `widgetTrustLabels(locale)` into the `data-archway-i18n` JSON before initializing the elements. Apply any merchant overrides last. The standalone `renderRatingHistogramHtml(summary, locale)` accepts the same optional locale. Hosts that omit the dictionary still get English defaults.
 
-The locale check compares the headless dictionary, the page dictionary and the original theme phrases across 20 files. [The layout check](../packages/reviews-widgets/scripts/verify-sort-layout.mjs) renders the translated breakdown, accessible star label and five rows at 320 px with large type. A French regression exercises a one-star selection, removal, card, floating tab and badge. Review-writing prompts and adjectives, loading announcements and decimal formatting are outside this change.
+The locale check compares the headless dictionary, the page dictionary and the original theme phrases across 20 files. [The layout check](../../packages/reviews-widgets/scripts/verify-sort-layout.mjs) renders the translated breakdown, accessible star label and five rows at 320 px with large type. A French regression exercises a one-star selection, removal, card, floating tab and badge. Review-writing prompts and adjectives, loading announcements and decimal formatting are outside this change.
 
 ```sh
 repo-run pnpm exec vitest run --maxWorkers=2 packages/reviews-widgets/test \

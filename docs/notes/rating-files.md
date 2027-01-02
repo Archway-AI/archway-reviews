@@ -4,7 +4,7 @@ Use the Rust command for large offline comparisons on an operator machine with a
 
 1. Freeze the cutoff and record the store, host, source account, selection and time for every export. Store each receipt with its original file inside that store's access boundary. The files contain no tenant or cutoff proof. A mistaken combination can produce a plausible match.
 2. Prepare a separate catalog of expected subjects for the selection. Derive it from the authorized inventory independently of both snapshots. Include groups, the store and products with zero reviews when those subjects belong to the selection. Do not silently replace missing observations with zero counts.
-3. Export each side as nonempty JSON arrays of [five-bucket records](reviews-integration.md#compare-independent-ratings). Use exactly `scope`, `id` and `stars`. Scope is `product`, `group` or `store`. Use 1–128 ASCII letters, digits or characters from `_:./-` for the ID. The five nonnegative safe integer counts run from one star to five. Each scope and ID may appear only once per side. Partition by subject. Splitting the same subject across pages is an error.
+3. Export each side as nonempty JSON arrays of [five-bucket records](../reviews-integration.md#compare-independent-ratings). Use exactly `scope`, `id` and `stars`. Scope is `product`, `group` or `store`. Use 1–128 ASCII letters, digits or characters from `_:./-` for the ID. The five nonnegative safe integer counts run from one star to five. Each scope and ID may appear only once per side. Partition by subject. Splitting the same subject across pages is an error.
 4. Supply a nonempty inventory array containing only scope and ID per record. For example, this selection has two subjects.
 
 ```json
@@ -60,7 +60,7 @@ On 26 December 2026 the shared 12-core Apple M6 ran Node 24.24.0 and Rust 1.95.0
 | 100,001 sparse    | 295.6 / 175.3 | 395.9 / 228.8 | 423.3 / 287.1 | 464.0 / 913.9 | 280.0 / 147.2 | 234.4 / 43.8 |
 | 100,001 inventory | 315.3 / 205.0 | 400.6 / 267.9 | 465.7 / 306.1 | 490.5 / 322.3 | 395.3 / 189.5 | 268.5 / 49.8 |
 
-All 1,236 invocations including warm-ups matched the expected results. Rust finished first in 598 of 606 measured pairs. One sparse run took 914 ms. Sampled one-minute host load ranged from 17 to 40. With only 101 observations p99 is the second-slowest observation. Recheck on the target machine before setting a deadline. These measurements cover standalone commands only. The [earlier child process experiment](migration-rehearsal.md) found an extra encoding and process startup cost for data already in Node.
+All 1,236 invocations including warm-ups matched the expected results. Rust finished first in 598 of 606 measured pairs. One sparse run took 914 ms. Sampled one-minute host load ranged from 17 to 40. With only 101 observations p99 is the second-slowest observation. Recheck on the target machine before setting a deadline. These measurements cover standalone commands only. The [earlier child process experiment](../migration-rehearsal.md) found an extra encoding and process startup cost for data already in Node.
 
 ## Bind the files to an approved migration
 
@@ -111,7 +111,7 @@ The initial trial on a shared Apple M6 on December 26, 2026 used the release bin
 
 ## Check the native result independently
 
-Run `cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml`. The [executable test](../tools/reviews-ratings/tests/partitions.rs) places the same ID in product, group and store scopes. Seven nonempty subsets on each of three sides give 343 combinations. It reverses candidate page order, checks the observed union and missing and unexpected subjects, and changes all five store buckets without changing the total or mean. Every run checks the exit status and the complete parsed report. This test exercises unpinned pages. The differential CLI tests cover receipt validation.
+Run `cargo test --locked --release --manifest-path tools/reviews-ratings/Cargo.toml`. The [executable test](../../tools/reviews-ratings/tests/partitions.rs) places the same ID in product, group and store scopes. Seven nonempty subsets on each of three sides give 343 combinations. It reverses candidate page order, checks the observed union and missing and unexpected subjects, and changes all five store buckets without changing the total or mean. Every run checks the exit status and the complete parsed report. This test exercises unpinned pages. The differential CLI tests cover receipt validation.
 
 ## Catalog memory and page order
 
@@ -147,7 +147,7 @@ A separate 21-pair comparison against Rust at `895d466b` covered six unpinned ca
 
 ## Reject ambiguous pages in a single Rust pass
 
-On 26 December 2026 the previous command at `1a6130a3` accepted two different star arrays in a single approved row when the last array matched. The [regression](../test/domain/rating-files.test.ts) pins the ambiguous file itself and requires exit 2 with no report. The Rust reader at `7fb33b62` decodes each field once and refuses repeats. Node also checks the count of fields in the original JSON against the required flat schema. Use the corrected Node command as the fallback if the native binary is unavailable. Keep a rejection blocked across both commands.
+On 26 December 2026 the previous command at `1a6130a3` accepted two different star arrays in a single approved row when the last array matched. The [regression](../../test/domain/rating-files.test.ts) pins the ambiguous file itself and requires exit 2 with no report. The Rust reader at `7fb33b62` decodes each field once and refuses repeats. Node also checks the count of fields in the original JSON against the required flat schema. Use the corrected Node command as the fallback if the native binary is unavailable. Keep a rejection blocked across both commands.
 
 The Mini ran the same release benchmark against the two Rust builds, with Rust 1.95.0, 12 Apple M6 cores available, alternating order, two warm-ups and 21 timed pairs per case. Each process read local files, checked pins and wrote a complete byte-checked report. The six long-ID receipt scopes reuse synthetic subjects. Across their 126 pairs the median fell from 201.69 to 174.34 ms, p95 from 237.37 to 210.53 ms and p99 from 246.53 to 216.10 ms. Median CPU fell from 199.04 to 169.97 ms. Median peak RSS remained near 36 MiB. The new reader won 125 pairs. At seven subjects the median increased from 2.28 to 2.32 ms. The paged 300,000-subject median fell from 389.72 to 302.07 ms. These are shared-machine observations, excluding export collection, database work and approval time.
 

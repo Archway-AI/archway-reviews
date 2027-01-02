@@ -38,14 +38,14 @@ own column. Every format, Trustpilot included, then goes through the same record
 | [Review photos](#review-photos)                            | Requires a separate import            | Requires a separate import            | Requires a separate import            | Requires a separate import            | Requires a separate import            | [`import-pictures.ts`](../src/service/import-pictures.ts)                                                                               |
 | [Review videos](#review-videos)                            | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [`videoField`](../src/domain/csv-vendors.ts), [`videosNotImported`](../src/service/importers.ts)                                        |
 | [Custom attributes](#custom-attributes)                    | Preserved automatically               | Unsupported                           | Preserved automatically               | Unsupported                           | Unsupported                           | [`attributeField` and `recommendation`](../src/domain/csv-vendors.ts)                                                                   |
-| [Product Q&A](#product-qa)                                 | Requires a separate import            | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [`yotpo-qa.ts`](../src/domain/yotpo-qa.ts), [Yotpo Q&A guide](yotpo-qa.md)                                                              |
-| [Email and SMS opt-outs](#opt-outs)                        | Requires a separate import            | Requires a separate import            | Requires a separate import            | Unsupported                           | Unsupported                           | [Opt-out import guide](opt-out-import.md)                                                                                               |
+| [Product Q&A](#product-qa)                                 | Requires a separate import            | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [`yotpo-qa.ts`](../src/domain/yotpo-qa.ts), [Yotpo Q&A guide](notes/yotpo-qa.md)                                                        |
+| [Email and SMS opt-outs](#opt-outs)                        | Requires a separate import            | Requires a separate import            | Requires a separate import            | Unsupported                           | Unsupported                           | [Opt-out import guide](notes/opt-out-import.md)                                                                                         |
 | [Status changes in a later export](#overlap)               | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | [`remoderation_item` in `importers.ts`](../src/service/importers.ts)                                                                    |
 | [Text, rating and reply edits in a later export](#overlap) | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | [`exportRevisionDiff` in `importers.ts`](../src/service/importers.ts), [migration guide step 7](migration-guide.md#7-reconcile-ratings) |
-| [Tags](#tags)                                              | Available for reconciliation only     | Available for reconciliation only     | Available for reconciliation only     | Unsupported                           | Unsupported                           | [Ledger guide, private follow-up tags](reconcile-review-ledger.md#private-follow-up-tags)                                               |
+| [Tags](#tags)                                              | Available for reconciliation only     | Available for reconciliation only     | Available for reconciliation only     | Unsupported                           | Unsupported                           | [Ledger guide, private follow-up tags](notes/reconcile-review-ledger.md#private-follow-up-tags)                                         |
 | [Helpful votes](#votes)                                    | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [`NormalizedImportRow`](../src/domain/csv-vendors.ts)                                                                                   |
-| [Incentive disclosures](#incentives)                       | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | [`hasImportDisclosure` and `importHolds`](../src/domain/csv-vendors.ts), [CSV headings guide](csv-headings.md)                          |
-| [Incentive history](#incentives)                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [CSV headings guide](csv-headings.md#review-affiliations-and-incentives-before-import)                                                  |
+| [Incentive disclosures](#incentives)                       | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | Preserved after merchant confirmation | [`hasImportDisclosure` and `importHolds`](../src/domain/csv-vendors.ts), [CSV headings guide](notes/csv-headings.md)                    |
+| [Incentive history](#incentives)                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | Unsupported                           | [CSV headings guide](notes/csv-headings.md#review-affiliations-and-incentives-before-import)                                            |
 
 ## Field notes
 
@@ -150,14 +150,14 @@ copies them. Secondary and Trustpilot readers do not read a video column.
 
 Yotpo questions and answers go through `POST /v1/admin/qa/imports/yotpo/preview` and then
 `/apply`, one product per request. New questions import as pending and their answers as hidden. A
-moderator publishes each question and then each answer. See the [Yotpo Q&A guide](yotpo-qa.md).
+moderator publishes each question and then each answer. See the [Yotpo Q&A guide](notes/yotpo-qa.md).
 There is no Q&A importer for the other eight formats.
 
 ### Opt-outs
 
 `POST /v1/admin/imports/opt-outs` takes explicit, dated email and SMS opt-outs with `vendor` set
 to `yotpo`, `judgeme` or `okendo`. You convert the vendor's export to the endpoint's row shape
-first. See the [opt-out import guide](opt-out-import.md).
+first. See the [opt-out import guide](notes/opt-out-import.md).
 
 ### Overlap
 
@@ -180,7 +180,7 @@ A later export that overlaps an earlier import matches rows to the reviews alrea
 No importer creates tags. For Yotpo, Judge.me and Okendo, you can add an
 `archway_private_tags_json` column to a working copy of the export. The ledger verifier then
 compares those tags with the stored tags. See
-[private follow-up tags](reconcile-review-ledger.md#private-follow-up-tags).
+[private follow-up tags](notes/reconcile-review-ledger.md#private-follow-up-tags).
 
 ### Votes
 

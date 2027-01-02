@@ -2,9 +2,9 @@
 
 A human must review and send every reply. Generating a draft never saves or sends one. An operator can start a fresh draft after reloading the current review.
 
-The [service](../src/service/qa-and-ai.ts) checks that the tenant is active and that a decided review is eligible. The provider receives the review ID, revision, rating, an optional primary language hint, and redacted title and body. The moderation decision and reason stay inside Reviews. The provider runs once, outside the database transaction.
+The [service](../../src/service/qa-and-ai.ts) checks that the tenant is active and that a decided review is eligible. The provider receives the review ID, revision, rating, an optional primary language hint, and redacted title and body. The moderation decision and reason stay inside Reviews. The provider runs once, outside the database transaction.
 
-If a budget limiter is configured, Reviews checks the source again after admission and before calling the provider. Before returning the draft, Reviews reads the [effective decision](../src/store/qa-and-ai.ts) again under the same tenant. A new revision or a different decision on the same revision invalidates the draft. An erased review, an inactive or reinstalled store, or a personal information restriction also prevents a result. A pending edit does not replace the decided source. A budget reservation still counts if the source changes while admission is pending. No model call runs for a source already erased at the admission recheck.
+If a budget limiter is configured, Reviews checks the source again after admission and before calling the provider. Before returning the draft, Reviews reads the [effective decision](../../src/store/qa-and-ai.ts) again under the same tenant. A new revision or a different decision on the same revision invalidates the draft. An erased review, an inactive or reinstalled store, or a personal information restriction also prevents a result. A pending edit does not replace the decided source. A budget reservation still counts if the source changes while admission is pending. No model call runs for a source already erased at the admission recheck.
 
 The final check covers changes visible at the last database read. It cannot cancel information already sent to a provider, prevent subsequent changes, or substantiate a generated refund, replacement or shipment claim. A merchant must check those claims separately.
 
@@ -34,7 +34,7 @@ A moderator can still insert templates that pass the current checks. A lead can 
 
 ## Reproduce with PostgreSQL 18
 
-Run the [service tests](../test/service/qa-and-ai.test.ts) with the repository's disposable database harness and a local provider.
+Run the [service tests](../../test/service/qa-and-ai.test.ts) with the repository's disposable database harness and a local provider.
 
 ```sh
 REVIEWS_DRAFT_BENCH=1 REVIEWS_REPLY_BENCH=1 pnpm test --maxWorkers=1 --silent=false \

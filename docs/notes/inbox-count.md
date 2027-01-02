@@ -2,9 +2,9 @@
 
 An unfiltered page must exclude a decided review with no effective review decision. That includes some imports and histories in which all decisions were reverted. Multiple decisions on one review must still count once. Pending edits and their ratings stay out of the page.
 
-The [unfiltered count](../src/store/decided-reviews.ts) reads the tenant’s review-scope decisions and subtracts each exact pair of review ID and reverted decision ID. PostgreSQL intersects the surviving review IDs with the tenant’s published, rejected and unpublished reviews. This counts each review once even after repeated changes. Page selection, the decided revision check, byte limits, filtered counts, role, snapshot isolation, three page statements and pool bounds stay the same.
+The [unfiltered count](../../src/store/decided-reviews.ts) reads the tenant’s review-scope decisions and subtracts each exact pair of review ID and reverted decision ID. PostgreSQL intersects the surviving review IDs with the tenant’s published, rejected and unpublished reviews. This counts each review once even after repeated changes. Page selection, the decided revision check, byte limits, filtered counts, role, snapshot isolation, three page statements and pool bounds stay the same.
 
-The lowest review ID in the tenant gives PostgreSQL a starting point in the partial decision index. Looking for the lowest and highest _decided_ IDs made the trial walk a pending-only store twice. The [regressions](../test/store/decided-reviews-perf.test.ts) cover that case, both tenant sizes below, empty results, reversals recorded against another review and a historical review whose only decision was undone.
+The lowest review ID in the tenant gives PostgreSQL a starting point in the partial decision index. Looking for the lowest and highest _decided_ IDs made the trial walk a pending-only store twice. The [regressions](../../test/store/decided-reviews-perf.test.ts) cover that case, both tenant sizes below, empty results, reversals recorded against another review and a historical review whose only decision was undone.
 
 ## Benchmark inputs
 
@@ -40,7 +40,7 @@ The new plans replaced thousands of individual lookups with two scans of decisio
 
 ### Scheduled reads and concurrent editing
 
-The [arrival test](../test/store/inbox-arrivals.test.ts) on the same revisions and Node 24.24.0 admitted all 2,160 scheduled reads across four alternating rounds per rate. Both versions returned identical pages. Four shared connections served at most four outstanding reads per store. Each cell compares 120 requests per side, in milliseconds from the scheduled time through commit. The second slowest request sets p99. The 40/s case added a 2 ms timer after each of three page statements.
+The [arrival test](../../test/store/inbox-arrivals.test.ts) on the same revisions and Node 24.24.0 admitted all 2,160 scheduled reads across four alternating rounds per rate. Both versions returned identical pages. Four shared connections served at most four outstanding reads per store. Each cell compares 120 requests per side, in milliseconds from the scheduled time through commit. The second slowest request sets p99. The 40/s case added a 2 ms timer after each of three page statements.
 
 | Offered reads/s | 10k first p99 | 10k offset 4,000 p99 | 40k first p50 / p95 / p99                     |
 | --------------- | ------------- | -------------------- | --------------------------------------------- |
@@ -50,7 +50,7 @@ The [arrival test](../test/store/inbox-arrivals.test.ts) on the same revisions a
 
 The actual 40k p99 observations at 80/s spent 64.88 and 27.03 ms respectively in the count. Pool waits were 0.07 and 0.01 ms. The test sampled no lock wait in 1,525 polls. One-minute load ranged from 3.08 to 4.01 at block boundaries. The harness used 1.66 seconds of Node CPU and reached 204,624 KiB peak RSS.
 
-The [mixed run](../test/store/inbox-mixed.test.ts) rotated six tasks through two readers while a third connection edited a private note. All 1,500 measured reads agreed across 125 paired rounds. All 256 edits including warmups incremented the version once. No lock wait appeared in 50 samples. For the 40k first page of 100 reviews, total p50 / p95 / p99 fell from 55.78 / 74.58 / 77.71 to 37.76 / 52.59 / 56.18 ms. The unchanged search query shared the pool. Its median rose from 23.94 to 25.08 ms while p99 fell from 66.57 to 50.90 ms.
+The [mixed run](../../test/store/inbox-mixed.test.ts) rotated six tasks through two readers while a third connection edited a private note. All 1,500 measured reads agreed across 125 paired rounds. All 256 edits including warmups incremented the version once. No lock wait appeared in 50 samples. For the 40k first page of 100 reviews, total p50 / p95 / p99 fell from 55.78 / 74.58 / 77.71 to 37.76 / 52.59 / 56.18 ms. The unchanged search query shared the pool. Its median rose from 23.94 to 25.08 ms while p99 fell from 66.57 to 50.90 ms.
 
 ### Limits and rollback
 
@@ -95,7 +95,7 @@ The mixed run used the count in `f697680c`. It rotated six reads over two connec
 
 Deep and rating p99 increased. The maximum on the 40k first page rose from 131.46 to 148.44 ms. Even unchanged queries can wait behind a different workload. The 40k count itself fell from 54.53 to 42.09 ms at the median. Keep pool and admission limits unchanged.
 
-Two [scheduled comparisons](../test/store/inbox-arrivals.test.ts) admitted all 4,320 slots. The second run used one worker with no other Reviews tests. Four connections served three tasks. Each side had 120 observations per task and rate, so p99 is the second slowest. The 40/s scenario adds a nominal 2 ms timer per page statement. It does not measure network latency. All nine p99 values fell on each run. The second run's deep-page p95 at 20/s rose from 28.56 to 30.69 ms. The first run overlapped another test, so treat the larger differences under load cautiously.
+Two [scheduled comparisons](../../test/store/inbox-arrivals.test.ts) admitted all 4,320 slots. The second run used one worker with no other Reviews tests. Four connections served three tasks. Each side had 120 observations per task and rate, so p99 is the second slowest. The 40/s scenario adds a nominal 2 ms timer per page statement. It does not measure network latency. All nine p99 values fell on each run. The second run's deep-page p95 at 20/s rose from 28.56 to 30.69 ms. The first run overlapped another test, so treat the larger differences under load cautiously.
 
 | 40k first page  | First run p99, previous → revised | Second run p99, previous → revised |
 | --------------- | --------------------------------- | ---------------------------------- |
@@ -103,7 +103,7 @@ Two [scheduled comparisons](../test/store/inbox-arrivals.test.ts) admitted all 4
 | 40/s with delay | 70.43 → 65.27                     | 99.73 → 51.81                      |
 | 80/s            | 119.55 → 63.04                    | 70.07 → 48.93                      |
 
-The [backend profile](../test/store/inbox-backend-profile.test.ts) at `ac3e819e` alternated four blocks of 30 reads per side, with a single PostgreSQL backend and a repeatable snapshot per store. The same process served all stores. CPU is cumulative in ms for each side. Resident size is the largest sample at block end in KiB and can include shared memory. The plan counts shared block hits plus reads for the count query. No measured plan wrote temporary blocks.
+The [backend profile](../../test/store/inbox-backend-profile.test.ts) at `ac3e819e` alternated four blocks of 30 reads per side, with a single PostgreSQL backend and a repeatable snapshot per store. The same process served all stores. CPU is cumulative in ms for each side. Resident size is the largest sample at block end in KiB and can include shared memory. The plan counts shared block hits plus reads for the count query. No measured plan wrote temporary blocks.
 
 | Reviews | Shared blocks     | PostgreSQL CPU | Node CPU    | Backend resident size, both |
 | ------- | ----------------- | -------------- | ----------- | --------------------------- |

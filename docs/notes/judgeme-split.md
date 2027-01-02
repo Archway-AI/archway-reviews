@@ -1,8 +1,8 @@
 # Judge.me split export rehearsal
 
-The [split rehearsal](../test/service/judgeme-split-rehearsal.test.ts) checks
+The [split rehearsal](../../test/service/judgeme-split-rehearsal.test.ts) checks
 a complete overlapping date in synthetic Judge.me files. It complements the
-[three-vendor rehearsal](migration-rehearsal.md) with Studio's CSV splitter,
+[three-vendor rehearsal](../migration-rehearsal.md) with Studio's CSV splitter,
 progress aggregation and typed admin client. Before previewing either file, the [submission window check](yotpo-overlap.md#check-dates-in-split-exports) must pair every overlapping ID at the same instant with no unexplained gap. The client calls the admin
 handler in memory as a synthetic lead. The importer and verification queries
 use the tenant-scoped application role on disposable PostgreSQL 18.
@@ -78,4 +78,4 @@ timezone conventions, browser behavior, installed host permissions or live
 cutover. Before switching a store, collect independent source counts by
 product, star and visibility, check the export's inclusive date boundaries,
 and resolve status changes with the merchant. Keep the
-[pilot release gates](pilot-cutover-runbook.md) in place.
+[pilot release gates](../pilot-cutover-runbook.md) in place.

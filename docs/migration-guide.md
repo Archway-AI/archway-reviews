@@ -44,14 +44,14 @@ these totals in step 7.
 - **Yotpo.** Export Q&A separately. Plan a final export at least 24 hours after the last review
   arrives in Yotpo. Compare two Yotpo exports with
   `node scripts/compare-review-exports.ts first.json first.csv final.json final.csv`. See
-  [docs/yotpo-overlap.md](yotpo-overlap.md) for the receipt format.
+  [docs/notes/yotpo-overlap.md](notes/yotpo-overlap.md) for the receipt format.
 - **Judge.me.** Split exports at the 100,000-review file limit. Let the split files overlap by one
-  full day. [docs/judgeme-split.md](judgeme-split.md) describes the date checks.
+  full day. [docs/notes/judgeme-split.md](notes/judgeme-split.md) describes the date checks.
 - **Okendo.** Check attributes, incentives, variants and video against the Okendo admin, because
   the CSV does not prove them.
 
 Studio also reads exports from PowerReviews, Loox, Junip, Klaviyo Reviews, REVIEWS.io and
-Trustpilot. If the export uses Spanish column names, see [docs/csv-headings.md](csv-headings.md).
+Trustpilot. If the export uses Spanish column names, see [docs/notes/csv-headings.md](notes/csv-headings.md).
 
 ## 2. Backfill historical Shopify orders
 
@@ -148,7 +148,7 @@ The import report counts them as `videosNotImported`. Move video separately.
 counts, then send it to `POST /v1/admin/qa/imports/yotpo/apply`. Each request covers one product,
 either as a JSON batch of up to 50 questions or as a `csv` field of up to 1,000 rows. The CSV needs
 `question_id`, `question_body` and `question_created_at` columns, plus answer columns such as
-`answer_id`, `answer_body` and `answer_created_at`. [docs/yotpo-qa.md](yotpo-qa.md) has the batch
+`answer_id`, `answer_body` and `answer_created_at`. [docs/notes/yotpo-qa.md](notes/yotpo-qa.md) has the batch
 format. Store answers show as the merchant. Shopper answers show without a verified-buyer badge.
 Archway Reviews has no Q&A importer for Judge.me or Okendo.
 
@@ -156,7 +156,7 @@ Archway Reviews has no Q&A importer for Judge.me or Okendo.
 either as JSON `rows` (up to 100 recipients) or as a `csv` field with the columns `channel`,
 `address` and `opted_out_at` (up to 5,000 rows). `vendor` is `yotpo`, `judgeme` or `okendo`. Send
 `"mode": "preview"` first. The response has a `planHash` and counts. Send the same batch with
-`"mode": "apply"` and that `planHash`. [docs/opt-out-import.md](opt-out-import.md) has the row
+`"mode": "apply"` and that `planHash`. [docs/notes/opt-out-import.md](notes/opt-out-import.md) has the row
 format.
 
 ## 7. Reconcile ratings
@@ -189,7 +189,7 @@ Check that every product shows the same stars in both systems before shoppers se
    return zero mismatches between stored ratings and published revisions.
 
 [docs/reviews-integration.md](reviews-integration.md#compare-independent-ratings) explains the
-export limits. [docs/rating-files.md](rating-files.md) compares split exports against a separately
+export limits. [docs/notes/rating-files.md](notes/rating-files.md) compares split exports against a separately
 counted catalog.
 
 ### Download the reconciliation files
@@ -295,7 +295,7 @@ Keep these files together with the totals from step 1.
 | `reviews-published.csv`         | **Export CSV**, or `GET /v1/admin/reviews?export=csv&state=published`.                                                                                                        | One line per review.                                                   |
 
 `node scripts/reconcile-ratings.ts` prints the rating differences. It does not write a file.
-[docs/reconcile-review-ledger.md](reconcile-review-ledger.md) describes the offline verifier that
+[docs/notes/reconcile-review-ledger.md](notes/reconcile-review-ledger.md) describes the offline verifier that
 compares completed import batches with the source files.
 
 ## 8. Swap the Shopify theme blocks
@@ -323,5 +323,5 @@ The [cutover runbook](pilot-cutover-runbook.md#rollback) lists every rollback st
   rollback for a live store.
 - [docs/migration-rehearsal.md](migration-rehearsal.md): a disposable rehearsal at 100,001 reviews
   per vendor.
-- [docs/reconcile-review-ledger.md](reconcile-review-ledger.md): offline batch, review and reply
+- [docs/notes/reconcile-review-ledger.md](notes/reconcile-review-ledger.md): offline batch, review and reply
   reconciliation.
