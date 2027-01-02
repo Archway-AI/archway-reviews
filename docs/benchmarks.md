@@ -1,22 +1,23 @@
 # Benchmarks
 
-Each number on this page has a label. **Measured** numbers come from a run on 1 January 2027 on a
-shared Linux build machine with 8 CPUs (`nproc`), Node.js v24.22.3 and PostgreSQL 18. Other jobs
-ran on the machine at the same time, with a one-minute load average between 5 and 9. **Reported**
-numbers come from another document, which the row links. Rerun the command to check a number on
-your own hardware.
+Each number on this page has a label. **Measured** numbers come from a run on 2 January 2027 on a
+shared Linux build machine with 8 CPUs (`nproc`), Node.js v24.22.3 and Rust 1.101.0. The one-minute
+load average was 1.7 during the runs. The one exception is the one-statement product page test. It
+was last measured on 1 January 2027 with PostgreSQL 18, because the 2 January machine has no
+PostgreSQL binaries. **Reported** numbers come from another document, which the row links. Rerun
+the command to check a number on your own hardware.
 
-| Number                                           | Value                                  | Label    | Command                                                          |
-| ------------------------------------------------ | -------------------------------------- | -------- | ---------------------------------------------------------------- |
-| Storefront script, gzip level 9                  | 24,504 bytes                           | Measured | `pnpm build:widgets --check`                                     |
-| Storefront script, default gzip                  | 24,563 bytes                           | Measured | `pnpm build:widgets --check`                                     |
-| Review forms chunk, gzip level 9                 | 13,258 bytes                           | Measured | `pnpm build:widgets --check`                                     |
-| SQL statements per warm, unfiltered product page | 1                                      | Measured | `pnpm exec vitest run test/store/product-rating-summary.test.ts` |
-| JPEG marker scan, 10 MiB mixed stream            | 35.3 ms Wasm, 50.3 ms scalar (medians) | Measured | `node tools/reviews-jpeg/benchmark.mjs 5`                        |
-| Tables with `FORCE ROW LEVEL SECURITY`           | 104 of 105                             | Measured | See [the contract gate](#row-level-security-contract-gate)       |
-| Root test suite                                  | 4,575 tests in 449 files               | Measured | `pnpm exec vitest list --json=<file>`                            |
-| Studio test suite                                | 1,292 tests in 92 files                | Measured | `cd apps/admin && pnpm exec vitest list --json=<file>`           |
-| Ratings comparison tool tests                    | 12 Rust tests                          | Counted  | `rg -c '#\[test\]' tools/reviews-ratings`                        |
+| Number                                           | Value                                  | Label    | Command                                                                |
+| ------------------------------------------------ | -------------------------------------- | -------- | ---------------------------------------------------------------------- |
+| Storefront script, gzip level 9                  | 24,504 bytes                           | Measured | `pnpm build:widgets --check`                                           |
+| Storefront script, default gzip                  | 24,563 bytes                           | Measured | `pnpm build:widgets --check`                                           |
+| Review forms chunk, gzip level 9                 | 13,258 bytes                           | Measured | `pnpm build:widgets --check`                                           |
+| SQL statements per warm, unfiltered product page | 1                                      | Measured | `pnpm exec vitest run test/store/product-rating-summary.test.ts`       |
+| JPEG marker scan, 10 MiB mixed stream            | 37.9 ms Wasm, 64.1 ms scalar (medians) | Measured | `node tools/reviews-jpeg/benchmark.mjs 5`                              |
+| Tables with `FORCE ROW LEVEL SECURITY`           | 104 of 105                             | Measured | See [the contract gate](#row-level-security-contract-gate)             |
+| Root test suite                                  | 4,894 tests in 469 files               | Measured | `pnpm exec vitest list --json=<file>`                                  |
+| Studio test suite                                | 1,463 tests in 100 files               | Measured | `cd apps/admin && pnpm exec vitest list --json=<file>`                 |
+| Ratings comparison tool tests                    | 12 Rust tests, 12 passed               | Measured | `cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml` |
 
 ## Storefront bundle size
 
@@ -77,8 +78,9 @@ same for the product group rollup, shared group reviews and published Q&A.
 pnpm exec vitest run test/store/product-rating-summary.test.ts -t "serves each warm hot read in one statement"
 ```
 
-Measured: the test passed in 11.7 seconds, including startup of a throwaway PostgreSQL 18 server.
-The test needs PostgreSQL binaries on the machine (`PG_BIN`) or `TEST_DATABASE_URL`.
+On 1 January 2027 the test passed in 11.7 seconds, including startup of a throwaway PostgreSQL 18
+server. It was not rerun on 2 January, because the test needs PostgreSQL binaries on the machine
+(`PG_BIN`) or `TEST_DATABASE_URL`.
 
 To see the plan yourself, connect to a test database as the `reviews_app` role with a tenant that
 has published reviews, and run:
@@ -116,32 +118,33 @@ parentheses.
 
 | Input                             | Scalar TypeScript         | Native byte search        | Wasm                      |
 | --------------------------------- | ------------------------- | ------------------------- | ------------------------- |
-| 1 MiB, mixed segments, one part   | 4.91 ms (4.59 to 5.63)    | 4.00 ms (3.75 to 4.56)    | 3.42 ms (3.25 to 3.91)    |
-| 1 MiB, dense markers, one part    | 6.75 ms (6.64 to 8.19)    | 11.07 ms (10.94 to 15.60) | 6.97 ms (5.57 to 12.70)   |
-| 10 MiB, mixed segments, one part  | 50.32 ms (43.15 to 56.62) | 41.86 ms (40.25 to 45.81) | 35.28 ms (32.96 to 49.77) |
-| 10 MiB, mixed segments, ten parts | 83.50 ms (62.38 to 97.78) | 70.66 ms (67.68 to 78.24) | 55.68 ms (51.48 to 68.57) |
+| 1 MiB, mixed segments, one part   | 7.25 ms (6.88 to 10.31)   | 5.37 ms (5.06 to 6.75)    | 4.50 ms (3.84 to 5.36)    |
+| 1 MiB, dense markers, one part    | 5.58 ms (5.30 to 6.38)    | 8.93 ms (8.59 to 10.88)   | 4.09 ms (3.58 to 4.74)    |
+| 10 MiB, mixed segments, one part  | 64.13 ms (61.04 to 71.33) | 49.56 ms (47.35 to 60.13) | 37.90 ms (36.35 to 44.18) |
+| 10 MiB, mixed segments, ten parts | 61.11 ms (60.40 to 87.02) | 48.18 ms (44.85 to 53.62) | 37.34 ms (36.12 to 43.29) |
 
-On mixed streams the Wasm median is lower than the scalar median, but the ranges overlap because the
-machine was busy. On dense marker streams there is no measurable difference. The proof line of the
-run reports 2,730 Wasm calls entered and completed over 60,839,406 bytes, so the timed work ran. The
-numbers cover the marker scan only. They exclude upload transfer, storage and the rest of the
-sanitizer.
+On every row above, the Wasm range sits below the scalar range. On dense marker streams the native
+byte search is the slowest of the three. The proof line of the run reports 2,730 Wasm calls entered
+and completed over 60,839,406 bytes, so the timed work ran. The numbers cover the marker scan only.
+They exclude upload transfer, storage and the rest of the sanitizer. The benchmark prints five more
+input shapes that this table leaves out.
 
 To rebuild the module you need Rust 1.95.0 with the `wasm32-unknown-unknown` target:
-`node tools/reviews-jpeg/build.mjs`. Not run for this page: the machine has no Rust toolchain.
+`node tools/reviews-jpeg/build.mjs`. This page did not run it. The build rewrites
+`src/domain/jpeg-kernel.generated.ts`, and the page measures the committed module.
 
 ### Ratings comparison tool
 
 `tools/reviews-ratings` is a native Rust command-line tool, not WebAssembly. It compares rating
 export files during a migration and explains a difference in one product's star buckets.
-[docs/rating-files.md](notes/rating-files.md) shows how to use it. CI runs its tests with:
+[docs/notes/rating-files.md](notes/rating-files.md) shows how to use it. CI runs its tests with:
 
 ```sh
 cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml
 ```
 
-Not run for this page: the machine has no `cargo`. The crate has 12 `#[test]` functions across
-`src/` and `tests/`.
+All 12 tests passed, 5 unit tests in `src/` and 7 integration tests in `tests/`. The crate has
+12 `#[test]` functions (`grep -rc '#\[test\]' tools/reviews-ratings --include=*.rs`).
 
 ## Row level security contract gate
 
@@ -153,7 +156,7 @@ The gate reads the migrations, `migrations/schema.sql`, `scripts/grant-app-role.
 TypeScript store code without a database. It fails when a new table lacks `ENABLE` and
 `FORCE ROW LEVEL SECURITY`, when a `SECURITY DEFINER` function does not pin its `search_path`, when
 code writes the retired `app.tenant_id` setting, or when a migration numbered 0070 or later lacks
-`SET LOCAL lock_timeout`. Measured: it printed `db contracts ok` in 1.1 seconds.
+`SET LOCAL lock_timeout`. It printed `db contracts ok` in 0.6 seconds.
 
 In `migrations/schema.sql`, 104 of 105 tables use `FORCE ROW LEVEL SECURITY`. The exception is the
 `tenant` table, the registry of stores. Count them with:
@@ -168,16 +171,20 @@ node -e 'const s=require("fs").readFileSync("migrations/schema.sql","utf8");cons
 
 ```sh
 pnpm exec vitest list --json=/tmp/root-tests.json
-(cd apps/admin && pnpm exec vitest list --json=/tmp/studio-tests.json)
-node -e 'for (const f of ["/tmp/root-tests.json","/tmp/studio-tests.json"]) { const j = require(f); console.log(f, j.length, new Set(j.map((t) => t.file)).size); }'
+(cd apps/admin && pnpm exec vitest list --json=/tmp/admin-tests.json)
+node -e 'for (const f of ["/tmp/root-tests.json","/tmp/admin-tests.json"]) { const j = require(f); console.log(f, j.length, new Set(j.map((t) => t.file)).size); }'
 ```
 
-Measured: 4,575 root tests in 449 files, which include the widget package tests, and 1,292 Studio
-tests in 92 files. That is 5,867 tests in total. The root list starts a throwaway PostgreSQL server
-through `test/support/global-setup.ts`. A default `pnpm test` skips opt-in tests guarded by variables
-such as `REVIEWS_LARGE_REHEARSAL=1`, so its pass count can differ from this list.
+The list holds 4,894 root tests in 469 files, which include the widget package tests, and 1,463
+Studio tests in 100 files. That is 6,357 tests in total. The list needs no PostgreSQL server.
 
-Not run for this page: the full `pnpm test` and `pnpm test:admin` suites. CI runs both on every pull
+The root suite has 475 `*.test.ts` files on disk, and 468 of them list tests. The 469th listed file
+is the type test `test/domain/decision-types.test-d.ts`. Five of the 7 unlisted files run only when
+an opt-in variable such as `REVIEWS_TEST_NATIVE_RATINGS=1` or `REVIEWS_INBOX_BASELINE` is set.
+`test/service/import-fk-plan.test.ts` and `test/service/migration-switch-recovery.test.ts` also list
+no tests. This page did not find out why.
+
+This page did not run the full `pnpm test` and `pnpm test:admin` suites. CI runs both on every pull
 request.
 
 ## Other scripts
@@ -193,5 +200,5 @@ These scripts measure narrower paths. Each one prints its own environment with i
 - `scripts/fit-evidence-benchmark.ts` times the fit evidence extractor without PostgreSQL.
 
 Reported: [docs/migration-rehearsal.md](migration-rehearsal.md) and
-[docs/reviews-resumption.md](notes/reviews-resumption.md) record earlier import rehearsals of 100,001
+[docs/notes/reviews-resumption.md](notes/reviews-resumption.md) record earlier import rehearsals of 100,001
 synthetic reviews per vendor and inbox latency comparisons, each with its revision and machine.
