@@ -75,6 +75,9 @@ const KEYWORDS = new Set([
   "maxLength",
   "pattern",
   "not",
+  "allOf",
+  "if",
+  "then",
   "oneOf",
   "anyOf",
   "description",
@@ -103,6 +106,10 @@ function matches(raw: Node, value: unknown): boolean {
     return false;
   if ("const" in schema && !isDeepStrictEqual(schema.const, value)) return false;
   if (schema.not && matches(schema.not as Node, value)) return false;
+  if (schema.allOf && !(schema.allOf as Node[]).every((sub) => matches(sub, value))) return false;
+  if (schema.if && matches(schema.if as Node, value) && schema.then) {
+    if (!matches(schema.then as Node, value)) return false;
+  }
   if (schema.oneOf) {
     const count = (schema.oneOf as Node[]).filter((branch) => matches(branch, value)).length;
     if (count !== 1) return false;
@@ -155,10 +162,10 @@ function forEachSchema(root: Node, visit: (schema: Node, at: string) => void): v
     if (!schema || typeof schema !== "object" || Array.isArray(schema)) return;
     const node = schema as Node;
     visit(node, at);
-    for (const key of ["not", "items", "additionalProperties"] as const) {
+    for (const key of ["not", "if", "then", "items", "additionalProperties"] as const) {
       if (node[key] && typeof node[key] === "object") walk(node[key], `${at}/${key}`);
     }
-    for (const key of ["oneOf", "anyOf"] as const) {
+    for (const key of ["allOf", "oneOf", "anyOf"] as const) {
       (node[key] as unknown[] | undefined)?.forEach((branch, i) =>
         walk(branch, `${at}/${key}/${i}`),
       );
@@ -328,18 +335,40 @@ describe("OpenAPI document", () => {
     expect(branches.length).toBeGreaterThanOrEqual(6);
   });
 
-  it("separates the ConfigRequest document from its wrapper and MCP tool calls from other params", () => {
-    const config = (schemas.ConfigRequest!.oneOf as Node[]).map((branch) => deref(branch));
+  it("separates the config request documents from wrappers and MCP tool calls from other methods", () => {
     const bare = { schema: "archway.reviews.config.v1", schema_version: "1", resources: {} };
-    expect(config.map((branch) => matches(branch, bare))).toEqual([true, false]);
-    expect(config.map((branch) => matches(branch, { config: bare }))).toEqual([false, true]);
-    const params = (
-      (schemas.JsonRpcRequest!.properties as Record<string, Node>).params!.oneOf as Node[]
-    ).map((branch) => deref(branch));
-    const call = { name: "reviews_moderation_queue", arguments: {} };
-    expect(params.map((branch) => matches(branch, call))).toEqual([true, false]);
-    expect(params.map((branch) => matches(branch, {}))).toEqual([false, true]);
-    expect(params.map((branch) => matches(branch, { uri: "archway://x" }))).toEqual([false, true]);
+    for (const name of ["ConfigValidateRequest", "ConfigDiffRequest"] as const) {
+      const branches = (schemas[name]!.oneOf as Node[]).map((branch) => deref(branch));
+      expect(
+        branches.map((branch) => matches(branch, bare)),
+        name,
+      ).toEqual([true, false]);
+      expect(
+        branches.map((branch) => matches(branch, { config: bare })),
+        name,
+      ).toEqual([false, true]);
+    }
+    expect(matches(schemas.ConfigValidateRequest!, { config: bare, prune: false })).toBe(false);
+    expect(matches(schemas.ConfigDiffRequest!, { config: bare, prune: false })).toBe(true);
+    const rpcBranches = (schemas.JsonRpcRequest!.oneOf as Node[]).map((branch) => deref(branch));
+    const call = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "reviews_moderation_queue", arguments: {} },
+    };
+    const emptyCall = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {} };
+    const list = { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} };
+    const read = {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "resources/read",
+      params: { uri: "archway://x" },
+    };
+    expect(rpcBranches.map((branch) => matches(branch, call))).toEqual([true, false]);
+    expect(rpcBranches.map((branch) => matches(branch, emptyCall))).toEqual([false, false]);
+    expect(rpcBranches.map((branch) => matches(branch, list))).toEqual([false, true]);
+    expect(rpcBranches.map((branch) => matches(branch, read))).toEqual([false, true]);
     const reply = (schemas.ReplyUpdateRequest!.oneOf as Node[]).map((branch) => deref(branch));
     expect(reply.map((branch) => matches(branch, { shownOnSite: true }))).toEqual([true, false]);
     expect(reply.map((branch) => matches(branch, { body: "x" }))).toEqual([false, true]);
