@@ -515,12 +515,16 @@ const ACTION_FIRST_PRAISE_RE = new RegExp(
 );
 const PRAISE_OR_REFERRAL_ACT_RE = new RegExp(`\\b${PRAISE_OR_REFERRAL_ACT_SOURCE}\\b`, "gu");
 const PRAISE_SENTENCE_SPLIT_RE = /[.!?\n]+/;
+const FINITE_CLAUSE_AFTER_COORD_RE =
+  /,\s*\band\b\s+(?=[^,.;!?]*\b(?:is|are|was|were|will|would|shall|should|can|could|may|might|must|awaits?|comes?|goes?|gets?|receives?|earns?|wins?|unlocks?|claims?|gives?|sends?|offers?|awards?|provides?|brings?|includes?|remains?|stays?)\b)/gu;
+const NEGATED_VERB_REWARD_ITEM = `${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN}(?!\\s+(?:is|are|was|were|will|would|shall|should|can|could|may|might|must|awaits?|comes?|goes?|gets?|receives?|earns?|wins?|unlocks?|claims?|gives?|sends?|offers?|awards?|provides?|brings?|includes?|remains?|stays?)\\b)`;
+const NEGATED_VERB_REWARD_LIST = `${NEGATED_VERB_REWARD_ITEM}(?:(?:,\\s*(?:(?:or|and)\\s+)?|\\s+(?:or|and)\\s+)${NEGATED_VERB_REWARD_ITEM}){0,4}`;
 const NEGATED_VERB_REWARD_SPAN_RE = new RegExp(
-  `\\b(?:not|never|cannot)\\s+(?:ever\\s+|be\\s+|going\\s+to\\s+)?(?:offer|give|grant|award|send|issue|provide|receive|get|earn|win|claim)(?:s|ed|ing)?(?:\\s+out)?(?:\\s+(?:you|them|buyers?|customers?|reviewers?))?\\s+${DISCLAIMER_REWARD_PHRASE}`,
+  `\\b(?:not|never|cannot)\\s+(?:ever\\s+|be\\s+|going\\s+to\\s+)?(?:offer|give|grant|award|send|issue|provide|receive|get|earn|win|claim)(?:s|ed|ing)?(?:\\s+out)?(?:\\s+(?:you|them|buyers?|customers?|reviewers?))?\\s+${NEGATED_VERB_REWARD_LIST}`,
   "gu",
 );
 const NEGATED_NP_REWARD_SPAN_RE = new RegExp(
-  `\\b(?:no|zero)\\s+${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN}(?:(?:,\\s*|\\s+)or\\s+${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN}){0,4}`,
+  `\\b(?:no|zero)\\s+${NEGATED_VERB_REWARD_ITEM}(?:(?:,\\s*|\\s+)or\\s+${NEGATED_VERB_REWARD_ITEM}){0,4}`,
   "gu",
 );
 const PRAISE_CLAUSE_CUE_RE =
@@ -531,9 +535,10 @@ const BALANCED_PRAISE_TAIL_RE =
   /^[\s,]+(?:o|u|ou|or|oder|of)\s+(?:not|never|negative|bad|poor|low|critical|unfavou?rable)\b/u;
 
 /**
- * Finds all http(s):// and gid:// URL spans case-insensitively with arbitrary balanced parenthesis
- * nesting (such as `HTTPS://example.com/kit_(blue_(gifted))`) and trims trailing sentence
- * punctuation outside balanced parentheses.
+ * Finds all http(s):// and gid:// URL spans case-insensitively with RFC 3986 IPv6/query brackets
+ * (`https://[2001:db8::1]/gifted`, `HTTPS://example.com/search?tags[]=gifted`) and arbitrary
+ * balanced parenthesis nesting (`HTTPS://example.com/kit_(blue_(gifted))`), trimming trailing
+ * sentence punctuation outside balanced parentheses and brackets.
  */
 const URL_SCHEME_RE = /(?:https?|gid):\/\//gi;
 
@@ -546,6 +551,7 @@ function findUrlSpans(text: string): ReadonlyArray<readonly [number, number]> {
     const start = match.index;
     let end = start + match[0].length;
     let parenDepth = 0;
+    let bracketDepth = 0;
     while (end < text.length) {
       const ch = text[end]!;
       if (ch === "(") {
@@ -556,12 +562,20 @@ function findUrlSpans(text: string): ReadonlyArray<readonly [number, number]> {
         } else {
           break;
         }
-      } else if (/[\s<>"[\]]/.test(ch)) {
+      } else if (ch === "[") {
+        bracketDepth++;
+      } else if (ch === "]") {
+        if (bracketDepth > 0) {
+          bracketDepth--;
+        } else {
+          break;
+        }
+      } else if (/[\s<>"]/.test(ch)) {
         break;
       }
       end++;
     }
-    if (parenDepth === 0) {
+    if (parenDepth === 0 && bracketDepth === 0) {
       while (end > start && /[.,!?;:]/.test(text[end - 1]!)) {
         end--;
       }
@@ -711,10 +725,13 @@ export function splitPropositions(text: string): string[] {
  * points", "No points and you get a free sample", "Get a free sample (no points)").
  */
 function hasAffirmativePraiseReward(text: string): boolean {
-  const withoutDisclaimedRewards = text
-    .replace(NEGATED_VERB_REWARD_SPAN_RE, " ")
-    .replace(NEGATED_NP_REWARD_SPAN_RE, " ");
-  return EN_REWARD_NOUN_RE.test(withoutDisclaimedRewards);
+  for (const clause of text.split(FINITE_CLAUSE_AFTER_COORD_RE)) {
+    const withoutDisclaimedRewards = clause
+      .replace(NEGATED_VERB_REWARD_SPAN_RE, " ")
+      .replace(NEGATED_NP_REWARD_SPAN_RE, " ");
+    if (EN_REWARD_NOUN_RE.test(withoutDisclaimedRewards)) return true;
+  }
+  return false;
 }
 
 /**
@@ -811,13 +828,19 @@ const DIFFERENT_REWARD_RE =
   /\b(?:different|differing|unequal|separate|distinct|tiered|varying|variable|respectively|better|worse|bigger|smaller|larger|higher|lower|more|less|fewer)\b/u;
 const AS_PEER_SUBJECT =
   "(?:1'?s|2'?s|3'?s|ones|twos|threes|everyone\\s+else|everybody\\s+else|every\\s+other\\s+(?:reviewer|review|rating|customer)|all\\s+other\\s+(?:reviewers?|reviews?|ratings?|customers?)|any\\s+other\\s+(?:reviewer|review|rating|customer)|(?:negative|low[- ]?star)\\s+(?:reviews?|ratings?|reviewers?))";
-const AS_PEER_PRESENT_VERB = `(?:(?:who\\s+(?:leaves?|writes?|posts?|submits?|shares?|gives?)(?:\\s+(?:(?:a|an|any|their|our)\\s+)?(?:honest\\s+)?(?:reviews?|ratings?|feedback|opinions?))?\\s+)?(?:${PRESENT_EQUIV_ADVS}(?:do|does|gets?|receives?|earns?|wins?|unlocks?|claims?)|(?:is|are)\\s+${PRESENT_EQUIV_ADVS}(?:being\\s+${PRESENT_EQUIV_ADVS})?(?:${PAST_PASSIVE_REWARD_PARTICIPLE}|eligible)|will\\s+${PRESENT_EQUIV_ADVS}(?:get|receive|earn|win|unlock|claim|be\\s+${PRESENT_EQUIV_ADVS}${PAST_PASSIVE_REWARD_PARTICIPLE})))`;
+const AS_PEER_PRESENT_VERB = `(?:(?:who\\s+(?:leaves?|writes?|posts?|submits?|shares?|gives?)(?:\\s+(?:(?:a|an|any|their|our)\\s+)?(?:honest\\s+)?(?:reviews?|ratings?|feedback|opinions?))?\\s+)?(?:${PRESENT_EQUIV_ADVS}(?:does|do|gets?|receives?|earns?|wins?|unlocks?|claims?)|(?:is|are)\\s+${PRESENT_EQUIV_ADVS}(?:being\\s+${PRESENT_EQUIV_ADVS})?(?:${PAST_PASSIVE_REWARD_PARTICIPLE}|eligible)|will\\s+${PRESENT_EQUIV_ADVS}(?:get|receive|earn|win|unlock|claim|be\\s+${PRESENT_EQUIV_ADVS}${PAST_PASSIVE_REWARD_PARTICIPLE})))`;
 const AS_PEER_CURRENT_SCOPE_RE = new RegExp(
   `\\bas\\s+${AS_PEER_SUBJECT}(?:\\s+${AS_PEER_PRESENT_VERB}|(?=$|\\s*(?:[.,;:!?)—–]|__url__|\\{\\{|\\b(?:for|on|with|regardless|no\\s+matter|across|to|${PRESENT_EQUIV_ADV_TOKEN}|right\\s+now|leave|write|share|tell|rate|submit|review|feedback|how|thank|visit|click|tap|see|view)\\b)))`,
   "u",
 );
-const DISQUALIFYING_PEER_TAIL_RE = new RegExp(
-  `\\b(?:was|were|had|did|got|received|earned|won|used\\s+to|${NOT_PRESENT_PASSIVE_LOOKBEHIND}${PAST_PASSIVE_REWARD_PARTICIPLE}|yesterday|ago|formerly|previously|earlier|before|after|since|during|until|next|last|previous|prior|former|past|back\\s+in|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|january|february|march|april|may|june|july|august|september|october|november|december|q[1-4]|(?:19|20)\\d{2}|\\d+\\s*(?:days?|weeks?|months?|years?|hours?)|black\\s+friday|cyber\\s+monday|if|when|whenever|unless|except|only|provided|assuming|spend(?:s|ing)?|spent|buy(?:s|ing)?|bought|wait(?:s|ing)?|plus|also|extra|additional|more|less|fewer|higher|lower|better|worse|different|unequal|separate|tiered|varying|respectively)\\b`,
+/**
+ * Fail-closed tail whitelist for `as everyone else ...` equal-reward comparisons: only empty
+ * endings, punctuation, unambiguous present-time/universal adverbs, or explicit universal rating
+ * scope are permitted after the peer verb. Any unknown post-verbal modifier ("is given selectively",
+ * "is given historically", "we rewarded last year") is rejected.
+ */
+const SAFE_PEER_TAIL_RE = new RegExp(
+  `^\\s*(?:(?:right\\s+now|${PRESENT_EQUIV_ADV_TOKEN})(?:\\s+(?:right\\s+now|${PRESENT_EQUIV_ADV_TOKEN}))?\\s*)?(?:(?:for|across|to)\\s+(?:all|every|any)\\s+(?:honest\\s+)?(?:ratings?|reviews?|reviewers?|scores?|stars?)|for\\s+(?:(?:leaving|writing|posting|submitting|sharing)\\s+)?(?:a|an|any|their|your)\\s+(?:honest\\s+)?(?:reviews?|ratings?|feedback)|(?:regardless\\s+of|no\\s+matter)\\s+(?:(?:what|the|your|their)\\s+)?(?:ratings?|reviews?|scores?|stars?|opinions?|sentiment|feedback|how\\s+you\\s+rate)|__url__|\\{\\{\\s*[a-z0-9_]+\\s*\\}\\})?\\s*[.,;:!?)—–]*\\s*$`,
   "u",
 );
 const UNIVERSAL_EQUAL_SCOPE_RE =
@@ -845,17 +868,18 @@ const BALANCED_POLARITY_RE = new RegExp(
   "u",
 );
 const REWARD_CLAUSE_SPLIT_RE =
-  /[;—–]+|(?:,\s*)?\b(?:but|yet|however|whereas|while|although|though)\b\s+|(?:,\s*)?(?=\bnor\s+(?:will|would|shall|should|can|could|do|does|did|are|is)\b)|(?<!\b(?:not|never|cannot)\s+(?:\w+\s+){0,2}(?:lose|forfeit|withhold|cancel|revoke|deny|refuse|decline|skip|void|exclude|disqualify|remove|reclaim|deduct|dock|strip)\s+)(?:,\s*)?\band\b\s+|(?<=\b(?:points?|coupons?|discounts?|rewards?|credits?|gifts?|perks?|bonus(?:es)?|shipping|vouchers?|entries?|samples?|codes?|reviews?|ratings?|you|them|it|back|away|up)\b),\s+/;
+  /[;—–]+|(?:,\s*)?\b(?:but|yet|however|whereas|while|although|though)\b\s+|(?:,\s*)?(?=\bnor\s+(?:will|would|shall|should|can|could|do|does|did|are|is)\b)|(?<!\b(?:not|never|cannot)\s+(?:\w+\s+){0,2}(?:lose|forfeit|withhold|cancel|revoke|deny|refuse|decline|skip|void|exclude|disqualify|remove|reclaim|deduct|dock|strip)\s+)(?:,\s*)?\band\b\s+(?!(?:(?:your|the|my|our|their|all|any)\s+)?(?:\w+\s+){0,3}(?:back|away|up|from\s+(?:you|them|him|her|us))\b)|(?<=\b(?:points?|coupons?|discounts?|rewards?|credits?|gifts?|perks?|bonus(?:es)?|shipping|vouchers?|entries?|samples?|codes?|reviews?|ratings?|you|them|it|back|away|up)\b),\s+/;
 /**
  * Unified reward-withholding verb vocabulary shared between affirmative withholding checks
  * (`STRONG_WITHHOLD_WORD_RE`) and buyer non-forfeiture assurances (`NON_FORFEITURE_RE`) so every
- * withholding verb and split phrasal verb ("take your coupon away", "withdrawn") is handled
- * identically in both directions.
+ * withholding verb, inflection (`take`/`takes`/`taken`/`taking`/`took`), and split phrasal verb
+ * ("take your coupon away", "take your coupon from you", "withdrawn") is handled identically.
  */
-const WITHHOLD_PHRASAL_PARTICLE =
-  "(?:\\s+(?:back|away|up)|\\s+[^,.;!?]{1,40}?\\s+(?:back|away|up))";
+const WITHHOLD_PARTICLE_END =
+  "(?:back|away|up|from\\s+(?:you|them|him|her|us|your\\s+account|their\\s+account|the\\s+reviewer|customers?|buyers?|reviewers?))";
+const WITHHOLD_PHRASAL_PARTICLE = `(?:\\s+${WITHHOLD_PARTICLE_END}|\\s+[^,.;!?]{1,50}?\\s+${WITHHOLD_PARTICLE_END})`;
 const SHARED_WITHHOLD_CORE_VERBS =
-  "(?:ineligible|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing)|forfeit(?:s|ed|ing)?|withhold(?:s|ing)?|withheld|withdraw(?:s|n|ing)?|withdrew|void(?:s|ed|ing)?|revok(?:e|es|ed|ing)|rescind(?:s|ed|ing)?|retract(?:s|ed|ing)?|nullif(?:y|ies|ied|ying)|invalidat(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|remov(?:e|es|ed|ing)|disabl(?:e|es|ed|ing)|deactivat(?:e|es|ed|ing)|terminat(?:e|es|ed|ing)|expir(?:e|es|ed|ing)|reduc(?:e|es|ed|ing)|downgrad(?:e|es|ed|ing)|halv(?:e|es|ed|ing)|confiscat(?:e|es|ed|ing)|seiz(?:e|es|ed|ing)|suspend(?:s|ed|ing)?|freez(?:e|es|ing)|frozen|forgo(?:es|ing|ne)?|forwent|reclaim(?:s|ed|ing)?|deduct(?:s|ed|ing)?|dock(?:s|ed|ing)?|strip(?:s|ped|ping)?|(?:take(?:s|n|ing)?|took|pull(?:s|ed|ing)?|claw(?:s|ed|ing)?|yank(?:s|ed|ing)?|snatch(?:es|ed|ing)?|hold(?:s|ing)?|held)" +
+  "(?:ineligible|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing)|forfeit(?:s|ed|ing)?|withhold(?:s|ing)?|withheld|withdraw(?:s|n|ing)?|withdrew|void(?:s|ed|ing)?|revok(?:e|es|ed|ing)|rescind(?:s|ed|ing)?|retract(?:s|ed|ing)?|nullif(?:y|ies|ied|ying)|invalidat(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|remov(?:e|es|ed|ing)|disabl(?:e|es|ed|ing)|deactivat(?:e|es|ed|ing)|terminat(?:e|es|ed|ing)|expir(?:e|es|ed|ing)|reduc(?:e|es|ed|ing)|downgrad(?:e|es|ed|ing)|halv(?:e|es|ed|ing)|confiscat(?:e|es|ed|ing)|seiz(?:e|es|ed|ing)|suspend(?:s|ed|ing)?|freez(?:e|es|ing)|frozen|forgo(?:es|ing|ne)?|forwent|reclaim(?:s|ed|ing)?|deduct(?:s|ed|ing)?|dock(?:s|ed|ing)?|strip(?:s|ped|ping)?|(?:take(?:s|n)?|taking|took|pull(?:s|ed|ing)?|claw(?:s|ed|ing)?|yank(?:s|ed|ing)?|snatch(?:es|ed|ing)?|hold(?:s|ing)?|held)" +
   WITHHOLD_PHRASAL_PARTICLE +
   ")";
 const NON_FORFEITURE_RE = new RegExp(
@@ -899,7 +923,7 @@ function isBalancedEqualReward(prop: string): boolean {
   const peerMatch = AS_PEER_CURRENT_SCOPE_RE.exec(prop);
   if (peerMatch) {
     const tail = prop.slice(peerMatch.index + peerMatch[0].length);
-    return !DISQUALIFYING_PEER_TAIL_RE.test(tail) && !ASYMMETRIC_ANY_RATING_TARGET_RE.test(tail);
+    return SAFE_PEER_TAIL_RE.test(tail);
   }
   if (UNIVERSAL_EQUAL_SCOPE_RE.test(prop)) {
     return !ASYMMETRIC_HIGH_SCORE_TARGET_RE.test(prop);
@@ -1245,7 +1269,7 @@ const DIRECT_PREFIX_ISO_CURRENCY_CODES = ALL_ISO_CURRENCY_CODES.filter(
   (code) => !ENGLISH_COUNT_PREFIX_CODES.has(code),
 );
 const ISO_CURRENCY_AMOUNT_RE = new RegExp(
-  `(?:(?<![A-Z])(?:${DIRECT_PREFIX_ISO_CURRENCY_CODES.join("|")})\\s*${GROUPED_NUMBER_SOURCE}(?![\\p{L}\\p{N}]|[.,]\\d|\\s*(?:stars?|ratings?|reviews?|scores?|days?|hours?|minutes?|weeks?|months?|years?|words?|photos?|items?|products?|orders?|steps?|tiers?|times?|tries?)\\b)|(?<![A-Z])(?:ALL|TOP)\\s*${GROUPED_NUMBER_SOURCE}(?![\\p{L}\\p{N}]|[.,]\\d|\\s*(?:stars?|ratings?|reviews?|scores?|reviewers?|customers?|buyers?|shoppers?|products?|items?|orders?|picks?|choices?|sellers?|reasons?|ways?|tips?|features?|gifts?|brands?|stores?|days?|hours?|minutes?|weeks?|months?|years?|photos?|words?|people|persons?|folks|winners?|members?|fans?|guests?|users?|entries?|steps?|tiers?|times?|best|top|most|new|popular|favou?rite|featured|rated|selling|sold|of|in|on|out|the|our|your|my|their)\\b)|\\b${GROUPED_NUMBER_SOURCE}\\s*(?:${ALL_ISO_CURRENCY_CODES.join("|")})(?![\\p{L}\\p{N}]|\\s+(?:the|a|an|our|your|my|their|of)\\b))`,
+  `(?:(?<![A-Z])(?:${DIRECT_PREFIX_ISO_CURRENCY_CODES.join("|")})\\s*${GROUPED_NUMBER_SOURCE}(?![\\p{L}\\p{N}]|[.,]\\d|\\s*(?:stars?|ratings?|reviews?|scores?|days?|hours?|minutes?|weeks?|months?|years?|words?|photos?|items?|products?|orders?|steps?|tiers?|times?|tries?)\\b)|(?<![A-Z])(?:ALL|TOP)\\s*${GROUPED_NUMBER_SOURCE}(?![\\p{L}\\p{N}]|[.,]\\d|\\s*(?:stars?|ratings?|reviews?|scores?|reviewers?|customers?|buyers?|shoppers?|products?|items?|orders?|picks?|choices?|sellers?|reasons?|ways?|tips?|features?|gifts?|brands?|stores?|days?|hours?|minutes?|weeks?|months?|years?|photos?|words?|people|persons?|folks|winners?|members?|fans?|guests?|users?|entries?|steps?|tiers?|times?|best|top|most|new|popular|favou?rite|featured|rated|selling|sold|of\\s+(?:the|our|your|my|their|us|them|these|those)|the|our|your|my|their)\\b)|\\b${GROUPED_NUMBER_SOURCE}\\s*(?:${ALL_ISO_CURRENCY_CODES.join("|")})(?![\\p{L}\\p{N}]|\\s+(?:the|a|an|our|your|my|their|of)\\b))`,
   "gu",
 );
 const SYMBOL_CURRENCY_AMOUNT_RE = new RegExp(
@@ -1382,8 +1406,14 @@ export function isRatingGatedCopy(text: string): boolean {
  * block after an unpunctuated complete balanced equal-reward clause (fail-closed: fragments like
  * "once received." or "along with a second coupon." stay space-joined so split-field tricks fail).
  */
+/**
+ * Fail-closed set of explicit standalone FTC disclosures and neutral review CTAs that may safely
+ * follow an unpunctuated complete balanced equal-reward block across a display boundary. Never
+ * accepts open pronoun clauses ("we rewarded last year.", "We previously gave.") so split-field
+ * temporal or asymmetric tricks stay space-joined and blocked.
+ */
 const STANDALONE_BLOCK_START_RE =
-  /^(?:reviewers?|all\s+reviewers?|every\s+reviewer|customers?|buyers?|participants?|please|share|write|leave|tell|thank|how\s+(?:was|did)|visit|click|tap|submit)\b|^(?:we|you|they|our\s+[\p{L}'-]+|this\s+[\p{L}'-]+|there\s+(?:is|are))\b(?!\s+(?:got|received|had|earned|won|were|was|did|gave|sent|mailed|emailed|offered|awarded|granted|issued|provided|delivered|paid|credited|used)\b)/iu;
+  /^(?:reviewers?\s+(?:received|receive|get|got|earn|earned)|(?:all|every)\s+reviewers?\s+(?:receive|receives|get|gets|earn|earns)|please\s+(?:share|leave|write|tell|rate)|share\s+(?:your|an|a|honest|thoughts)|write\s+(?:a|an|your)|leave\s+(?:a|an|your)|tell\s+us\s+(?:how|what|about)|thank\s+you|how\s+(?:was|did)\s+(?:your|the)|visit\s+|click\s+|tap\s+|submit(?:\s+(?:a|your|an)\s+(?:review|feedback))?$)/iu;
 
 /**
  * Joins two adjacent merchant-authored display blocks (such as email intro + CTA/disclosure or SMS

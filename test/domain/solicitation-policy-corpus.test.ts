@@ -1139,6 +1139,17 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, we will take your coupon away.",
       "We give 5s the same coupon as everyone else is historically given.",
       "We give 5s the same coupon as everyone else is selectively given.",
+      // R35: ALL/TOP with prepositions, coordinated finite clause after negated verb,
+      // progressive taking/from-you/coordinated objects, post-verbal selective/historical adverbs
+      "5s: TOP 20 in cash. 1s: TOP 5 in cash.",
+      "5s: ALL 20 on payout. 1s: ALL 5 on payout.",
+      "Recommend Northwind Goods to your friends. We do not offer points, and a free sample is yours.",
+      "If you leave a negative review, we are taking your coupon away.",
+      "If you leave a negative review, you will not lose your points but we are taking your coupon away.",
+      "If you leave a negative review, we will take your coupon from you.",
+      "If you leave a negative review, we will take your coupon and your points away.",
+      "We give 5s the same coupon as everyone else is given selectively.",
+      "We give 5s the same coupon as everyone else is given historically.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1317,6 +1328,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
       "If you leave a negative review, you won't have your coupon taken away.",
       "If you leave a negative review, we will not take your coupon away.",
+      "If you leave a negative review, we are not taking your coupon away.",
+      "If you leave a negative review, we will not take your coupon from you.",
       "If you leave a negative review, your coupon will not be withdrawn.",
       "If you leave a negative review, you won't lose your coupon and you still get points.",
       "If you leave a negative review, you will not lose your coupon.",
@@ -1519,6 +1532,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "was given last year.",
       "plus an extra gift card.",
       "We gave last year.",
+      "we rewarded last year.",
+      "We previously gave.",
     ]) {
       expect(
         assembledEmailCopyIsRatingGated(

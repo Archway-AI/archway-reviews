@@ -459,6 +459,68 @@ describe("disclosure neutrality lint", () => {
       ),
     ).toBeNull();
     expect(
+      samplingDisclosureProblem("I was given a coupon. See https://[2001:db8::1]/gifted"),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "I was given a coupon. See HTTPS://example.com/search?tags[]=gifted",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("The reviewer received free tracked (insured) shipping."),
+    ).toBe("missing_free_product");
+    expect(samplingDisclosureProblem("The reviewer received free tracked—insured shipping.")).toBe(
+      "missing_free_product",
+    );
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample and it was shipped but the package was lost.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer was offered a free sample but received this gift card instead.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid an extra, nonrefundable $15 for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid a grand total of just over $15 for it.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping fees and the product.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping and handling fees and the product.",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping (+ the product).",
+      ),
+    ).toBe("missing_free_product");
+    expect(
+      samplingDisclosureProblem("Free sample. See https://[2001:db8::1]/5-star-reviews"),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping fees.",
+      ),
+    ).toBeNull();
+    expect(
+      samplingDisclosureProblem(
+        "The reviewer received a free sample and paid $15 for shipping and handling fees.",
+      ),
+    ).toBeNull();
+    expect(
       samplingDisclosureProblem(
         "Free sample. See https://example.com/products/kit_(5-star-reviews)",
       ),
