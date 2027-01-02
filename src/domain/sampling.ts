@@ -264,7 +264,7 @@ const NON_PRODUCT_TRAILING_FREE_RE = new RegExp(
 );
 const NON_PRODUCT_NOUN_GLOBAL_RE = new RegExp(`\\b${NON_PRODUCT_NOUN}\\b`, "g");
 const FREE_PREFIX_AT_END_RE = /\b(?:free|complimentary|gifted|no[- ]cost)\s+$/;
-const MODIFIER_STEP_AT_END_RE = /([\w'-]+)(?:,\s+(?:(?:and|&)\s+)?|\s+(?:and|&|\/)\s+|\s+)$/;
+const MODIFIER_STEP_AT_END_RE = /([\w'-]+)(?:\s*,\s*(?:(?:and|&)\s+)?|\s*[&/]\s*|\s+and\s+|\s+)$/;
 
 function scrubNonProductBenefits(prop: string): string {
   const step1 = prop
@@ -309,6 +309,8 @@ const NEGATED_FREE_PRODUCT_RE = new RegExp(
   `\\b(?:not|never|cannot)(?:\\s+|,\\s+)(?!(?:required|asked|expected|told|pressured|obligated|forced|need|have|having)\\s+to\\s+(?:leave|write|post|submit|rate|recommend|return|pay|buy|purchase)\\b)(?:(?!(?:but|although|though|however)\\b)[\\w'.,-]+\\s+){0,8}(?:free|complimentary|gifted|samples?|no[- ]cost|no\\s+charge)\\b` +
     `|\\b(?:not|never|cannot)(?:\\s+|,\\s+)(?:(?:ever|yet|actually|really|truly|already)\\s+){0,2}(?:been\\s+|being\\s+)?(?:receive|received|get|got|gotten|accept|accepted|obtain|obtained|deliver|delivered|send|sent|ship|shipped|mail|mailed|give|given|provide|provided|supply|supplied|keep|kept)\\s+(?:it|them|this|that|one|anything|any(?=$|[.,;!?])|the\\s+(?:product|item|sample|gift|mug|order|package))\\b` +
     `|\\b(?:it|them|this|that|which|the\\s+(?:product|item|sample|gift|mug|order|package))\\s+(?:(?:has|have|had|was|were|is|are|will|would)\\s+(?:not|never)|never)\\s+(?:(?:ever|yet|actually|really|truly|already)\\s+){0,2}(?:been\\s+|being\\s+)?(?:received|delivered|sent|shipped|mailed|given|provided|supplied|arrived|arrive)\\b` +
+    `|\\b(?:delivery|shipment|shipping|order|package|item|sample|product)\\s+(?:failed|was\\s+(?:cancelled|canceled|returned|lost|undelivered)|never\\s+arrived)\\b` +
+    `|\\bfailed\\s+to\\s+(?:arrive|deliver|receive|ship)\\b|\\bnever\\s+arrived\\b` +
     `|\\b(?:received|got|gotten|accepted|obtained|delivered|sent|shipped|mailed|given)\\s+(?:nothing|none)\\b` +
     `|\\bno\\s+(?:free|complimentary|gifted)\\s+(?:products?|items?|samples?|gifts?)\\b` +
     `|\\b(?:free|complimentary|gifted)\\s+(?:[\\w'-]+\\s+){0,2}(?:products?|items?|samples?|gifts?)\\s+(?:(?:has|have|had|was|were|is|are|will|would)\\s+not|never)\\b` +
@@ -318,34 +320,51 @@ const NEGATED_FREE_PRODUCT_RE = new RegExp(
 const PAYMENT_VERB_CUE_RE =
   /\b(?:paid|pay|pays|paying|spent|spend|spends|spending|charged|bought|purchased|cost|costs|costing)\b/;
 const SHIPPING_PAYMENT_LEAD_RE =
-  /\b(?:paid|pay|pays|paying|spent|spend|spends|spending|charged|cost(?:s|ing)?)\s+(?:(?:them|him|her|me|us|the\s+reviewer)\s+)?(?:\$nonzero_amount|(?:a\s+)?(?:small|nominal|modest|flat|standard)?\s*(?:fee|charge|rate|amount))\s+(?:for|toward|towards|in)\s+/gu;
+  /\b(?:paid|pay|pays|paying|spent|spend|spends|spending|charged|cost(?:s|ing)?)\s+(?:(?:them|him|her|me|us|the\s+reviewer)\s+)?(?:(?:a|an|the|about|around|over|nearly|roughly|only|just)\s+)?(?:(?:total|sum|cost|price|fee|charge|amount)\s+of\s+)?(?:\$nonzero_amount|(?:a\s+)?(?:small|nominal|modest|flat|standard)?\s*(?:fee|charge|rate|amount))\s+(?:(?:only|just|solely|exclusively)\s+)?(?:for|toward|towards|in)\s+(?:(?:the|their|my|our|your|its)\s+)?/gu;
 const SHIPPING_PAYMENT_TARGET_AT_START_RE =
-  /^(?:__non_product__|shipping(?:\s+upgrades?)?|delivery(?:\s+upgrades?)?|postage|freight|handling|tax|taxes|duties|customs)(?!\s+(?:and|or|plus)\s+(?:it|this|that|the\s+(?:product|item|sample|order|mug)))\b/;
-const MODIFIER_STEP_AT_START_RE = /^([\w'-]+)(?:,\s+(?:(?:and|&)\s+)?|\s+(?:and|&|\/)\s+|\s+)/;
+  /^(?:__non_product__|shipping(?:\s+upgrades?)?|delivery(?:\s+upgrades?)?|postage|freight|handling|tax|taxes|duties|customs)\b/;
+const SHIPPING_CHAIN_CONNECTOR_AT_START_RE =
+  /^(?:\s*,\s*(?:(?:and|&|plus)\s+)?|\s+(?:and|plus)\s+|\s*&\s*)(?:(?:for|toward|towards|in)\s+)?(?:(?:the|their|my|our|your|its)\s+)?/;
+const COORDINATED_ITEM_OBJECT_TAIL_RE =
+  /^(?:\s*,\s*(?:(?:and|&|plus)\s+)?|\s+(?:and|or|plus)\s+|\s*&\s*)(?:(?:for|toward|towards|in)\s+)?(?:it|this|that|(?:the|a|an|this|that|my|our|your|its)\s+[\w'-]+)\b/;
+const MODIFIER_STEP_AT_START_RE = /^([\w'-]+)(?:\s*,\s*(?:(?:and|&)\s+)?|\s*[&/]\s*|\s+and\s+|\s+)/;
+
+function matchShippingNounWithMods(text: string, startCursor: number): number {
+  let cursor = startCursor;
+  for (let steps = 0; steps <= 12; steps++) {
+    const rest = text.slice(cursor);
+    const targetMatch = SHIPPING_PAYMENT_TARGET_AT_START_RE.exec(rest);
+    if (targetMatch) {
+      return cursor + targetMatch[0].length;
+    }
+    if (steps === 12) break;
+    const modMatch = MODIFIER_STEP_AT_START_RE.exec(rest);
+    if (!modMatch) break;
+    const word = modMatch[1]!;
+    if (word !== "and" && NON_PRODUCT_STOP_WORDS.has(word)) break;
+    cursor += modMatch[0].length;
+  }
+  return -1;
+}
 
 function stripShippingOrTaxPayments(text: string): string {
   const spans: Array<readonly [number, number]> = [];
   for (const match of text.matchAll(SHIPPING_PAYMENT_LEAD_RE)) {
     const start = match.index ?? 0;
-    let cursor = start + match[0].length;
-    let matchedEnd = -1;
-    for (let steps = 0; steps <= 12; steps++) {
-      const rest = text.slice(cursor);
-      const targetMatch = SHIPPING_PAYMENT_TARGET_AT_START_RE.exec(rest);
-      if (targetMatch) {
-        matchedEnd = cursor + targetMatch[0].length;
-        break;
-      }
-      if (steps === 12) break;
-      const modMatch = MODIFIER_STEP_AT_START_RE.exec(rest);
-      if (!modMatch) break;
-      const word = modMatch[1]!;
-      if (word !== "and" && NON_PRODUCT_STOP_WORDS.has(word)) break;
-      cursor += modMatch[0].length;
+    let matchedEnd = matchShippingNounWithMods(text, start + match[0].length);
+    if (matchedEnd < 0) continue;
+    // Consume any additional coordinated shipping/handling/tax/duty targets in the same payment.
+    while (true) {
+      const conn = SHIPPING_CHAIN_CONNECTOR_AT_START_RE.exec(text.slice(matchedEnd));
+      if (!conn) break;
+      const nextEnd = matchShippingNounWithMods(text, matchedEnd + conn[0].length);
+      if (nextEnd < 0) break;
+      matchedEnd = nextEnd;
     }
-    if (matchedEnd >= 0) {
-      spans.push([start, matchedEnd]);
-    }
+    // If the payment continues to a non-shipping object ("for shipping and for the item",
+    // "for shipping & the kit"), keep the payment intact so PAID_FOR_ITEM_RE rejects it.
+    if (COORDINATED_ITEM_OBJECT_TAIL_RE.test(text.slice(matchedEnd))) continue;
+    spans.push([start, matchedEnd]);
   }
   if (spans.length === 0) return text;
   let out = "";
@@ -359,16 +378,19 @@ function stripShippingOrTaxPayments(text: string): string {
   return out;
 }
 const ITEM_PRICE_OR_TARGET =
-  "(?:(?:a|an|about|around|over|only|just)\\s+)?(?:\\$nonzero_amount(?:\\s+(?:fee|charge|price|cost))?|(?:reduced|discounted|partial|half|full|retail|regular|normal|small|nominal|modest|handling)\\s+(?:price|fee|cost|amount|charge|rate)|(?:price|fee|cost|charge)|full\\s+price|retail(?:\\s+price)?|out\\s+of\\s+pocket|for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|unit|set|kit|pack|bottle|box|bag|goods|merch(?:andise)?)))";
+  "(?:(?:a|an|the|about|around|over|nearly|roughly|only|just)\\s+)?(?:(?:total|sum|cost|price|fee|charge|amount)\\s+of\\s+)?(?:\\$nonzero_amount(?:\\s+(?:fee|charge|price|cost))?|(?:reduced|discounted|partial|half|full|retail|regular|normal|small|nominal|modest|handling)\\s+(?:price|fee|cost|amount|charge|rate)|(?:price|fee|cost|charge)|full\\s+price|retail(?:\\s+price)?|out\\s+of\\s+pocket|for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|kit|unit|set|pack|bottle|box|bag|goods|merch(?:andise)?)))";
 const PAID_FOR_ITEM_RE = new RegExp(
-  `(?<!\\b(?:not|never|cannot|without)\\s+(?:ever\\s+|actually\\s+|really\\s+|have\\s+to\\s+|need\\s+to\\s+|having\\s+to\\s+)?)\\b(?:(?:paid|pay|pays|paying|spent|spend|spends|spending|charged)\\s+${ITEM_PRICE_OR_TARGET}|(?:bought|purchased)\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|unit|goods|merch(?:andise)?))\\s+(?:for\\s+${ITEM_PRICE_OR_TARGET}|at\\s+(?:full|retail|regular|discounted|half)\\s+price)|cost(?:s|ing)?\\s+(?:(?:them|him|her|me|us|the\\s+reviewer)\\s+)?\\$nonzero_amount)|\\b(?:and|plus)\\s+\\$nonzero_amount\\s+for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|unit|goods|merch(?:andise)?))\\b`,
+  `(?<!\\b(?:not|never|cannot|without)\\s+(?:ever\\s+|actually\\s+|really\\s+|have\\s+to\\s+|need\\s+to\\s+|having\\s+to\\s+)?)\\b(?:(?:paid|pay|pays|paying|spent|spend|spends|spending|charged)\\s+${ITEM_PRICE_OR_TARGET}|(?:bought|purchased)\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|kit|unit|goods|merch(?:andise)?))\\s+(?:for\\s+${ITEM_PRICE_OR_TARGET}|at\\s+(?:full|retail|regular|discounted|half)\\s+price)|cost(?:s|ing)?\\s+(?:(?:them|him|her|me|us|the\\s+reviewer)\\s+)?\\$nonzero_amount)|\\b(?:and|plus)\\s+\\$nonzero_amount\\s+for\\s+(?:it|this|that|the\\s+(?:product|item|sample|order|mug|kit|unit|goods|merch(?:andise)?))\\b`,
   "u",
 );
 const OFFERED_ONLY_PROP_RE =
-  /\boffered\b[^.!?]*\b(?:free|complimentary|gifted|samples?|no[- ]cost|no\s+charge)\b/;
+  /(?:\boffered\b[^.!?]*\b(?:free|complimentary|gifted|samples?|no[- ]cost|no\s+charge)\b|\b(?:free|complimentary|gifted|samples?|no[- ]cost|no\s+charge)\b[^.!?]*\boffered\b)/;
 const AFFIRMATIVE_ITEM_RECEIPT_RE =
-  /\b(?:received|got|gotten|accepted|obtained|kept|was\s+(?:given|sent|shipped|delivered|mailed|provided|supplied)|were\s+(?:given|sent|shipped|delivered|mailed|provided|supplied))\s+(?:it|them|this|that|one|the\s+(?:product|item|sample|gift|mug|order|package|goods|merch(?:andise)?))\b|\b(?:it|the\s+(?:product|item|sample|gift|mug|order|package))\s+(?:was|has\s+been)\s+(?:received|delivered|sent|shipped|mailed|given|provided|supplied)\b/u;
-const NEGATED_CUE_RE = /\b(?:not|never|cannot|no|nothing|none|declined|refused|turned|rejected)\b/;
+  /\b(?:received|got|gotten|accepted|obtained|kept|was\s+(?:given|sent|shipped|delivered|mailed|provided|supplied)|were\s+(?:given|sent|shipped|delivered|mailed|provided|supplied))\s+(?:it|them|this|that|one(?=$|[.,;!?]|\s+(?:for|at|in|from|and|but|to|as|without|with|free|complimentary)\b)|the\s+(?:product|item|sample|gift|mug|kit|order|package|goods|merch(?:andise)?))\b|\b(?:it|the\s+(?:product|item|sample|gift|mug|kit|order|package))\s+(?:was|has\s+been)\s+(?:received|delivered|sent|shipped|mailed|given|provided|supplied)\b/u;
+const BENIGN_FREE_NO_PHRASE_RE =
+  /\b(?:at\s+no\s+(?:cost|charge)|no[- ]cost|no\s+(?:charge|obligation|requirement|pressure|strings?\s+attached))\b/g;
+const NEGATED_CUE_RE =
+  /\b(?:not|never|cannot|no|nothing|none|declined|refused|turned|rejected|failed|cancelled|canceled|undelivered)\b/;
 const FREE_PRODUCT_DISCLOSURE_RE =
   /\b(?:(?:free|complimentary|gifted|no[- ]cost)\s+(?:(?!__non_product__\b)[\w'-]+\s+){0,2}(?:products?|items?|samples?|goods?|units?|sets?|kits?|packs?|bottles?|boxes?|bags?|gifts?|merch(?:andise)?|orders?|packages?)|(?:received|got|gave|given|provided|sent|supplied|furnished|shipped)\s+(?:(?!__non_product__\b)[\w'-]+\s+){0,8}(?:for\s+free|free(?:\s+of\s+charge)?|at\s+no\s+(?:cost|charge)|complimentary|as\s+a\s+(?:free\s+)?gift)\b|(?:(?:this|the|a|an|my|our)\s+(?:(?!__non_product__\b)[\w'-]+\s+){1,5})?(?:was|were|is|are)\s+(?:(?:provided|sent|given|received|supplied|furnished|shipped)\s+)?(?:for\s+free|free(?:\s+of\s+charge)?|complimentary|gifted|as\s+a\s+(?:free\s+)?gift|at\s+no\s+(?:cost|charge))\b|(?:received|got|gave|given|provided|sent|supplied|furnished|shipped)\s+(?:a\s+|an\s+|this\s+|the\s+)?(?:free|complimentary|gifted|no[- ]cost)\b|\bgifted\b(?:\s+(?:by|from|to|for|in)\b)?|\bfree\s+samples?\b|\bcomplimentary\s+samples?\b|\bgifted\s+samples?\b|\b(?:this|the|a)\s+(?:free|complimentary|gifted)\s+gift\b)\b/;
 
@@ -381,16 +403,21 @@ function hasPaidForItemInProp(rawProp: string, scrubbedProp: string): boolean {
   return PAID_FOR_ITEM_RE.test(withoutShippingPayments);
 }
 
+const SAMPLING_PAYMENT_SENTENCE_SPLIT_RE = /[!?;\n]+|\.(?=\s|$)/;
+
 function hasValidFreeProductDisclosure(rawFolded: string, normalizedLower: string): boolean {
-  const rawProps = splitPropositions(rawFolded);
-  const lowerProps = splitPropositions(normalizedLower);
-  const scrubbedProps = lowerProps.map((prop) => scrubNonProductBenefits(prop));
-  for (let i = 0; i < scrubbedProps.length; i++) {
-    const scrubbed = scrubbedProps[i]!;
-    if (NEGATED_CUE_RE.test(scrubbed) && NEGATED_FREE_PRODUCT_RE.test(scrubbed)) {
+  for (const sentence of rawFolded.split(SAMPLING_PAYMENT_SENTENCE_SPLIT_RE)) {
+    const trimmed = sentence.trim();
+    if (!trimmed) continue;
+    const scrubbedSentence = scrubNonProductBenefits(trimmed.toLowerCase());
+    if (hasPaidForItemInProp(trimmed, scrubbedSentence)) {
       return false;
     }
-    if (hasPaidForItemInProp(rawProps[i] ?? scrubbed, scrubbed)) {
+  }
+  const lowerProps = splitPropositions(normalizedLower);
+  const scrubbedProps = lowerProps.map((prop) => scrubNonProductBenefits(prop));
+  for (const scrubbed of scrubbedProps) {
+    if (NEGATED_CUE_RE.test(scrubbed) && NEGATED_FREE_PRODUCT_RE.test(scrubbed)) {
       return false;
     }
   }
@@ -401,7 +428,9 @@ function hasValidFreeProductDisclosure(rawFolded: string, normalizedLower: strin
   }
   if (hasOfferedProp) {
     return scrubbedProps.some(
-      (prop) => !NEGATED_CUE_RE.test(prop) && AFFIRMATIVE_ITEM_RECEIPT_RE.test(prop),
+      (prop) =>
+        !NEGATED_CUE_RE.test(prop.replace(BENIGN_FREE_NO_PHRASE_RE, " __free_terms__ ")) &&
+        AFFIRMATIVE_ITEM_RECEIPT_RE.test(prop),
     );
   }
   return false;
@@ -422,10 +451,10 @@ export function samplingDisclosureProblem(text: string): SamplingDisclosureProbl
     .replace(/\bwon't\b/gi, "will not")
     .replace(/\bcan't\b/gi, "cannot")
     .replace(/\b(do|does|did|would|could|should|is|are|was|were|has|have|had)n't\b/gi, "$1 not");
-  const normalized = rawFolded.toLowerCase();
-  const normalizedNoUrls = normalized.includes("://")
-    ? normalized.replace(URL_OR_GID_RE, " __url__ ")
-    : normalized;
+  const rawFoldedNoUrls = rawFolded.includes("://")
+    ? rawFolded.replace(URL_OR_GID_RE, " __url__ ")
+    : rawFolded;
+  const normalizedNoUrls = rawFoldedNoUrls.toLowerCase();
   const flat = normalizedNoUrls.replace(NEUTRAL_LEAD_IN, " ").replace(BALANCED_NEUTRAL_PHRASE, " ");
   if (hasConditionalPraiseClause(normalizeMonetaryAmounts(flat, { includePercent: true }))) {
     return "not_neutral";
@@ -434,7 +463,9 @@ export function samplingDisclosureProblem(text: string): SamplingDisclosureProbl
     if (isNegatedHighScoreAsk(prop)) continue;
     if (NOT_NEUTRAL.some((pattern) => pattern.test(prop))) return "not_neutral";
   }
-  if (!hasValidFreeProductDisclosure(rawFolded, normalized)) return "missing_free_product";
+  if (!hasValidFreeProductDisclosure(rawFoldedNoUrls, normalizedNoUrls)) {
+    return "missing_free_product";
+  }
   return null;
 }
 

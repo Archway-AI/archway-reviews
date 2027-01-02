@@ -6,6 +6,7 @@
  */
 import {
   isRatingGatedCopy,
+  joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
   safeIncentiveDisclosureForReward,
   safeProductDisplayTitle,
@@ -303,7 +304,7 @@ export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly 
       let joined = nonEmpty[start]!;
       add(joined);
       for (let end = start + 1; end < nonEmpty.length; end++) {
-        joined = `${joined} ${nonEmpty[end]!}`;
+        joined = joinVisibleFieldPair(joined, nonEmpty[end]!);
         add(joined);
       }
     }

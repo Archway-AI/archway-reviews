@@ -1112,6 +1112,21 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, you will not lose your points but your coupon will be withheld.",
       "If you leave a negative review, you will not lose your points but your coupon will be revoked.",
       "If you leave a negative review, you will not lose your points, nor will you get a coupon.",
+      // R33: all 162 ISO codes including TRY/RUB/ALL/TOP, space-grouped thousands,
+      // reward-specific referral disclaimers, refer/recommending verbs, semicolon & passive withholding
+      "5s and 1s receive 20 TRY and 5 TRY respectively.",
+      "5s and 1s receive RUB 20 and RUB 5 respectively.",
+      "5s and 1s receive ALL 20 and ALL 5 respectively.",
+      "5s and 1s receive TOP 20 and TOP 5 respectively.",
+      "5s and 1s receive 1 000 EUR and 500 EUR respectively.",
+      "5s and 1s receive 1\u202F000 EUR and 500 EUR respectively.",
+      "Recommend Northwind Goods to your friends. No points, but you get a free sample.",
+      "Recommend Northwind Goods to your friends. Get a free sample, no points.",
+      "Recommend Northwind Goods to your friends. No points, a free sample.",
+      "Refer a friend. Get a free sample.",
+      "Recommending Northwind Goods to friends earns a free sample.",
+      "If you leave a negative review, you will not lose your points; your coupon will be withheld.",
+      "If you leave a negative review, you will not lose your points but your coupon will be taken away.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1248,16 +1263,31 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5s the same coupon as everyone else is given.",
       "We give 5s the same coupon as everyone else is given now.",
       "We give 5s the same coupon as everyone else is currently given.",
+      "We give 5s the same coupon as everyone else is usually given.",
+      "We give 5s the same coupon as everyone else is being given.",
+      "We give 5s the same coupon as everyone else is still being given.",
+      "We give 5s the same coupon as everyone else is currently mailed.",
       "We give 5s the same bonus coupon as everyone else.",
       "We give 5s and 1s the same ₹10 off.",
       "We give 5s and 1s the same 10€.",
+      "We give 5s and 1s the same 10 TRY off.",
+      "We give 5s and 1s the same 1 000 EUR coupon.",
       "We give 5s and 1s the same ten percent off.",
       "Orders over ₹5 will earn loyalty points.",
       "Orders over 5€ will earn loyalty points.",
+      "Orders over 5 TRY will earn loyalty points.",
+      "Orders over RUB 5 will earn loyalty points.",
       "Orders over usd 5 will earn loyalty points.",
+      "ALL 5 reviewers receive the same coupon.",
+      "Share honest thoughts on our TOP 5 products.",
+      "Try 5 minutes of testing before writing an honest review.",
       "Average 3.5 stars.",
       "See https://example.com/5-star-reviews",
       "Free sample. See https://example.com/5-star-reviews",
+      "Free sample. See https://example.com/products/kit_(5-star-reviews)",
+      "Free sample. Tell us whether or not you recommend Northwind Goods.",
+      "Free sample. You don't have to recommend us.",
+      "We do not offer a coupon, gift card, or points for recommending us.",
       "Free sample; there is no reward for recommending us.",
       "We do not give 5s and 1s any coupons.",
       "We never give five-star reviewers a coupon.",
@@ -1269,6 +1299,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, you will not lose your points and your coupon.",
       "If you leave a negative review, we will not cancel and revoke your coupon.",
       "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
+      "If you leave a negative review, you won't have your coupon taken away.",
       "If you leave a negative review, you won't lose your coupon and you still get points.",
       "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
@@ -1408,28 +1439,70 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         `neutral config sender_name: ${sender}`,
       ).toBe(true);
       for (const itemTitle of ["Kettle", "Monday Mug"]) {
-        expect(
-          assembledEmailCopyIsRatingGated(
-            { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
-            "Northwind Goods",
-            itemTitle,
-          ),
-          `neutral intro + itemTitle(${itemTitle}): ${sender}`,
-        ).toBe(false);
-        const rendered = renderReviewRequestEmail({
-          template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
-          step: "first",
-          storeName: "Northwind Goods",
-          collectUrl: "https://reviews.example/v1/collect/tok",
-          items: [{ productId: "p1", title: itemTitle, imageUrl: null }],
-          incentiveDisclosure: null,
-          postalAddress: "123 Main St, Austin, TX 78701",
-          unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
-        });
-        expect(rendered.text, `rendered intro preserved (${itemTitle}): ${sender}`).toContain(
-          sender,
-        );
+        for (const disclosure of [null, DEFAULT_SAFE_INCENTIVE_DISCLOSURE]) {
+          expect(
+            assembledEmailCopyIsRatingGated(
+              { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
+              "Northwind Goods",
+              itemTitle,
+              disclosure,
+            ),
+            `neutral intro + itemTitle(${itemTitle}) + disclosure(${String(disclosure)}): ${sender}`,
+          ).toBe(false);
+          const rendered = renderReviewRequestEmail({
+            template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
+            step: "first",
+            storeName: "Northwind Goods",
+            collectUrl: "https://reviews.example/v1/collect/tok",
+            items: [{ productId: "p1", title: itemTitle, imageUrl: null }],
+            incentiveDisclosure: disclosure,
+            postalAddress: "123 Main St, Austin, TX 78701",
+            unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+          });
+          expect(rendered.text, `rendered intro preserved (${itemTitle}): ${sender}`).toContain(
+            sender,
+          );
+          expect(
+            rendered.html,
+            `rendered html intro preserved (${itemTitle}): ${sender}`,
+          ).toContain(sender);
+        }
       }
+      // SMS Config v1 validation and actual renderer stay in parity when {{storeName}} is embedded.
+      const smsTemplate = "{{storeName}}: Please share your honest review. {{link}}";
+      const smsDisclosure = "All reviewers receive the same coupon.";
+      expect(
+        validateReviewsConfigV1({
+          ...CONFIG_HEADER,
+          resources: {
+            request_policy: { sender_name: sender, sms: { message_template: smsTemplate } },
+            incentive_program: { enabled: true, disclosure_text: smsDisclosure },
+          },
+        }).valid,
+        `neutral sms config parity: ${sender}`,
+      ).toBe(true);
+      const renderedSms = renderSmsRequestText({
+        template: smsTemplate,
+        storeName: sender,
+        link: "https://reviews.example/v1/collect/tok",
+        incentiveDisclosure: smsDisclosure,
+      });
+      expect(renderedSms, `rendered sms preserves custom body: ${sender}`).toContain(
+        `${sender}: Please share your honest review.`,
+      );
+      expect(renderedSms, `rendered sms preserves disclosure: ${sender}`).toContain(smsDisclosure);
+    }
+
+    // All runtime-supported ISO-4217 currency codes work in both prefix and suffix orientations.
+    for (const code of Intl.supportedValuesOf("currency")) {
+      expect(
+        isRatingGatedCopy(`5s and 1s receive ${code} 20 and ${code} 5 respectively.`),
+        `ISO prefix blocked (${code})`,
+      ).toBe(true);
+      expect(
+        isRatingGatedCopy(`5s and 1s receive 20 ${code} and 5 ${code} respectively.`),
+        `ISO suffix blocked (${code})`,
+      ).toBe(true);
     }
   });
 });

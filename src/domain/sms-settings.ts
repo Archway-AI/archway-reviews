@@ -8,6 +8,7 @@
  */
 import {
   isRatingGatedCopy,
+  joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
   safeIncentiveDisclosureForReward,
 } from "./incentive-disclosure.ts";
@@ -312,15 +313,21 @@ export function assembledSmsCopyIsRatingGated(
         link: "https://reviews.example/v1/collect/t",
       })
     : "";
-  const templateEmbedsStore = /\{\{\s*storeName\s*\}\}/.test(cleanTemplate);
+  const hasStoreInRendered = Boolean(
+    cleanStore && (/\{\{\s*storeName\s*\}\}/.test(cleanTemplate) || rendered.includes(cleanStore)),
+  );
+  const storeAndBody =
+    cleanStore && rendered && !hasStoreInRendered ? joinVisibleFieldPair(cleanStore, rendered) : "";
+  const bodyAndDisclosure =
+    rendered && cleanDisclosure ? joinVisibleFieldPair(rendered, cleanDisclosure) : "";
+  const storeBodyAndDisclosure =
+    storeAndBody && cleanDisclosure ? joinVisibleFieldPair(storeAndBody, cleanDisclosure) : "";
   const candidates = [
     rendered,
     cleanDisclosure,
-    ...(rendered && cleanDisclosure ? [`${rendered} ${cleanDisclosure}`] : []),
-    ...(cleanStore && rendered && !templateEmbedsStore ? [`${cleanStore} ${rendered}`] : []),
-    ...(cleanStore && rendered && cleanDisclosure && !templateEmbedsStore
-      ? [`${cleanStore} ${rendered} ${cleanDisclosure}`]
-      : []),
+    bodyAndDisclosure,
+    storeAndBody,
+    storeBodyAndDisclosure,
   ].filter(Boolean);
   return candidates.some((candidate) => isRatingGatedCopy(candidate));
 }
