@@ -341,7 +341,7 @@ describe("coupon offers follow what the store can issue (R41)", () => {
           [tenantId, reviewId],
         )
       ).rows.map((row) => row.n);
-    return { issued, unresolved };
+    return { issued, unresolved, reviewId };
   }
 
   describe("a Shopify store whose currency is not the program's", () => {
@@ -386,6 +386,65 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       expect(sent[0]).toContain("query ShopCurrency");
       expect(sent.join("\n")).not.toContain("mutation");
       expect(await unresolved()).toEqual([0]);
+    });
+  });
+
+  describe("a Shopify request that fails with HTTP 503 (R41-P2-02)", () => {
+    /** A USD shop whose `failing` request answers 503 while `down.value` holds. */
+    function flakyShop(failing: string, sent: string[], down = { value: true }) {
+      return createSessionShopifyCouponProvider({
+        clock: w.clock,
+        resolveShopSession: async () => ({
+          graphqlEndpoint: "https://shop.example.org/graphql",
+          accessToken: "fixture",
+        }),
+        fetchImpl: async (_, init) => {
+          const body = String(init?.body);
+          sent.push(body);
+          if (down.value && body.includes(failing)) return new Response("busy", { status: 503 });
+          return Response.json({
+            data: {
+              shop: { currencyCode: "USD" },
+              discountCodeBasicCreate: {
+                codeDiscountNode: { id: "gid://shopify/DiscountCodeNode/1" },
+                userErrors: [],
+              },
+            },
+          });
+        },
+      });
+    }
+
+    it("settles a create whose shop currency read failed, since no discount was sent, and issues on retry", async () => {
+      const sent: string[] = [];
+      const down = { value: true };
+      const r = rig(w, flakyShop("query ShopCurrency", sent, down));
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, usdFixed);
+      const { issued, unresolved, reviewId } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).rejects.toThrow("Admin GraphQL returned HTTP 503");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("query ShopCurrency");
+      expect(await unresolved()).toEqual([0]);
+
+      down.value = false;
+      await expect(r.app.incentives.issueForReview(s.tenantId, reviewId)).resolves.toMatchObject({
+        issued: true,
+      });
+      expect(sent.filter((body) => body.includes("discountCodeBasicCreate"))).toHaveLength(1);
+      expect(await unresolved()).toEqual([0]);
+    });
+
+    it("leaves a create unresolved when the discount request itself failed", async () => {
+      const sent: string[] = [];
+      const r = rig(w, flakyShop("discountCodeBasicCreate", sent));
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, usdFixed);
+      const { issued, unresolved } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).rejects.toThrow("Admin GraphQL returned HTTP 503");
+      expect(sent.filter((body) => body.includes("query ShopCurrency"))).toHaveLength(1);
+      expect(sent.filter((body) => body.includes("discountCodeBasicCreate"))).toHaveLength(1);
+      expect(await unresolved()).toEqual([1]);
     });
   });
 

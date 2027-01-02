@@ -110,9 +110,37 @@ const COMPATIBLE: CouponCompatibility = { ok: true };
  * exists remotely, so the reservation's create attempt is settled at once.
  */
 export class CouponPreDispatchError extends ReviewError {
-  constructor(reason: CouponIncompatibility, detail: Readonly<Record<string, unknown>> = {}) {
-    super("invalid_command", { reason, ...detail });
+  constructor(
+    reason: CouponIncompatibility | "coupon_expired",
+    detail: Readonly<Record<string, unknown>> = {},
+  ) {
+    super(reason === "coupon_expired" ? "command_conflict" : "invalid_command", {
+      reason,
+      ...detail,
+    });
     this.name = "CouponPreDispatchError";
+  }
+}
+
+/**
+ * A create that failed, for a reason that may pass, before it sent any request that creates a
+ * discount. Nothing exists remotely, so the attempt is settled, and `cause` is rethrown for the
+ * caller to retry.
+ */
+export class CouponNotDispatchedError extends Error {
+  constructor(cause: unknown) {
+    super("Coupon create failed before its discount request", { cause });
+    this.name = "CouponNotDispatchedError";
+  }
+}
+
+/** Runs the steps a create takes before its discount request. A refusal stays a refusal. */
+async function beforeDiscountRequest<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof CouponPreDispatchError) throw error;
+    throw new CouponNotDispatchedError(error);
   }
 }
 
@@ -171,8 +199,7 @@ export function createMemoryCouponProvider() {
 }
 
 function requireUnexpiredCoupon(expiresAt: Date, clock: Clock) {
-  if (expiresAt <= clock.now())
-    throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+  if (expiresAt <= clock.now()) throw new CouponPreDispatchError("coupon_expired");
 }
 
 function validateShopDomain(domain: string): string {
@@ -241,10 +268,12 @@ export function createShopifyDiscountCouponProvider(deps: {
       return shopCurrencyCompatibility(await shopCurrency(), currencyCode);
     },
     async createSingleUseCoupon(input) {
-      if (input.rewardType === "fixed_amount_off") {
-        requireShopCurrency(await shopCurrency(), input.currencyCode);
-      }
-      requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+      await beforeDiscountRequest(async () => {
+        if (input.rewardType === "fixed_amount_off") {
+          requireShopCurrency(await shopCurrency(), input.currencyCode);
+        }
+        requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+      });
       const base = {
         title: `Review thank-you ${input.code}`,
         code: input.code,
@@ -352,14 +381,11 @@ export function createSessionShopifyCouponProvider(deps: {
   }
 
   async function mutate(
-    tenantId: string,
+    session: Awaited<ReturnType<typeof requireSession>>,
     field: string,
     query: string,
     variables: Record<string, unknown>,
-    expiresAt?: Date,
   ): Promise<string> {
-    const session = await requireSession(tenantId);
-    if (expiresAt) requireUnexpiredCoupon(expiresAt, deps.clock ?? systemClock);
     const data = await postAdminGraphql<Record<string, unknown>>(
       fetchImpl,
       session,
@@ -391,12 +417,14 @@ export function createSessionShopifyCouponProvider(deps: {
       return shopCurrencyCompatibility(await shopCurrency(session), currencyCode);
     },
     async createSingleUseCoupon(input) {
-      if (input.rewardType === "fixed_amount_off") {
-        requireShopCurrency(
-          await shopCurrency(await requireSession(input.tenantId)),
-          input.currencyCode,
-        );
-      }
+      const session = await beforeDiscountRequest(async () => {
+        const session = await requireSession(input.tenantId);
+        if (input.rewardType === "fixed_amount_off") {
+          requireShopCurrency(await shopCurrency(session), input.currencyCode);
+        }
+        requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+        return session;
+      });
       const base = {
         title: `Review thank-you ${input.code}`,
         code: input.code,
@@ -420,13 +448,12 @@ export function createSessionShopifyCouponProvider(deps: {
       };
       if (input.rewardType === "free_shipping") {
         const externalDiscountId = await mutate(
-          input.tenantId,
+          session,
           "discountCodeFreeShippingCreate",
           `mutation CreateShipping($input: DiscountCodeFreeShippingInput!) {
             discountCodeFreeShippingCreate(freeShippingCodeDiscount: $input) ${selection}
           }`,
           { input: { ...base, destination: { all: true } } },
-          input.expiresAt,
         );
         return { externalDiscountId };
       }
@@ -440,19 +467,18 @@ export function createSessionShopifyCouponProvider(deps: {
               },
             };
       const externalDiscountId = await mutate(
-        input.tenantId,
+        session,
         "discountCodeBasicCreate",
         `mutation CreateBasic($input: DiscountCodeBasicInput!) {
           discountCodeBasicCreate(basicCodeDiscount: $input) ${selection}
         }`,
         { input: { ...base, customerGets: { items: { all: true }, value } } },
-        input.expiresAt,
       );
       return { externalDiscountId };
     },
     async revokeCoupon({ tenantId, externalDiscountId }) {
       await mutate(
-        tenantId,
+        await requireSession(tenantId),
         "discountCodeDeactivate",
         `mutation Deactivate($id: ID!) { discountCodeDeactivate(id: $id) ${selection} }`,
         { id: externalDiscountId },
@@ -1036,14 +1062,15 @@ export function createIncentiveService(deps: {
             expiresAt: prep.reservation.expiresAt,
           }));
         } catch (error) {
-          // Refused before any request that creates a discount: no coupon can exist remotely.
+          // Failed before any request that creates a discount: no coupon can exist remotely.
           // Any other failure may follow a create the provider received, so it stays unresolved.
-          if (error instanceof CouponPreDispatchError) {
+          const notSent = error instanceof CouponNotDispatchedError;
+          if (notSent || error instanceof CouponPreDispatchError) {
             await withTenantTransaction(pool, tenantId, (db) =>
               store.settleCouponCreation(db, tenantId, reviewId, claim.id),
             );
           }
-          throw error;
+          throw notSent ? error.cause : error;
         }
 
         // Step 3: Finalize the issuance, stamp FTC disclosure, and enqueue propagation if published.
