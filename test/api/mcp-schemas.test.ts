@@ -454,9 +454,9 @@ describe("MCP tool input schemas", () => {
       }
       expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
       // Anthropic Messages API and strict MCP hosts reject top-level combinators in input_schema.
-      expect(tool.inputSchema.anyOf, `${tool.name} top-level anyOf`).toBeUndefined();
-      expect(tool.inputSchema.oneOf, `${tool.name} top-level oneOf`).toBeUndefined();
-      expect(tool.inputSchema.allOf, `${tool.name} top-level allOf`).toBeUndefined();
+      for (const keyword of ["anyOf", "oneOf", "allOf", "if", "then"]) {
+        expect(tool.inputSchema[keyword], `${tool.name} top-level ${keyword}`).toBeUndefined();
+      }
     }
   });
 
@@ -560,6 +560,89 @@ describe("MCP tool input schemas", () => {
     expect(samplingRes.error).toBeUndefined();
   });
 
+  it("explains incentive reward limits and currency units in tools/list", async () => {
+    const tool = (await harness().listTools()).find(
+      (t) => t.name === "reviews_incentive_program_set",
+    )!;
+    const fields = tool.inputSchema.properties as Record<string, { description: string }>;
+    expect(fields.rewardValue!.description).toContain("1 per JPY, 100 per USD, 1000 per KWD");
+    expect(fields.minOrderCents!.description).toContain("hundredths");
+    expect(fields.disclosurePresetId!.description).toContain(
+      "When requireMedia is false, use standard or concise",
+    );
+  });
+
+  it("reports the failing field and correction for each incentive reward type", async () => {
+    const { call } = harness();
+    const base = { enabled: true, codePrefix: "THANKS", expiresInDays: 30, requireMedia: false };
+    const cases = [
+      ["percentage_off", null, 1, 95, 99, /1-95/],
+      ["fixed_amount_off", "JPY", 1, 100000, 100001, /1-100000/],
+      ["loyalty_points", null, 1, 1000000, 1000001, /1-1000000/],
+      ["free_shipping", null, 0, 0, 1, /free_shipping.*0/],
+    ] as const;
+    for (const [rewardType, currencyCode, min, max, over, reason] of cases) {
+      const args = { ...base, rewardType, currencyCode, rewardValue: min };
+      const set = (patch: Record<string, unknown>) =>
+        call("reviews_incentive_program_set", { ...args, ...patch });
+      for (const rewardValue of new Set([min, max])) {
+        expect((await set({ rewardValue })).result, rewardType).toBeDefined();
+      }
+      for (const rewardValue of [min - 1, over]) {
+        expect((await set({ rewardValue })).error, rewardType).toMatchObject({
+          code: -32602,
+          message: "invalid_command",
+          data: { detail: { field: "rewardValue", reason: expect.stringMatching(reason) } },
+        });
+      }
+      for (const invalidCurrency of currencyCode ? [undefined, null, "ZZZ"] : ["USD"]) {
+        expect(
+          (await set({ currencyCode: invalidCurrency })).error?.data?.detail,
+          rewardType,
+        ).toMatchObject({
+          field: "currencyCode",
+          reason: expect.stringMatching(/fixed_amount_off/),
+        });
+      }
+      const minimum = await set({ minOrderCents: 100 });
+      if (rewardType === "loyalty_points") {
+        expect(minimum.error?.data?.detail).toMatchObject({
+          field: "minOrderCents",
+          reason: expect.stringMatching(/loyalty_points/),
+        });
+      } else {
+        expect(minimum.result, rewardType).toBeDefined();
+      }
+    }
+  });
+
+  it("checks every incentive disclosure preset against the media requirement", async () => {
+    const { call } = harness();
+    for (const [requireMedia, disclosurePresetId, reason] of [
+      [true, "standard", "media_requirement_undisclosed"],
+      [true, "concise", "media_requirement_undisclosed"],
+      [true, "media_required", null],
+      [false, "standard", null],
+      [false, "concise", null],
+      [false, "media_required", "media_not_required"],
+    ] as const) {
+      const response = await call("reviews_incentive_program_set", {
+        ...VALID_ARGS.reviews_incentive_program_set,
+        disclosureText: undefined,
+        requireMedia,
+        disclosurePresetId,
+      });
+      if (reason) {
+        expect(response.error).toMatchObject({
+          code: -32602,
+          data: { detail: { field: "disclosurePresetId", reason } },
+        });
+      } else {
+        expect(response.result).toBeDefined();
+      }
+    }
+  });
+
   it("defaults to the vetted disclosure preset when neither disclosure field is passed on reviews_incentive_program_set", async () => {
     const { call, calls, listTools } = harness();
     const schema = (await listTools()).find(
@@ -609,6 +692,16 @@ describe("MCP tool input schemas", () => {
         `stored: ${label}`,
       ).toBe(expectedDisclosure);
     }
+
+    const conflict = await call("reviews_incentive_program_set", {
+      ...facts,
+      disclosurePresetId: "standard",
+      disclosureText: presetText,
+    });
+    expect(conflict.error?.data?.detail).toEqual({
+      field: "disclosureText",
+      reason: "conflicts_with_preset",
+    });
 
     const emptyTextArgs = { ...facts, disclosureText: "" };
     expect(errors(schema, emptyTextArgs).length).toBeGreaterThan(0);

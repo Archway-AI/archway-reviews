@@ -1,0 +1,188 @@
+import { readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import { createConfigV1HttpHandler } from "../../src/api/config-v1.ts";
+import { createMcpHttpHandler } from "../../src/api/mcp.ts";
+import { STOREFRONT_ROUTES } from "../../src/api/public-routes.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createReviewsConfigService } from "../../src/service/config-v1.ts";
+import { createWorld, lead } from "../support/world.ts";
+
+interface Schema {
+  $ref?: string;
+  type?: string | string[];
+  const?: unknown;
+  enum?: unknown[];
+  minimum?: number;
+  maximum?: number;
+  pattern?: string;
+  required?: string[];
+  properties?: Record<string, Schema>;
+  additionalProperties?: boolean;
+  oneOf?: Schema[];
+  anyOf?: Schema[];
+  allOf?: Schema[];
+  if?: Schema;
+  then?: Schema;
+  not?: Schema;
+}
+type Operation = { requestBody: { content: { "application/json": { schema: Schema } } } };
+const { paths, components } = JSON.parse(readFileSync("schemas/openapi.v1.json", "utf8")) as {
+  paths: Record<string, Record<string, Operation>>;
+  components: { schemas: Record<string, Schema> };
+};
+
+function requestSchema(path: string, name: string, method = "post") {
+  const schema = paths[path]![method]!.requestBody.content["application/json"].schema;
+  expect(schema.$ref).toBe("#/components/schemas/" + name);
+  return schema;
+}
+
+// Evaluate the request keywords exercised here, resolving local component references.
+function matches(s: Schema, value: unknown): boolean {
+  if (s.$ref) return matches(components.schemas[s.$ref.split("/").at(-1)!]!, value);
+  const type = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  if (
+    s.type &&
+    ![s.type].flat().some((t) => t === type || (t === "integer" && Number.isInteger(value)))
+  )
+    return false;
+  if ("const" in s && value !== s.const) return false;
+  if (s.enum && !s.enum.includes(value)) return false;
+  if (
+    typeof value === "number" &&
+    (value < (s.minimum ?? -Infinity) || value > (s.maximum ?? Infinity))
+  )
+    return false;
+  if (typeof value === "string" && s.pattern && !new RegExp(s.pattern, "u").test(value))
+    return false;
+  if (s.not && matches(s.not, value)) return false;
+  if (s.oneOf && s.oneOf.filter((b) => matches(b, value)).length !== 1) return false;
+  if (s.anyOf && !s.anyOf.some((b) => matches(b, value))) return false;
+  if (s.allOf && !s.allOf.every((b) => matches(b, value))) return false;
+  if (s.if && s.then && matches(s.if, value) && !matches(s.then, value)) return false;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    if (s.required?.some((k) => !Object.hasOwn(value, k))) return false;
+    return Object.entries(value).every(([key, v]) => {
+      const sub = s.properties?.[key];
+      return sub ? matches(sub, v) : s.additionalProperties !== false;
+    });
+  }
+  return true;
+}
+
+it("documents every storefront operation at both public URLs", () => {
+  for (const route of STOREFRONT_ROUTES) {
+    for (const prefix of ["/v1/{publicKey}/", "/v1/public/{publicKey}/"]) {
+      const path = prefix + route.path.replace(/:(\w+)/g, "{$1}");
+      for (const method of Object.keys(route.methods))
+        expect(paths[path]?.[method.toLowerCase()], method + " " + path).toBeDefined();
+    }
+  }
+});
+
+const post = (path: string, body: unknown) =>
+  new Request("https://reviews.example" + path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+it("allows prune only for diff in the schema and HTTP handlers", async () => {
+  const w = await createWorld();
+  try {
+    const tenant = await w.tenant("contract.myshopify.com");
+    const handler = createConfigV1HttpHandler({
+      configV1: createReviewsConfigService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring: derivedKeyring({ k1: new Uint8Array(32).fill(9) }, "k1"),
+      }),
+      authenticate: async () => ({ tenantId: tenant.id, actor: lead }),
+      listMcpTools: () => [],
+    });
+    const config = { schema: "archway.reviews.config.v1", schema_version: "1", resources: {} };
+    const body = { config, prune: false };
+    const validate = "/v1/config/validate",
+      diff = "/v1/config/diff";
+    const rejected = await handler(post(validate, body));
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: "UNKNOWN_KEY" } });
+    expect((await handler(post(diff, body))).status).toBe(200);
+    for (const [path, name] of [
+      [validate, "ConfigValidateRequest"],
+      [diff, "ConfigDiffRequest"],
+    ] as const) {
+      const schema = requestSchema(path, name);
+      expect(matches(schema, config)).toBe(true);
+      expect(matches(schema, { config, overlay: {} })).toBe(true);
+      expect(matches(schema, body)).toBe(path === diff);
+      expect(matches(schema, { config, prune: "false" })).toBe(false);
+    }
+  } finally {
+    await w.close();
+  }
+});
+
+it("requires params.name only on tools/call", async () => {
+  const handler = createMcpHttpHandler({
+    authenticate: async () => ({ tenantId: "test", actor: lead }),
+    mcp: { authorize: async () => {}, listTools: () => [], callTool: async () => null },
+  });
+  const path = "/v1/mcp";
+  const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call" };
+  const invalid = { ...rpc, params: {} };
+  const response = await handler(post(path, invalid));
+  expect(await response.json()).toMatchObject({
+    error: { code: -32602, message: "params.name is required" },
+  });
+  const schema = requestSchema(path, "JsonRpcRequest");
+  expect(matches(schema, invalid)).toBe(false);
+  expect(matches(schema, rpc)).toBe(false);
+  const params = { name: "reviews_moderation_queue" };
+  expect(matches(schema, { ...rpc, params })).toBe(true);
+  for (const method of ["initialize", "ping", "tools/list", "resources/list", "resources/read"]) {
+    expect(matches(schema, { ...rpc, method })).toBe(true);
+    expect(matches(schema, { ...rpc, method, params })).toBe(true);
+  }
+});
+
+const program = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  codePrefix: "THANKS",
+  expiresInDays: 30,
+  requireMedia: false,
+  disclosurePresetId: "standard",
+};
+const accepts = (fields: Record<string, unknown>) =>
+  matches(requestSchema("/v1/admin/incentives/program", "IncentiveProgramRequest", "put"), {
+    ...program,
+    ...fields,
+  });
+
+it.each([
+  ["percentage_off", 95, null],
+  ["fixed_amount_off", 100000, "USD"],
+  ["loyalty_points", 1000000, null],
+  ["free_shipping", 0, null],
+] as const)("enforces %s bounds and currency", (rewardType, rewardValue, currencyCode) => {
+  const valid = { rewardType, rewardValue, currencyCode };
+  expect(accepts(valid)).toBe(true);
+  expect(accepts({ ...valid, rewardValue: rewardValue + 1 })).toBe(false);
+  expect(accepts({ ...valid, rewardValue: 0 })).toBe(rewardValue === 0);
+  expect(accepts({ ...valid, currencyCode: currencyCode ? null : "USD" })).toBe(false);
+  expect(accepts({ ...valid, minOrderCents: 1 })).toBe(rewardType !== "loyalty_points");
+});
+it("enforces fixed currency and disclosure requirements", () => {
+  expect(accepts({ rewardValue: 99 })).toBe(false);
+  expect(accepts({ rewardType: "fixed_amount_off" })).toBe(false);
+  expect(accepts({ rewardType: "fixed_amount_off", currencyCode: "usd" })).toBe(false);
+  for (const requireMedia of [true, false]) {
+    for (const disclosurePresetId of ["standard", "concise", "media_required"]) {
+      expect(accepts({ requireMedia, disclosurePresetId })).toBe(
+        requireMedia === (disclosurePresetId === "media_required"),
+      );
+    }
+  }
+});

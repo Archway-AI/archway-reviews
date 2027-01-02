@@ -31,6 +31,10 @@ const FAKE_DOCKER = `#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 appendFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args) + "\\n");
+if (args.includes("up") && !args.includes("studio")) {
+  process.loadEnvFile(".env");
+  console.log("Compose inputs:", process.env.PORT, process.env.APP_BASE_URL ?? "(default)");
+}
 if (args[0] === "compose" && args.includes("config")) {
   if (!process.env.FAKE_COMPOSE_CONFIG || process.env.FAKE_COMPOSE_CONFIG === "__FAIL__") {
     console.error("no configuration file provided: not found");
@@ -106,6 +110,7 @@ function run(f: Fixture, args: string[], env: Record<string, string> = {}) {
     env: {
       ...process.env,
       PORT: undefined,
+      APP_BASE_URL: undefined,
       STUDIO_PORT: undefined,
       PATH: `${join(f.work, "bin")}:${process.env.PATH}`,
       FAKE_DOCKER_LOG: f.log,
@@ -768,6 +773,32 @@ test("scripts/quickstart.sh works with zero args under /bin/bash (Bash 3.2 set -
   }
 });
 
+test("Compose defaults customer links to the published API port and honors APP_BASE_URL", () => {
+  const compose = cat(join(ROOT, "compose.yaml"));
+  assert.equal(
+    /^      APP_BASE_URL: (.+)$/m.exec(compose)?.[1],
+    "${APP_BASE_URL:-http://localhost:${PORT:-3000}}",
+  );
+  const f = fixture();
+  try {
+    const local = run(f, [], { PORT: "3100" });
+    assert.equal(local.status, 0, local.output);
+    assert.ok(local.output.includes("Compose inputs: 3100 (default)"));
+    assert.ok(local.output.includes("http://localhost:3100/readyz"));
+
+    const root = join(f.dir, ".env");
+    writeFileSync(root, cat(root) + "PORT=3100\nAPP_BASE_URL=https://reviews.example.com\n");
+    const file = run(f, []);
+    assert.equal(file.status, 0, file.output);
+    assert.ok(file.output.includes("Compose inputs: 3100 https://reviews.example.com"));
+    const override = run(f, [], { APP_BASE_URL: "https://api.example.com" });
+    assert.equal(override.status, 0, override.output);
+    assert.ok(override.output.includes("Compose inputs: 3100 https://api.example.com"));
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("quickstart follows Compose ports and preserves a custom public API URL", () => {
   const f = fixture();
   try {
@@ -778,6 +809,7 @@ test("quickstart follows Compose ports and preserves a custom public API URL", (
     const local = run(f, []);
     assert.equal(local.status, 0, local.output);
     for (const expected of [
+      "Compose inputs: 3100 (default)",
       "http://localhost:3100/readyz",
       "http://localhost:3100/docs",
       "http://localhost:4520",
