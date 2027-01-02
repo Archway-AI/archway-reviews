@@ -924,3 +924,59 @@ describe("renderReviewRequestEmail never renders R39 coercive copy", () => {
     statesReward(text);
   });
 });
+
+describe("renderReviewRequestEmail discloses a minimum order (R40-P2-01)", () => {
+  const facts = {
+    rewardType: "fixed_amount_off",
+    rewardValue: 10000,
+    currencyCode: "USD",
+    minOrderCents: 20000,
+    requireMedia: false,
+  } as const;
+  const withMinimum =
+    "Reviewer received a thank-you coupon for $100.00 off on orders of $200.00 or more after submitting an honest review (equal reward for all ratings).";
+  const render = (incentiveDisclosure: string) =>
+    renderReviewRequestEmail(
+      input({ incentiveDisclosure, incentiveRewardType: facts.rewardType, incentiveFacts: facts }),
+    );
+
+  it("renders the reward and the minimum order in text and html", () => {
+    expect(renderStructuredIncentiveDisclosure(facts)).toBe(withMinimum);
+    const { text, html } = render(withMinimum);
+    for (const body of [text, html]) {
+      expect(body).toContain("$100.00 off");
+      expect(body).toContain("on orders of $200.00 or more");
+    }
+  });
+
+  it("upgrades a disclosure stored before the minimum was stated", () => {
+    const legacy = renderStructuredIncentiveDisclosure({ ...facts, minOrderCents: null });
+    expect(legacy).not.toContain("$200.00");
+    const { text } = render(legacy);
+    expect(text).toContain(withMinimum);
+  });
+
+  it("states the minimum in the value-free fallback for pre-catalog prose", () => {
+    const { text } = render("Thanks for your honest review; every rating gets the same coupon.");
+    expect(text).toContain("on orders of $200.00 or more");
+  });
+
+  it.each([
+    "1s and 2s are not accepted.",
+    "If you leave a negative review. You will get no refund.",
+    "Si dejas una reseña negativa, no hay cupón.",
+    "Get 10% off for every friend you refer to us.",
+  ])("rejects and replaces %j while keeping the minimum (R40)", (copy) => {
+    expect(emailCopyProblem("introBody", copy)).toBe("rating_gated");
+    const { text } = renderReviewRequestEmail(
+      input({
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        incentiveDisclosure: withMinimum,
+        incentiveRewardType: facts.rewardType,
+        incentiveFacts: facts,
+      }),
+    );
+    expect(text).not.toContain(copy);
+    expect(text).toContain(withMinimum);
+  });
+});

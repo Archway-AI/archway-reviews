@@ -344,3 +344,59 @@ describe("SMS never renders R39 coercive copy", () => {
     statesReward(text);
   });
 });
+
+describe("renderSmsRequestText discloses a minimum order (R40-P2-01)", () => {
+  const facts = {
+    rewardType: "fixed_amount_off",
+    rewardValue: 10000,
+    currencyCode: "USD",
+    minOrderCents: 20000,
+    requireMedia: false,
+  } as const;
+  const render = (incentiveDisclosure: string, template = DEFAULT_SMS_SETTINGS.messageTemplate) =>
+    renderSmsRequestText({
+      template,
+      storeName: "Acme",
+      link: "https://reviews.example.com/v1/collect/t",
+      incentiveDisclosure,
+      incentiveRewardType: facts.rewardType,
+      incentiveFacts: facts,
+    });
+
+  it("renders the reward and the minimum order", () => {
+    const text = render(renderStructuredIncentiveDisclosure(facts));
+    expect(text).toContain("$100.00 off");
+    expect(text).toContain("on orders of $200.00 or more");
+  });
+
+  it("upgrades a disclosure stored before the minimum was stated", () => {
+    const legacy = renderStructuredIncentiveDisclosure({ ...facts, minOrderCents: null });
+    const text = render(legacy);
+    expect(text).toContain(
+      "Reviewer received a thank-you coupon for $100.00 off on orders of $200.00 or more after submitting an honest review (equal reward for all ratings).",
+    );
+  });
+
+  it("states a minimum without a currency in hundredths", () => {
+    const text = renderSmsRequestText({
+      template: DEFAULT_SMS_SETTINGS.messageTemplate,
+      storeName: "Acme",
+      link: "https://reviews.example.com/v1/collect/t",
+      incentiveDisclosure: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+      incentiveRewardType: "percentage_off",
+      incentiveFacts: { rewardType: "percentage_off", rewardValue: 10, minOrderCents: 5000 },
+    });
+    expect(text).toContain("on orders of 50.00 or more");
+  });
+
+  it.each([
+    "We do not accept one or two star reviews.",
+    "If you leave a negative review. Your refund request will be rejected.",
+    "Bij een negatieve beoordeling krijg je je geld niet terug.",
+    "Earn a coupon for each successful referral.",
+  ])("rejects and replaces %j while keeping the minimum (R40)", (copy) => {
+    const text = render(renderStructuredIncentiveDisclosure(facts), `${copy}: {{link}}`);
+    expect(text).not.toContain(copy);
+    expect(text).toContain("on orders of $200.00 or more");
+  });
+});

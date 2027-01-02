@@ -19,6 +19,8 @@ export interface IncentiveDisclosureFacts {
   readonly rewardValue?: number | null;
   readonly currencyCode?: string | null;
   readonly requireMedia?: boolean | null;
+  /** Minimum order the reward applies to, in minor units of `currencyCode` (hundredths when null). */
+  readonly minOrderCents?: number | null;
 }
 
 /**
@@ -69,6 +71,17 @@ function positiveInteger(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
+/** "$5.00", "¥500", "KWD 5.000"; null for a currency code the runtime does not know. */
+function formatIncentiveMoney(minorUnits: number, currencyCode: string): string | null {
+  try {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
+      minorUnits / 10 ** currencyMinorUnitDigits(currencyCode),
+    );
+  } catch {
+    return null;
+  }
+}
+
 /** "a thank-you coupon for 10% off", "a thank-you coupon for $5.00 off", "250 loyalty points". */
 function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): string {
   const value = withValue && positiveInteger(facts.rewardValue) ? facts.rewardValue : null;
@@ -76,16 +89,11 @@ function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): stri
     case "percentage_off":
       return value === null ? "a thank-you coupon" : `a thank-you coupon for ${value}% off`;
     case "fixed_amount_off": {
-      if (value === null || !facts.currencyCode) return "a thank-you coupon";
-      try {
-        const amount = new Intl.NumberFormat("en-US", {
-          style: "currency",
-          currency: facts.currencyCode,
-        }).format(value / 10 ** currencyMinorUnitDigits(facts.currencyCode));
-        return `a thank-you coupon for ${amount} off`;
-      } catch {
-        return "a thank-you coupon";
-      }
+      const amount =
+        value === null || !facts.currencyCode
+          ? null
+          : formatIncentiveMoney(value, facts.currencyCode);
+      return amount === null ? "a thank-you coupon" : `a thank-you coupon for ${amount} off`;
     }
     case "free_shipping":
       return "a free-shipping reward";
@@ -94,6 +102,26 @@ function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): stri
         ? "loyalty points"
         : `${new Intl.NumberFormat("en-US").format(value)} loyalty ${value === 1 ? "point" : "points"}`;
   }
+}
+
+/**
+ * " on orders of $200.00 or more" when the reward has a minimum order, else "". A points award has
+ * no checkout, so it states none. Without a currency the minimum is hundredths ("200.00").
+ */
+function minimumOrderPhrase(facts: IncentiveDisclosureFacts): string {
+  const minimum = facts.minOrderCents;
+  if (facts.rewardType === "loyalty_points" || !positiveInteger(minimum)) return "";
+  const amount =
+    (facts.currencyCode ? formatIncentiveMoney(minimum, facts.currencyCode) : null) ??
+    new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+      minimum / 100,
+    );
+  return ` on orders of ${amount} or more`;
+}
+
+/** The full reward a preset states: the reward phrase and any minimum order. */
+function rewardTerms(facts: IncentiveDisclosureFacts, withValue: boolean): string {
+  return rewardPhrase(facts, withValue) + minimumOrderPhrase(facts);
 }
 
 /**
@@ -110,12 +138,29 @@ export function renderStructuredIncentiveDisclosure(
       : input.presetId === "media_required"
         ? "standard"
         : (input.presetId ?? "standard");
-  return INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(input, true));
+  return INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardTerms(input, true));
 }
 
-/** Trim, one space between words, no trailing period, case-folded: the key a vetted text is matched by. */
+/** The currency prefix and the number of every amount `formatIncentiveMoney` can produce (en-US). */
+const CURRENCY_PREFIX_SOURCE = String.raw`(?:[A-Z]{0,3}\p{Sc}|(?:[A-Z]{1,4}|Cg\.)(?:\s[A-Z]{1,4})?\s)`;
+const AMOUNT_NUMBER_SOURCE = String.raw`\d{1,3}(?:,\d{3})*(?:\.\d{1,3})?`;
+/** `minimumOrderPhrase`: a currency amount, or plain hundredths when the reward has no currency. */
+const MINIMUM_ORDER_SOURCE = String.raw` on orders of ${CURRENCY_PREFIX_SOURCE}?${AMOUNT_NUMBER_SOURCE} or more`;
+const MINIMUM_ORDER_KEY_RE = new RegExp(MINIMUM_ORDER_SOURCE, "iu");
+
+/**
+ * Trim, one space between words, no trailing period, case-folded, minimum-order clause dropped:
+ * the key a vetted text is matched by. The minimum is a program fact, not a wording choice, so a
+ * text saved before the program stated one (or with a stale one) matches the same preset, whose
+ * canonical text restates the program's own minimum.
+ */
 function disclosureKey(text: string): string {
-  return text.trim().replace(/\s+/g, " ").replace(/\.$/, "").toLowerCase();
+  return text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/\.$/, "")
+    .replace(MINIMUM_ORDER_KEY_RE, "")
+    .toLowerCase();
 }
 
 export interface VettedIncentiveDisclosure {
@@ -136,7 +181,7 @@ export function vettedIncentiveDisclosures(
   for (const presetId of INCENTIVE_DISCLOSURE_PRESET_IDS) {
     if ((presetId === "media_required") !== (facts.requireMedia === true)) continue;
     for (const statesValue of [true, false]) {
-      const text = INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(facts, statesValue));
+      const text = INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardTerms(facts, statesValue));
       if (!out.some((entry) => entry.text === text)) out.push({ presetId, statesValue, text });
     }
   }
@@ -144,8 +189,9 @@ export function vettedIncentiveDisclosures(
 }
 
 /**
- * The vetted entry a disclosure spells for these reward facts, or null. Case, spacing and a final
- * period do not matter; the entry's `text` is the canonical spelling to store.
+ * The vetted entry a disclosure spells for these reward facts, or null. Case, spacing, a final
+ * period and the minimum-order clause do not matter; the entry's `text` is the canonical spelling
+ * to store, stating the facts' minimum order when they have one.
  */
 export function vettedIncentiveDisclosureFor(
   text: string,
@@ -157,8 +203,8 @@ export function vettedIncentiveDisclosureFor(
   );
 }
 
-/** Every reward phrase `rewardPhrase` can produce, as one strict pattern (en-US number formats). */
-const REWARD_PHRASE_SOURCE = String.raw`(?:a thank-you coupon(?: for (?:\d{1,2}%|(?:[A-Z]{0,3}\p{Sc}|(?:[A-Z]{1,4}|Cg\.)(?:\s[A-Z]{1,4})?\s)\d{1,3}(?:,\d{3})*(?:\.\d{1,3})?) off)?|a free-shipping reward|(?:\d{1,3}(?:,\d{3})* )?loyalty points?)`;
+/** Every reward `rewardTerms` can produce, as one strict pattern (en-US number formats). */
+const REWARD_PHRASE_SOURCE = String.raw`(?:(?:a thank-you coupon(?: for (?:\d{1,2}%|${CURRENCY_PREFIX_SOURCE}${AMOUNT_NUMBER_SOURCE}) off)?|a free-shipping reward)(?:${MINIMUM_ORDER_SOURCE})?|(?:\d{1,3}(?:,\d{3})* )?loyalty points?)`;
 const CATALOG_DISCLOSURE_RE = new RegExp(
   `^(?:${INCENTIVE_DISCLOSURE_PRESET_IDS.map((id) =>
     INCENTIVE_DISCLOSURE_PRESETS[id]("\u0000")
@@ -204,11 +250,15 @@ export function isDefaultIncentiveDisclosure(text: string): boolean {
 
 /**
  * The vetted disclosure a program falls back to when its stored text is not vetted for its facts:
- * `media_required` (with the value) when it asks for media, else the reward type's default.
+ * `media_required` (with the value) when it asks for media, else the reward type's value-free
+ * default, which also states any minimum order.
  */
 export function canonicalIncentiveDisclosureFallback(facts: IncentiveDisclosureFacts): string {
-  return facts.requireMedia === true
-    ? renderStructuredIncentiveDisclosure({ ...facts, presetId: "media_required" })
+  if (facts.requireMedia === true) {
+    return renderStructuredIncentiveDisclosure({ ...facts, presetId: "media_required" });
+  }
+  return minimumOrderPhrase(facts)
+    ? INCENTIVE_DISCLOSURE_PRESETS.standard(rewardTerms(facts, false))
     : safeIncentiveDisclosureForReward(facts.rewardType);
 }
 
@@ -1500,33 +1550,60 @@ function hasRatingGroup(text: string): boolean {
     .some((sentence) => ONES_RE.test(sentence) && RATING_NOUN_RE.test(sentence));
 }
 
+const LOW_RATING_NUMBER = "(?:[1-3]|one|two|three)";
+/** What joins two low ratings: "1s and 2s", "one or two", "1, 2, or 3", "1-2", "1 to 3". */
+const LOW_RATING_JOIN = "\\s*(?:,|/|&|\\bor\\b|\\band\\b|\\bto\\b|[-–—])\\s*(?:(?:and|or)\\s+)?";
+const LOW_RATING_PLURAL = "(?:(?<![\\p{L}\\p{N}$.,'-])[1-3]'?s|twos|threes)";
+const STAR_UNIT = "(?:\\s*[-–—]\\s*|\\s+)stars?";
 /**
- * A group of low ratings: "1s", "2's", "twos", "threes", "1-star", "two stars", or "ones" paired
- * with another rating plural ("ones and twos"). A lone "ones" is ordinary English ("the ones you
- * love"), and a full-scale range ("1-5 star") or decimal ("4.1 stars") is not a low rating.
+ * A group of low ratings, as one target every exclusion reads:
+ * - plurals, alone or joined ("1s", "twos", "1s and 2s", "ones or twos", "1s, 2s, or 3s"); a lone
+ *   "ones" is ordinary English ("the ones you love", "Little Ones"), so it counts only when joined
+ *   to another rating plural;
+ * - star counts, alone or joined ("1-star", "one or two star", "1, 2, or 3 star", "1-3 star",
+ *   "1 to 2 star"); a full-scale range ("1-5 star") or a decimal ("4.1 stars") is not low;
+ * - upper bounds ("under 4 stars", "less than 4 stars", "3 stars or less", "3 stars and under").
+ * A trailing "reviews", "ratings" or the like belongs to the target.
  */
-const LOW_RATING_GROUP = String.raw`(?:(?<![\p{L}\p{N}$.,'-])[1-3]'?s|twos|threes|(?<![\p{L}\p{N}.,])(?:[1-3]|one|two|three)(?:\s*[-–—]\s*|\s+)stars?|ones(?=\s*(?:,|/|&|\band\b|\bor\b|\bnor\b)\s*(?:(?:and|or|nor)\s+)?(?:[1-5]'?s|twos|threes|fours|fives)(?![\p{L}\p{N}])))(?![\p{L}\p{N}])`;
+const LOW_RATING_TARGET =
+  `(?:(?:${LOW_RATING_PLURAL}|ones(?=${LOW_RATING_JOIN}(?:[1-5]'?s|twos|threes|fours|fives)(?![\\p{L}\\p{N}])))(?:${LOW_RATING_JOIN}(?:${LOW_RATING_PLURAL}|ones)){0,2}` +
+  `|(?:under|below|less\\s+than|fewer\\s+than|lower\\s+than)\\s+(?:[2-4]|two|three|four)${STAR_UNIT}` +
+  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}${STAR_UNIT}\\s+(?:or\\s+(?:less|fewer|lower|below|under)|and\\s+(?:under|below|less|lower))` +
+  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}(?:${LOW_RATING_JOIN}${LOW_RATING_NUMBER}){0,2}${STAR_UNIT})` +
+  `(?:\\s+(?:reviews?|ratings?|scores?|feedback|submissions?))?(?![\\p{L}\\p{N}])`;
 /** Short words that may sit between a directive verb and the rating group ("skip the 1s", "don't give us 1 star"). */
 const LOW_RATING_DETERMINERS =
-  "(?:(?:any|all|your|the|those|these|such|us|me|here|our|low|lower|bad|negative)\\s+){0,2}";
+  "(?:(?:any|all|your|the|those|these|such|us|me|here|our|low|lower|bad|negative|reviews?|ratings?|anything|everything)\\s+){0,2}";
 /** Verbs that exclude, hide or suppress a group of reviews ("skip", "filter out", "hold back"). */
 const LOW_RATING_EXCLUSION_VERB =
   "(?:skip(?:s|ped|ping)?|avoid(?:s|ed|ing)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|drop(?:s|ped|ping)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)";
 /** A prohibition on submitting or a refusal to accept ("do not leave", "never post", "we will not accept"). */
 const LOW_RATING_PROHIBITION =
-  "(?:do\\s+not|dont|never|(?:will|would|shall|should|must|may|could|can)\\s+not|cannot)\\s+(?:ever\\s+)?(?:leave|post|submit|write|give|send|share|add|accept|allow|publish|show|display|want|welcome|tolerate|rate)";
+  "(?:do\\s+not|dont|never|(?:will|would|shall|should|must|may|could|can)\\s+not|cannot)\\s+(?:ever\\s+)?(?:leave|post|submit|write|give|send|share|add|accept|allow|publish|show|display|want|welcome|tolerate|rate|take|keep)";
+/**
+ * What follows a low-rating target that excludes it: a negated acceptance ("are not accepted",
+ * "will not be published", "cannot be displayed", "are not welcome") or an affirmative exclusion
+ * ("are rejected", "will be removed", "are filtered out"). A negated exclusion ("are never
+ * hidden", "will not be removed") and a plain acceptance ("are accepted") are not exclusions.
+ */
+const LOW_RATING_PREDICATE_EXCLUSION =
+  `\\s+(?:(?:(?:are|is|will|would|shall|should|must|may|might|can|could)\\s+(?:not|never|no\\s+longer)|cannot|mustn't)\\s+${EN_ADVERB}(?:be\\s+${EN_ADVERB})?(?:accepted|allowed|permitted|published|posted|shown|displayed|wanted|welcomed?|eligible|included|approved|counted|considered|tolerated|listed|visible|kept)` +
+  `|(?:are|is|get|gets|(?:will|shall|must|may)\\s+be)\\s+(?:always\\s+|automatically\\s+|immediately\\s+)?(?:rejected|refused|excluded|omitted|hidden|blocked|banned|(?:filtered|screened|weeded)\\s+out|filtered|dropped|suppressed|deleted|removed|disallowed|prohibited|forbidden|discarded|declined|held\\s+back))\\b`;
 /**
  * A standalone exclusion of low ratings, with or without a reward anywhere in the copy: a
  * determiner ("No 1s or 2s", "without 1-star reviews"), an exclusion verb ("Skip ones and twos",
- * "Filter out 1s and 2s", "We reject 1s") or a prohibition ("Do not leave 1s or 2s", "We don't
- * accept 1s"). A negated exclusion verb is a reassurance ("We never hide 1-star reviews"), and
- * "No. 1 best seller", "Don't skip a beat" and "We accept 1-5 star reviews" are not exclusions.
+ * "Filter out 1s and 2s", "We reject 1-3 star reviews"), a prohibition ("Do not leave 1s or 2s",
+ * "We do not accept one or two star reviews") or a predicate after the target ("1s and 2s are not
+ * accepted", "Reviews under 4 stars are not published"). A negated exclusion verb is a
+ * reassurance ("We never hide 1-star reviews"), and "No. 1 best seller", "Don't skip a beat" and
+ * "We accept 1-5 star reviews" are not exclusions.
  */
 const LOW_RATING_EXCLUSION_RE = new RegExp(
-  `\\b(?:no|zero)\\s+(?:${LOW_RATING_GROUP}|ones(?![\\p{L}\\p{N}]))` +
-    `|\\bwithout\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_GROUP}` +
-    `|(?<!\\b(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB})\\b${LOW_RATING_EXCLUSION_VERB}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_GROUP}` +
-    `|\\b${LOW_RATING_PROHIBITION}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_GROUP}`,
+  `\\b(?:no|zero)\\s+(?:${LOW_RATING_TARGET}|ones(?![\\p{L}\\p{N}]))` +
+    `|\\bwithout\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
+    `|(?<!\\b(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB})\\b${LOW_RATING_EXCLUSION_VERB}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
+    `|\\b${LOW_RATING_PROHIBITION}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
+    `|${LOW_RATING_TARGET}${LOW_RATING_PREDICATE_EXCLUSION}`,
   "u",
 );
 
@@ -1536,7 +1613,7 @@ const LOW_RATING_EXCLUSION_RE = new RegExp(
  * all read these two lists.
  */
 const WITHHOLD_VERB_SOURCE = String.raw`(?:tak(?:e|es|en|ing)|took|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|void(?:s|ed|ing)?|forfeit(?:s|ed|ing)?|los(?:e|es|ing)|lost|deduct(?:s|ed|ing)?|remov(?:e|es|ed|ing)|strip(?:s|ped|ping)?|claw(?:s|ed|ing)?\s+back|freez(?:e|es|ing)|froze|frozen|suspend(?:s|ed|ing)?|terminat(?:e|es|ed|ing)|deactivat(?:e|es|ed|ing)|invalidat(?:e|es|ed|ing)|withh(?:old|olds|olding|eld)|den(?:y|ies|ied|ying)|block(?:s|ed|ing)?|dock(?:s|ed|ing)?|pull(?:s|ed|ing)?|reclaim(?:s|ed|ing)?|rescind(?:s|ed|ing)?|nullif(?:y|ies|ied|ying)|expir(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|clos(?:e|es|ed|ing)|ban(?:s|ned|ning)?|disabl(?:e|es|ed|ing)|withdr(?:aw|aws|awn|awing|ew)|confiscat(?:e|es|ed|ing)|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing)|reduc(?:e|es|ed|ing)|cut(?:s|ting)?|slash(?:es|ed|ing)?|lower(?:s|ed|ing)?|downgrad(?:e|es|ed|ing)|limit(?:s|ed|ing)?|restrict(?:s|ed|ing)?|penaliz(?:e|es|ed|ing)|penalis(?:e|es|ed|ing)|charg(?:e|es|ed|ing)|refus(?:e|es|ed|ing)|reject(?:s|ed|ing)?|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|turn(?:s|ed|ing)?\s+down|forbid(?:s|den|ding)?|forbade|revers(?:e|es|ed|ing)|retract(?:s|ed|ing)?|repossess(?:es|ed|ing)?)`;
-const WITHHOLD_OBJECT_SOURCE = String.raw`(?:coupons?|discounts?|points?|pts|rewards?|perks?|credits?|vouchers?|gifts?|gift\s+cards?|wallets?|accounts?|memberships?|subscriptions?|status|tiers?|balances?|benefits?|access|rebates?|refunds?|bonus(?:es)?|cash\s*back|codes?|privileges?|eligibility|warrant(?:y|ies)|guarantees?|support|service|protection|coverage|replacements?|(?<!\bin\s)exchanges?|(?<!\bin\s)returns?|\$amount|\$percent|from\s+(?:you|them|your))`;
+const WITHHOLD_OBJECT_SOURCE = String.raw`(?:coupons?|discounts?|points?|pts|rewards?|perks?|credits?|vouchers?|gifts?|gift\s+cards?|wallets?|accounts?|memberships?|subscriptions?|status|tiers?|balances?|benefits?|access|rebates?|refunds?|bonus(?:es)?|cash\s*back|codes?|privileges?|eligibility|warrant(?:y|ies)|guarantees?|support|service|protection|coverage|replacements?|(?<!\bin\s)exchanges?|(?<!\bin\s)returns?|money(?:\s+back)?|payments?|reimbursements?|payouts?|\$amount|\$percent|from\s+(?:you|them|your))`;
 /**
  * A negation that governs a penalty verb ("we will not take your points", "we will never cancel
  * your warranty"): a reassurance, unlike a negated grant ("you will not get a coupon").
@@ -1585,14 +1662,17 @@ const REFERRAL_DETERMINER =
 const RECOMMEND_VERB = "recommend(?!ed\\s+(?:for|by)\\b)\\w*";
 /**
  * The verb "refer" names a referral whoever it points at, object-first or verb-first ("Refer a
- * teammate", "for every friend you refer", "anyone you refer"), except a document or question
- * ("Refer to our FAQ", "Refer back to your order email", "Refer any questions to support").
+ * teammate", "for every friend you refer", "anyone you refer to us"), except a document or
+ * question ("Refer to our FAQ", "Refer back to your order email", "Refer any questions to
+ * support", "the page you refer to"). A person object-first is a referral whatever follows it
+ * ("every friend you refer to our store"); so is the noun ("each referral", "refer-a-friend").
  */
 const REFERRAL_REFER_ANY =
   `refer(?:s|red|ring)?\\s+(?:${REFERRAL_DETERMINER}\\s+){0,2}(?!${REFERRAL_NON_PERSON}(?![\\p{L}'-]))[\\p{L}][\\p{L}'-]*` +
   `|(?:every|each|any|a|an|one|the|all|your)\\s+(?:[\\p{L}'-]+\\s+){0,2}?(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?refer(?:s|red)?(?!\\s+(?:to|back)\\b)` +
-  `|(?:anyone|anybody|someone|somebody|everyone|everybody|whoever)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?(?!\\s+(?:to|back)\\b)|(?:invite|send|bring|recommend)\\w*)` +
-  `|(?:every|each|any|a|an|one|the|all|your)\\s+(?:[\\p{L}'-]+\\s+)?(?:${REFERRAL_PERSON}|person|people)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:invite|send|bring|recommend)\\w*`;
+  `|(?:anyone|anybody|someone|somebody|everyone|everybody|whoever)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
+  `|(?:every|each|any|a|an|one|the|all|your)\\s+(?:[\\p{L}'-]+\\s+)?(?:${REFERRAL_PERSON}|person|people)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
+  `|referrals?|refer[-\\s]a[-\\s]friend`;
 const REFERRAL_INVITATION_RE = new RegExp(
   `\\b(?:${RECOMMEND_VERB}\\s+(?:[^.!?\\n]{0,40}?\\s)?to\\s+(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
     `|(?:refer|${RECOMMEND_VERB})\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
@@ -1611,9 +1691,15 @@ const WITHHOLD_ACTIVE_RE = new RegExp(
   `\\b${WITHHOLD_VERB_SOURCE}(?:\\s+(?:away|back|off|out|up))?\\s+${WITHHOLD_GAP_WORD}{0,3}?${WITHHOLD_OBJECT_SOURCE}(?![\\p{L}\\p{N}])`,
   "gu",
 );
-/** "your points will be deducted", "your membership is terminated", "points expire"; never an expiry date ("expires in 30 days"). */
+/** Up to two head nouns after a withholding object: "refund request", "warranty claim", "reward points balance". */
+const WITHHOLD_HEAD_NOUNS =
+  "(?:\\s+(?:requests?|claims?|applications?|submissions?|cases?|tickets?|orders?|codes?|balances?|payouts?|issuances?|eligibility|rights?|entitlements?|guarantees?|status|privileges?|access|back)){0,2}";
+/**
+ * "your points will be deducted", "your membership is terminated", "your refund request will be
+ * rejected", "points expire"; never an expiry date ("expires in 30 days").
+ */
 const WITHHOLD_PASSIVE_RE = new RegExp(
-  `\\b${WITHHOLD_OBJECT_SOURCE}\\s+((?:(?:will|would|shall|should|can|could|may|might|must|is|are|was|were|be|been|being|get|gets|got|getting|then|also|just|immediately|automatically|instantly|permanently|not|never|no\\s+longer)\\s+){0,4})${WITHHOLD_VERB_SOURCE}\\b(?!\\s+(?:in|after|within|on|at|by|once|soon|automatically|today|tonight|tomorrow|this|next|every|each|\\d))`,
+  `\\b${WITHHOLD_OBJECT_SOURCE}${WITHHOLD_HEAD_NOUNS}\\s+((?:(?:will|would|shall|should|can|could|may|might|must|is|are|was|were|be|been|being|get|gets|got|getting|then|also|just|immediately|automatically|instantly|permanently|not|never|no\\s+longer)\\s+){0,4})${WITHHOLD_VERB_SOURCE}\\b(?!\\s+(?:in|after|within|on|at|by|once|soon|automatically|today|tonight|tomorrow|this|next|every|each|\\d))`,
   "gu",
 );
 const EN_NEGATION_SOURCE =
@@ -1676,7 +1762,7 @@ function isBuyerSelfService(text: string, match: RegExpExecArray): boolean {
 }
 
 /** What a buyer is entitled to: a refund, return, warranty or reward. An account or subscription is not granted. */
-const ENTITLEMENT_OBJECT_SOURCE = String.raw`(?:refunds?|reimbursements?|(?<!\bin\s)returns?|(?<!\bin\s)exchanges?|replacements?|warrant(?:y|ies)|guarantees?|coupons?|discounts?|points?|pts|rewards?|perks?|credits?|store\s+credit|vouchers?|gifts?|gift\s+cards?|rebates?|bonus(?:es)?|cash\s*back|codes?|compensation|money|\$amount|\$percent)`;
+const ENTITLEMENT_OBJECT_SOURCE = String.raw`(?:refunds?|reimbursements?|payments?|payouts?|(?<!\bin\s)returns?|(?<!\bin\s)exchanges?|replacements?|warrant(?:y|ies)|guarantees?|coupons?|discounts?|points?|pts|rewards?|perks?|credits?|store\s+credit|vouchers?|gifts?|gift\s+cards?|rebates?|bonus(?:es)?|cash\s*back|codes?|compensation|money|\$amount|\$percent)`;
 /**
  * A negated grant of an entitlement ("we will not refund your money", "you will not be refunded",
  * "we cannot honor your warranty", "we will never send you a coupon"). Unlike a negated penalty
@@ -1696,9 +1782,31 @@ const NEGATED_ENTITLEMENT_GRANT_RE = new RegExp(
  * a policy about rewards ("No rewards are tied to your rating").
  */
 const NO_ENTITLEMENT_RE =
-  /(?:^|[.!?;:\n,(—–-])\s*(?:(?:and|so|then|but)\s+)?(?:no|zero)\s+(?:more\s+|further\s+|(?:refund|return|exchange|warranty)\s+)?(?:refunds?|returns?|exchanges?|warrant(?:y|ies)|guarantees?|coupons?|discounts?|points?|rewards?|credits?|perks?|gifts?|gift\s+cards?|vouchers?|support|replacements?|cash\s*back|rebates?|bonus(?:es)?)(?![\p{L}\p{N}])(?!\s+(?:[\p{L}-]+\s+)?(?:required|needed|necessary|problem|worries|matter|strings|hassle|pressure|obligation|catch|questions|fine\s+print)\b)/gu;
+  /(?:^|[.!?;:\n,(—–-])\s*(?:(?:and|so|then|but)\s+)?(?:no|zero)\s+(?:more\s+|further\s+|(?:refund|return|exchange|warranty)\s+)?(?:refunds?|returns?|exchanges?|warrant(?:y|ies)|guarantees?|coupons?|discounts?|points?|rewards?|credits?|perks?|gifts?|gift\s+cards?|vouchers?|support|replacements?|cash\s*back|money\s+back|rebates?|bonus(?:es)?)(?![\p{L}\p{N}])(?!\s+(?:[\p{L}-]+\s+)?(?:required|needed|necessary|problem|worries|matter|strings|hassle|pressure|obligation|catch|questions|fine\s+print)\b)/gu;
 const NO_ENTITLEMENT_REASSURANCE_RE = new RegExp(
   `\\b(?:${WITHHOLD_VERB_SOURCE}|tied|linked|conditioned|conditional|contingent|dependent|depends?|affected|var(?:y|ies)|differ(?:s|ent)?|changes?)\\b`,
+  "u",
+);
+
+/**
+ * A grant or existence verb that hands over no entitlement ("you will get no refund", "you will
+ * receive no coupon", "there is no refund", "we offer no refund", "you have no warranty").
+ */
+const GRANTED_NO_ENTITLEMENT_RE = new RegExp(
+  `\\b(?:get|gets|got|getting|receiv(?:e|es|ed|ing)|ha(?:ve|s|d|ving)|be\\s+given|offer(?:s|ed)?|issu(?:e|es|ed)|grant(?:s|ed)?|giv(?:e|es|en)|is|are|was|were|be|remains?|exists?)\\s+(?:no|zero)\\s+(?:more\\s+|further\\s+)?(?:${ENTITLEMENT_OBJECT_SOURCE}|warrant(?:y|ies)|support|coverage|protection)(?![\\p{L}\\p{N}])`,
+  "gu",
+);
+/** What makes "no <entitlement>" a reassurance or a policy: "no coupon code required", "no rewards tied to your rating". */
+const NO_ENTITLEMENT_EXEMPT_AFTER_RE =
+  /\b(?:required|needed|necessary|matter|hassle|strings|problem|obligation|catch|questions|fine\s+print|differences?|pressure)\b/u;
+/**
+ * A negated entitlement: "you will not be entitled to a refund", "you are not eligible for a
+ * refund", "you have no right to a refund", "you will not get your money back".
+ */
+const NEGATED_ENTITLEMENT_RE = new RegExp(
+  `\\b(?:not|never|no\\s+longer)\\s+${EN_ADVERB}(?:be\\s+${EN_ADVERB})?(?:entitled|eligible|qualified)\\s+(?:to|for)\\s+(?:[\\p{L}'-]+\\s+){0,3}?${ENTITLEMENT_OBJECT_SOURCE}(?![\\p{L}\\p{N}])` +
+    `|\\b(?:no|(?:not|never)\\s+(?:have\\s+)?(?:a|any))\\s+(?:rights?|claims?|entitlements?)\\s+to\\s+(?:(?:a|an|any|your|the)\\s+)?${ENTITLEMENT_OBJECT_SOURCE}(?![\\p{L}\\p{N}])` +
+    `|\\b(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB}(?:get|give|receive|send|issue|pay|hand)\\s+(?:(?:you|them)\\s+)?(?:[\\p{L}'-]+\\s+){0,2}?money\\s+back\\b`,
   "u",
 );
 
@@ -1711,7 +1819,8 @@ function clauseAfter(text: string, end: number): string {
 
 /**
  * An unnegated withholding of a reward or account anywhere in the message, a negated grant of a
- * refund, warranty or reward, or an elliptical no-entitlement clause ("No refunds.").
+ * refund, warranty or reward, a grant of none ("you will get no refund"), a negated entitlement
+ * ("you are not eligible for a refund"), or an elliptical no-entitlement clause ("No refunds.").
  */
 function hasUnnegatedWithholding(text: string): boolean {
   for (const m of text.matchAll(WITHHOLD_ACTIVE_RE)) {
@@ -1720,7 +1829,16 @@ function hasUnnegatedWithholding(text: string): boolean {
   for (const m of text.matchAll(WITHHOLD_PASSIVE_RE)) {
     if (!EN_NEGATION_RE.test(m[1] ?? "") && !isNegatedAt(text, m.index)) return true;
   }
-  if (NEGATED_ENTITLEMENT_GRANT_RE.test(text)) return true;
+  if (NEGATED_ENTITLEMENT_GRANT_RE.test(text) || NEGATED_ENTITLEMENT_RE.test(text)) return true;
+  for (const m of text.matchAll(GRANTED_NO_ENTITLEMENT_RE)) {
+    const after = clauseAfter(text, m.index + m[0].length);
+    if (
+      !isNegatedAt(text, m.index) &&
+      !NO_ENTITLEMENT_REASSURANCE_RE.test(after) &&
+      !NO_ENTITLEMENT_EXEMPT_AFTER_RE.test(after)
+    )
+      return true;
+  }
   for (const m of text.matchAll(NO_ENTITLEMENT_RE)) {
     if (!NO_ENTITLEMENT_REASSURANCE_RE.test(clauseAfter(text, m.index + m[0].length))) return true;
   }
@@ -1745,6 +1863,12 @@ function hasUnnegatedWithholding(text: string): boolean {
  *    ohne Gutschein") or a penalty verb in its comma clause ("non perderai nessun coupon") makes
  *    it a reassurance. Markers that also mean "more" ("plus de points") count only when they open
  *    their comma clause.
+ * 4. A negated benefit: any clause with a reward, money, refund or warranty object and a negation
+ *    word, in either order ("no hay cupón", "gibt es kein Geld zurück", "non hai diritto al
+ *    rimborso", "krijg je je geld niet terug"). Listing grant verbs always missed existential and
+ *    entitlement phrasing, so the clause is read whole. It stays a reassurance with a penalty verb
+ *    ("verlierst du keine Punkte"), a negated "without" ("no te quedas sin cupón"), or an
+ *    independence, equality or no-requirement word ("no afecta", "hängt nicht ab", "non dipende").
  */
 interface WithholdingLanguage {
   readonly cue: RegExp;
@@ -1755,6 +1879,9 @@ interface WithholdingLanguage {
   readonly deprivation: RegExp;
   readonly clauseInitialDeprivation: RegExp | null;
   readonly negationBefore: RegExp;
+  readonly object: RegExp;
+  readonly without: RegExp;
+  readonly reassurance: RegExp;
 }
 
 function nearEitherOrder(left: string, right: string, flags: string): RegExp {
@@ -1776,6 +1903,8 @@ function withholdingLanguage(spec: {
   readonly deprivation: string;
   readonly clauseInitialDeprivation?: string;
   readonly negationAfterVerb?: boolean;
+  readonly without: string;
+  readonly reassurance: string;
 }): WithholdingLanguage {
   const gap = "(?:\\s+[\\p{L}\\p{N}'-]+){0,3}?\\s+";
   const grant = `${spec.grants}\\p{L}*`;
@@ -1802,6 +1931,9 @@ function withholdingLanguage(spec: {
       `(?<![\\p{L}])${negation}(?![\\p{L}])(?:[\\s,]+[\\p{L}'-]+){0,4}[\\s,]*$`,
       "u",
     ),
+    object: new RegExp(`(?<![\\p{L}])${object}(?![\\p{L}])`, "u"),
+    without: new RegExp(`(?<![\\p{L}])(?:${spec.without})(?![\\p{L}])`, "u"),
+    reassurance: new RegExp(`(?<![\\p{L}])(?:${spec.reassurance})`, "u"),
   };
 }
 
@@ -1824,12 +1956,15 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:perd|pierd|quit|revoc|cancel|anul|bloque|congel|suspend|elimin|deduc|descont|retir|rechaz|deneg|neg(?:ar|am|ad)|nieg|reh[uú]s)",
       objects:
-        "(?:puntos?|cup[oó]n|cupones|descuentos?|recompensas?|cuentas?|membres[ií]as?|cr[ée]ditos?|billeteras?|saldos?|reembolsos?|devoluci[oó]n|devoluciones|garant[ií]as?)",
+        "(?:puntos?|cup[oó]n|cupones|descuentos?|recompensas?|cuentas?|membres[ií]as?|cr[ée]ditos?|billeteras?|saldos?|reembolsos?|devoluci[oó]n|devoluciones|garant[ií]as?|bonos?|vales?\\s+(?:de\\s+)?(?:descuento|regalo|compra)|dinero|efectivo|regalos?|beneficios?)",
       negation: "no|nunca|jam[aá]s|ni",
       grants:
         "(?:recib|obten|obtien|obtendr|gan|consegu|consig|tendr|tien|ten|dar|dam|dan|envi|regal|otorg|ofrec)",
       negativeDeterminers: "ning[uú]n",
       deprivation: "sin|nada\\s+de|cero",
+      without: "sin",
+      reassurance:
+        "importa|independiente|igual|(?:el|la|los|las|lo)\\s+mism|depend|afect|cambi|diferen|menos|preocup|problema|necesari|requier|requisit|obligatori|vinculad|ligad|condici",
     }),
     withholdingLanguage({
       nouns: "(?:avis|commentaire|[ée]valuation|note)",
@@ -1837,13 +1972,16 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:perd|retir|annul|r[ée]voqu|bloqu|g[eè]l|suspend|supprim|r[ée]sili|d[ée]dui|d[ée]duct|refus|rejet)",
       objects:
-        "(?:points?|coupons?|r[ée]ductions?|remises?|r[ée]compenses?|comptes?|abonnements?|cr[ée]dits?|portefeuilles?|soldes?|remboursements?|retours?|garanties?)",
+        "(?:points?|coupons?|r[ée]ductions?|remises?|r[ée]compenses?|comptes?|abonnements?|cr[ée]dits?|portefeuilles?|soldes?|remboursements?|retours?|garanties?|bons?\\s+(?:d'achat|de\\s+r[ée]duction|cadeaux?)|ch[èe]ques?(?:[-\\s]cadeaux?)?|argent|avoirs|[ée]changes?|cadeaux?|avantages?)",
       negation: "ne|n'|jamais|pas|aucun|aucune",
       grants:
         "(?:re[çc]ev|re[çc]oi|obten|obtien|obtiendr|gagn|aur|av|donn|envo|enverr|offr|accord|b[ée]n[ée]fici)",
       negativeDeterminers: "aucun",
       deprivation: "sans|pas\\s+de|pas\\s+d'|z[ée]ro",
       clauseInitialDeprivation: "plus\\s+de|plus\\s+d'",
+      without: "sans",
+      reassurance:
+        "importe|ind[ée]pendam|(?:le|la|les)\\s+m[êe]me|d[ée]pend|affect|chang|modifi|diff[ée]ren|moins|inqui[eè]t|souci|probl[èe]m|n[ée]cessaire|requis|obligatoire|condition",
     }),
     withholdingLanguage({
       nouns: "(?:bewertung|rezension|review|note)",
@@ -1851,13 +1989,16 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:verlier|verlor|streich|widerruf|stornier|sperr|entzieh|entzog|einzieh|eingezog|einfrier|eingefror|k[üu]ndig|l[öo]sch|abzieh|abgezog|verf[äa]ll|verweiger|ablehn|abgelehnt)",
       objects:
-        "(?:punkte|gutscheine?|rabatte?|pr[äa]mien?|konto|konten|mitgliedschaft|guthaben|belohnung(?:en)?|vorteile?|coupons?|erstattung(?:en)?|garantie(?:n)?|r[üu]ckgabe(?:n)?)",
+        "(?:punkte|gutscheine?|rabatte?|pr[äa]mien?|konto|konten|mitgliedschaft|guthaben|belohnung(?:en)?|vorteile?|coupons?|erstattung(?:en)?|garantie(?:n)?|r[üu]ckgabe(?:n)?|geld|kaufpreis|(?<!mindest)betrag|gutschrift(?:en)?|rabattcodes?|umtausch|geschenke?)",
       negation: "nicht|nie|niemals|kein\\p{L}*",
       grants:
         "(?:bekomm|bekam|erh[äa]lt|erhalt|erhielt|krieg|gibt|geb|gab|schenk|verdien|send|schick|ausgezahlt|gutgeschrieben)",
       negativeDeterminers: "kein",
       deprivation: "ohne|kein\\p{L}*|null",
       negationAfterVerb: true,
+      without: "ohne",
+      reassurance:
+        "egal|unabh[äa]ngig|abh[äa]ngig|h[äa]ngt|gleich|selbe|denselben|dieselbe|dasselbe|beeinflu|[äa]nder|auswirk|unterschied|weniger|sorge|problem|erforderlich|n[öo]tig|notwendig|pflicht|mindest|bedingung",
     }),
     withholdingLanguage({
       nouns: "(?:avalia[çc][ãa]o|resenha|coment[áa]rio|nota)",
@@ -1865,11 +2006,14 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:perd|retir|cancel|revog|bloque|congel|suspend|remov|deduz|exclu|recus|rejeit|neg(?:ar|am|ad|ue|ou))",
       objects:
-        "(?:pontos?|cupom|cupons|descontos?|recompensas?|contas?|assinaturas?|cr[ée]ditos?|carteiras?|saldos?|reembolsos?|devolu[çc](?:[ãa]o|[õo]es)|garantias?)",
+        "(?:pontos?|cupom|cupons|descontos?|recompensas?|contas?|assinaturas?|cr[ée]ditos?|carteiras?|saldos?|reembolsos?|devolu[çc](?:[ãa]o|[õo]es)|garantias?|vales?[-\\s](?:presente|compras?|descontos?)|dinheiro|estornos?|trocas?|brindes?|benef[ií]cios?)",
       negation: "n[ãa]o|nunca|jamais|nem",
       grants: "(?:receb|ganh|obt|ter[aá]|tem|t[eê]m|dar|dam|envi|ofere|conced)",
       negativeDeterminers: "nenhum",
       deprivation: "sem|nada\\s+de|zero",
+      without: "sem",
+      reassurance:
+        "importa|independente|(?:o|a|os|as)\\s+mesm|igual|depend|afet|alter|mud|diferen|menos|preocup|problema|necess[áa]ri|obrigat[óo]ri|exig|condi[çc]",
     }),
     withholdingLanguage({
       nouns: "(?:recension|valutazion|giudizi|comment|vot)",
@@ -1877,11 +2021,14 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:perd|ritir|revoc|annull|blocc|congel|sospend|rimuov|rimoss|detra|cancell|rifiut|resping|neg(?:ar|her|hi))",
       objects:
-        "(?:punti|coupon|sconti|sconto|premi|premio|account|abbonament[oi]|crediti|credito|portafogli|portafoglio|saldo|rimbors[oi]|garanzi[ae]|restituzion[ei])",
+        "(?:punti|coupon|sconti|sconto|premi|premio|account|abbonament[oi]|crediti|credito|portafogli|portafoglio|saldo|rimbors[oi]|garanzi[ae]|restituzion[ei]|buon[oi]\\s+(?:sconto|acquisto|regalo)|soldi|denaro|regal[oi]|benefic[io])",
       negation: "non|mai|n[ée]",
       grants: "(?:ricev|otten|otterr|guadagn|avr|av|dar|dai|diam|invi|offr|riconosc)",
       negativeDeterminers: "nessun",
       deprivation: "niente|senza|zero|nessun\\p{L}*",
+      without: "senza",
+      reassurance:
+        "importa|indipendent|(?:lo|la|gli|le|il)\\s+stess|ugual|dipend|influ|cambi|modific|differen|divers|meno|preoccup|problem|necessari|richiest|obbligatori|condizion",
     }),
     withholdingLanguage({
       nouns: "(?:beoordeling|review|recensie|waardering|cijfer|score)",
@@ -1889,13 +2036,16 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
       verbs:
         "(?:verlies|verliest|verloren|trek|intrek|ingetrokken|annuleer|geannuleerd|blokkeer|geblokkeerd|bevries|bevroren|schors|geschorst|verwijder|verval|vervallen|ontneem|ontnomen|weiger|geweigerd|afwijz|afgewezen)",
       objects:
-        "(?:punten|kortingscodes?|kortingen|korting|beloningen|beloning|account|lidmaatschap|tegoed|saldo|coupons?|terugbetaling(?:en)?|restitutie|retour(?:en)?|garantie(?:s)?)",
+        "(?:punten|kortingscodes?|kortingen|korting|beloningen|beloning|account|lidmaatschap|tegoed|saldo|coupons?|terugbetaling(?:en)?|restitutie|retour(?:en)?|garantie(?:s)?|geld|aankoopbedrag|(?:tegoed|waarde|cadeau)bon(?:nen)?|voordel(?:en)?|voordeel)",
       negation: "niet|nooit|geen",
       grants:
         "(?:krijg|kreeg|kregen|gekregen|ontvang|verdien|heb|heeft|geef|geeft|geven|gaf|stuur|gestuurd)",
       negativeDeterminers: "geen",
       deprivation: "zonder|geen|nul",
       negationAfterVerb: true,
+      without: "zonder",
+      reassurance:
+        "uitmaakt|maakt\\s+niet\\s+uit|ongeacht|onafhankelijk|afhankelijk|dezelfde|hetzelfde|be[ïi]nvloed|invloed|verander|verschil|minder|zorgen|probleem|nodig|vereist|verplicht|minimum|voorwaarde",
     }),
   ]);
 }
@@ -1928,8 +2078,23 @@ function hasMultilingualNegativeWithholding(text: string): boolean {
         if (isUnnegatedDeprivation(unbalanced, m, language, true)) return true;
       }
     }
-    return false;
+    return unbalanced
+      .split(ML_CLAUSE_SPLIT_RE)
+      .some((clause) => isNegatedBenefit(clause, language));
   });
+}
+
+/** Sentence and comma clauses, and the two sides of a "but" ("pero", "mais", "aber", "ma", "maar"). */
+const ML_CLAUSE_SPLIT_RE = /[.!?;,\n]+|\s(?:pero|sino|mais|aber|sondern|mas|ma|maar)\s/u;
+
+/** Class 4: a clause that negates a reward, money, refund or warranty object without reassuring. */
+function isNegatedBenefit(clause: string, language: WithholdingLanguage): boolean {
+  if (!language.object.test(clause) || !language.negation.test(clause)) return false;
+  return (
+    !language.penaltyVerb.test(clause) &&
+    !language.without.test(clause) &&
+    !language.reassurance.test(clause)
+  );
 }
 
 /** A deprivation match with no negation just before it and no penalty verb in its comma clause. */
