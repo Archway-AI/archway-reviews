@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { systemClock } from "../../src/domain/deadline.ts";
+import { formatTenantCreate } from "../../src/cli/tenant-create.ts";
 import { createTestDb, type TestDb } from "../support/db.ts";
 
 const run = promisify(execFile);
@@ -102,6 +103,7 @@ describe("tenant create", () => {
     const made = JSON.parse(first.stdout);
     expect(made.created).toBe(true);
     expect(made.publicKey).toMatch(/^pk_/);
+    expect(made.demo.productIds).toEqual(["nw-blanket", "nw-mug", "nw-organizer"]);
     const before = await counts(made.tenantId);
     expect(before.tenants).toBe(1);
     expect(before.policies).toBeGreaterThanOrEqual(1);
@@ -144,6 +146,38 @@ describe("tenant create", () => {
     expect(out.stdout).toMatch(/^TENANT_ID=[0-9a-f-]{36}$/m);
     expect(out.stdout).toMatch(/^PUBLIC_KEY=pk_/m);
     expect(out.stdout).toMatch(/^REVIEWS_TENANT_ID=/m);
+  });
+
+  it("points storefront widgets at the canonical read path and lists the demo product IDs", () => {
+    const base = {
+      tenantId: "0f6c1c2e-8f0e-4c55-9d2b-5d9d3f7a1b11",
+      publicKey: "pk_test",
+      host: "commerce",
+      shopKey: "demo",
+      created: true,
+    };
+    const plain = formatTenantCreate(base);
+    expect(plain).toContain("# storefront widgets call /v1/pk_test/products/<productId>/reviews)");
+    expect(plain).not.toContain("/v1/public/");
+    expect(plain).not.toContain("Demo product IDs");
+
+    const demo = formatTenantCreate({
+      ...base,
+      demo: {
+        productIds: ["nw-blanket", "nw-mug", "nw-organizer"],
+        products: 3,
+        reviews: 9,
+        photos: 0,
+        replies: 2,
+        helpfulVotes: 4,
+        questions: 2,
+        answers: 4,
+        summaries: 3,
+        topics: 5,
+        photosSkipped: false,
+      },
+    });
+    expect(demo).toMatch(/^Demo product IDs: nw-blanket, nw-mug, nw-organizer$/m);
   });
 
   it("refuses a missing host or shop", async () => {

@@ -30,6 +30,8 @@ import {
   createDefaultReviewsConfigV1,
   validateReviewsConfigV1,
 } from "../../src/domain/config-v1.ts";
+import { REVIEWS_MCP_TOOLS } from "../../src/domain/mcp-catalog.ts";
+import { runCliProcess, startFakeApi, stdioMcp } from "./cli-process.ts";
 
 const CLI_MAIN = join(import.meta.dirname, "../../src/cli/reviews-cli-main.ts");
 const tempDirs: string[] = [];
@@ -825,6 +827,135 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
       code: -32000,
       message: "export_failed",
     });
+  });
+
+  it("with REVIEWS_URL, lists every catalog tool with the HTTP annotations and proxies non-config tools", async () => {
+    const remoteResult = { content: [{ type: "text", text: "[]" }], structuredContent: [] };
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: remoteResult } },
+    });
+    try {
+      const bearer = { REVIEWS_URL: api.url, REVIEWS_ADMIN_TOKEN: "tok-proxy" };
+      const queueCall = { name: "reviews_moderation_queue", arguments: { limit: 5 } };
+      const [list, queue, unknown] = await stdioMcp(
+        [
+          { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params: queueCall },
+          {
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "reviews_nope", arguments: {} },
+          },
+        ],
+        bearer,
+      );
+      const listed = (
+        list!.result as {
+          tools: Array<{ name: string; inputSchema: unknown; annotations: unknown }>;
+        }
+      ).tools;
+      expect(listed.map((tool) => tool.name)).toEqual(REVIEWS_MCP_TOOLS.map((tool) => tool.name));
+      for (const tool of REVIEWS_MCP_TOOLS) {
+        expect(listed.find((entry) => entry.name === tool.name)?.inputSchema).toEqual(
+          tool.inputSchema,
+        );
+      }
+      expect(listed.find((tool) => tool.name === "reviews_moderation_decide")?.annotations).toEqual(
+        { readOnlyHint: false, destructiveHint: true, personOnly: true, approvalRequired: true },
+      );
+      expect(listed.find((tool) => tool.name === "reviews_moderation_queue")?.annotations).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        personOnly: false,
+        approvalRequired: false,
+      });
+
+      expect(queue).toEqual({ jsonrpc: "2.0", id: 2, result: remoteResult });
+      expect(unknown?.error).toEqual({ code: -32602, message: "Unknown tool: reviews_nope" });
+      // tools/list is answered locally; only the known tool call reached the API.
+      expect(api.seen).toHaveLength(1);
+      expect(api.seen[0]!.method).toBe("POST");
+      expect(api.seen[0]!.path).toBe("/v1/mcp");
+      expect(api.seen[0]!.headers.authorization).toBe("Bearer tok-proxy");
+      expect(JSON.parse(api.seen[0]!.body)).toEqual({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: queueCall,
+      });
+
+      api.setRoutes({
+        "/v1/mcp": { status: 401, body: { error: { code: "UNAUTHORIZED", message: "no" } } },
+      });
+      const tenant = "0f6c1c2e-8f0e-4c55-9d2b-5d9d3f7a1b11";
+      const [refused] = await stdioMcp(
+        [{ jsonrpc: "2.0", id: 4, method: "tools/call", params: queueCall }],
+        bearer,
+      );
+      expect(refused?.error).toMatchObject({
+        code: -32000,
+        message: "tool_call_failed",
+        data: { error: { code: "UNAUTHORIZED" } },
+      });
+      const [halfHmac] = await stdioMcp(
+        [{ jsonrpc: "2.0", id: 5, method: "tools/call", params: queueCall }],
+        { REVIEWS_URL: api.url, REVIEWS_TENANT_ID: tenant },
+      );
+      expect(JSON.stringify(halfHmac?.error)).toContain("REVIEWS_ADMIN_HMAC_SECRET");
+      expect(api.seen).toHaveLength(2);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("keeps stdio MCP offline to the 4 config tools without REVIEWS_URL", async () => {
+    const [list, queue, resources] = await stdioMcp(
+      [
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "reviews_moderation_queue", arguments: {} },
+        },
+        { jsonrpc: "2.0", id: 3, method: "resources/list" },
+      ],
+      {},
+    );
+    expect((list!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name)).toEqual([
+      "reviews_config_export",
+      "reviews_config_validate",
+      "reviews_config_diff",
+      "reviews_config_apply",
+    ]);
+    expect(queue?.error).toEqual({
+      code: -32602,
+      message: "Unknown tool: reviews_moderation_queue",
+    });
+    expect(resources?.result).toMatchObject({
+      resources: [{ uri: "archway://reviews/config/schema" }],
+    });
+  });
+
+  it("prints --help with one contiguous Examples list followed by the Idempotency-Key note", async () => {
+    const help = await runCliProcess(["--help"]);
+    expect(help.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(help.stderr).toBe("");
+    const lines = help.stdout.split("\n");
+    const start = lines.indexOf("Examples:");
+    const end = lines.indexOf("", start);
+    const examples = lines.slice(start + 1, end);
+    expect(examples.length).toBeGreaterThan(3);
+    expect(examples.every((line) => line.startsWith("  archway-reviews "))).toBe(true);
+    expect(examples.some((line) => line.includes(" migrate import "))).toBe(true);
+    expect(examples.some((line) => line.includes(" doctor "))).toBe(true);
+    const note = lines.findIndex((line) => line.includes("Idempotency-Key"));
+    expect(note).toBeGreaterThan(end);
+    expect(lines.slice(end).some((line) => line.startsWith("  archway-reviews "))).toBe(false);
+    for (const usage of ["migrate import <export.csv>", "doctor [--url <url>]"]) {
+      expect(help.stdout).toContain(`  archway-reviews ${usage}`);
+    }
   });
 
   it("enforces P0-1/P1-1/P1-8/P2-5 CLI & stdio MCP security hardening (flags, preconditions, log safety, atomic writes, missing --current)", async () => {

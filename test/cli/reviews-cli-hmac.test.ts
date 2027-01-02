@@ -142,6 +142,29 @@ describe(
       expect(await verify(tampered)).toBeNull();
     });
 
+    it("signs proxied non-config tool calls so the real verifier accepts them", async () => {
+      const seen: Seen[] = [];
+      const url = await startApi(seen);
+      const rpc = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "reviews_moderation_queue", arguments: {} },
+      });
+      await cli(["mcp"], { ...HMAC_ENV, REVIEWS_URL: url }, rpc + "\n");
+      const call = seen.find((s) => s.method === "POST");
+      expect(call?.url).toBe(`${url}/v1/mcp`);
+      expect(call?.headers.authorization).toBeUndefined();
+      expect(call?.identity).toEqual({
+        tenantId: TENANT,
+        actor: { kind: "person", id: "cli", role: "lead" },
+      });
+      expect(JSON.parse(call!.body).params).toEqual({
+        name: "reviews_moderation_queue",
+        arguments: {},
+      });
+    });
+
     it("uses a fresh nonce and signature per request", async () => {
       const seen: Seen[] = [];
       const url = await startApi(seen);

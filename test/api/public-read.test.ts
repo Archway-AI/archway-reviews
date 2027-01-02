@@ -3,6 +3,8 @@
 // test is about what an attacker can tell apart: every case below must answer with the same
 // status, headers and body.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { validateReviewsConfigV1 } from "../../src/domain/config-v1.ts";
 import {
@@ -20,12 +22,13 @@ import {
 import { DEFAULT_SMS_SETTINGS, renderSmsRequestText } from "../../src/domain/sms-settings.ts";
 import { createReviewsConfigService } from "../../src/service/config-v1.ts";
 import { createIncentiveService } from "../../src/service/incentives.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import {
   DEFAULT_WIDGET_THEME,
   publicWidgetTheme,
   type PublicWidgetTheme,
 } from "../../src/domain/widget-theme.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const review = (key: string, id: string): string => `/v1/${key}/reviews/${id}`;
 
@@ -33,6 +36,13 @@ const getMediaBlob = async (storageKey: string) => ({
   mimeType: storageKey.startsWith("k-video") ? "video/mp4" : "image/jpeg",
   bytes: new Uint8Array([1, 2, 3]),
 });
+
+const ratingsBatchInit = (): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ productIds: ["prod-1"] }),
+});
+const exampleUrl = (path: string) => `https://reviews.example${path}`;
 
 describe("public read API", () => {
   let w: World;
@@ -1031,5 +1041,97 @@ describe("public read API", () => {
         neutral,
       );
     }
+  });
+
+  it("answers every /v1/public/:publicKey alias exactly as its canonical /v1/:publicKey path", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, reviewInput());
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "alias-1");
+    const { rows } = await w.pool.query<{ id: string }>(
+      `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
+       values ($1, $2, 'image', 'k-alias', 'published', 10, 20) returning id`,
+      [t.id, reviewId],
+    );
+    const mediaId = rows[0]!.id;
+    const handler = createPublicReadHandler({ pool: w.pool, getMediaBlob });
+    const call = async (path: string, init: RequestInit = {}) => {
+      const res = await handler(new Request(`https://reviews.example${path}`, init));
+      return { status: res.status, headers: [...res.headers], body: await res.text() };
+    };
+    const cases: [string, number, () => RequestInit][] = [
+      ["/reviews", 200, () => ({})],
+      ["/reviews?scope=store", 200, () => ({})],
+      ["/reviews?scope=nope", 400, () => ({})],
+      ["/products/prod-1/reviews", 200, () => ({})],
+      ["/products/prod-1/reviews?sort=nope", 400, () => ({})],
+      [`/reviews/${reviewId}`, 200, () => ({})],
+      ["/reviews/5b0f6a2e-0d7e-4f0e-9a43-3a1d6b1f5c11", 404, () => ({})],
+      [`/media/${mediaId}`, 200, () => ({})],
+      ["/products/ratings-batch", 200, ratingsBatchInit],
+    ];
+    for (const [suffix, status, init] of cases) {
+      const canonical = await call(`/v1/${t.publicKey}${suffix}`, init());
+      expect(canonical.status, suffix).toBe(status);
+      expect(await call(`/v1/public/${t.publicKey}${suffix}`, init()), suffix).toEqual(canonical);
+    }
+    const page = await call(`/v1/public/${t.publicKey}/reviews/${reviewId}`);
+    expect(page.body).toContain(`https://reviews.example/v1/${t.publicKey}/media/${mediaId}`);
+    expect(page.body).not.toContain("/v1/public/");
+    expect((await call(`/v1/public/public/${t.publicKey}/reviews`)).status).toBe(404);
+  });
+
+  it("serves product Q&A through the app at /v1/:publicKey and the /v1/public alias alike", async () => {
+    const t = await w.tenant();
+    const qaAndAi = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(3) }, "k1"),
+    });
+    const app = createReviewsAppHandler({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      cro: {} as never,
+      requests: {} as never,
+      collection: {} as never,
+      feed: {} as never,
+      mcp: {} as never,
+      authenticateAdmin: async () => null,
+      resolveCheckoutTenant: async () => null,
+      qaAndAi,
+    });
+    const asked = await app(
+      new Request(exampleUrl(`/v1/${t.publicKey}/products/mug/questions`), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ body: "Is the mug dishwasher safe?" }),
+      }),
+    );
+    expect(asked.status).toBe(201);
+    const { id } = (await asked.json()) as { id: string };
+    const admin = createAdminQaAndAiHandler({
+      qaAndAi,
+      authenticate: async () => ({ tenantId: t.id, actor: moderator }),
+    });
+    const moderated = await admin(
+      new Request(exampleUrl(`/v1/admin/qa/questions/${id}/moderate`), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ state: "published" }),
+      }),
+    );
+    expect(moderated.status).toBe(200);
+    const list = async (path: string) => {
+      const res = await app(new Request(exampleUrl(path)));
+      return { status: res.status, headers: [...res.headers], body: await res.text() };
+    };
+    const canonical = await list(`/v1/${t.publicKey}/products/mug/qa`);
+    expect(canonical.status).toBe(200);
+    expect(JSON.parse(canonical.body)).toEqual([
+      expect.objectContaining({ id, body: "Is the mug dishwasher safe?", state: "published" }),
+    ]);
+    expect(await list(`/v1/public/${t.publicKey}/products/mug/qa`)).toEqual(canonical);
+    expect((await list(`/v1/${t.publicKey}/products/mug/attributes`)).status).toBe(200);
+    expect((await list(`/v1/not-a-key/products/mug/qa`)).status).toBe(404);
   });
 });

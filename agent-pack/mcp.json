@@ -5,9 +5,11 @@
       "transport": "stdio",
       "command": "archway-reviews",
       "args": ["mcp"],
+      "description": "Admin auth: REVIEWS_ADMIN_TOKEN (Bearer) wins when set. Otherwise standalone HMAC signs each request with REVIEWS_TENANT_ID and REVIEWS_ADMIN_HMAC_SECRET; pack audits refuse secret-named env keys, so the host must pass that secret through its own environment.",
       "env": {
         "REVIEWS_URL": "${REVIEWS_URL}",
-        "REVIEWS_ADMIN_TOKEN": "${REVIEWS_ADMIN_TOKEN}"
+        "REVIEWS_ADMIN_TOKEN": "${REVIEWS_ADMIN_TOKEN}",
+        "REVIEWS_TENANT_ID": "${REVIEWS_TENANT_ID}"
       },
       "httpDiscovery": {
         "manifestPath": "/mcp/manifest",

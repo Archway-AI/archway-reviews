@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
@@ -64,7 +66,7 @@ import { createAdminEmailTemplatesHandler, type SenderAdapterCheck } from "./ema
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
-import { createPublicReadHandler } from "./public-read.ts";
+import { canonicalPublicPath, createPublicReadHandler } from "./public-read.ts";
 import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
@@ -226,6 +228,119 @@ export interface ReviewsAppRouterDeps {
   readonly readyCacheTtlMs?: number;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
   readonly protectedResourceMetadata?: () => unknown;
+  /** Serves the `GET /docs` API explorer. Default: on unless `NODE_ENV` is `production`. */
+  readonly enableApiDocs?: boolean;
+}
+
+/** Written by `node scripts/generate-openapi.ts`. An image without it answers 404. */
+const OPENAPI_SPEC_URL = new URL("../../schemas/openapi.v1.json", import.meta.url);
+
+const API_DOCS_STYLE = `body{font:15px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:60rem;padding:0 1rem;color:#1d1d1f}
+h2{margin-top:2rem;border-bottom:1px solid #ddd}details{margin:.25rem 0}summary{cursor:pointer}
+code{font:13px ui-monospace,monospace}.m{display:inline-block;width:4.5rem;font-weight:600;text-transform:uppercase}
+dl{margin:.5rem 0 1rem 5rem}dt{font-weight:600}dd{margin:0 0 .25rem 1rem}`;
+
+const API_DOCS_SCRIPT = `(async () => {
+  const root = document.getElementById("ops");
+  const el = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  let spec;
+  try {
+    const response = await fetch("/v1/openapi.json", { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    spec = await response.json();
+  } catch (error) {
+    root.replaceChildren(el("p", "Could not load /v1/openapi.json: " + error.message));
+    return;
+  }
+  document.getElementById("title").textContent = spec.info.title + " " + spec.info.version;
+  const deref = (item) =>
+    item && item.$ref ? item.$ref.split("/").slice(1).reduce((at, key) => at[key], spec) : item;
+  const groups = new Map();
+  for (const [path, item] of Object.entries(spec.paths)) {
+    for (const method of ["get", "put", "post", "patch", "delete"]) {
+      const op = item[method];
+      if (!op) continue;
+      const tag = (op.tags || ["Other"])[0];
+      if (!groups.has(tag)) groups.set(tag, []);
+      groups.get(tag).push({ method, path, op, params: [...(item.parameters || []), ...(op.parameters || [])] });
+    }
+  }
+  const sections = [];
+  for (const tag of [...groups.keys()].sort()) {
+    const section = el("section");
+    section.append(el("h2", tag));
+    for (const { method, path, op, params } of groups.get(tag)) {
+      const details = el("details");
+      const summary = el("summary");
+      summary.append(el("span", method, "m"), el("code", path), " " + (op.summary || ""));
+      const facts = el("dl");
+      const fact = (term, value) => facts.append(el("dt", term), el("dd", value));
+      if (op.description) fact("Description", op.description);
+      const security = op.security || spec.security || [];
+      fact("Auth", security.map((s) => Object.keys(s).join(" + ") || "none").join(" or ") || "none");
+      for (const param of params.map(deref)) {
+        fact("Param " + param.name, param.in + (param.required ? ", required" : "") + (param.description ? ": " + param.description : ""));
+      }
+      const body = deref(op.requestBody);
+      if (body) fact("Body", Object.keys(body.content || {}).join(", ") + (body.required ? ", required" : ""));
+      fact("Responses", Object.keys(op.responses || {}).join(", "));
+      details.append(summary, facts);
+      section.append(details);
+    }
+    sections.push(section);
+  }
+  root.replaceChildren(...sections);
+})();`;
+
+const sha256Source = (source: string) =>
+  `'sha256-${createHash("sha256").update(source).digest("base64")}'`;
+
+const API_DOCS_CSP = [
+  "default-src 'none'",
+  `script-src ${sha256Source(API_DOCS_SCRIPT)}`,
+  `style-src ${sha256Source(API_DOCS_STYLE)}`,
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const API_DOCS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Archway Reviews API</title>
+<style>${API_DOCS_STYLE}</style>
+</head>
+<body>
+<h1 id="title">Archway Reviews API</h1>
+<p>Operations from <a href="/v1/openapi.json">/v1/openapi.json</a>, grouped by tag.</p>
+<noscript><p>This explorer needs JavaScript. Read the spec at <a href="/v1/openapi.json">/v1/openapi.json</a>.</p></noscript>
+<main id="ops"></main>
+<script>${API_DOCS_SCRIPT}</script>
+</body>
+</html>
+`;
+
+function apiDocsResponse(): Response {
+  return new Response(API_DOCS_HTML, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": API_DOCS_CSP,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+    },
+  });
 }
 
 export function isAdminSurface(method: string, pathname: string): boolean {
@@ -315,6 +430,15 @@ export function createReviewsAppHandler(
     () => deps.clock.now().getTime(),
   );
   const readLimited = limitPublicRead ? { limitPublicRead } : {};
+  const enableApiDocs = deps.enableApiDocs ?? process.env.NODE_ENV !== "production";
+  let openApiSpec: Promise<string | null> | undefined;
+  const loadOpenApiSpec = () =>
+    (openApiSpec ??= readFile(OPENAPI_SPEC_URL, "utf8")
+      .then((text) => {
+        JSON.parse(text);
+        return text;
+      })
+      .catch(() => null));
   const publicEndpointGates = new Map(
     PUBLIC_ENDPOINT_FAMILIES.map((family) => [
       family,
@@ -673,6 +797,26 @@ export function createReviewsAppHandler(
     }
     if (
       request.method === "GET" &&
+      (path === "/v1/openapi.json" || (path === "/docs" && enableApiDocs))
+    ) {
+      const limited = await limitPublicRead?.(request);
+      if (limited) return limited;
+      if (path === "/docs") return apiDocsResponse();
+      const spec = await loadOpenApiSpec();
+      return spec === null
+        ? jsonResponse(404, { error: "openapi_unavailable" })
+        : new Response(spec, {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "public, max-age=300",
+              "access-control-allow-origin": "*",
+              "x-content-type-options": "nosniff",
+            },
+          });
+    }
+    if (
+      request.method === "GET" &&
       path === "/.well-known/oauth-protected-resource" &&
       deps.protectedResourceMetadata
     ) {
@@ -784,8 +928,8 @@ export function createReviewsAppHandler(
     }
     if (
       publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
-        path,
+      /^\/v1\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
+        canonicalPublicPath(path),
       )
     ) {
       return publicQaAndAi(request);

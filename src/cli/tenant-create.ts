@@ -22,6 +22,8 @@ export interface TenantCreateResult {
   readonly shopKey: string;
   readonly created: boolean;
   readonly demo?: {
+    /** The seeded product IDs, for trying the storefront read API. */
+    readonly productIds: readonly string[];
     readonly products: number;
     readonly reviews: number;
     readonly photos: number;
@@ -110,7 +112,12 @@ async function demoCounts(pool: pg.Pool, tenantId: string) {
   return withTenantTransaction(pool, tenantId, async (db) => {
     const count = async (sql: string) =>
       Number((await db.query<{ n: string }>(sql, [tenantId])).rows[0]!.n);
+    const products = await db.query<{ product_id: string }>(
+      "select product_id from product_name where tenant_id = $1 order by product_id",
+      [tenantId],
+    );
     return {
+      productIds: products.rows.map((row) => row.product_id),
       products: await count("select count(*) as n from product_name where tenant_id = $1"),
       reviews: await count(
         "select count(*) as n from review where tenant_id = $1 and state = 'published'",
@@ -140,7 +147,7 @@ export function formatTenantCreate(result: TenantCreateResult): string {
     `PUBLIC_KEY=${result.publicKey}`,
     "",
     "# Paste into your .env (the CLI and Studio read REVIEWS_TENANT_ID;",
-    `# storefront widgets call /v1/public/${result.publicKey}/...)`,
+    `# storefront widgets call /v1/${result.publicKey}/products/<productId>/reviews)`,
     `REVIEWS_TENANT_ID=${result.tenantId}`,
     `REVIEWS_PUBLIC_KEY=${result.publicKey}`,
   ];
@@ -151,6 +158,7 @@ export function formatTenantCreate(result: TenantCreateResult): string {
       `Demo data (${DEMO_STORE_NAME}): ${d.products} products, ${d.reviews} published reviews, ` +
         `${d.photos} photos, ${d.replies} replies, ${d.helpfulVotes} helpful votes, ` +
         `${d.questions} questions, ${d.answers} answers, ${d.summaries} AI summaries, ${d.topics} topics.`,
+      `Demo product IDs: ${d.productIds.join(", ")}`,
     );
     if (d.photosSkipped)
       lines.push("Photos were skipped because MEDIA_STORAGE_DIR is not set (S3 is not seeded).");

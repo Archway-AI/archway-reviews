@@ -1,6 +1,7 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   constants as fsConstants,
   fstatSync,
   lstatSync,
@@ -11,13 +12,14 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { signAdminS2SRequest } from "../domain/s2s-auth.ts";
 import {
   CONFIG_SCHEMA_RESOURCE_URI,
   MCP_PROTOCOL_VERSION,
   REVIEWS_MCP_TOOLS,
+  type McpToolDefinition,
 } from "../domain/mcp-catalog.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
@@ -43,6 +45,7 @@ import {
   formatMigrationPreview,
   isPreviewFormat,
   previewMigration,
+  type MigrationPreview,
 } from "./migrate-preview.ts";
 
 export const CLI_VERSION = "0.1.0" as const;
@@ -67,6 +70,8 @@ export interface CliResult {
 export interface CliRuntimeOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
+  /** Where `doctor` looks for .env files. Defaults to process.cwd(). */
+  readonly cwd?: string;
 }
 
 interface ParsedArgs {
@@ -86,6 +91,7 @@ const BOOLEAN_FLAGS = new Set([
   "dry-run",
   "confirm",
   "seed-demo",
+  "confirm-public-replies",
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -117,6 +123,8 @@ const CANONICAL_CLI_COMMANDS = new Set([
   "pack verify",
   "tenant create",
   "migrate preview",
+  "migrate import",
+  "doctor",
   "mcp",
 ]);
 
@@ -291,11 +299,10 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 function canonicalCommandLabel(parsed: ParsedArgs): string {
   if (parsed.flags.version === true) return "--version";
   if (parsed.flags.help === true || parsed.positionals.length === 0) return "--help";
-  if (parsed.positionals[0] === "mcp") return "mcp";
-  if (parsed.positionals.length >= 2) {
-    const candidate = `${parsed.positionals[0]!} ${parsed.positionals[1]!}`;
-    if (CANONICAL_CLI_COMMANDS.has(candidate)) return candidate;
-  }
+  const [first, second] = parsed.positionals;
+  const pair = `${first} ${second}`;
+  if (second !== undefined && CANONICAL_CLI_COMMANDS.has(pair)) return pair;
+  if (first === "mcp" || first === "doctor") return first;
   return "unknown";
 }
 
@@ -539,7 +546,13 @@ function authHeaders(
 function mapHttpErrorToCli(status: number, body: unknown, compact: boolean): CliResult {
   const errObj =
     isPlainObject(body) && isPlainObject(body.error) ? body.error : isPlainObject(body) ? body : {};
-  const code = typeof errObj.code === "string" ? errObj.code : `HTTP_${status}`;
+  // The admin API answers `{ error: "command_conflict", detail }`; keep that code.
+  const code =
+    typeof errObj.code === "string"
+      ? errObj.code
+      : isPlainObject(body) && typeof body.error === "string"
+        ? body.error
+        : `HTTP_${status}`;
   const message =
     typeof errObj.message === "string" ? errObj.message : `Remote server returned HTTP ${status}`;
   const details = errObj.details ?? (isPlainObject(body) ? body.detail : undefined);
@@ -692,6 +705,65 @@ function emitInvocationLog(
 }
 
 const MIGRATE_PREVIEW_USAGE = `Usage: archway-reviews migrate preview <export.csv> [--format <${PREVIEW_FORMAT_NAMES.join("|")}>] [--json]`;
+const MIGRATE_IMPORT_USAGE =
+  "Usage: archway-reviews migrate import <export.csv> [--url <url>] [--format <fmt>] [--dry-run] [--confirm-public-replies] [--json]";
+
+type CliFailure = (exitCode: number, code: string, message: string) => CliResult;
+
+/** Reads a local vendor CSV export and names its format, the way the import will read it. */
+async function readLocalExport(
+  filePath: string,
+  format: string | undefined,
+  fail: CliFailure,
+): Promise<
+  | { readonly ok: true; readonly csvText: string; readonly preview: MigrationPreview }
+  | { readonly ok: false; readonly result: CliResult }
+> {
+  if (format !== undefined && !isPreviewFormat(format)) {
+    return {
+      ok: false,
+      result: fail(
+        CLI_EXIT_CODES.DRIFT_OR_USAGE,
+        "INVALID_ARGUMENTS",
+        `Unknown --format ${format}. Use one of: ${PREVIEW_FORMAT_NAMES.join(", ")}.`,
+      ),
+    };
+  }
+  let csvText: string;
+  try {
+    csvText = readRegularUtf8(filePath);
+  } catch (error) {
+    return {
+      ok: false,
+      result:
+        error instanceof LocalFileNotFoundError
+          ? fail(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message)
+          : fail(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "UNSAFE_FILE",
+              error instanceof Error ? error.message : `Failed to read ${filePath}`,
+            ),
+    };
+  }
+  try {
+    const preview = await previewMigration(csvText, {
+      file: basename(filePath),
+      ...(format !== undefined ? { format } : {}),
+    });
+    return { ok: true, csvText, preview };
+  } catch (error) {
+    if (!(error instanceof MigrationPreviewError)) throw error;
+    const usage = error.code === "UNKNOWN_FORMAT" || error.code === "AMBIGUOUS_FORMAT";
+    return {
+      ok: false,
+      result: fail(
+        usage ? CLI_EXIT_CODES.DRIFT_OR_USAGE : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+        error.code,
+        error.message,
+      ),
+    };
+  }
+}
 
 /** Offline: reads one local CSV export and reports what an import would bring in. */
 async function migratePreview(
@@ -700,53 +772,275 @@ async function migratePreview(
   compact: boolean,
 ): Promise<CliResult> {
   const json = flags.json === true;
-  const fail = (exitCode: number, code: string, message: string): CliResult =>
+  const fail: CliFailure = (exitCode, code, message) =>
     json
       ? errorEnvelope(exitCode, code, message, compact)
       : { exitCode, stdout: "", stderr: `${message}\n` };
-  const format = stringFlag(flags, "format");
   if (!filePath)
     return fail(CLI_EXIT_CODES.DRIFT_OR_USAGE, "INVALID_ARGUMENTS", MIGRATE_PREVIEW_USAGE);
-  if (format !== undefined && !isPreviewFormat(format)) {
+  const local = await readLocalExport(filePath, stringFlag(flags, "format"), fail);
+  if (!local.ok) return local.result;
+  return {
+    exitCode: CLI_EXIT_CODES.OK,
+    stdout: json
+      ? formatJson({ schema_version: CLI_SCHEMA_VERSION, ...local.preview }, compact)
+      : formatMigrationPreview(local.preview),
+    stderr: "",
+  };
+}
+
+/**
+ * Sends one vendor CSV export to `POST /v1/admin/imports/preview` (--dry-run) or
+ * `POST /v1/admin/imports`. The format is named offline first, so an unknown or ambiguous file
+ * never reaches the server. The apply sends `importIdempotencyKey`, and the server refuses a file
+ * it already imported (409), so a retry never imports the same file twice.
+ */
+async function migrateImport(
+  filePath: string | undefined,
+  flags: Readonly<Record<string, string | boolean>>,
+  compact: boolean,
+  env: CliEnv,
+  fetchImpl: typeof fetch,
+): Promise<CliResult> {
+  const fail: CliFailure = (exitCode, code, message) =>
+    errorEnvelope(exitCode, code, message, compact);
+  if (!filePath)
+    return fail(CLI_EXIT_CODES.DRIFT_OR_USAGE, "INVALID_ARGUMENTS", MIGRATE_IMPORT_USAGE);
+  let baseUrl: string | undefined;
+  try {
+    baseUrl = remoteBaseUrl(flags, env);
+  } catch (error) {
     return fail(
       CLI_EXIT_CODES.DRIFT_OR_USAGE,
       "INVALID_ARGUMENTS",
-      `Unknown --format ${format}. Use one of: ${PREVIEW_FORMAT_NAMES.join(", ")}.`,
+      error instanceof Error ? error.message : "Invalid API base URL",
     );
   }
-  let csvText: string;
-  try {
-    csvText = readRegularUtf8(filePath);
-  } catch (error) {
-    return error instanceof LocalFileNotFoundError
-      ? fail(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message)
-      : fail(
-          CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
-          "UNSAFE_FILE",
-          error instanceof Error ? error.message : `Failed to read ${filePath}`,
-        );
+  if (!baseUrl) {
+    return fail(
+      CLI_EXIT_CODES.DRIFT_OR_USAGE,
+      "TARGET_REQUIRED",
+      `migrate import needs --url <url> or REVIEWS_URL. ${MIGRATE_IMPORT_USAGE}`,
+    );
   }
+  const local = await readLocalExport(filePath, stringFlag(flags, "format"), fail);
+  if (!local.ok) return local.result;
+  const dryRun = flags["dry-run"] === true;
+  const res = await fetchJson(
+    fetchImpl,
+    `${baseUrl}/v1/admin/imports${dryRun ? "/preview" : ""}`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(dryRun
+          ? {}
+          : { "idempotency-key": importIdempotencyKey(local.preview.format, local.csvText) }),
+      },
+      body: JSON.stringify({
+        format: local.preview.format,
+        payload: local.csvText,
+        ...(flags["confirm-public-replies"] === true ? { confirmPublicReplies: true } : {}),
+      }),
+    },
+    compact,
+    env,
+  );
+  if (!res.ok) return res.result;
+  return {
+    exitCode: CLI_EXIT_CODES.OK,
+    stdout: formatJson(
+      {
+        schema_version: CLI_SCHEMA_VERSION,
+        dry_run: dryRun,
+        file: local.preview.file,
+        format: local.preview.format,
+        result: res.body,
+      },
+      compact,
+    ),
+    stderr: "",
+  };
+}
+
+type DoctorStatus = "pass" | "warn" | "fail";
+
+interface DoctorCheckResult {
+  readonly id: string;
+  readonly status: DoctorStatus;
+  readonly message: string;
+  readonly hint: string | null;
+}
+
+interface DoctorContext {
+  readonly env: CliEnv;
+  readonly cwd: string;
+  readonly fetchImpl: typeof fetch;
+  readonly url: { readonly base: string } | { readonly error: string } | null;
+}
+
+type DoctorOutcome = Omit<DoctorCheckResult, "id"> | null;
+
+interface DoctorCheck {
+  readonly id: string;
+  /** null skips the check, e.g. API probes without an API URL. */
+  readonly run: (ctx: DoctorContext) => DoctorOutcome | Promise<DoctorOutcome>;
+}
+
+const MIN_NODE_VERSION = [24, 11] as const;
+
+const pass = (message: string): DoctorOutcome => ({ status: "pass", message, hint: null });
+
+/** Probes one API path. `env` is the credential source: empty for unauthenticated probes. */
+async function doctorProbe(
+  ctx: DoctorContext,
+  path: string,
+  env: CliEnv,
+  hint: string,
+): Promise<DoctorOutcome> {
+  if (!ctx.url || !("base" in ctx.url)) return null;
+  const res = await fetchJson(
+    ctx.fetchImpl,
+    `${ctx.url.base}${path}`,
+    { method: "GET" },
+    true,
+    env,
+  );
+  if (res.ok) return pass(`GET ${path} returned ${res.response.status}`);
+  const { error } = JSON.parse(res.result.stdout) as { error: { code: string; message: string } };
+  return { status: "fail", message: `GET ${path} failed: ${error.message} (${error.code})`, hint };
+}
+
+const ENV_FILES = [
+  { id: "env_file", path: ".env", use: "compose and server settings" },
+  { id: "env_api_file", path: ".env.api", use: "extra API settings such as the admin HMAC secret" },
+  { id: "env_studio_file", path: "apps/admin/.env", use: "Studio sign-in" },
+] as const;
+
+const DOCTOR_CHECKS: readonly DoctorCheck[] = [
+  {
+    id: "node_version",
+    run: () => {
+      const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
+      const [minMajor, minMinor] = MIN_NODE_VERSION;
+      const wanted = `${minMajor}.${minMinor}`;
+      return major > minMajor || (major === minMajor && minor >= minMinor)
+        ? pass(`Node.js ${process.versions.node} (needs >= ${wanted})`)
+        : {
+            status: "fail",
+            message: `Node.js ${process.versions.node} is older than ${wanted}`,
+            hint: `Install Node.js ${wanted} or newer`,
+          };
+    },
+  },
+  ...ENV_FILES.map((file): DoctorCheck => ({
+    id: file.id,
+    run: (ctx) =>
+      existsSync(join(ctx.cwd, file.path))
+        ? pass(`${file.path} is present (${file.use})`)
+        : {
+            status: "warn",
+            message: `${file.path} is missing (${file.use})`,
+            hint: "Run pnpm init:env to write the local env files with fresh secrets",
+          },
+  })),
+  {
+    id: "api_url",
+    run: ({ url }) => {
+      if (url === null)
+        return {
+          status: "warn",
+          message: "No API URL, so the API checks were skipped",
+          hint: "Pass --url <url> or set REVIEWS_URL",
+        };
+      if ("error" in url)
+        return {
+          status: "fail",
+          message: `The API URL is not usable: ${url.error}`,
+          hint: "Use an https:// base URL, or http://127.0.0.1:<port> for a local server",
+        };
+      return pass(`API URL ${url.base}`);
+    },
+  },
+  {
+    id: "api_health",
+    run: (ctx) =>
+      doctorProbe(ctx, "/healthz", {}, "Start the API and check that the URL points at it"),
+  },
+  {
+    id: "api_ready",
+    run: (ctx) =>
+      doctorProbe(
+        ctx,
+        "/readyz",
+        {},
+        "The API is up but not ready: check DATABASE_URL and that PostgreSQL is reachable",
+      ),
+  },
+  {
+    id: "admin_auth",
+    run: async (ctx) => {
+      if (!ctx.url || !("base" in ctx.url)) return null;
+      const { env } = ctx;
+      const mode = env.REVIEWS_ADMIN_TOKEN?.trim()
+        ? "Bearer token (REVIEWS_ADMIN_TOKEN)"
+        : env.REVIEWS_ADMIN_HMAC_SECRET?.trim() || env.REVIEWS_TENANT_ID?.trim()
+          ? "HMAC signature (REVIEWS_ADMIN_HMAC_SECRET, REVIEWS_TENANT_ID)"
+          : null;
+      if (mode === null)
+        return {
+          status: "warn",
+          message: "No admin credentials, so GET /v1/admin/setup was skipped",
+          hint: "Set REVIEWS_ADMIN_TOKEN, or REVIEWS_ADMIN_HMAC_SECRET with REVIEWS_TENANT_ID",
+        };
+      const outcome = await doctorProbe(
+        ctx,
+        "/v1/admin/setup",
+        env,
+        `Check the ${mode} credentials match this server`,
+      );
+      return outcome?.status === "pass" ? pass(`${outcome.message} with ${mode}`) : outcome;
+    },
+  },
+];
+
+async function runDoctor(
+  flags: Readonly<Record<string, string | boolean>>,
+  compact: boolean,
+  env: CliEnv,
+  fetchImpl: typeof fetch,
+  cwd: string,
+): Promise<CliResult> {
+  let url: DoctorContext["url"];
   try {
-    const preview = await previewMigration(csvText, {
-      file: basename(filePath),
-      ...(format !== undefined ? { format } : {}),
-    });
+    const base = remoteBaseUrl(flags, env);
+    url = base ? { base } : null;
+  } catch (error) {
+    url = { error: error instanceof Error ? error.message : "Invalid API base URL" };
+  }
+  const ctx: DoctorContext = { env, cwd, fetchImpl, url };
+  const checks: DoctorCheckResult[] = [];
+  for (const check of DOCTOR_CHECKS) {
+    const outcome = await check.run(ctx);
+    if (outcome) checks.push({ id: check.id, ...outcome });
+  }
+  const ok = checks.every((check) => check.status !== "fail");
+  const exitCode = ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.VALIDATION_OR_AUDIT;
+  if (flags.json === true) {
     return {
-      exitCode: CLI_EXIT_CODES.OK,
-      stdout: json
-        ? formatJson({ schema_version: CLI_SCHEMA_VERSION, ...preview }, compact)
-        : formatMigrationPreview(preview),
+      exitCode,
+      stdout: formatJson({ schema_version: CLI_SCHEMA_VERSION, ok, checks }, compact),
       stderr: "",
     };
-  } catch (error) {
-    if (!(error instanceof MigrationPreviewError)) throw error;
-    const usage = error.code === "UNKNOWN_FORMAT" || error.code === "AMBIGUOUS_FORMAT";
-    return fail(
-      usage ? CLI_EXIT_CODES.DRIFT_OR_USAGE : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
-      error.code,
-      error.message,
-    );
   }
+  const idWidth = Math.max(...checks.map((check) => check.id.length));
+  const lines = checks.flatMap((check) => [
+    `${check.status.padEnd(4)}  ${check.id.padEnd(idWidth)}  ${check.message}`,
+    ...(check.hint ? [`${" ".repeat(idWidth + 6)}  hint: ${check.hint}`] : []),
+  ]);
+  const count = (status: DoctorStatus) => checks.filter((check) => check.status === status).length;
+  lines.push("", `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`);
+  return { exitCode, stdout: `${lines.join("\n")}\n`, stderr: "" };
 }
 
 function usageText(): string {
@@ -765,7 +1059,9 @@ function usageText(): string {
       "  archway-reviews permissions audit <permissions.json|pack-dir> [--mcp <mcp.json>] [--manifest <archway.manifest.json>] [--json] [--compact]",
       "  archway-reviews pack verify <dir> [--json] [--compact]",
       "  archway-reviews tenant create --host <commerce|shopify> --shop <shopKey> [--name <displayName>] [--seed-demo] [--json] [--compact]",
-      "  archway-reviews migrate preview <export.csv> [--format <judgeme|okendo|yotpo|loox|junip|klaviyo|reviewsio|trustpilot|powerreviews_csv>] [--json] [--compact]",
+      `  archway-reviews migrate preview <export.csv> [--format <${PREVIEW_FORMAT_NAMES.join("|")}>] [--json] [--compact]`,
+      "  archway-reviews migrate import <export.csv> [--url <url>] [--format <fmt>] [--dry-run] [--confirm-public-replies] [--json] [--compact]",
+      "  archway-reviews doctor [--url <url>] [--json] [--compact]",
       "  archway-reviews mcp",
       "",
       "Environment:",
@@ -782,12 +1078,19 @@ function usageText(): string {
       "  archway-reviews config validate agent-pack/reviews/config.example.json --overlay agent-pack/reviews/overlays/staging.example.json --json",
       "  archway-reviews config drift config.json --url https://reviews.example --json",
       "  archway-reviews config apply config.json --url https://reviews.example --dry-run --json",
+      "  archway-reviews pack verify agent-pack --json",
+      "  archway-reviews migrate preview examples/sample-yotpo.csv",
+      "  archway-reviews migrate import examples/sample-yotpo.csv --url https://reviews.example --dry-run",
+      "  archway-reviews doctor --url https://reviews.example",
       "",
       "Live `config apply --url` sends Idempotency-Key cli-plan-<first 32 hex of --plan-hash> unless",
       "--idempotency-key is given, so retrying the same plan never applies it twice. With --current",
       "the apply edits the local file in place and no key is used.",
-      "  archway-reviews pack verify agent-pack --json",
-      "  archway-reviews migrate preview examples/sample-yotpo.csv",
+      "",
+      "`migrate import` sends Idempotency-Key cli-import-<first 32 hex of sha256(format, file)>, and",
+      "the server refuses a file it already imported (exit 5), so a retry never imports it twice.",
+      "`mcp` runs offline with the 4 config tools; with REVIEWS_URL it proxies every",
+      "tool to the API with the admin credentials above.",
       "",
       "Exit codes: 0=ok/in-sync, 1=validation/audit fail, 2=drift/usage, 3=auth, 4=not-found, 5=conflict, 7=upstream",
     ].join("\n") + "\n"
@@ -797,6 +1100,12 @@ function usageText(): string {
 /** Default Idempotency-Key for a live `config apply --url`: stable for one reviewed plan. */
 export function planIdempotencyKey(planHash: string): string {
   return `cli-plan-${planHash.replace(/^sha256:/, "").slice(0, 32)}`;
+}
+
+/** Idempotency-Key for `migrate import`: stable for one file imported as one format. */
+export function importIdempotencyKey(format: string, csvText: string): string {
+  const digest = createHash("sha256").update(`${format}\n`).update(csvText).digest("hex");
+  return `cli-import-${digest.slice(0, 32)}`;
 }
 
 export async function runReviewsCli(
@@ -916,6 +1225,18 @@ export async function runReviewsCli(
 
   if (cmd === "migrate" && sub === "preview") {
     return finish(await migratePreview(arg1, parsed.flags, compact));
+  }
+
+  if (cmd === "migrate" && sub === "import") {
+    const result = await migrateImport(arg1, parsed.flags, compact, env, fetchImpl);
+    mutated = result.exitCode === CLI_EXIT_CODES.OK && !dryRun;
+    return finish(result);
+  }
+
+  if (cmd === "doctor") {
+    return finish(
+      await runDoctor(parsed.flags, compact, env, fetchImpl, options.cwd ?? process.cwd()),
+    );
   }
 
   if (cmd === "permissions" && sub === "audit") {
@@ -1484,12 +1805,33 @@ export async function runReviewsCli(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Stdio JSON-RPC 2.0 MCP Server (exposes the 4 canonical Estate config tools + schema resource)
+// Stdio JSON-RPC 2.0 MCP server. Without REVIEWS_URL it is offline: the 4 config tools run against
+// REVIEWS_CONFIG_FILE, next to the config schema resource. With REVIEWS_URL it lists every catalog
+// tool with the annotations the HTTP server sends; the config tools keep their local argument
+// checks, and every other tool is proxied to POST ${REVIEWS_URL}/v1/mcp with the CLI's admin auth
+// (REVIEWS_ADMIN_TOKEN Bearer, else a per-request HMAC signature).
 // ---------------------------------------------------------------------------------------------
 
 const STDIO_CONFIG_TOOLS = REVIEWS_MCP_TOOLS.filter((tool) =>
   tool.name.startsWith("reviews_config_"),
 );
+
+const STDIO_MCP_TOOLS = { offline: STDIO_CONFIG_TOOLS, remote: REVIEWS_MCP_TOOLS } as const;
+
+/** One tools/list entry, annotated the way src/api/mcp.ts annotates it. */
+function stdioToolListing(tool: McpToolDefinition) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+    annotations: {
+      readOnlyHint: tool.readOnly,
+      destructiveHint: !tool.readOnly,
+      personOnly: tool.personOnly,
+      approvalRequired: !tool.readOnly,
+    },
+  };
+}
 
 export interface StdioMcpResponse {
   readonly jsonrpc: "2.0";
@@ -1619,6 +1961,7 @@ export async function handleStdioMcpRequest(
   }
   const statePath = env.REVIEWS_CONFIG_FILE?.trim() || undefined;
   const remote = baseUrl ? { fetchImpl, baseUrl, env } : undefined;
+  const tools = STDIO_MCP_TOOLS[remote ? "remote" : "offline"];
 
   switch (rawReq.method) {
     case "initialize":
@@ -1679,12 +2022,7 @@ export async function handleStdioMcpRequest(
         jsonrpc: "2.0",
         id,
         result: {
-          tools: STDIO_CONFIG_TOOLS.map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema ?? { type: "object", additionalProperties: true },
-            annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly },
-          })),
+          tools: tools.map(stdioToolListing),
         },
       };
 
@@ -1700,6 +2038,17 @@ export async function handleStdioMcpRequest(
         };
       }
       const args = isPlainObject(params.arguments) ? params.arguments : {};
+      const tool = tools.find((candidate) => candidate.name === params.name);
+      if (!tool) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Unknown tool: ${params.name}` },
+        };
+      }
+      if (remote && !STDIO_CONFIG_TOOLS.includes(tool)) {
+        return callRemoteMcpTool(remote, id, tool.name, args, "tool_call_failed");
+      }
 
       if (params.name === "reviews_config_export") {
         const unknown = findUnknownArgKey(args, STDIO_EXPORT_ARG_KEYS);

@@ -1027,7 +1027,7 @@ async function handleJsonRpc(
         tools: mcp.listTools().map((tool) => ({
           name: tool.name,
           description: tool.description,
-          inputSchema: tool.inputSchema ?? { type: "object", additionalProperties: true },
+          inputSchema: tool.inputSchema,
           annotations: {
             readOnlyHint: tool.readOnly,
             destructiveHint: !tool.readOnly,
