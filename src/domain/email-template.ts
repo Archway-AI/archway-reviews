@@ -224,6 +224,10 @@ export interface VisibleEmailFields {
   readonly postalAddress?: string | null;
 }
 
+function cleanVisibleField(value: string | null | undefined): string {
+  return value ? value.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+}
+
 /**
  * Canonical customer-visible reading sequences for a review request email after placeholder
  * substitution. Every surface (profile parse, Config v1 validation, stored normalization, Studio
@@ -231,18 +235,15 @@ export interface VisibleEmailFields {
  * instead of maintaining separate hand-picked field pairs.
  */
 export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly string[] {
-  const clean = (value: string | null | undefined): string =>
-    value ? value.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
-
-  const store = clean(fields.storeName);
-  const subject = clean(fields.subject);
-  const reminder = clean(fields.reminderSubject);
-  const heading = clean(fields.heading);
-  const intro = clean(fields.introBody);
-  const cta = clean(fields.ctaLabel);
-  const disclosure = clean(fields.incentiveDisclosure);
-  const postal = clean(fields.postalAddress);
-  const itemTitles = (fields.itemTitles ?? []).map(clean).filter(Boolean);
+  const store = cleanVisibleField(fields.storeName);
+  const subject = cleanVisibleField(fields.subject);
+  const reminder = cleanVisibleField(fields.reminderSubject);
+  const heading = cleanVisibleField(fields.heading);
+  const intro = cleanVisibleField(fields.introBody);
+  const cta = cleanVisibleField(fields.ctaLabel);
+  const disclosure = cleanVisibleField(fields.incentiveDisclosure);
+  const postal = cleanVisibleField(fields.postalAddress);
+  const itemTitles = (fields.itemTitles ?? []).map(cleanVisibleField).filter(Boolean);
 
   // Reading tracks matching actual customer visibility:
   // 1. Inbox preview lines (From -> Subject -> Preheader, and Subject -> Preheader)
@@ -250,15 +251,17 @@ export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly 
   // 3. Rendered email body top-to-bottom (Header -> Heading -> Intro -> [Items] -> CTA -> Disclosure)
   // 4. Direct sender-to-body/CTA/disclosure scan (when logo or short neutral heading separates them)
   // Postal address is checked individually (footer boilerplate sits between CTA/disclosure and postal).
+  const subjectHasStore = Boolean(store && subject.includes(store));
+  const reminderHasStore = Boolean(store && reminder.includes(store));
   const tracks: readonly (readonly string[])[] = [
-    [store, subject, intro],
+    ...(subjectHasStore ? [] : [[store, subject, intro]]),
     [subject, intro],
-    [store, subject, heading, intro, cta, disclosure],
+    ...(subjectHasStore ? [] : [[store, subject, heading, intro, cta, disclosure]]),
     ...(reminder
       ? [
-          [store, reminder, intro],
+          ...(reminderHasStore ? [] : [[store, reminder, intro]]),
           [reminder, intro],
-          [store, reminder, heading, intro, cta, disclosure],
+          ...(reminderHasStore ? [] : [[store, reminder, heading, intro, cta, disclosure]]),
         ]
       : []),
     [store, heading, intro, cta, disclosure],
@@ -279,7 +282,10 @@ export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly 
           [intro, disclosure],
         ]
       : []),
-    ...(itemTitles.length > 0 ? [[store, heading, intro, ...itemTitles, cta, disclosure]] : []),
+    // Catalog item titles are rendered in their own product list and sanitized individually;
+    // keep them in separate tracks so ordinary product names ("Kettle", "Monday Mug") never fuse
+    // into merchant-authored intro copy during cross-field assembly checks.
+    ...itemTitles.map((title) => [title]),
     ...(postal ? [[postal]] : []),
   ];
 

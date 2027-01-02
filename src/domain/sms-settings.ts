@@ -312,12 +312,13 @@ export function assembledSmsCopyIsRatingGated(
         link: "https://reviews.example/v1/collect/t",
       })
     : "";
+  const templateEmbedsStore = /\{\{\s*storeName\s*\}\}/.test(cleanTemplate);
   const candidates = [
     rendered,
     cleanDisclosure,
     ...(rendered && cleanDisclosure ? [`${rendered} ${cleanDisclosure}`] : []),
-    ...(cleanStore && rendered ? [`${cleanStore} ${rendered}`] : []),
-    ...(cleanStore && rendered && cleanDisclosure
+    ...(cleanStore && rendered && !templateEmbedsStore ? [`${cleanStore} ${rendered}`] : []),
+    ...(cleanStore && rendered && cleanDisclosure && !templateEmbedsStore
       ? [`${cleanStore} ${rendered} ${cleanDisclosure}`]
       : []),
   ].filter(Boolean);

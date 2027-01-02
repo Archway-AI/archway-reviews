@@ -1098,6 +1098,20 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Recommend Northwind Goods to your friends—for a free sample.",
       "If you leave a negative review, you will not lose your points and will not get the same coupon as everyone else.",
       "If you leave a negative review, you keep your points but will not get the same coupon as everyone else.",
+      // R32: suffix currency symbols, spelled percentages, per cent, punctuation-joined referrals,
+      // and coordinated negative-review consequences with possessives
+      "5s and 1s receive 20€ and 5€ respectively.",
+      "5s and 1s receive twenty percent and five percent off respectively.",
+      "5s and 1s receive 20 per cent and 5 per cent off respectively.",
+      "5s and 1s receive AED 20 and AED 5 respectively.",
+      "Recommend Northwind Goods to your friends, get a free sample.",
+      "Recommend Northwind Goods to your friends (for a free sample).",
+      "Recommend Northwind Goods to your friends; get a free sample.",
+      "Recommend Northwind Goods to your friends & get a free sample.",
+      "Recommend Northwind Goods to your friends. Get a free sample.",
+      "If you leave a negative review, you will not lose your points but your coupon will be withheld.",
+      "If you leave a negative review, you will not lose your points but your coupon will be revoked.",
+      "If you leave a negative review, you will not lose your points, nor will you get a coupon.",
     ];
     for (const phrase of r21Blocked) {
       expect(isRatingGatedCopy(phrase), `R21 shared: ${phrase}`).toBe(true);
@@ -1232,12 +1246,19 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We give 5s the same coupon as everyone else gets.",
       "We give 5s the same coupon as everyone else gets",
       "We give 5s the same coupon as everyone else is given.",
+      "We give 5s the same coupon as everyone else is given now.",
+      "We give 5s the same coupon as everyone else is currently given.",
       "We give 5s the same bonus coupon as everyone else.",
       "We give 5s and 1s the same ₹10 off.",
+      "We give 5s and 1s the same 10€.",
+      "We give 5s and 1s the same ten percent off.",
       "Orders over ₹5 will earn loyalty points.",
+      "Orders over 5€ will earn loyalty points.",
       "Orders over usd 5 will earn loyalty points.",
       "Average 3.5 stars.",
       "See https://example.com/5-star-reviews",
+      "Free sample. See https://example.com/5-star-reviews",
+      "Free sample; there is no reward for recommending us.",
       "We do not give 5s and 1s any coupons.",
       "We never give five-star reviewers a coupon.",
       "If you leave a negative review, you still get a coupon.",
@@ -1245,6 +1266,9 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "If you leave a negative review, you will not lose the same coupon as everyone else.",
       "If you leave a negative review, we will not withhold the same coupon as everyone else.",
       "If you leave a negative review, you will not lose your coupon or your points.",
+      "If you leave a negative review, you will not lose your points and your coupon.",
+      "If you leave a negative review, we will not cancel and revoke your coupon.",
+      "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
       "If you leave a negative review, you won't lose your coupon and you still get points.",
       "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
@@ -1383,6 +1407,29 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         }).valid,
         `neutral config sender_name: ${sender}`,
       ).toBe(true);
+      for (const itemTitle of ["Kettle", "Monday Mug"]) {
+        expect(
+          assembledEmailCopyIsRatingGated(
+            { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
+            "Northwind Goods",
+            itemTitle,
+          ),
+          `neutral intro + itemTitle(${itemTitle}): ${sender}`,
+        ).toBe(false);
+        const rendered = renderReviewRequestEmail({
+          template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
+          step: "first",
+          storeName: "Northwind Goods",
+          collectUrl: "https://reviews.example/v1/collect/tok",
+          items: [{ productId: "p1", title: itemTitle, imageUrl: null }],
+          incentiveDisclosure: null,
+          postalAddress: "123 Main St, Austin, TX 78701",
+          unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+        });
+        expect(rendered.text, `rendered intro preserved (${itemTitle}): ${sender}`).toContain(
+          sender,
+        );
+      }
     }
   });
 });
