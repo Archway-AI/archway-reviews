@@ -61,6 +61,7 @@ describe("W2 config v1 keys round-trip through export and apply", () => {
   const secrets = new Map([
     ["env:ZENDESK_API_TOKEN", "zendesk-test-credential-0001"],
     ["env:SMILE_NATIVE", 'archway-native:v1:{"apiKey":"smile-test-key"}'],
+    ["env:SMILE_WEBHOOK", "fixture"],
   ]);
   const service = () =>
     createReviewsConfigService({
@@ -121,6 +122,32 @@ describe("W2 config v1 keys round-trip through export and apply", () => {
     await apply(first);
     expect(await exported()).toEqual(first);
   });
+
+  it.each([
+    ["a webhook secret with no endpoint", "env:SMILE_WEBHOOK", "endpoint_missing"],
+    ["no credential it can resolve", "env:SMILE_UNSET", "credential_missing"],
+  ])(
+    "refuses an enabled Smile connector holding %s, and stores nothing (R42-P1-02)",
+    async (_label, secretRef, reason) => {
+      const configV1 = service();
+      const raw = doc({
+        ecosystem_integrations: [{ ...SMILE, credential_ref: { $secretRef: secretRef } }],
+      });
+      const plan = await configV1.diffConfigV1(tenantId, raw);
+      await expect(
+        configV1.applyConfigV1(tenantId, lead, raw, {
+          dryRun: false,
+          expectedRevision: plan.base_revision,
+          planHash: plan.plan_hash,
+        }),
+      ).rejects.toMatchObject({
+        code: "LOYALTY_CONNECTOR_NOT_READY",
+        status: 400,
+        detail: { kind: "loyalty", reason },
+      });
+      expect((await exported()).resources.ecosystem_integrations).toEqual([]);
+    },
+  );
 
   it("clears custom words and switches the new flags off", async () => {
     await apply(doc({ publish_policy: PUBLISH_POLICY }));

@@ -9,12 +9,22 @@
 // native envelope (`NATIVE_CREDENTIAL_PREFIX`), the award goes to the provider's own API instead
 // of the signed webhook. Every other connector, including old rows, keeps the webhook.
 import { createHash } from "node:crypto";
-import type {
-  LoyaltyProvider,
-  LoyaltySettings,
-  NativeApiLoyaltyProvider,
+import {
+  INTEGRATION_CREDENTIAL_PURPOSE,
+  assessLoyaltyDeliveryReadiness,
+  type LoyaltyDeliveryReadiness,
+  type LoyaltyProvider,
+  type LoyaltySettings,
+  type NativeApiLoyaltyProvider,
 } from "../domain/ecosystem-integrations.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { signOutboundWebhookPayload } from "../domain/outbound-webhooks.ts";
+import type { Db } from "../store/db.ts";
+import {
+  getConnectorCredential,
+  type CredentialChange,
+  type SealedCredential,
+} from "../store/ecosystem-integrations.ts";
 import { getIssuance } from "../store/incentives.ts";
 import type {
   DeliveryContext,
@@ -25,8 +35,6 @@ import type {
 
 export const LOYALTY_AWARD_TOPIC = "loyalty.points_awarded";
 export const LOYALTY_USER_AGENT = "ArchwayReviews-Loyalty/1";
-/** A sealed credential that starts with this holds JSON native API credentials, not a signing secret. */
-export const NATIVE_CREDENTIAL_PREFIX = "archway-native:v1:";
 
 export interface LoyaltyAwardInput {
   readonly provider: LoyaltyProvider;
@@ -87,8 +95,8 @@ export interface NativeAwardInput {
 
 interface NativeLoyaltyProviderSpec {
   readonly url: string;
-  /** The `Authorization` value, or null when the credential lacks a field this provider needs. */
-  authorization(fields: Readonly<Record<string, string>>): string | null;
+  /** The `Authorization` value from fields `assessLoyaltyDeliveryReadiness` found present. */
+  authorization(fields: Readonly<Record<string, string>>): string;
   body(input: NativeAwardInput, fields: Readonly<Record<string, string>>): unknown;
 }
 
@@ -104,7 +112,7 @@ const NATIVE_LOYALTY_PROVIDERS: Readonly<
 > = {
   smile: {
     url: "https://api.smile.io/v1/points_transactions",
-    authorization: (f) => (f.apiKey ? `Bearer ${f.apiKey}` : null),
+    authorization: (f) => `Bearer ${f.apiKey}`,
     body: (input) => ({
       points_transaction: {
         ...(input.customerId ? { customer_id: input.customerId } : {}),
@@ -118,9 +126,7 @@ const NATIVE_LOYALTY_PROVIDERS: Readonly<
   loyaltylion: {
     url: "https://api.loyaltylion.com/v2/activities",
     authorization: (f) =>
-      f.token && f.secret
-        ? `Basic ${Buffer.from(`${f.token}:${f.secret}`, "utf8").toString("base64")}`
-        : null,
+      `Basic ${Buffer.from(`${f.token}:${f.secret}`, "utf8").toString("base64")}`,
     body: (input, f) => ({
       name: f.activityName || REVIEW_ACTIVITY_NAME,
       ...(input.customerId ? { customer_id: input.customerId } : {}),
@@ -136,50 +142,19 @@ export function nativeLoyaltyIdempotencyKey(tenantId: string, issuanceId: string
   return `arw_${digest.slice(0, 40)}`;
 }
 
-const SAFE_CREDENTIAL_VALUE = /^[\x21-\x7e]{1,512}$/;
-
-type NativeCredential =
-  | { readonly kind: "webhook" }
-  | { readonly kind: "invalid" }
-  | { readonly kind: "native"; readonly fields: Readonly<Record<string, string>> };
-
-function parseNativeCredential(credential: string): NativeCredential {
-  if (!credential.startsWith(NATIVE_CREDENTIAL_PREFIX)) return { kind: "webhook" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(credential.slice(NATIVE_CREDENTIAL_PREFIX.length));
-  } catch {
-    return { kind: "invalid" };
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { kind: "invalid" };
-  }
-  const fields: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value !== "string" || !SAFE_CREDENTIAL_VALUE.test(value)) return { kind: "invalid" };
-    fields[key] = value;
-  }
-  return { kind: "native", fields };
-}
-
 function nativeAwardCall(
   ctx: DeliveryContext,
-  provider: LoyaltyProvider,
+  provider: NativeApiLoyaltyProvider,
   fields: Readonly<Record<string, string>>,
   input: Omit<NativeAwardInput, "idempotencyKey">,
-): DeliveryHttpCall | null {
-  const spec = Object.hasOwn(NATIVE_LOYALTY_PROVIDERS, provider)
-    ? NATIVE_LOYALTY_PROVIDERS[provider as NativeApiLoyaltyProvider]
-    : null;
-  if (!spec) return null;
-  const authorization = spec.authorization(fields);
-  if (!authorization) return null;
+): DeliveryHttpCall {
+  const spec = NATIVE_LOYALTY_PROVIDERS[provider];
   const idempotencyKey = nativeLoyaltyIdempotencyKey(ctx.tenantId, input.issuanceId);
   return {
     url: spec.url,
     method: "POST",
     headers: {
-      authorization,
+      authorization: spec.authorization(fields),
       "content-type": "application/json",
       accept: "application/json",
       "user-agent": LOYALTY_USER_AGENT,
@@ -189,6 +164,40 @@ function nativeAwardCall(
   };
 }
 
+/**
+ * Whether the tenant's loyalty connector with `settings` can send an award once `change` is
+ * saved: the default keeps the stored credential. A credential that no longer decrypts cannot.
+ */
+export async function loyaltyConnectorReadiness(
+  db: Db,
+  keyring: Keyring | undefined,
+  tenantId: string,
+  settings: LoyaltySettings,
+  change: CredentialChange = { action: "keep" },
+): Promise<LoyaltyDeliveryReadiness> {
+  const sealed: SealedCredential | null =
+    change.action === "replace"
+      ? change.sealed
+      : change.action === "clear"
+        ? null
+        : await getConnectorCredential(db, tenantId, "loyalty");
+  if (sealed === null) return assessLoyaltyDeliveryReadiness(settings, null);
+  if (!keyring) return { ready: false, reason: "credential_invalid" };
+  let credential: string;
+  try {
+    credential = decryptTenantText(
+      keyring,
+      tenantId,
+      INTEGRATION_CREDENTIAL_PURPOSE,
+      sealed.keyId,
+      sealed.ciphertext,
+    );
+  } catch {
+    return { ready: false, reason: "credential_invalid" };
+  }
+  return assessLoyaltyDeliveryReadiness(settings, credential);
+}
+
 /** A provider 409 on a native award means it already saw the idempotency key: delivered. */
 export function isNativeLoyaltyAwardUrl(url: string): boolean {
   return Object.values(NATIVE_LOYALTY_PROVIDERS).some((spec) => spec.url === url);
@@ -196,7 +205,8 @@ export function isNativeLoyaltyAwardUrl(url: string): boolean {
 
 /**
  * Builds the award POST from live state. Skips when the review was erased, the issuance
- * is no longer `issued` (erased or revoked since it was queued), or the connector has no secret.
+ * is no longer `issued` (erased or revoked since it was queued), or the connector cannot send it
+ * (`assessLoyaltyDeliveryReadiness`).
  */
 export const prepareLoyaltyAward: DeliveryHandler = async (ctx) => {
   const { delivery } = ctx;
@@ -212,28 +222,25 @@ export const prepareLoyaltyAward: DeliveryHandler = async (ctx) => {
   ) {
     return { kind: "skip", reason: "issuance_not_active" };
   }
-  if (ctx.credential === null) return { kind: "skip", reason: "credential_missing" };
-
   const settings = delivery.settings as LoyaltySettings;
-  const native = parseNativeCredential(ctx.credential);
-  if (native.kind === "invalid") return { kind: "skip", reason: "credential_invalid" };
-  if (native.kind === "native") {
+  const readiness = assessLoyaltyDeliveryReadiness(settings, ctx.credential);
+  if (!readiness.ready) return { kind: "skip", reason: readiness.reason };
+  if (readiness.mode === "native") {
     if (!Number.isSafeInteger(issuance.rewardValue) || issuance.rewardValue <= 0) {
       return { kind: "skip", reason: "invalid_points" };
     }
     const customerId = subject.host === "shopify" ? subject.customerId : null;
     if (!customerId && !subject.email) return { kind: "skip", reason: "customer_unidentified" };
-    const call = nativeAwardCall(ctx, settings.provider, native.fields, {
+    const call = nativeAwardCall(ctx, readiness.provider, readiness.fields, {
       issuanceId: issuance.id,
       reviewId: subject.reviewId,
       points: issuance.rewardValue,
       customerId,
       email: subject.email,
     });
-    return call ? { kind: "send", call } : { kind: "skip", reason: "native_credential_invalid" };
+    return { kind: "send", call };
   }
-  if (settings.endpointUrl === null) return { kind: "skip", reason: "endpoint_missing" };
-  const url = settings.endpointUrl;
+  const url = readiness.endpointUrl;
   const rawBody = JSON.stringify(
     buildLoyaltyAwardBody({
       provider: settings.provider,
@@ -260,7 +267,7 @@ export const prepareLoyaltyAward: DeliveryHandler = async (ctx) => {
         "x-archway-topic": LOYALTY_AWARD_TOPIC,
         "x-archway-timestamp": String(timestampSec),
         "x-archway-signature": signOutboundWebhookPayload({
-          secret: ctx.credential,
+          secret: readiness.signingSecret,
           timestampSec,
           eventId: delivery.eventId,
           topic: LOYALTY_AWARD_TOPIC,

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { LoyaltyProvider } from "../../src/domain/ecosystem-integrations.ts";
+import {
+  NATIVE_CREDENTIAL_PREFIX,
+  type LoyaltyProvider,
+} from "../../src/domain/ecosystem-integrations.ts";
 import type { Db } from "../../src/store/db.ts";
 import type { ClaimedIntegrationDelivery } from "../../src/store/ecosystem-integrations.ts";
 import type {
@@ -8,7 +11,6 @@ import type {
   ReviewSubject,
 } from "../../src/service/integration-handlers.ts";
 import {
-  NATIVE_CREDENTIAL_PREFIX,
   isNativeLoyaltyAwardUrl,
   nativeLoyaltyIdempotencyKey,
   prepareLoyaltyAward,

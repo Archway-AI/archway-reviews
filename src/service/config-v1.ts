@@ -35,6 +35,7 @@ import {
   integrationSettingsFromV1,
   isAcceptableIntegrationCredential,
   parseIntegrationSettings,
+  type LoyaltySettings,
 } from "../domain/ecosystem-integrations.ts";
 import {
   requireCapability,
@@ -74,6 +75,7 @@ import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
 import { integrationCustodySecretRef, readCurrentConfigInTx } from "./config-limits.ts";
 import type { CouponCompatibility } from "./incentives.ts";
+import { loyaltyConnectorReadiness } from "./loyalty-incentives.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -1065,7 +1067,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               tenantId,
               legacyIncentive
                 ? {
-                    ...withRewardValue(input, legacyIncentive.rewardValue),
+                    ...withRewardValue(
+                      { ...input, amountUnitScale: "legacy_hundredths" as const },
+                      legacyIncentive.rewardValue,
+                    ),
                     minOrderCents: legacyIncentive.minOrderCents,
                   }
                 : input,
@@ -1336,24 +1341,39 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             for (const entry of desired) {
               const prev = currentByKind.get(entry.kind);
               if (prev && canonicalJson(prev) === canonicalJson(entry)) continue;
+              const settings = parseIntegrationSettings(
+                entry.kind,
+                integrationSettingsFromV1(entry.kind, entry.settings),
+              );
+              const credential = integrationCredentialChange(
+                keyring,
+                tenantId,
+                entry,
+                storedByKind.get(entry.kind),
+                resolveSecret,
+              );
+              // An enabled loyalty connector is what lets every surface promise points.
+              if (entry.kind === "loyalty" && entry.enabled) {
+                const readiness = await loyaltyConnectorReadiness(
+                  db,
+                  keyring,
+                  tenantId,
+                  settings as LoyaltySettings,
+                  credential,
+                );
+                if (!readiness.ready) {
+                  throw new ConfigV1Error(
+                    "LOYALTY_CONNECTOR_NOT_READY",
+                    `The loyalty integration cannot send an award (${readiness.reason})`,
+                    400,
+                    { kind: entry.kind, reason: readiness.reason },
+                  );
+                }
+              }
               await integrationStore.upsertConnector(
                 db,
                 tenantId,
-                {
-                  kind: entry.kind,
-                  enabled: entry.enabled,
-                  settings: parseIntegrationSettings(
-                    entry.kind,
-                    integrationSettingsFromV1(entry.kind, entry.settings),
-                  ),
-                  credential: integrationCredentialChange(
-                    keyring,
-                    tenantId,
-                    entry,
-                    storedByKind.get(entry.kind),
-                    resolveSecret,
-                  ),
-                },
+                { kind: entry.kind, enabled: entry.enabled, settings, credential },
                 now,
               );
             }

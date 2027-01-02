@@ -55,7 +55,7 @@ import type {
   DeliveryPreparation,
   ReviewSubject,
 } from "./integration-handlers.ts";
-import { isNativeLoyaltyAwardUrl } from "./loyalty-incentives.ts";
+import { isNativeLoyaltyAwardUrl, loyaltyConnectorReadiness } from "./loyalty-incentives.ts";
 import { klaviyoEventHandler, klaviyoProfileHandler, klaviyoTestCall } from "./klaviyo-sync.ts";
 import {
   createDispatchLookup,
@@ -680,6 +680,23 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         await lockTenantConfig(db, tenantId);
         await store.lockTenantConnectors(db, tenantId);
         await assertTenantActive(db, tenantId);
+        // An enabled loyalty connector is what lets every surface promise points.
+        if (kind === "loyalty" && enabled) {
+          const readiness = await loyaltyConnectorReadiness(
+            db,
+            keyring,
+            tenantId,
+            settings as LoyaltySettings,
+            credential,
+          );
+          if (!readiness.ready) {
+            throw new ReviewError("invalid_command", {
+              field:
+                readiness.reason === "endpoint_missing" ? "settings.endpointUrl" : "credential",
+              reason: readiness.reason,
+            });
+          }
+        }
         const upserted = await store.upsertConnector(
           db,
           tenantId,
@@ -835,9 +852,9 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
               try {
                 const attempted = await attempt(tenantId, row, lookup);
                 if (attempted !== null) {
-                  const { outcome, leaseUntil } = attempted;
+                  const { outcome, leaseUntil: attemptLease } = attempted;
                   const recorded = await run(tenantId, (db) =>
-                    store.recordOutcome(db, tenantId, row.id, leaseUntil, outcome, clock.now()),
+                    store.recordOutcome(db, tenantId, row.id, attemptLease, outcome, clock.now()),
                   );
                   if (recorded) report[counter[outcome.status]] += 1;
                 }

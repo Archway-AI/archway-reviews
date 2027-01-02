@@ -32,11 +32,19 @@ export {
 /** The `review.incentive.kind` an issuance discloses (16 CFR 465 material connection). */
 export type IncentiveDisclosureKind = "coupon" | "points";
 
+/**
+ * The rating-neutral disclosure a stored program was saved with before it was repaired on read.
+ * Links signed then hashed it, so they still match the program while every other term is the
+ * same. A symbol key, so it never reaches JSON, an export or a buyer.
+ */
+export const LEGACY_OFFER_DISCLOSURE = Symbol("archway.reviews.legacyOfferDisclosure");
+
 export interface IncentiveProgram extends IncentiveProgramInput {
   readonly tenantId: string;
   readonly updatedAt: Date;
   /** Absent on a program that was never stored, which is `iso4217_minor`. */
   readonly amountUnitScale?: AmountUnitScale;
+  readonly [LEGACY_OFFER_DISCLOSURE]?: string;
 }
 
 /**
@@ -106,9 +114,9 @@ function preMinimumDisclosures(program: IncentiveProgram): Set<string> {
 }
 
 /**
- * Whether a buyer promised `offerRef` is promised `program` as it is now. A link signed before
- * disclosures stated the minimum order still matches an unchanged program; a change to any reward
- * term matches nothing.
+ * Whether a buyer promised `offerRef` is promised `program` as it is now. A link signed with the
+ * program's stored disclosure before it was repaired, or before disclosures stated the minimum
+ * order, still matches an unchanged program; a change to any reward term matches nothing.
  */
 export function matchesInvitationOffer(
   offerRef: string | null | undefined,
@@ -116,6 +124,8 @@ export function matchesInvitationOffer(
 ): boolean {
   if (!offerRef) return false;
   if (offerRef === invitationOffer(program).ref) return true;
+  const legacy = program[LEGACY_OFFER_DISCLOSURE];
+  if (legacy !== undefined && termsRef(program, legacy) === offerRef) return true;
   if (program.minOrderCents === null) return false;
   for (const text of preMinimumDisclosures(program)) {
     if (termsRef(program, text) === offerRef) return true;

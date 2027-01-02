@@ -32,6 +32,7 @@ import {
 } from "./incentive-disclosure.ts";
 import {
   needsAmountReconciliation,
+  presentationDisclosureFacts,
   withinRewardCap,
   type AmountUnitScale,
 } from "./incentive-program.ts";
@@ -1906,19 +1907,23 @@ function restatedIncentiveDisclosure(
   merged: Readonly<Record<string, unknown>>,
 ): unknown {
   if (!isIncentiveRewardType(merged.reward_type)) return base.disclosure_text;
-  const stored = vettedIncentiveDisclosureFor(base.disclosure_text, {
-    rewardType: base.reward_type,
-    rewardValue: base.reward_value,
-    currencyCode: base.currency_code,
-    minOrderCents: base.min_order_cents,
-    requireMedia: base.require_media,
-  });
+  const stored = vettedIncentiveDisclosureFor(
+    base.disclosure_text,
+    presentationDisclosureFacts({
+      rewardType: base.reward_type,
+      rewardValue: base.reward_value,
+      currencyCode: base.currency_code,
+      minOrderCents: base.min_order_cents,
+      requireMedia: base.require_media,
+      ...(base.amount_unit_scale ? { amountUnitScale: base.amount_unit_scale } : {}),
+    }),
+  );
   if (!stored) return base.disclosure_text;
   // Turning on a media requirement moves the preset to `media_required`, stating the value, so
   // the disclosure always says a photo or video is asked for.
   const requireMedia = merged.require_media === true;
   const upgraded = requireMedia && stored.presetId !== "media_required";
-  const facts = {
+  const facts = presentationDisclosureFacts({
     rewardType: merged.reward_type,
     rewardValue:
       (stored.statesValue || upgraded) && typeof merged.reward_value === "number"
@@ -1927,7 +1932,10 @@ function restatedIncentiveDisclosure(
     currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
     minOrderCents: typeof merged.min_order_cents === "number" ? merged.min_order_cents : null,
     requireMedia,
-  };
+    ...(merged.amount_unit_scale === "legacy_hundredths"
+      ? { amountUnitScale: "legacy_hundredths" as const }
+      : {}),
+  });
   return renderStructuredIncentiveDisclosure({ ...facts, presetId: stored.presetId });
 }
 
@@ -2005,7 +2013,13 @@ function parseIncentiveProgramV1(
     camel[camelKey] = mergedSnake[snake];
   }
   try {
-    const validated = validateIncentiveProgramInput(camel);
+    // A legacy section's disclosure states its hundredths in the currency's minor units.
+    const validated = validateIncentiveProgramInput(
+      camel,
+      mergedSnake.amount_unit_scale === "legacy_hundredths"
+        ? { amountUnitScale: "legacy_hundredths" }
+        : {},
+    );
     // A section that omits the unit keeps the current one, as it keeps every other term. Only an
     // amount off in a currency whose minor unit is not hundredths can still be in hundredths.
     const legacy =

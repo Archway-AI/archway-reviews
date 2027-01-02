@@ -22,6 +22,7 @@ import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosyst
 import { ReviewError } from "../domain/errors.ts";
 import type { IncentiveProgram } from "../domain/incentives.ts";
 import { canonicalIncentiveDisclosureFallback } from "../domain/incentive-disclosure.ts";
+import { presentationDisclosureFacts } from "../domain/incentive-program.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
   DEFAULT_REQUEST_POLICY,
@@ -178,13 +179,18 @@ export async function readCurrentConfigInTx(
       requestPolicyRepaired = true;
     }
     if (emailCollides || smsCollides) {
-      const safeDisclosure = canonicalIncentiveDisclosureFallback({
-        rewardType: incentiveConfig.reward_type,
-        rewardValue: incentiveConfig.reward_value,
-        currencyCode: incentiveConfig.currency_code,
-        minOrderCents: incentiveConfig.min_order_cents,
-        requireMedia: incentiveConfig.require_media,
-      });
+      const safeDisclosure = canonicalIncentiveDisclosureFallback(
+        presentationDisclosureFacts({
+          rewardType: incentiveConfig.reward_type,
+          rewardValue: incentiveConfig.reward_value,
+          currencyCode: incentiveConfig.currency_code,
+          minOrderCents: incentiveConfig.min_order_cents,
+          requireMedia: incentiveConfig.require_media,
+          ...(incentiveConfig.amount_unit_scale
+            ? { amountUnitScale: incentiveConfig.amount_unit_scale }
+            : {}),
+        }),
+      );
       incentiveProgramRepaired = true;
       if (safeDisclosure !== incentiveConfig.disclosure_text) {
         incentiveConfig = { ...incentiveConfig, disclosure_text: safeDisclosure };

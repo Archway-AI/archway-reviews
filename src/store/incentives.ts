@@ -1,16 +1,21 @@
 import { createHmac } from "node:crypto";
-import { normalizeIncentiveDisclosureForReward } from "../domain/incentive-disclosure.ts";
+import {
+  isRatingGatedCopy,
+  normalizeIncentiveDisclosureForReward,
+} from "../domain/incentive-disclosure.ts";
 import {
   needsAmountReconciliation,
+  presentationDisclosureFacts,
   withinRewardCap,
   type AmountUnitScale,
 } from "../domain/incentive-program.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import type {
-  IncentiveDisclosureKind,
-  IncentiveIssuance,
-  IncentiveProgram,
-  IncentiveProgramInput,
+import {
+  LEGACY_OFFER_DISCLOSURE,
+  type IncentiveDisclosureKind,
+  type IncentiveIssuance,
+  type IncentiveProgram,
+  type IncentiveProgramInput,
 } from "../domain/incentives.ts";
 import type { Db } from "./db.ts";
 import { enqueue } from "./outbox.ts";
@@ -36,20 +41,28 @@ const ISSUANCE_COLUMNS = `
  * under an older, higher cap (100% off, an amount off over 100000) read at today's cap. Every
  * reader that advertises, exports or issues gets these terms, so they all state the same reward.
  * A legacy_hundredths row that needs reconciliation keeps its raw amounts: it issues nothing, and
- * capping hundredths as if they were minor units would change what the merchant must confirm.
+ * capping hundredths as if they were minor units would change what the merchant must confirm. Its
+ * disclosure states those amounts in minor units. A rating-neutral disclosure replaced here stays
+ * on the program as `LEGACY_OFFER_DISCLOSURE`, so the links signed with it still match.
  */
 function effectiveProgram<P extends IncentiveProgram>(row: P): P {
-  const disclosureText = normalizeIncentiveDisclosureForReward(row.disclosureText, {
-    rewardType: row.rewardType,
-    rewardValue: row.rewardValue,
-    currencyCode: row.currencyCode,
-    minOrderCents: row.minOrderCents,
-    requireMedia: row.requireMedia,
-  });
-  const normalized = disclosureText === row.disclosureText ? row : { ...row, disclosureText };
-  return needsAmountReconciliation(row.amountUnitScale, row.currencyCode)
+  const disclosureText = normalizeIncentiveDisclosureForReward(
+    row.disclosureText,
+    presentationDisclosureFacts(row),
+  );
+  const repaired = disclosureText !== row.disclosureText;
+  const normalized = repaired ? { ...row, disclosureText } : row;
+  const program = needsAmountReconciliation(row.amountUnitScale, row.currencyCode)
     ? normalized
     : withinRewardCap(normalized);
+  // A repaired program is always a copy, so the stored row is never changed.
+  if (repaired && row.disclosureText.trim() !== "" && !isRatingGatedCopy(row.disclosureText)) {
+    Object.defineProperty(program, LEGACY_OFFER_DISCLOSURE, {
+      value: row.disclosureText,
+      enumerable: false,
+    });
+  }
+  return program;
 }
 
 export async function getProgramWithRepairStatus(

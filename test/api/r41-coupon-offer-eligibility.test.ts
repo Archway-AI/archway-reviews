@@ -13,7 +13,7 @@ import {
 } from "../../src/domain/collection-link.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import type { IncentiveProgramInput } from "../../src/domain/incentive-program.ts";
-import { invitationOffer } from "../../src/domain/incentives.ts";
+import { invitationOffer, matchesInvitationOffer } from "../../src/domain/incentives.ts";
 import { encryptTenantText } from "../../src/domain/keyring.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
@@ -29,6 +29,7 @@ import {
 import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { upsertConnector } from "../../src/store/ecosystem-integrations.ts";
+import { getProgram } from "../../src/store/incentives.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const secret = () => randomBytes(32).toString("base64");
@@ -238,6 +239,15 @@ describe("coupon offers follow what the store can issue (R41)", () => {
         tenantId,
       ])
     ).rows.length;
+
+  const awardRows = async (tenantId: string) =>
+    (
+      await w.pool.query<{ issuances: number; deliveries: number }>(
+        `select (select count(*)::int from incentive_issuance where tenant_id = $1) as issuances,
+           (select count(*)::int from integration_delivery where tenant_id = $1) as deliveries`,
+        [tenantId],
+      )
+    ).rows[0];
 
   /** A USD shop whose `failing` request answers 503 while `down.value` holds. */
   function flakyShop(failing: string, sent: string[], down = { value: true }) {
@@ -751,7 +761,13 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       }),
     } as const;
 
-    async function connectLoyalty(r: Rig, tenantId: string) {
+    /** A loyalty connector row written straight to the database, as an earlier save left it. */
+    async function connectLoyalty(
+      r: Rig,
+      tenantId: string,
+      endpointUrl: string | null = "https://loyalty.example.com/hooks",
+      credential = "loyalty-signing-secret-for-tests-only",
+    ) {
       await withTenantTransaction(w.pool, tenantId, (db) =>
         upsertConnector(
           db,
@@ -759,14 +775,14 @@ describe("coupon offers follow what the store can issue (R41)", () => {
           {
             kind: "loyalty",
             enabled: true,
-            settings: { provider: "smile", endpointUrl: "https://loyalty.example.com/hooks" },
+            settings: { provider: "smile", endpointUrl },
             credential: {
               action: "replace",
               sealed: encryptTenantText(
                 r.app.keyring,
                 tenantId,
                 "integration_credential",
-                "loyalty-signing-secret-for-tests-only",
+                credential,
               ),
               secretRef: null,
             },
@@ -788,6 +804,43 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       expect(await observe(r, s, points)).toEqual(nothingOffered);
     });
 
+    it("promises and awards no points from a Smile connector whose webhook secret has no endpoint (R42-P1-02)", async () => {
+      const s = await shop(r);
+      await r.app.incentives.upsertProgram(s.tenantId, points, lead);
+      await connectLoyalty(r, s.tenantId, null, "fixture");
+      expect(await observe(r, s, points)).toEqual(nothingOffered);
+      const { issued } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).resolves.toEqual({
+        issued: false,
+        reason: "loyalty_connector_missing",
+      });
+      expect(await awardRows(s.tenantId)).toEqual({ issuances: 0, deliveries: 0 });
+    });
+
+    it.each([
+      ["a native Smile credential", null, 'archway-native:v1:{"apiKey":"sk_live"}'],
+      ["a webhook secret and endpoint", "https://loyalty.example/points", "whsec_test_secret"],
+    ] as const)(
+      "promises and awards points once Studio saves %s (R42-P1-02)",
+      async (_label, endpointUrl, credential) => {
+        const s = await shop(r);
+        await r.app.incentives.upsertProgram(s.tenantId, points, lead);
+        await r.app.integrations.saveConnector(
+          s.tenantId,
+          "loyalty",
+          { enabled: true, settings: { provider: "smile", endpointUrl }, credential },
+          lead,
+        );
+        expect(await observe(r, s, points)).toEqual(everythingOffered);
+        const { issued } = await issueOnPassedReview(r, s.tenantId);
+        await expect(issued).resolves.toMatchObject({
+          issued: true,
+          issuance: { rewardType: "loyalty_points", rewardValue: 100 },
+        });
+        expect(await awardRows(s.tenantId)).toEqual({ issuances: 1, deliveries: 1 });
+      },
+    );
+
     it("promises points on every surface and awards them once a loyalty connector is ready", async () => {
       const s = await shop(r);
       await r.app.incentives.upsertProgram(s.tenantId, points, lead);
@@ -802,6 +855,8 @@ describe("coupon offers follow what the store can issue (R41)", () => {
   });
 
   describe("a link signed before disclosures stated the minimum order (R41-P1-02)", () => {
+    const CUSTOM_DISCLOSURE =
+      "Every honest review earns a thank-you coupon, regardless of your rating.";
     const withMinimum = {
       ...usdFixed,
       rewardValue: 10_000,
@@ -824,6 +879,8 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       }),
       "the earlier built-in default":
         "Reviewer received a thank-you coupon after submitting an honest review.",
+      // Custom wording an earlier release accepted, before every disclosure was a catalog render.
+      "custom rating-neutral wording (R42-P1-01)": CUSTOM_DISCLOSURE,
     };
 
     /**
@@ -886,14 +943,61 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       },
     );
 
-    it.each([
-      ["the reward", { rewardValue: 5_000 }],
-      ["the minimum order", { minOrderCents: 10_000 }],
-      ["the minimum order to none", { minOrderCents: null }],
-    ] as const)(
-      "offers and awards nothing once %s changed after the link was signed",
-      async (_label, change) => {
-        const signedText = earlierDisclosures["the R40 render with the value"];
+    it("keeps custom wording off every surface while its link still matches (R42-P1-01)", async () => {
+      const link = await earlierLink(CUSTOM_DISCLOSURE, withMinimum);
+      const program = await withTenantTransaction(w.pool, link.s.tenantId, (db) =>
+        getProgram(db, link.s.tenantId),
+      );
+      const claims = verifyCollectionLinkToken(
+        link.r.app.keyring,
+        link.token,
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+      if (!claims.ok || !claims.offer) throw new Error("the link carries no offer");
+      expect(matchesInvitationOffer(claims.offer.ref, program!)).toBe(true);
+      const studio = await link.r.app.incentives.getProgram(link.s.tenantId);
+      const exported = await link.r.app.configV1.exportConfigV1(link.s.tenantId, lead);
+      const form = await link.r.app.collection.loadFormByToken(link.token);
+      for (const shown of [studio, exported.config, form]) {
+        expect(JSON.stringify(shown)).not.toContain(CUSTOM_DISCLOSURE);
+      }
+      expect(form.incentiveDisclosure).toBe(
+        "Reviewer received a thank-you coupon on orders of $200.00 or more after submitting an honest review (equal reward for all ratings).",
+      );
+    });
+
+    it("never honors a link signed with rating-gated wording (R42-P1-01)", async () => {
+      const link = await earlierLink("Only 5-star reviews get coupons.", withMinimum);
+      const form = await link.r.app.collection.loadFormByToken(link.token);
+      expect(form.incentiveDisclosure).toBeNull();
+      expect(form.items.map((item) => item.incentiveEligible)).toEqual([false]);
+      const { submitted, couponEmails } = await submitAndAward(link);
+      expect(submitted).toMatchObject({ created: true, incentiveStatus: "unavailable" });
+      expect(
+        await link.r.app.incentives.issueForReview(link.s.tenantId, submitted.reviewId),
+      ).toEqual({ issued: false, reason: "offer_changed" });
+      expect(link.coupons.issued).toEqual([]);
+      expect(couponEmails).toEqual([]);
+    });
+
+    it.each(
+      (
+        [
+          ["the reward", { rewardValue: 5_000 }],
+          ["the minimum order", { minOrderCents: 10_000 }],
+          ["the minimum order to none", { minOrderCents: null }],
+        ] as const
+      ).flatMap(([label, change]) =>
+        (
+          [
+            earlierDisclosures["the R40 render with the value"],
+            earlierDisclosures["custom rating-neutral wording (R42-P1-01)"],
+          ] as const
+        ).map((signedText) => [label, signedText, change] as const),
+      ),
+    )(
+      "offers and awards nothing once %s changed after a link signed with %j",
+      async (_label, signedText, change) => {
         const link = await earlierLink(signedText, { ...withMinimum, ...change });
         const form = await link.r.app.collection.loadFormByToken(link.token);
         expect(form.incentiveDisclosure).toBeNull();

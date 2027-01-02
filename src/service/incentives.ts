@@ -33,6 +33,7 @@ import {
   type IssuedCouponResult,
   type RewardType,
 } from "../domain/incentives.ts";
+import type { LoyaltySettings } from "../domain/ecosystem-integrations.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
@@ -53,6 +54,7 @@ import {
 } from "./host-rating-adapters.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
 import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
+import { loyaltyConnectorReadiness } from "./loyalty-incentives.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
 
 /**
@@ -504,10 +506,13 @@ function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | 
   return new Date(now.getTime() + delaySec * 1000);
 }
 
-/** The loyalty connector that can award points: enabled and holding a credential. */
-async function readyLoyaltyConnector(db: Db, tenantId: string) {
+/** The loyalty connector that can award points: enabled, and able to send the award. */
+async function readyLoyaltyConnector(db: Db, keyring: Keyring | undefined, tenantId: string) {
   const connector = await getConnector(db, tenantId, "loyalty");
-  return connector?.enabled && connector.hasCredential ? connector : null;
+  if (!connector?.enabled) return null;
+  const settings = connector.settings as LoyaltySettings;
+  const readiness = await loyaltyConnectorReadiness(db, keyring, tenantId, settings);
+  return readiness.ready ? connector : null;
 }
 
 export function createIncentiveService(deps: {
@@ -561,7 +566,7 @@ export function createIncentiveService(deps: {
     review: { readonly state: string; readonly productId: string | null },
     program: IncentiveProgram,
   ): Promise<IssuedCouponResult> {
-    const connector = await readyLoyaltyConnector(db, tenantId);
+    const connector = await readyLoyaltyConnector(db, deps.keyring, tenantId);
     if (!connector) return { issued: false, reason: "loyalty_connector_missing" };
     const now = clock.now();
     await store.reserveIssuance(db, tenantId, {
@@ -673,7 +678,7 @@ export function createIncentiveService(deps: {
       try {
         if (program.rewardType === "loyalty_points") {
           const connector = await withTenantTransaction(pool, tenantId, (db) =>
-            readyLoyaltyConnector(db, tenantId),
+            readyLoyaltyConnector(db, deps.keyring, tenantId),
           );
           return connector !== null;
         }

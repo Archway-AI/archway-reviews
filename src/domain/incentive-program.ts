@@ -208,6 +208,39 @@ export function needsAmountReconciliation(
 }
 
 /**
+ * The reward facts a disclosure states for a program, in the currency's minor units. A legacy
+ * JPY 10000 off a 20000 minimum is hundredths, so it states ¥100 off orders of ¥200. An amount
+ * with no whole minor-unit reading (JPY 1050, ¥10.50) states no figure rather than a wrong one.
+ */
+export function presentationDisclosureFacts(
+  program: IncentiveDisclosureFacts & { readonly amountUnitScale?: AmountUnitScale },
+): IncentiveDisclosureFacts {
+  const {
+    rewardType,
+    rewardValue = null,
+    currencyCode = null,
+    minOrderCents = null,
+    requireMedia = null,
+  } = program;
+  if (!needsAmountReconciliation(program.amountUnitScale, currencyCode)) {
+    return { rewardType, rewardValue, currencyCode, minOrderCents, requireMedia };
+  }
+  const digits = minorUnitDigits(currencyCode);
+  const convert = (hundredths: number | null) => {
+    if (hundredths === null) return null;
+    const minor = (hundredths * 10 ** digits) / 100;
+    return Number.isSafeInteger(minor) && minor > 0 ? minor : null;
+  };
+  return {
+    rewardType,
+    rewardValue: convert(rewardValue),
+    currencyCode,
+    minOrderCents: convert(minOrderCents),
+    requireMedia,
+  };
+}
+
+/**
  * Whether a program may be offered to buyers: enabled, and with amounts that read the same in the
  * currency's minor units. A legacy JPY 10000 meant ¥100.00 and issues nothing, so no invitation,
  * form or preview may promise it.
@@ -251,17 +284,24 @@ export function maxRewardValue(rewardType: RewardType): number {
 type RewardTerms = IncentiveDisclosureFacts & {
   readonly rewardValue: number;
   readonly disclosureText: string;
+  readonly amountUnitScale?: AmountUnitScale;
 };
 
 /** `program` with a new reward value. A disclosure that states the value is restated in its preset. */
 export function withRewardValue<P extends RewardTerms>(program: P, rewardValue: number): P {
   if (rewardValue === program.rewardValue) return program;
-  const vetted = vettedIncentiveDisclosureFor(program.disclosureText, program);
+  const vetted = vettedIncentiveDisclosureFor(
+    program.disclosureText,
+    presentationDisclosureFacts(program),
+  );
   const next = { ...program, rewardValue };
   if (!vetted?.statesValue) return next;
   return {
     ...next,
-    disclosureText: renderStructuredIncentiveDisclosure({ ...next, presetId: vetted.presetId }),
+    disclosureText: renderStructuredIncentiveDisclosure({
+      ...presentationDisclosureFacts(next),
+      presetId: vetted.presetId,
+    }),
   };
 }
 
@@ -361,7 +401,14 @@ export function couponEmail(input: CouponEmailInput): CouponEmail {
   };
 }
 
-export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInput {
+/**
+ * A program input as a save may store it. `amountUnitScale` is the unit the amounts are in: a
+ * legacy_hundredths program's disclosure states them in the currency's minor units.
+ */
+export function validateIncentiveProgramInput(
+  raw: unknown,
+  options: { readonly amountUnitScale?: AmountUnitScale } = {},
+): IncentiveProgramInput {
   rejectRatingGates(raw);
   if (!isRecord(raw)) invalid("program");
   for (const key of Object.keys(raw)) {
@@ -400,7 +447,14 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
   if (!integerInRange(expiresInDays, 1, 365)) invalid("expiresInDays");
   if (typeof requireMedia !== "boolean") invalid("requireMedia");
   const disclosure = resolveDisclosureText(
-    { rewardType, rewardValue, currencyCode, minOrderCents, requireMedia },
+    presentationDisclosureFacts({
+      rewardType,
+      rewardValue,
+      currencyCode,
+      minOrderCents,
+      requireMedia,
+      ...(options.amountUnitScale ? { amountUnitScale: options.amountUnitScale } : {}),
+    }),
     enabled,
     raw.disclosurePresetId,
     disclosureText,

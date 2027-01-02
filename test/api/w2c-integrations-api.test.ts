@@ -112,6 +112,62 @@ describe("admin integrations API", () => {
     });
   });
 
+  it("saves an enabled loyalty connector only when it can send an award (R42-P1-02)", async () => {
+    const put = (body: unknown) => call("PUT", "/v1/admin/integrations/loyalty", "lead", body);
+    const smile = { provider: "smile", endpointUrl: null };
+    const refusals = [
+      [{ settings: smile, credential: "fixture" }, "settings.endpointUrl", "endpoint_missing"],
+      [{ settings: smile }, "credential", "credential_missing"],
+      [
+        { settings: smile, credential: 'archway-native:v1:{"token":"t"}' },
+        "credential",
+        "native_credential_invalid",
+      ],
+      [
+        { settings: smile, credential: "archway-native:v1:not json" },
+        "credential",
+        "credential_invalid",
+      ],
+    ] as const;
+    for (const [body, field, reason] of refusals) {
+      const refused = await put({ enabled: true, ...body });
+      expect(refused.status).toBe(400);
+      expect(json(refused.text)).toEqual({ error: "invalid_command", detail: { field, reason } });
+    }
+    const listed = async () =>
+      json((await call("GET", "/v1/admin/integrations")).text).connectors.filter(
+        (c: { kind: string }) => c.kind === "loyalty",
+      );
+    expect(await listed()).toEqual([]);
+
+    // A draft may still be saved off, with nothing to send with.
+    expect((await put({ enabled: false, settings: smile })).status).toBe(200);
+    const native = await put({
+      enabled: true,
+      settings: smile,
+      credential: 'archway-native:v1:{"apiKey":"sk_live"}',
+    });
+    expect(native.status).toBe(200);
+    const saved = json(native.text).connector;
+    // A kept native credential cannot sign the webhook another provider needs.
+    const kept = await put({
+      enabled: true,
+      settings: { provider: "yotpo_loyalty", endpointUrl: "https://loyalty.example/points" },
+    });
+    expect(json(kept.text)).toEqual({
+      error: "invalid_command",
+      detail: { field: "credential", reason: "native_credential_invalid" },
+    });
+    expect(await listed()).toEqual([saved]);
+    const webhook = await put({
+      enabled: true,
+      settings: { provider: "smile", endpointUrl: "https://loyalty.example/points" },
+      credential: "whsec_test_secret",
+    });
+    expect(webhook.status).toBe(200);
+    expect((await call("DELETE", "/v1/admin/integrations/loyalty")).status).toBe(200);
+  });
+
   it("returns 404 for an unknown kind or route", async () => {
     expect(
       (await call("PUT", "/v1/admin/integrations/mailchimp", "lead", klaviyoBody)).status,

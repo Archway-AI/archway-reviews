@@ -186,6 +186,101 @@ export function hasNativeLoyaltyApi(
   return (NATIVE_API_LOYALTY_PROVIDERS as readonly string[]).includes(provider);
 }
 
+/** A sealed credential that starts with this holds JSON native API credentials, not a signing secret. */
+export const NATIVE_CREDENTIAL_PREFIX = "archway-native:v1:";
+
+/** The credential fields each native API needs before it can award points. */
+const NATIVE_LOYALTY_CREDENTIAL_FIELDS: Readonly<
+  Record<NativeApiLoyaltyProvider, readonly string[]>
+> = {
+  smile: ["apiKey"],
+  loyaltylion: ["token", "secret"],
+};
+
+export type NativeLoyaltyCredential =
+  | { readonly kind: "webhook" }
+  | { readonly kind: "invalid" }
+  | { readonly kind: "native"; readonly fields: Readonly<Record<string, string>> };
+
+const SAFE_NATIVE_CREDENTIAL_VALUE = /^[\x21-\x7e]{1,512}$/;
+
+/** A native envelope's fields, `invalid` for a malformed one, else a webhook signing secret. */
+export function parseNativeLoyaltyCredential(raw: string): NativeLoyaltyCredential {
+  if (!raw.startsWith(NATIVE_CREDENTIAL_PREFIX)) return { kind: "webhook" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(NATIVE_CREDENTIAL_PREFIX.length));
+  } catch {
+    return { kind: "invalid" };
+  }
+  if (!isRecord(parsed) || Array.isArray(parsed)) return { kind: "invalid" };
+  const fields: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== "string" || !SAFE_NATIVE_CREDENTIAL_VALUE.test(value)) {
+      return { kind: "invalid" };
+    }
+    fields[key] = value;
+  }
+  return { kind: "native", fields };
+}
+
+export type LoyaltyDeliveryReadiness =
+  | {
+      readonly ready: true;
+      readonly mode: "native";
+      readonly provider: NativeApiLoyaltyProvider;
+      readonly fields: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly ready: true;
+      readonly mode: "webhook";
+      readonly endpointUrl: string;
+      readonly signingSecret: string;
+    }
+  | {
+      readonly ready: false;
+      readonly reason:
+        | "credential_missing"
+        | "credential_invalid"
+        | "native_credential_invalid"
+        | "endpoint_missing";
+    };
+
+/**
+ * Whether a loyalty connector with `settings` and `rawCredential` can send an award. A native
+ * envelope goes to the provider's own API and needs every field that API takes; any other
+ * credential signs a webhook and needs an endpoint. Saving, offering, awarding and delivering
+ * points all ask this, so none of them promises an award the others cannot send.
+ */
+export function assessLoyaltyDeliveryReadiness(
+  settings: LoyaltySettings,
+  rawCredential: string | null,
+): LoyaltyDeliveryReadiness {
+  if (rawCredential === null || rawCredential === "") {
+    return { ready: false, reason: "credential_missing" };
+  }
+  const credential = parseNativeLoyaltyCredential(rawCredential);
+  if (credential.kind === "invalid") return { ready: false, reason: "credential_invalid" };
+  if (credential.kind === "native") {
+    const { provider } = settings;
+    if (
+      !hasNativeLoyaltyApi(provider) ||
+      !NATIVE_LOYALTY_CREDENTIAL_FIELDS[provider].every((field) => credential.fields[field])
+    ) {
+      return { ready: false, reason: "native_credential_invalid" };
+    }
+    return { ready: true, mode: "native", provider, fields: credential.fields };
+  }
+  // A row written outside `parseIntegrationSettings` may lack the key, so test for any value.
+  if (!settings.endpointUrl) return { ready: false, reason: "endpoint_missing" };
+  return {
+    ready: true,
+    mode: "webhook",
+    endpointUrl: settings.endpointUrl,
+    signingSecret: rawCredential,
+  };
+}
+
 /** What the credential of each kind is, for messages and the Studio form. */
 export const INTEGRATION_CREDENTIAL_LABELS: Readonly<Record<IntegrationKind, string>> = {
   klaviyo: "Klaviyo private API key",
