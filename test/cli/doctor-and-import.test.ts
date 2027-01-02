@@ -1,10 +1,15 @@
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
 import { isImportFormat } from "../../src/api/admin-moderation.ts";
 import { PREVIEW_FORMAT_NAMES } from "../../src/cli/migrate-preview.ts";
-import { CLI_EXIT_CODES } from "../../src/cli/reviews-cli.ts";
+import { CLI_EXIT_CODES, IMPORT_PART_ROWS, splitCsvForImport } from "../../src/cli/reviews-cli.ts";
+import { parseCsv } from "../../src/domain/import-key.ts";
 import { runCliProcess, startFakeApi, type FakeRoutes } from "./cli-process.ts";
 
 const TOKEN = "tok-doctor-never-printed-0123456789";
@@ -16,6 +21,27 @@ const YOTPO_CSV = [
   'ytp-1,8101,Serum,serum,5,Layers well,"Goes on first and dries fast.",2026-01-05 08:12:00 UTC,Leila H,leila@example.com,Verified Buyer,Published,true,,"Thank you, Leila.",2026-01-06 10:00:00 UTC,true,25-34,Dryness',
   'ytp-2,8101,Serum,serum,4,Less redness,"Less redness after two weeks.",2026-01-14 19:26:00 UTC,Samuel O,samuel@example.net,Verified Buyer,Published,true,,,,,35-44,Redness',
 ].join("\n");
+
+/** A Yotpo export of `rows` rows whose text holds quoted commas, quotes, and line breaks. */
+function longExport(rows: number, body = 'Fits well,\nwashes "fine".'): string {
+  const header = YOTPO_CSV.slice(0, YOTPO_CSV.indexOf("\n"));
+  const lines = Array.from(
+    { length: rows },
+    (_, i) =>
+      `ytp-${i},8101,Serum,serum,5,Row ${i},"${body.replaceAll('"', '""')}",2026-01-05 08:12:00 UTC,Leila H,leila@example.com,Verified Buyer,Published,true,,,,,25-34,Dryness`,
+  );
+  // A blank record is not a row, for the server or for part offsets.
+  lines.splice(3, 0, ",,,,");
+  return `${header}\r\n${lines.join("\r\n")}\r\n`;
+}
+
+/** Studio's parts for a file, with Studio's own limits unless others are given. */
+const studioParts = (text: string, rows?: number, bytes?: number) => {
+  const fileId = createHash("sha256").update(text).digest("hex");
+  return splitCsv(text, rows, bytes, fileId).map(({ payload, part }) =>
+    part ? { payload, part } : { payload },
+  );
+};
 
 const dirs: string[] = [];
 const closers: Array<() => Promise<void>> = [];
@@ -43,10 +69,67 @@ async function fakeApi(routes: FakeRoutes) {
 }
 
 const HEALTHY: FakeRoutes = {
-  "/healthz": { status: 200, body: { ok: true } },
+  "/healthz": { status: 200, body: { ok: true, service: "archway-reviews" } },
   "/readyz": { status: 200, body: { ok: true, db: "ok" } },
-  "/v1/admin/setup": { status: 200, body: { actorRole: "lead" } },
+  "/v1/openapi.json": { status: 200, body: { openapi: "3.1.0", info: { title: "Archway" } } },
+  "/mcp/manifest": {
+    status: 200,
+    body: { schema: "archway.mcp.v1", tools: [{ name: "reviews_config_export" }] },
+  },
+  "/v1/admin/setup": {
+    status: 200,
+    body: { tenantId: TENANT, host: { kind: "shopify" }, actorRole: "lead" },
+  },
 };
+
+const PROBE_PATHS = ["/healthz", "/readyz", "/v1/openapi.json", "/mcp/manifest"];
+
+interface RawRoute {
+  readonly type: string;
+  readonly body: string;
+  readonly status?: number;
+}
+
+/**
+ * A loopback API that answers each path with a raw body and content type, 404 otherwise, so a
+ * test can send what a proxy might: an HTML page, bad JSON, or `{"ok":false}` behind a 200. A
+ * route given as a list answers its entries in turn. Records each path it is asked for.
+ */
+async function rawApi(routes: Record<string, RawRoute | readonly RawRoute[]>) {
+  const seen: string[] = [];
+  const server = createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://x").pathname;
+    const route = routes[path];
+    const turn = seen.filter((p) => p === path).length;
+    seen.push(path);
+    req.resume();
+    const answer: RawRoute =
+      route === undefined
+        ? { status: 404, type: "application/json", body: "{}" }
+        : "body" in route
+          ? route
+          : route[Math.min(turn, route.length - 1)]!;
+    res.statusCode = answer.status ?? 200;
+    res.setHeader("content-type", answer.type);
+    res.end(answer.body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  closers.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+}
+
+const jsonRoute = (status: number, body: unknown): RawRoute => ({
+  status,
+  type: "application/json; charset=utf-8",
+  body: JSON.stringify(body),
+});
+
+const jsonRoutes = (routes: FakeRoutes) =>
+  Object.fromEntries(
+    Object.entries(routes).map(([path, route]) => [path, jsonRoute(route.status, route.body)]),
+  );
+
+const HTML = { type: "text/html; charset=utf-8", body: "<!doctype html><title>Studio</title>" };
 
 function withEnvFiles(): string {
   const cwd = tempDir();
@@ -84,15 +167,18 @@ describe("archway-reviews doctor", { timeout: 60_000 }, () => {
       api_url: "pass",
       api_health: "pass",
       api_ready: "pass",
+      api_openapi: "pass",
+      mcp_manifest: "pass",
       admin_auth: "pass",
     });
     expect(api.seen.map((r) => `${r.method} ${r.path}`)).toEqual([
-      "GET /healthz",
-      "GET /readyz",
+      ...PROBE_PATHS.map((path) => `GET ${path}`),
       "GET /v1/admin/setup",
     ]);
     // Only the admin route gets credentials.
     expect(api.seen.map((r) => r.headers.authorization ?? null)).toEqual([
+      null,
+      null,
       null,
       null,
       `Bearer ${TOKEN}`,
@@ -153,7 +239,7 @@ describe("archway-reviews doctor", { timeout: 60_000 }, () => {
     expect(admin?.status).toBe("fail");
     expect(admin?.message).toContain("REVIEWS_TENANT_ID");
     expect(result.stdout + result.stderr).not.toContain(HMAC_SECRET);
-    expect(api.seen.map((r) => r.path)).toEqual(["/healthz", "/readyz"]);
+    expect(api.seen.map((r) => r.path)).toEqual(PROBE_PATHS);
   });
 
   it("signs the admin probe with HMAC when no Bearer token is set", async () => {
@@ -166,9 +252,43 @@ describe("archway-reviews doctor", { timeout: 60_000 }, () => {
     const setup = api.seen.find((r) => r.path === "/v1/admin/setup")!;
     expect(setup.headers.authorization).toBeUndefined();
     expect(setup.headers["x-archway-tenant"]).toBe(TENANT);
+    // A person runs doctor, so the setup route (person only) accepts it.
+    expect(setup.headers["x-archway-actor-kind"]).toBe("person");
     expect(setup.headers["x-archway-admin-signature"]).toMatch(/\S{16,}/);
     expect(result.stdout).not.toContain(HMAC_SECRET);
   });
+
+  const PROBES = [
+    ["api_health", "/healthz"],
+    ["api_ready", "/readyz"],
+    ["api_openapi", "/v1/openapi.json"],
+    ["mcp_manifest", "/mcp/manifest"],
+    ["admin_auth", "/v1/admin/setup"],
+  ] as const;
+  const BAD_BODIES = [
+    ["an HTML page", HTML, /text\/html.*not JSON/],
+    ["invalid JSON", { type: "application/json", body: "{oops" }, /invalid JSON/],
+    ['{"ok":false}', { type: "application/json", body: '{"ok":false}' }, /expected receipt/],
+    ["{}", { type: "application/json", body: "{}" }, /expected receipt/],
+  ] as const;
+
+  it.each(PROBES.flatMap(([id, path]) => BAD_BODIES.map((bad) => [id, path, ...bad] as const)))(
+    "fails %s when %s answers HTTP 200 with %s",
+    async (id, path, _label, body, message) => {
+      const api = await rawApi({ ...jsonRoutes(HEALTHY), [path]: body });
+      const result = await runCliProcess(["doctor", "--url", api.url, "--json"], {
+        env: { REVIEWS_ADMIN_TOKEN: TOKEN },
+        cwd: tempDir(),
+      });
+      expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+      const out = JSON.parse(result.stdout) as DoctorJson;
+      expect(out.ok).toBe(false);
+      const failed = out.checks.filter((check) => check.status === "fail");
+      expect(failed.map((check) => check.id)).toEqual([id]);
+      expect(failed[0]!.message).toMatch(message);
+      expect(failed[0]!.message).toContain(`GET ${path}`);
+    },
+  );
 
   it("fails on an unusable API URL without calling it", async () => {
     const result = await runCliProcess(["doctor", "--url", "http://evil.example", "--json"], {
@@ -182,9 +302,23 @@ describe("archway-reviews doctor", { timeout: 60_000 }, () => {
 const migrateImport = (argv: string[]) => runCliProcess(["migrate", "import", ...argv, "--json"]);
 
 describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
-  const importReport = { batchId: "b1", counts: { total: 2 } };
+  const importReport = {
+    batchId: "b1",
+    source: "import_yotpo",
+    counts: { total: 2, created: 1, merged: 1, conflicts: 0, tombstoneSkipped: 0 },
+    unmapped: [],
+    conflicts: [],
+    rejectedMediaUrls: [],
+  };
+  const preview = {
+    id: "2f1c3e4d-0000-4000-8000-000000000001",
+    rows: [
+      { row: 1, action: "create", reason: "new" },
+      { row: 2, action: "hold", reason: "held_back" },
+    ],
+  };
   const routes: FakeRoutes = {
-    "/v1/admin/imports/preview": { status: 200, body: { preview: true } },
+    "/v1/admin/imports/preview": { status: 200, body: preview },
     "/v1/admin/imports": { status: 200, body: importReport },
   };
 
@@ -203,7 +337,11 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
       dry_run: true,
       file: basename(file),
       format: "yotpo",
-      result: { preview: true },
+      file_id: null,
+      parts: 1,
+      parts_skipped: 0,
+      counts: { rows: 2, create: 1, hold: 1 },
+      receipts: [preview],
     });
 
     const applied = await runCliProcess(
@@ -211,7 +349,12 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
       { env },
     );
     expect(applied.exitCode).toBe(CLI_EXIT_CODES.OK);
-    expect(JSON.parse(applied.stdout)).toMatchObject({ dry_run: false, result: importReport });
+    expect(JSON.parse(applied.stdout)).toMatchObject({
+      dry_run: false,
+      parts: 1,
+      counts: importReport.counts,
+      receipts: [importReport],
+    });
 
     expect(api.seen.map((r) => `${r.method} ${r.path}`)).toEqual([
       "POST /v1/admin/imports/preview",
@@ -275,5 +418,131 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     expect(missing.exitCode).toBe(CLI_EXIT_CODES.NOT_FOUND);
 
     expect(api.seen).toEqual([]);
+  });
+
+  const BAD_RECEIPTS = [
+    ["an HTML page", HTML, /text\/html.*not JSON/],
+    ["invalid JSON", { type: "application/json", body: "<html>" }, /invalid JSON/],
+    ['{"ok":false}', { type: "application/json", body: '{"ok":false}' }, /expected receipt/],
+    ["{}", { type: "application/json", body: "{}" }, /expected receipt/],
+    ["null", { type: "application/json", body: "null" }, /expected receipt/],
+    // The other route's receipt is not this route's receipt.
+    ["a preview", { type: "application/json", body: JSON.stringify(preview) }, /expected receipt/],
+  ] as const;
+
+  it.each(BAD_RECEIPTS)(
+    "exits 1 when the import answers HTTP 200 with %s",
+    async (_label, body, message) => {
+      const api = await rawApi({ "/v1/admin/imports": body });
+      const result = await runCliProcess(
+        ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],
+        { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+      );
+      expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+      const { error } = JSON.parse(result.stdout) as { error: { code: string; message: string } };
+      expect(error.code).toBe("UNEXPECTED_RESPONSE");
+      expect(error.message).toMatch(message);
+    },
+  );
+
+  it.each(BAD_RECEIPTS.filter(([label]) => label !== "a preview"))(
+    "exits 1 when the dry-run preview answers HTTP 200 with %s",
+    async (_label, body, message) => {
+      const api = await rawApi({ "/v1/admin/imports/preview": body });
+      const result = await runCliProcess(
+        ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--dry-run"],
+        { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+      );
+      expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+      expect(JSON.parse(result.stdout).error.message).toMatch(message);
+    },
+  );
+
+  it("sends a long export in header-led parts at record ends and adds up the receipts", async () => {
+    const text = longExport(IMPORT_PART_ROWS * 2 + 500);
+    const file = csvFile(text);
+    const api = await fakeApi(routes);
+    const run = () =>
+      runCliProcess(["migrate", "import", file, "--url", api.url, "--json"], {
+        env: { REVIEWS_ADMIN_TOKEN: TOKEN },
+      });
+    const result = await run();
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
+
+    const fileId = createHash("sha256").update(text).digest("hex");
+    const sent = api.seen.map((r) => JSON.parse(r.body) as { payload: string; part: unknown });
+    expect(sent.map((body) => body.part)).toEqual([
+      { offset: 0, rows: 2000, of: 4500, fileId },
+      { offset: 2000, rows: 2000, of: 4500, fileId },
+      { offset: 4000, rows: 500, of: 4500, fileId },
+    ]);
+    // Each part reads as whole records under the header, and together they are the file.
+    const header = text.slice(0, text.indexOf("\r\n") + 2);
+    expect(sent.every((body) => body.payload.startsWith(header))).toBe(true);
+    const records = sent.map((body) => parseCsv(body.payload));
+    expect(records.map((part) => part.length)).toEqual([2000, 2000, 500]);
+    expect(records.flat()).toEqual(parseCsv(text));
+    expect(records[0]![0]!.review_content).toBe('Fits well,\nwashes "fine".');
+
+    const keys = api.seen.map((r) => r.headers["idempotency-key"]);
+    expect(new Set(keys).size).toBe(3);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      dry_run: false,
+      file_id: fileId,
+      parts: 3,
+      parts_skipped: 0,
+      counts: { total: 6, created: 3, merged: 3, conflicts: 0 },
+      receipts: [importReport, importReport, importReport],
+    });
+
+    // A rerun sends the same parts with the same keys.
+    await run();
+    expect(api.seen.slice(3).map((r) => r.headers["idempotency-key"])).toEqual(keys);
+    expect(api.seen.slice(3).map((r) => r.body)).toEqual(api.seen.slice(0, 3).map((r) => r.body));
+  });
+
+  it("cuts a file into the same parts Studio does, so the server knows parts either one sent", () => {
+    const wide = "x".repeat(25_000);
+    const files = [
+      YOTPO_CSV,
+      longExport(IMPORT_PART_ROWS * 2 + 500),
+      longExport(40, "x".repeat(300)),
+      longExport(100, wide), // 2.4 MiB: whole in both
+      longExport(400, wide), // 9.5 MiB: parts by bytes
+    ];
+    for (const text of files) expect(splitCsvForImport(text)).toEqual(studioParts(text));
+    // Small limits force many cuts, quoted line breaks included.
+    const text = longExport(40, "x".repeat(300));
+    const parts = splitCsvForImport(text, 7, 4_000);
+    expect(parts).toEqual(studioParts(text, 7, 4_000));
+    expect(parts.map((p) => p.part?.offset)).toEqual([0, 7, 14, 21, 28, 35]);
+    expect(parts.flatMap((p) => parseCsv(p.payload))).toEqual(parseCsv(text));
+  });
+
+  it("resumes a long import: parts the server already has are skipped, the rest are sent", async () => {
+    const file = csvFile(longExport(IMPORT_PART_ROWS + 10));
+    const done = {
+      status: 409,
+      body: { error: "command_conflict", detail: { reason: "import_batch_already_completed" } },
+    };
+    const api = await fakeApi({ "/v1/admin/imports": done });
+    const args = ["migrate", "import", file, "--url", api.url, "--json"];
+    const env = { env: { REVIEWS_ADMIN_TOKEN: TOKEN } };
+
+    const allDone = await runCliProcess(args, env);
+    expect(allDone.exitCode).toBe(CLI_EXIT_CODES.CONFLICT);
+    expect(api.seen).toHaveLength(2);
+
+    const halfDone = await rawApi({
+      "/v1/admin/imports": [jsonRoute(409, done.body), jsonRoute(200, importReport)],
+    });
+    const resumed = await runCliProcess(args.toSpliced(3, 2, "--url", halfDone.url), env);
+    expect(halfDone.seen).toHaveLength(2);
+    expect(resumed.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(resumed.stdout)).toMatchObject({
+      parts: 2,
+      parts_skipped: 1,
+      receipts: [importReport],
+    });
   });
 });

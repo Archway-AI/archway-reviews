@@ -4,6 +4,11 @@ import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAdminAuthenticator } from "../../src/api/auth.ts";
+import {
+  createMcpHttpHandler,
+  createReviewsMcpServer,
+  type ReviewsMcpServerDeps,
+} from "../../src/api/mcp.ts";
 
 const run = promisify(execFile);
 const SECRET = "standalone-hmac-secret-for-tests";
@@ -75,6 +80,65 @@ async function cli(args: string[], env: Record<string, string>, stdin?: string) 
   }
 }
 
+/**
+ * The real MCP HTTP handler behind the real HMAC verifier. Only `decide` is wired; `decided`
+ * records each call that got past the server's person-only gate.
+ */
+async function startMcpApi(decided: unknown[]) {
+  const mcp = createReviewsMcpServer({
+    core: {
+      decide: async (_tenant: string, reviewId: string, command: { action: string }) => {
+        decided.push(command);
+        return { id: "c-1", reviewId, action: command.action, evidence: null };
+      },
+    },
+  } as unknown as ReviewsMcpServerDeps);
+  const handle = createMcpHttpHandler({
+    mcp,
+    authenticate: createAdminAuthenticator({
+      clock: { now: () => new Date() },
+      adminHmacSecret: SECRET,
+    }),
+  });
+  const server = createServer(async (req, res) => {
+    const body = await readBody(req);
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers[k] = v;
+    const response = await handle(
+      new Request(`http://${req.headers.host}${req.url}`, {
+        method: req.method ?? "GET",
+        headers,
+        ...(req.method === "GET" ? {} : { body }),
+      }),
+    );
+    res.statusCode = response.status;
+    res.setHeader("content-type", response.headers.get("content-type") ?? "application/json");
+    res.end(await response.text());
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const DECIDE = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "tools/call",
+  params: {
+    name: "reviews_moderation_decide",
+    arguments: {
+      reviewId: "00000000-0000-4000-8000-0000000000a1",
+      commandId: "decide-1",
+      command: {
+        action: "reject",
+        revision: 2,
+        reason: "fake",
+        evidence: { kind: "note", text: "The order number does not exist in the store." },
+      },
+    },
+  },
+});
+
 const verifierAt = (now: Date) =>
   createAdminAuthenticator({ clock: { now: () => now }, adminHmacSecret: SECRET });
 
@@ -90,9 +154,24 @@ describe(
       await cli(["config", "export", "--url", url, "--json"], HMAC_ENV);
       expect(seen).toHaveLength(1);
       expect(seen[0]!.headers.authorization).toBeUndefined();
+      expect(seen[0]!.headers["x-archway-actor-kind"]).toBe("person");
       expect(seen[0]!.identity).toEqual({
         tenantId: TENANT,
-        actor: { kind: "person", id: "cli", role: "lead" },
+        actor: { kind: "person", id: "cli-operator", role: "lead" },
+      });
+    });
+
+    it("signs CLI commands as a person even when REVIEWS_ADMIN_ACTOR_KIND says agent", async () => {
+      const seen: Seen[] = [];
+      const url = await startApi(seen);
+      await cli(["config", "export", "--url", url, "--json"], {
+        ...HMAC_ENV,
+        REVIEWS_ADMIN_ACTOR_KIND: "agent",
+        REVIEWS_ADMIN_ROLE: "moderator",
+      });
+      expect(seen[0]!.identity).toEqual({
+        tenantId: TENANT,
+        actor: { kind: "person", id: "cli-operator", role: "moderator" },
       });
     });
 
@@ -157,13 +236,77 @@ describe(
       const call = seen.find((s) => s.method === "POST");
       expect(call?.url).toBe(`${url}/v1/mcp`);
       expect(call?.headers.authorization).toBeUndefined();
+      expect(call?.headers["x-archway-actor-kind"]).toBe("agent");
+      expect(call?.headers["x-archway-role"]).toBe("agent");
       expect(call?.identity).toEqual({
         tenantId: TENANT,
-        actor: { kind: "person", id: "cli", role: "lead" },
+        actor: { kind: "agent", id: "mcp-agent" },
       });
       expect(JSON.parse(call!.body).params).toEqual({
         name: "reviews_moderation_queue",
         arguments: {},
+      });
+    });
+
+    it("signs mcp as an agent, so the real server refuses person-only tools", async () => {
+      const decided: unknown[] = [];
+      const url = await startMcpApi(decided);
+      const out = await cli(["mcp"], { ...HMAC_ENV, REVIEWS_URL: url }, DECIDE + "\n");
+      const response = JSON.parse(out.text.trim()) as { result?: unknown; error?: unknown };
+      expect(response.result).toBeUndefined();
+      expect(JSON.stringify(response.error)).toContain("actor_not_allowed");
+      expect(decided).toEqual([]);
+
+      // A role alone never turns the agent into a person.
+      const roleOnly = await cli(
+        ["mcp"],
+        { ...HMAC_ENV, REVIEWS_URL: url, REVIEWS_ADMIN_ROLE: "lead" },
+        DECIDE + "\n",
+      );
+      expect(roleOnly.text).toContain("REVIEWS_ADMIN_ACTOR_KIND=person");
+      const kindOnly = await cli(
+        ["mcp"],
+        { ...HMAC_ENV, REVIEWS_URL: url, REVIEWS_ADMIN_ACTOR_KIND: "person" },
+        DECIDE + "\n",
+      );
+      expect(kindOnly.text).toContain("REVIEWS_ADMIN_ROLE");
+      expect(decided).toEqual([]);
+    });
+
+    it("lets a person run mcp as a person only with REVIEWS_ADMIN_ACTOR_KIND=person and a role", async () => {
+      const decided: unknown[] = [];
+      const url = await startMcpApi(decided);
+      const out = await cli(
+        ["mcp"],
+        {
+          ...HMAC_ENV,
+          REVIEWS_URL: url,
+          REVIEWS_ADMIN_ACTOR_KIND: "person",
+          REVIEWS_ADMIN_ROLE: "lead",
+          REVIEWS_ADMIN_ACTOR_ID: "ana",
+        },
+        DECIDE + "\n",
+      );
+      const response = JSON.parse(out.text.trim()) as { result?: unknown; error?: unknown };
+      expect(response.error).toBeUndefined();
+      expect(decided).toHaveLength(1);
+
+      const seen: Seen[] = [];
+      const echo = await startApi(seen);
+      await cli(
+        ["mcp"],
+        {
+          ...HMAC_ENV,
+          REVIEWS_URL: echo,
+          REVIEWS_ADMIN_ACTOR_KIND: "person",
+          REVIEWS_ADMIN_ROLE: "moderator",
+          REVIEWS_ADMIN_ACTOR_ID: "ana",
+        },
+        DECIDE + "\n",
+      );
+      expect(seen[0]!.identity).toEqual({
+        tenantId: TENANT,
+        actor: { kind: "person", id: "ana", role: "moderator" },
       });
     });
 

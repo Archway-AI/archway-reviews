@@ -804,7 +804,7 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
         jsonrpc: "2.0",
         id: 13,
         method: "tools/call",
-        params: { name: "reviews_config_apply", arguments: { ...applyArgs, prune: false } },
+        params: { name: "reviews_config_apply", arguments: applyArgs },
       },
     ]);
 
@@ -825,85 +825,118 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     reply = { status: 401, body: { error: "unauthorized" } };
     expect((await call(15, "reviews_config_export", {}))?.error).toMatchObject({
       code: -32000,
-      message: "export_failed",
+      message: "tool_call_failed",
     });
   });
 
-  it("with REVIEWS_URL, lists every catalog tool with the HTTP annotations and proxies non-config tools", async () => {
-    const remoteResult = { content: [{ type: "text", text: "[]" }], structuredContent: [] };
+  it("with REVIEWS_URL, lists exactly the tools the API lists and forwards every call, config tools included", async () => {
+    // An API without AI providers lists 40 tools, and may word a schema its own way.
+    const AI_TOOLS = new Set(["reviews_ai_summary_generate", "reviews_ai_reply_draft"]);
+    const remoteTools = REVIEWS_MCP_TOOLS.filter((tool) => !AI_TOOLS.has(tool.name)).map(
+      (tool) => ({
+        name: tool.name,
+        description:
+          tool.name === "reviews_moderation_queue" ? "Remote wording." : tool.description,
+        inputSchema: tool.inputSchema,
+        annotations: {
+          readOnlyHint: tool.readOnly,
+          destructiveHint: !tool.readOnly,
+          personOnly: tool.personOnly,
+          approvalRequired: !tool.readOnly,
+        },
+      }),
+    );
+    expect(remoteTools).toHaveLength(40);
     const api = await startFakeApi({
-      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: remoteResult } },
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: { tools: remoteTools } } },
     });
     try {
       const bearer = { REVIEWS_URL: api.url, REVIEWS_ADMIN_TOKEN: "tok-proxy" };
+      const [list] = await stdioMcp(
+        [{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+        bearer,
+      );
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools: remoteTools } });
+      expect(api.seen).toHaveLength(1);
+      expect(api.seen[0]!.path).toBe("/v1/mcp");
+      expect(api.seen[0]!.headers.authorization).toBe("Bearer tok-proxy");
+      expect(JSON.parse(api.seen[0]!.body)).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      });
+
+      const remoteResult = { content: [{ type: "text", text: "[]" }], structuredContent: [] };
+      api.setRoutes({
+        "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: remoteResult } },
+      });
       const queueCall = { name: "reviews_moderation_queue", arguments: { limit: 5 } };
-      const [list, queue, unknown] = await stdioMcp(
+      // reviews_config_validate goes to the API too, with its arguments as the agent sent them.
+      const validateCall = { name: "reviews_config_validate", arguments: { config: { x: 1 } } };
+      const [queue, validate, unknown] = await stdioMcp(
         [
-          { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
           { jsonrpc: "2.0", id: 2, method: "tools/call", params: queueCall },
+          { jsonrpc: "2.0", id: 3, method: "tools/call", params: validateCall },
           {
             jsonrpc: "2.0",
-            id: 3,
+            id: 4,
             method: "tools/call",
             params: { name: "reviews_nope", arguments: {} },
           },
         ],
         bearer,
       );
-      const listed = (
-        list!.result as {
-          tools: Array<{ name: string; inputSchema: unknown; annotations: unknown }>;
-        }
-      ).tools;
-      expect(listed.map((tool) => tool.name)).toEqual(REVIEWS_MCP_TOOLS.map((tool) => tool.name));
-      for (const tool of REVIEWS_MCP_TOOLS) {
-        expect(listed.find((entry) => entry.name === tool.name)?.inputSchema).toEqual(
-          tool.inputSchema,
-        );
-      }
-      expect(listed.find((tool) => tool.name === "reviews_moderation_decide")?.annotations).toEqual(
-        { readOnlyHint: false, destructiveHint: true, personOnly: true, approvalRequired: true },
-      );
-      expect(listed.find((tool) => tool.name === "reviews_moderation_queue")?.annotations).toEqual({
-        readOnlyHint: true,
-        destructiveHint: false,
-        personOnly: false,
-        approvalRequired: false,
-      });
-
       expect(queue).toEqual({ jsonrpc: "2.0", id: 2, result: remoteResult });
-      expect(unknown?.error).toEqual({ code: -32602, message: "Unknown tool: reviews_nope" });
-      // tools/list is answered locally; only the known tool call reached the API.
-      expect(api.seen).toHaveLength(1);
-      expect(api.seen[0]!.method).toBe("POST");
-      expect(api.seen[0]!.path).toBe("/v1/mcp");
-      expect(api.seen[0]!.headers.authorization).toBe("Bearer tok-proxy");
-      expect(JSON.parse(api.seen[0]!.body)).toEqual({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: queueCall,
+      expect(validate).toEqual({ jsonrpc: "2.0", id: 3, result: remoteResult });
+      // A name this CLI does not know is the API's to accept or refuse (it may be newer).
+      expect(unknown).toEqual({ jsonrpc: "2.0", id: 4, result: remoteResult });
+      expect(api.seen.slice(1).map((r) => JSON.parse(r.body))).toEqual([
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: queueCall },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: validateCall },
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "reviews_nope", arguments: {} },
+        },
+      ]);
+
+      // A list that is not a tools list is refused, never filled in from the local catalog.
+      api.setRoutes({
+        "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: { tools: "all" } } },
+      });
+      const [bogus] = await stdioMcp([{ jsonrpc: "2.0", id: 5, method: "tools/list" }], bearer);
+      expect(bogus?.error).toMatchObject({
+        code: -32000,
+        message: "tools_list_failed",
+        data: { error: { code: "UNEXPECTED_RESPONSE" } },
       });
 
       api.setRoutes({
         "/v1/mcp": { status: 401, body: { error: { code: "UNAUTHORIZED", message: "no" } } },
       });
       const tenant = "0f6c1c2e-8f0e-4c55-9d2b-5d9d3f7a1b11";
-      const [refused] = await stdioMcp(
-        [{ jsonrpc: "2.0", id: 4, method: "tools/call", params: queueCall }],
+      const [refusedList, refused] = await stdioMcp(
+        [
+          { jsonrpc: "2.0", id: 6, method: "tools/list" },
+          { jsonrpc: "2.0", id: 7, method: "tools/call", params: queueCall },
+        ],
         bearer,
       );
+      expect(refusedList?.error).toMatchObject({ code: -32000, message: "tools_list_failed" });
       expect(refused?.error).toMatchObject({
         code: -32000,
         message: "tool_call_failed",
         data: { error: { code: "UNAUTHORIZED" } },
       });
+      const seenBefore = api.seen.length;
       const [halfHmac] = await stdioMcp(
-        [{ jsonrpc: "2.0", id: 5, method: "tools/call", params: queueCall }],
+        [{ jsonrpc: "2.0", id: 8, method: "tools/call", params: queueCall }],
         { REVIEWS_URL: api.url, REVIEWS_TENANT_ID: tenant },
       );
       expect(JSON.stringify(halfHmac?.error)).toContain("REVIEWS_ADMIN_HMAC_SECRET");
-      expect(api.seen).toHaveLength(2);
+      expect(api.seen).toHaveLength(seenBefore);
     } finally {
       await api.close();
     }

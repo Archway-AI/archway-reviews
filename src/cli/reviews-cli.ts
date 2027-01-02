@@ -484,7 +484,59 @@ type CliEnv = Readonly<Record<string, string | undefined>>;
 
 class AdminAuthConfigError extends Error {}
 
-const HMAC_ADMIN_ROLES = ["lead", "moderator"] as const;
+const HMAC_PERSON_ROLES = ["lead", "moderator"] as const;
+
+/**
+ * Who is calling. A person runs the CLI commands; `mcp` relays an agent, so the server's
+ * person-only gates still apply to it.
+ */
+type AdminCaller = "person" | "agent";
+
+type HmacIdentity =
+  | {
+      readonly actorKind: "person";
+      readonly role: (typeof HMAC_PERSON_ROLES)[number];
+      readonly actorId: string;
+    }
+  | { readonly actorKind: "agent"; readonly role: "agent"; readonly actorId: string };
+
+/**
+ * CLI commands always sign as a person, lead unless REVIEWS_ADMIN_ROLE says moderator. `mcp` signs
+ * as an agent, and as a person only with both REVIEWS_ADMIN_ACTOR_KIND=person and an explicit
+ * REVIEWS_ADMIN_ROLE.
+ */
+function hmacIdentity(env: CliEnv, caller: AdminCaller): HmacIdentity {
+  const kind = caller === "agent" ? env.REVIEWS_ADMIN_ACTOR_KIND?.trim() || "agent" : "person";
+  const role = env.REVIEWS_ADMIN_ROLE?.trim();
+  if (kind === "agent") {
+    if (role && role !== "agent")
+      throw new AdminAuthConfigError(
+        `REVIEWS_ADMIN_ROLE=${role} needs REVIEWS_ADMIN_ACTOR_KIND=person; ` +
+          "archway-reviews mcp signs as an agent by default",
+      );
+    return {
+      actorKind: "agent",
+      role: "agent",
+      actorId: env.REVIEWS_ADMIN_ACTOR_ID?.trim() || "mcp-agent",
+    };
+  }
+  if (kind !== "person")
+    throw new AdminAuthConfigError("REVIEWS_ADMIN_ACTOR_KIND must be one of: person, agent");
+  const personRole = role || (caller === "person" ? "lead" : undefined);
+  if (!personRole)
+    throw new AdminAuthConfigError(
+      "REVIEWS_ADMIN_ACTOR_KIND=person under archway-reviews mcp also needs REVIEWS_ADMIN_ROLE (lead or moderator)",
+    );
+  if (!(HMAC_PERSON_ROLES as readonly string[]).includes(personRole))
+    throw new AdminAuthConfigError(
+      `REVIEWS_ADMIN_ROLE must be one of: ${HMAC_PERSON_ROLES.join(", ")}`,
+    );
+  return {
+    actorKind: "person",
+    role: personRole as (typeof HMAC_PERSON_ROLES)[number],
+    actorId: env.REVIEWS_ADMIN_ACTOR_ID?.trim() || "cli-operator",
+  };
+}
 
 /**
  * Bearer wins when REVIEWS_ADMIN_TOKEN is set. Otherwise standalone HMAC admin mode signs each
@@ -492,6 +544,7 @@ const HMAC_ADMIN_ROLES = ["lead", "moderator"] as const;
  */
 function authHeaders(
   env: CliEnv,
+  caller: AdminCaller,
   request: { readonly method: string; readonly url: string; readonly body?: string },
   now: () => Date = () => new Date(),
 ): Record<string, string> {
@@ -504,12 +557,7 @@ function authHeaders(
     throw new AdminAuthConfigError("REVIEWS_ADMIN_HMAC_SECRET is required with REVIEWS_TENANT_ID");
   if (!tenantId)
     throw new AdminAuthConfigError("REVIEWS_TENANT_ID is required with REVIEWS_ADMIN_HMAC_SECRET");
-  const role = env.REVIEWS_ADMIN_ROLE?.trim() || "lead";
-  if (!(HMAC_ADMIN_ROLES as readonly string[]).includes(role))
-    throw new AdminAuthConfigError(
-      `REVIEWS_ADMIN_ROLE must be one of: ${HMAC_ADMIN_ROLES.join(", ")}`,
-    );
-  const actorId = env.REVIEWS_ADMIN_ACTOR_ID?.trim() || "cli";
+  const identity = hmacIdentity(env, caller);
   const url = new URL(request.url);
   const timestamp = Math.floor(now().getTime() / 1000);
   const nonce = randomBytes(18).toString("base64url");
@@ -518,9 +566,7 @@ function authHeaders(
     signature = signAdminS2SRequest({
       secret,
       tenantId,
-      actorId,
-      actorKind: "person",
-      role: role as (typeof HMAC_ADMIN_ROLES)[number],
+      ...identity,
       timestamp,
       method: request.method,
       pathnameAndQuery: url.pathname + url.search,
@@ -534,9 +580,9 @@ function authHeaders(
   }
   return {
     "x-archway-tenant": tenantId,
-    "x-archway-actor": actorId,
-    "x-archway-actor-kind": "person",
-    "x-archway-role": role,
+    "x-archway-actor": identity.actorId,
+    "x-archway-actor-kind": identity.actorKind,
+    "x-archway-role": identity.role,
     "x-archway-timestamp": String(timestamp),
     "x-archway-nonce": nonce,
     "x-archway-admin-signature": signature,
@@ -577,16 +623,24 @@ function mapHttpErrorToCli(status: number, body: unknown, compact: boolean): Cli
 
 const CLI_FETCH_TIMEOUT_MS = 15_000;
 
+interface FetchJsonOptions {
+  /** Defaults to "person": every CLI command is run by the operator. */
+  readonly caller?: AdminCaller;
+  /** The 2xx body this route answers. Anything else, such as `{}` or `{"ok":false}`, fails. */
+  readonly accepts?: (body: unknown) => boolean;
+}
+
 async function fetchJson(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
   compact: boolean,
   env: CliEnv,
+  { caller = "person", accepts }: FetchJsonOptions = {},
 ): Promise<{ ok: true; body: unknown; response: Response } | { ok: false; result: CliResult }> {
   let auth: Record<string, string>;
   try {
-    auth = authHeaders(env, {
+    auth = authHeaders(env, caller, {
       method: init.method ?? "GET",
       url,
       ...(typeof init.body === "string" ? { body: init.body } : {}),
@@ -618,14 +672,36 @@ async function fetchJson(
       ),
     };
   }
-  let body: unknown = null;
+  const text = await response.text().catch(() => "");
+  let body: unknown;
   try {
-    body = await response.json();
+    body = JSON.parse(text) as unknown;
   } catch {
-    body = null;
+    body = undefined;
   }
   if (!response.ok) {
-    return { ok: false, result: mapHttpErrorToCli(response.status, body, compact) };
+    return { ok: false, result: mapHttpErrorToCli(response.status, body ?? null, compact) };
+  }
+  // A proxy or a wrong URL can answer 200 with an HTML page: that is never a receipt.
+  const route = `${init.method ?? "GET"} ${new URL(url).pathname}`;
+  const contentType = response.headers.get("content-type") ?? "";
+  const unexpected = !/^application\/(?:[\w.+-]*\+)?json\b/i.test(contentType.trim())
+    ? `${route} answered HTTP ${response.status} with ${contentType || "no content type"}, not JSON`
+    : body === undefined
+      ? `${route} answered HTTP ${response.status} with invalid JSON`
+      : (isPlainObject(body) && body.ok === false) || (accepts && !accepts(body))
+        ? `${route} answered HTTP ${response.status} without the expected receipt`
+        : null;
+  if (unexpected) {
+    return {
+      ok: false,
+      result: errorEnvelope(
+        CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+        "UNEXPECTED_RESPONSE",
+        unexpected,
+        compact,
+      ),
+    };
   }
   return { ok: true, body, response };
 }
@@ -789,11 +865,135 @@ async function migratePreview(
   };
 }
 
+/** One request's share of a CSV export, the way Studio splits a long file. */
+export interface CsvImportPart {
+  readonly payload: string;
+  /** Absent when the file goes up whole. */
+  readonly part?: {
+    readonly offset: number;
+    readonly rows: number;
+    readonly of: number;
+    readonly fileId: string;
+  };
+}
+
+/** Rows per request, as in Studio. */
+export const IMPORT_PART_ROWS = 2_000;
+/**
+ * Bytes of rows per request, as in Studio, so both cut a file into the same parts and the server
+ * knows a part either one sent. Escaping can double it in JSON, still below the 12 MiB body limit.
+ */
+export const IMPORT_PART_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Where each CSV record ends. A quoted field may hold line breaks, so lines are not records.
+ * Records whose cells are all blank are skipped, as the server's CSV reader and Studio skip them,
+ * so part offsets count rows the way the server numbers them.
+ */
+function csvRecordEnds(text: string): number[] {
+  const ends: number[] = [];
+  let quoted = false;
+  let filled = false;
+  let prevQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      if (prevQuote && !quoted) filled = true;
+      quoted = !quoted;
+      prevQuote = !quoted;
+    } else if (!quoted && (ch === "\n" || ch === "\r")) {
+      if (filled) ends.push(i + 1);
+      filled = false;
+      prevQuote = false;
+    } else {
+      prevQuote = false;
+      if (quoted ? !/^\s$/.test(ch) : ch !== "," && !/^\s$/.test(ch)) filled = true;
+    }
+  }
+  if (filled) ends.push(text.length);
+  return ends;
+}
+
+/**
+ * Splits a CSV export at record ends into parts of at most `maxRows` rows and `maxBytes` bytes of
+ * rows, each with the header record first. A file that fits goes up whole and byte for byte, so
+ * the server still knows it from an earlier import. `fileId` is the SHA-256 of the whole file, the
+ * id Studio gives the same file.
+ */
+export function splitCsvForImport(
+  text: string,
+  maxRows = IMPORT_PART_ROWS,
+  maxBytes = IMPORT_PART_BYTES,
+): readonly CsvImportPart[] {
+  const ends = csvRecordEnds(text);
+  const of = Math.max(0, ends.length - 1);
+  if (of === 0 || (of <= maxRows && Buffer.byteLength(text) <= maxBytes))
+    return [{ payload: text }];
+  const fileId = createHash("sha256").update(text).digest("hex");
+  const header = text.slice(0, ends[0]);
+  const parts: CsvImportPart[] = [];
+  let first = 1;
+  let held = 0;
+  const close = (next: number) => {
+    const rows = next - first;
+    parts.push({
+      payload: header + text.slice(ends[first - 1], ends[next - 1]),
+      part: { offset: first - 1, rows, of, fileId },
+    });
+    first = next;
+    held = 0;
+  };
+  for (let record = 1; record <= of; record++) {
+    const bytes = Buffer.byteLength(text.slice(ends[record - 1], ends[record]));
+    if (record > first && (record - first === maxRows || held + bytes > maxBytes)) close(record);
+    held += bytes;
+  }
+  close(ends.length);
+  return parts;
+}
+
+/** `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview). */
+const isImportPreview = (body: unknown): body is { id: string; rows: unknown[] } =>
+  isPlainObject(body) && typeof body.id === "string" && Array.isArray(body.rows);
+
+/** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`. */
+const isImportReceipt = (
+  body: unknown,
+): body is { batchId: string; counts: Record<string, unknown> } =>
+  isPlainObject(body) &&
+  typeof body.batchId === "string" &&
+  isPlainObject(body.counts) &&
+  typeof body.counts.total === "number";
+
+/** Adds up the numbers in `counts` across receipts. */
+function sumCounts(all: readonly Readonly<Record<string, unknown>>[]): Record<string, number> {
+  const sum: Record<string, number> = {};
+  for (const counts of all)
+    for (const [key, value] of Object.entries(counts))
+      if (typeof value === "number") sum[key] = (sum[key] ?? 0) + value;
+  return sum;
+}
+
+/** Preview rows by the action the import would take (create, hold, merge, reject, skip). */
+function previewActionCounts(rows: readonly unknown[]): Record<string, number> {
+  const counts: Record<string, number> = { rows: rows.length };
+  for (const row of rows)
+    if (isPlainObject(row) && typeof row.action === "string")
+      counts[row.action] = (counts[row.action] ?? 0) + 1;
+  return counts;
+}
+
+const alreadyImported = (result: CliResult): boolean => {
+  const { error } = JSON.parse(result.stdout) as { error?: { details?: unknown } };
+  return isPlainObject(error?.details) && error.details.reason === "import_batch_already_completed";
+};
+
 /**
  * Sends one vendor CSV export to `POST /v1/admin/imports/preview` (--dry-run) or
- * `POST /v1/admin/imports`. The format is named offline first, so an unknown or ambiguous file
- * never reaches the server. The apply sends `importIdempotencyKey`, and the server refuses a file
- * it already imported (409), so a retry never imports the same file twice.
+ * `POST /v1/admin/imports`, in parts when it is long (see `splitCsvForImport`). The format is named
+ * offline first, so an unknown or ambiguous file never reaches the server. The server knows each
+ * part by its content and refuses one it already imported (409). A rerun after a failed part
+ * skips the parts that went through and sends the rest; a whole file imported before still exits 5.
  */
 async function migrateImport(
   filePath: string | undefined,
@@ -826,27 +1026,58 @@ async function migrateImport(
   const local = await readLocalExport(filePath, stringFlag(flags, "format"), fail);
   if (!local.ok) return local.result;
   const dryRun = flags["dry-run"] === true;
-  const res = await fetchJson(
-    fetchImpl,
-    `${baseUrl}/v1/admin/imports${dryRun ? "/preview" : ""}`,
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(dryRun
-          ? {}
-          : { "idempotency-key": importIdempotencyKey(local.preview.format, local.csvText) }),
+  const { format } = local.preview;
+  const parts = splitCsvForImport(local.csvText);
+  const receipts: unknown[] = [];
+  let skippedParts = 0;
+  for (const { payload, part } of parts) {
+    const res = await fetchJson(
+      fetchImpl,
+      `${baseUrl}/v1/admin/imports${dryRun ? "/preview" : ""}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(dryRun ? {} : { "idempotency-key": importIdempotencyKey(format, payload) }),
+        },
+        body: JSON.stringify({
+          format,
+          payload,
+          ...(part ? { part } : {}),
+          ...(flags["confirm-public-replies"] === true ? { confirmPublicReplies: true } : {}),
+        }),
       },
-      body: JSON.stringify({
-        format: local.preview.format,
-        payload: local.csvText,
-        ...(flags["confirm-public-replies"] === true ? { confirmPublicReplies: true } : {}),
-      }),
-    },
-    compact,
-    env,
-  );
-  if (!res.ok) return res.result;
+      compact,
+      env,
+      { accepts: dryRun ? isImportPreview : isImportReceipt },
+    );
+    if (!res.ok) {
+      if (parts.length > 1 && !dryRun && alreadyImported(res.result)) {
+        skippedParts++;
+        continue;
+      }
+      if (receipts.length + skippedParts === 0) return res.result;
+      const { error } = JSON.parse(res.result.stdout) as {
+        error: { code: string; message: string };
+      };
+      return errorEnvelope(
+        res.result.exitCode,
+        error.code,
+        `${error.message} (part ${receipts.length + skippedParts + 1} of ${parts.length}; ` +
+          "the parts before it went through, and a rerun sends only the rest)",
+        compact,
+        { details: { parts: parts.length, parts_sent: receipts.length, file_id: part?.fileId } },
+      );
+    }
+    receipts.push(res.body);
+  }
+  if (receipts.length === 0) {
+    return fail(
+      CLI_EXIT_CODES.CONFLICT,
+      "command_conflict",
+      `Every part of ${local.preview.file} was imported before; nothing was sent again`,
+    );
+  }
   return {
     exitCode: CLI_EXIT_CODES.OK,
     stdout: formatJson(
@@ -854,8 +1085,14 @@ async function migrateImport(
         schema_version: CLI_SCHEMA_VERSION,
         dry_run: dryRun,
         file: local.preview.file,
-        format: local.preview.format,
-        result: res.body,
+        format,
+        file_id: parts[0]!.part?.fileId ?? null,
+        parts: parts.length,
+        parts_skipped: skippedParts,
+        counts: dryRun
+          ? previewActionCounts(receipts.flatMap((r) => (r as { rows: unknown[] }).rows))
+          : sumCounts(receipts.map((r) => (r as { counts: Record<string, unknown> }).counts)),
+        receipts,
       },
       compact,
     ),
@@ -891,11 +1128,15 @@ const MIN_NODE_VERSION = [24, 11] as const;
 
 const pass = (message: string): DoctorOutcome => ({ status: "pass", message, hint: null });
 
-/** Probes one API path. `env` is the credential source: empty for unauthenticated probes. */
+/**
+ * Probes one API path and checks its JSON body, so an HTML page or `{"ok":false}` behind a 200
+ * fails. `env` is the credential source: empty for unauthenticated probes.
+ */
 async function doctorProbe(
   ctx: DoctorContext,
   path: string,
   env: CliEnv,
+  accepts: (body: unknown) => boolean,
   hint: string,
 ): Promise<DoctorOutcome> {
   if (!ctx.url || !("base" in ctx.url)) return null;
@@ -905,6 +1146,7 @@ async function doctorProbe(
     { method: "GET" },
     true,
     env,
+    { accepts },
   );
   if (res.ok) return pass(`GET ${path} returned ${res.response.status}`);
   const { error } = JSON.parse(res.result.stdout) as { error: { code: string; message: string } };
@@ -916,6 +1158,45 @@ const ENV_FILES = [
   { id: "env_api_file", path: ".env.api", use: "extra API settings such as the admin HMAC secret" },
   { id: "env_studio_file", path: "apps/admin/.env", use: "Studio sign-in" },
 ] as const;
+
+const isOkTrue = (body: unknown) => isPlainObject(body) && body.ok === true;
+
+/** The probes that need no credentials, in order, each with the body its route answers. */
+const API_PROBES = [
+  {
+    id: "api_health",
+    path: "/healthz",
+    accepts: isOkTrue,
+    hint: "Start the API and check that the URL points at it",
+  },
+  {
+    id: "api_ready",
+    path: "/readyz",
+    accepts: isOkTrue,
+    hint: "The API is up but not ready: check DATABASE_URL and that PostgreSQL is reachable",
+  },
+  {
+    id: "api_openapi",
+    path: "/v1/openapi.json",
+    accepts: (body: unknown) =>
+      isPlainObject(body) && typeof body.openapi === "string" && body.openapi.startsWith("3."),
+    hint: "The URL should be the API itself, not Studio or a proxy page",
+  },
+  {
+    id: "mcp_manifest",
+    path: "/mcp/manifest",
+    accepts: (body: unknown) =>
+      isPlainObject(body) &&
+      body.schema === "archway.mcp.v1" &&
+      Array.isArray(body.tools) &&
+      body.tools.length > 0,
+    hint: "The URL should be the API itself, not Studio or a proxy page",
+  },
+] as const;
+
+/** `GET /v1/admin/setup` answers the store's SetupStatus. */
+const isSetupStatus = (body: unknown) =>
+  isPlainObject(body) && typeof body.tenantId === "string" && isPlainObject(body.host);
 
 const DOCTOR_CHECKS: readonly DoctorCheck[] = [
   {
@@ -962,21 +1243,10 @@ const DOCTOR_CHECKS: readonly DoctorCheck[] = [
       return pass(`API URL ${url.base}`);
     },
   },
-  {
-    id: "api_health",
-    run: (ctx) =>
-      doctorProbe(ctx, "/healthz", {}, "Start the API and check that the URL points at it"),
-  },
-  {
-    id: "api_ready",
-    run: (ctx) =>
-      doctorProbe(
-        ctx,
-        "/readyz",
-        {},
-        "The API is up but not ready: check DATABASE_URL and that PostgreSQL is reachable",
-      ),
-  },
+  ...API_PROBES.map((probe): DoctorCheck => ({
+    id: probe.id,
+    run: (ctx) => doctorProbe(ctx, probe.path, {}, probe.accepts, probe.hint),
+  })),
   {
     id: "admin_auth",
     run: async (ctx) => {
@@ -997,6 +1267,7 @@ const DOCTOR_CHECKS: readonly DoctorCheck[] = [
         ctx,
         "/v1/admin/setup",
         env,
+        isSetupStatus,
         `Check the ${mode} credentials match this server`,
       );
       return outcome?.status === "pass" ? pass(`${outcome.message} with ${mode}`) : outcome;
@@ -1069,8 +1340,10 @@ function usageText(): string {
       "  REVIEWS_ADMIN_TOKEN         Bearer token; used when set",
       "  REVIEWS_ADMIN_HMAC_SECRET   Standalone HMAC admin secret (needs REVIEWS_TENANT_ID; used when no Bearer token)",
       "  REVIEWS_TENANT_ID           Tenant UUID for HMAC admin mode",
-      "  REVIEWS_ADMIN_ROLE          HMAC admin role: lead (default) or moderator",
-      "  REVIEWS_ADMIN_ACTOR_ID      HMAC admin actor id (default: cli)",
+      "  REVIEWS_ADMIN_ACTOR_KIND    `mcp` only: agent (default) or person; CLI commands always sign as a person",
+      "  REVIEWS_ADMIN_ROLE          HMAC person role: lead (default for CLI commands) or moderator;",
+      "                              `mcp` acts as a person only with ACTOR_KIND=person and this set",
+      "  REVIEWS_ADMIN_ACTOR_ID      HMAC actor id (default: cli-operator, or mcp-agent for `mcp`)",
       "  DATABASE_URL, KEYRING_JSON, KEYRING_PRIMARY_KEY_ID and the other server settings",
       "                              are read by `tenant create`, which writes to the database directly",
       "",
@@ -1087,10 +1360,12 @@ function usageText(): string {
       "--idempotency-key is given, so retrying the same plan never applies it twice. With --current",
       "the apply edits the local file in place and no key is used.",
       "",
-      "`migrate import` sends Idempotency-Key cli-import-<first 32 hex of sha256(format, file)>, and",
-      "the server refuses a file it already imported (exit 5), so a retry never imports it twice.",
-      "`mcp` runs offline with the 4 config tools; with REVIEWS_URL it proxies every",
-      "tool to the API with the admin credentials above.",
+      "`migrate import` sends a file over 2,000 rows or 4 MiB in parts, each with the header row, cut",
+      "where Studio cuts it. The server knows each file or part by its content and refuses one it",
+      "already imported, so a rerun sends only what is new and exits 5 when nothing was. Each request",
+      "also sends Idempotency-Key cli-import-<first 32 hex of sha256(format, part)>.",
+      "`mcp` runs offline with the 4 config tools; with REVIEWS_URL it lists the tools the API lists and",
+      "forwards every call to POST /v1/mcp, signed as an agent by default.",
       "",
       "Exit codes: 0=ok/in-sync, 1=validation/audit fail, 2=drift/usage, 3=auth, 4=not-found, 5=conflict, 7=upstream",
     ].join("\n") + "\n"
@@ -1806,17 +2081,15 @@ export async function runReviewsCli(
 
 // ---------------------------------------------------------------------------------------------
 // Stdio JSON-RPC 2.0 MCP server. Without REVIEWS_URL it is offline: the 4 config tools run against
-// REVIEWS_CONFIG_FILE, next to the config schema resource. With REVIEWS_URL it lists every catalog
-// tool with the annotations the HTTP server sends; the config tools keep their local argument
-// checks, and every other tool is proxied to POST ${REVIEWS_URL}/v1/mcp with the CLI's admin auth
-// (REVIEWS_ADMIN_TOKEN Bearer, else a per-request HMAC signature).
+// REVIEWS_CONFIG_FILE, next to the config schema resource. With REVIEWS_URL, tools/list and every
+// tools/call go to POST ${REVIEWS_URL}/v1/mcp, so the agent sees exactly the tools that server
+// enables and its checks. Requests carry the CLI's admin auth: REVIEWS_ADMIN_TOKEN Bearer, else a
+// per-request HMAC signature for an agent (see hmacIdentity).
 // ---------------------------------------------------------------------------------------------
 
 const STDIO_CONFIG_TOOLS = REVIEWS_MCP_TOOLS.filter((tool) =>
   tool.name.startsWith("reviews_config_"),
 );
-
-const STDIO_MCP_TOOLS = { offline: STDIO_CONFIG_TOOLS, remote: REVIEWS_MCP_TOOLS } as const;
 
 /** One tools/list entry, annotated the way src/api/mcp.ts annotates it. */
 function stdioToolListing(tool: McpToolDefinition) {
@@ -1861,11 +2134,16 @@ interface RemoteMcp {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-async function callRemoteMcpTool(
+/** A JSON-RPC answer from the API: a result object, or an error object. */
+const isRpcAnswer = (body: unknown) =>
+  isPlainObject(body) && (isPlainObject(body.result) || isPlainObject(body.error));
+
+/** Forwards one JSON-RPC request to POST ${REVIEWS_URL}/v1/mcp and relays its answer. */
+async function callRemoteMcp(
   { fetchImpl, baseUrl, env }: RemoteMcp,
   id: StdioMcpResponse["id"],
-  name: string,
-  args: Record<string, unknown>,
+  method: "tools/list" | "tools/call",
+  params: Record<string, unknown>,
   failure: string,
 ): Promise<StdioMcpResponse> {
   const res = await fetchJson(
@@ -1874,15 +2152,19 @@ async function callRemoteMcpTool(
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "tools/call",
-        params: { name, arguments: args },
-      }),
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     },
     false,
     env,
+    {
+      caller: "agent",
+      accepts: (body) =>
+        method === "tools/list"
+          ? isPlainObject(body) && isPlainObject(body.result)
+            ? Array.isArray(body.result.tools)
+            : isRpcAnswer(body)
+          : isRpcAnswer(body),
+    },
   );
   if (!res.ok) {
     return {
@@ -1891,9 +2173,9 @@ async function callRemoteMcpTool(
       error: { code: -32000, message: failure, data: JSON.parse(res.result.stdout) },
     };
   }
-  const body = isPlainObject(res.body) ? res.body : {};
+  const body = res.body as Record<string, unknown>;
   if (isPlainObject(body.result)) return { jsonrpc: "2.0", id, result: body.result };
-  const error = isPlainObject(body.error) ? body.error : {};
+  const error = body.error as Record<string, unknown>;
   return {
     jsonrpc: "2.0",
     id,
@@ -1961,7 +2243,6 @@ export async function handleStdioMcpRequest(
   }
   const statePath = env.REVIEWS_CONFIG_FILE?.trim() || undefined;
   const remote = baseUrl ? { fetchImpl, baseUrl, env } : undefined;
-  const tools = STDIO_MCP_TOOLS[remote ? "remote" : "offline"];
 
   switch (rawReq.method) {
     case "initialize":
@@ -2018,13 +2299,8 @@ export async function handleStdioMcpRequest(
     }
 
     case "tools/list":
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          tools: tools.map(stdioToolListing),
-        },
-      };
+      if (remote) return callRemoteMcp(remote, id, "tools/list", params, "tools_list_failed");
+      return { jsonrpc: "2.0", id, result: { tools: STDIO_CONFIG_TOOLS.map(stdioToolListing) } };
 
     case "tools/call": {
       if (typeof params.name !== "string") {
@@ -2038,16 +2314,21 @@ export async function handleStdioMcpRequest(
         };
       }
       const args = isPlainObject(params.arguments) ? params.arguments : {};
-      const tool = tools.find((candidate) => candidate.name === params.name);
-      if (!tool) {
+      if (!remote && !STDIO_CONFIG_TOOLS.some((tool) => tool.name === params.name)) {
         return {
           jsonrpc: "2.0",
           id,
           error: { code: -32602, message: `Unknown tool: ${params.name}` },
         };
       }
-      if (remote && !STDIO_CONFIG_TOOLS.includes(tool)) {
-        return callRemoteMcpTool(remote, id, tool.name, args, "tool_call_failed");
+      if (remote) {
+        return callRemoteMcp(
+          remote,
+          id,
+          "tools/call",
+          { name: params.name, arguments: args },
+          "tool_call_failed",
+        );
       }
 
       if (params.name === "reviews_config_export") {
@@ -2058,9 +2339,6 @@ export async function handleStdioMcpRequest(
             id,
             error: { code: -32602, message: `Unknown argument "${unknown}"` },
           };
-        }
-        if (remote) {
-          return callRemoteMcpTool(remote, id, params.name, {}, "export_failed");
         }
         try {
           const doc = readLocalState(statePath);
@@ -2140,15 +2418,6 @@ export async function handleStdioMcpRequest(
         }
         const overlay = isPlainObject(args.overlay) ? args.overlay : null;
         const prune = args.prune === true;
-        if (remote) {
-          return callRemoteMcpTool(
-            remote,
-            id,
-            params.name,
-            { config: args.config, ...(overlay ? { overlay } : {}), prune },
-            "diff_failed",
-          );
-        }
         try {
           const current = readLocalState(statePath);
           const plan = diffReviewsConfigV1(current, args.config, { overlay, prune });
@@ -2239,13 +2508,12 @@ export async function handleStdioMcpRequest(
           planHash = parsedHash.value;
         }
 
-        let idempotencyKey: string | undefined;
+        // Offline, the local file has no receipts to replay, so a valid key changes nothing.
         if (Object.hasOwn(args, "idempotency_key") && args.idempotency_key !== undefined) {
           const parsedIdem = parseIdempotencyKeyValue(args.idempotency_key);
           if (!parsedIdem.ok) {
             return { jsonrpc: "2.0", id, error: { code: -32602, message: parsedIdem.message } };
           }
-          idempotencyKey = parsedIdem.value;
         }
 
         if (!dryRun && (!confirm || expectedRevision === undefined || planHash === undefined)) {
@@ -2260,26 +2528,6 @@ export async function handleStdioMcpRequest(
           };
         }
         const overlay = isPlainObject(args.overlay) ? args.overlay : null;
-
-        if (remote) {
-          return callRemoteMcpTool(
-            remote,
-            id,
-            params.name,
-            {
-              config: args.config,
-              ...(overlay ? { overlay } : {}),
-              dry_run: dryRun,
-              confirm,
-              prune,
-              ...(authorizeDestructive ? { authorize_destructive: true } : {}),
-              ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
-              ...(planHash !== undefined ? { plan_hash: planHash } : {}),
-              ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
-            },
-            "apply_failed",
-          );
-        }
 
         if (!dryRun && statePath === undefined) {
           return {
