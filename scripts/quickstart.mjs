@@ -4,7 +4,7 @@
 //   3. create the demo store                       4. save its id in apps/admin/.env
 //   5. restart Studio so password sign-in turns on
 //
-// Usage: node scripts/quickstart.mjs [--dir <path>] [--force [--confirm-reset-secrets]] [--dry-run]
+// Usage: node scripts/quickstart.mjs [--dir <path>] [--pull] [--force [--confirm-reset-secrets]] [--dry-run]
 //
 // Safe to repeat: existing secrets are kept and the store id line is replaced, never duplicated.
 // Docker commands run with the chosen directory as cwd. No secret value is ever printed.
@@ -13,17 +13,31 @@
 // cannot open an existing database volume or its encrypted data, so --force first stops if the
 // compose PostgreSQL volume still exists, and init-env.mjs refuses to replace env files that
 // already name an installation unless --confirm-reset-secrets is also given.
-import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { writeAtomic } from "./init-env.mjs";
 import { parseArgs } from "node:util";
 
 const INIT_ENV = join(dirname(fileURLToPath(import.meta.url)), "init-env.mjs");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TENANT_LINE = /^#?\s*STUDIO_DEFAULT_TENANT_ID=.*$/;
-const USAGE =
-  "Usage: node scripts/quickstart.mjs [--dir <path>] [--force [--confirm-reset-secrets]] [--dry-run]";
+const USAGE = `Usage: node scripts/quickstart.mjs [options]
+  --dir <path>     Compose project directory (default current directory)
+  --pull           Pull published GHCR images instead of building locally
+  --dry-run        Show the plan without running commands or writing files
+  --force --confirm-reset-secrets
+                   Replace secrets only after the database volume is gone
+  -h, --help       Show this help
+
+1. Generate or reuse local secrets.
+2. Start PostgreSQL, migrations, API and Studio and wait for readiness.
+3. Create or reuse the seeded demo store.
+4. Save its UUID, public widget key and API URL in apps/admin/.env.
+5. Restart Studio to apply the settings.
+
+Rotate only the Studio password and session secret:
+  node scripts/init-env.mjs --rotate-studio-password`;
 
 class Failure extends Error {
   constructor(message, exitCode = 1) {
@@ -32,29 +46,23 @@ class Failure extends Error {
   }
 }
 
-function setTenantId(dir, tenantId) {
+function configureStudio(dir, { tenantId, publicKey }) {
   const path = join(dir, "apps", "admin", ".env");
-  let content;
-  let mode;
+  const settings = new Map([
+    ["STUDIO_DEFAULT_TENANT_ID", tenantId],
+    ["REVIEWS_PUBLIC_KEY", publicKey],
+    ["REVIEWS_PUBLIC_API_URL", "http://localhost:3000"],
+  ]);
   try {
-    content = readFileSync(path, "utf8");
-    mode = statSync(path).mode & 0o777;
+    const lines = readFileSync(path, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => !settings.has(/^\s*#?\s*(?:export\s+)?(\w+)\s*=/.exec(line)?.[1]));
+    if (lines.at(-1) === "") lines.pop();
+    for (const [key, value] of settings) lines.push(`${key}=${value}`);
+    writeAtomic(path, lines.join("\n") + "\n");
   } catch {
-    throw new Failure(`Cannot read apps/admin/.env in ${dir}.`);
+    throw new Failure(`Cannot update apps/admin/.env in ${dir}.`);
   }
-  const line = `STUDIO_DEFAULT_TENANT_ID=${tenantId}`;
-  const lines = content.split("\n");
-  const first = lines.findIndex((l) => TENANT_LINE.test(l));
-  let next;
-  if (first === -1) {
-    next =
-      content === "" || content.endsWith("\n") ? `${content}${line}\n` : `${content}\n${line}\n`;
-  } else {
-    lines[first] = line;
-    next = lines.filter((l, i) => i <= first || !TENANT_LINE.test(l)).join("\n");
-  }
-  writeFileSync(path, next);
-  chmodSync(path, mode);
 }
 
 function parseTenant(stdout) {
@@ -66,12 +74,10 @@ function parseTenant(stdout) {
   }
   if (typeof result?.tenantId !== "string" || !UUID.test(result.tenantId))
     throw new Failure("Step 3 did not return a valid tenantId (a UUID).");
-  if (typeof result.publicKey !== "string" || result.publicKey === "")
+  if (typeof result.publicKey !== "string" || !/^pk_[a-zA-Z0-9_-]+$/.test(result.publicKey))
     throw new Failure("Step 3 did not return a publicKey.");
   return { tenantId: result.tenantId, publicKey: result.publicKey };
 }
-
-const docker = (...args) => ({ argv: ["docker", "compose", ...args] });
 
 function normalizeMount(entry) {
   if (typeof entry === "string") {
@@ -142,14 +148,14 @@ const mountCoversDir = (mountTarget, dataDir) =>
  * ambiguous mounts, or undeclared volumes so `--force` can never replace secrets while an active
  * database volume exists under another name.
  */
-function resolvePostgresVolume(dir) {
+function resolvePostgresVolume(dir, compose) {
   const refuse = (why) =>
     new Failure(
       `Refusing --force: could not work out the database volume name (${why}), so the reset ` +
         "stopped. Nothing was deleted or changed. Fix the Compose configuration, " +
         "then run this again.",
     );
-  const result = spawnSync("docker", ["compose", "config", "--format", "json"], {
+  const result = spawnSync("docker", [...compose, "config", "--format", "json"], {
     cwd: dir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -251,7 +257,13 @@ database or decrypt its review data. Nothing was changed.
 
 // Each step is a command (`argv`) or an in-process action (`action`). The real run and
 // --dry-run both walk this one list, so the printed plan is the executed sequence.
-function buildSteps({ dir, force, confirmReset }) {
+function buildSteps({ dir, force, confirmReset, pull }) {
+  const compose = pull ? ["compose", "-f", "compose.yaml", "-f", "compose.prod.yaml"] : ["compose"];
+  const docker = (...args) => ({
+    argv: ["docker", ...compose, ...args],
+    // The local demo uses HTTP even when it runs the production images.
+    env: pull ? { ...process.env, ARCHWAY_REVIEWS_ENV: "development" } : process.env,
+  });
   const resetFlags = force ? ["--force", ...(confirmReset ? ["--confirm-reset-secrets"] : [])] : [];
   return [
     ...(force
@@ -261,7 +273,15 @@ function buildSteps({ dir, force, confirmReset }) {
             describe:
               "docker volume inspect <volume named by docker compose config --format json> " +
               "(stop if it exists, or if Compose cannot name it)",
-            action: () => refuseExistingVolume(resolvePostgresVolume(dir)),
+            action: () => {
+              // Explicit -f skips local overrides. Protect both projects' secrets.
+              const volume = resolvePostgresVolume(dir, compose);
+              refuseExistingVolume(volume);
+              if (pull) {
+                const local = resolvePostgresVolume(dir, ["compose"]);
+                if (local !== volume) refuseExistingVolume(local);
+              }
+            },
           },
         ]
       : []),
@@ -273,7 +293,10 @@ function buildSteps({ dir, force, confirmReset }) {
         state.envSummary = out.stdout.split("\n")[0];
       },
     },
-    { name: "Start the stack", ...docker("up", "-d", "--build", "--wait") },
+    {
+      name: "Start the stack",
+      ...docker("up", "-d", ...(pull ? ["--no-build", "--pull", "always"] : ["--build"]), "--wait"),
+    },
     {
       name: "Create the demo store",
       ...docker(
@@ -295,9 +318,10 @@ function buildSteps({ dir, force, confirmReset }) {
       onSuccess: (out, state) => Object.assign(state, parseTenant(out.stdout)),
     },
     {
-      name: "Save the store id in apps/admin/.env",
-      describe: "set STUDIO_DEFAULT_TENANT_ID in apps/admin/.env",
-      action: (state) => setTenantId(dir, state.tenantId),
+      name: "Configure Studio sign-in and widgets",
+      describe:
+        "set STUDIO_DEFAULT_TENANT_ID, REVIEWS_PUBLIC_KEY and REVIEWS_PUBLIC_API_URL in apps/admin/.env",
+      action: (state) => configureStudio(dir, state),
     },
     { name: "Restart Studio", ...docker("up", "-d", "--wait", "studio") },
   ];
@@ -306,6 +330,7 @@ function buildSteps({ dir, force, confirmReset }) {
 function runCommand(step, dir) {
   const [file, ...args] = step.argv;
   const result = spawnSync(file, args, {
+    env: step.env,
     cwd: dir,
     encoding: "utf8",
     stdio: step.capture ? ["inherit", "pipe", "pipe"] : "inherit",
@@ -331,11 +356,17 @@ function finish(state) {
   console.log(`
 Archway Reviews is running.
   API ready check: http://localhost:3000/readyz
+  OpenAPI explorer: http://localhost:3000/docs (when provided by the API build)
   Studio:          http://localhost:4420
   Store id:        ${state.tenantId}
   Public widget key: ${state.publicKey}
 
-Sign in to Studio with the password in STUDIO_ADMIN_PASSWORD in apps/admin/.env.`);
+  Demo products: nw-mug, nw-blanket, nw-organizer
+
+Inspect your Studio password locally:
+  grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env
+Launch the live playground (run pnpm install and pnpm build:widgets first):
+  pnpm demo:playground --api http://localhost:3000 --public-key ${state.publicKey} --product nw-mug`);
 }
 
 function main() {
@@ -344,6 +375,7 @@ function main() {
     ({ values } = parseArgs({
       options: {
         dir: { type: "string", default: "." },
+        pull: { type: "boolean" },
         force: { type: "boolean", default: false },
         "confirm-reset-secrets": { type: "boolean", default: false },
         "dry-run": { type: "boolean", default: false },
@@ -367,6 +399,7 @@ function main() {
   const dir = resolve(values.dir);
   const steps = buildSteps({
     dir,
+    pull: values.pull,
     force: values.force,
     confirmReset: values["confirm-reset-secrets"],
   });

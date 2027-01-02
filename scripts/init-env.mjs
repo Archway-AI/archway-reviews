@@ -69,7 +69,9 @@ function envFiles() {
       footer:
         "# Sign-in stays off until this names a store. Paste the UUID `pnpm tenant:create` prints,\n" +
         "# then run `docker compose up -d` again.\n" +
-        "# STUDIO_DEFAULT_TENANT_ID=",
+        "# STUDIO_DEFAULT_TENANT_ID=\n" +
+        "# REVIEWS_PUBLIC_KEY=\n" +
+        "# REVIEWS_PUBLIC_API_URL=http://localhost:3000",
     },
   ];
 }
@@ -105,7 +107,7 @@ function initializedBy(dir, paths) {
 const timestamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
 /** Writes through a 0600 temp file and a rename, so a reader never sees a half-written file. */
-function writeAtomic(target, content) {
+export function writeAtomic(target, content) {
   const temp = `${target}.${process.pid}.${hex(4)}.tmp`;
   writeFileSync(temp, content, { mode: 0o600, flag: "wx" });
   chmodSync(temp, 0o600);
@@ -125,7 +127,8 @@ const NEXT_STEPS = `Next:
   docker compose up -d
   pnpm tenant:create --host commerce --shop demo --seed-demo
 
-The Studio password is STUDIO_ADMIN_PASSWORD in apps/admin/.env.`;
+Inspect the Studio password with grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env
+Rotate it with node scripts/init-env.mjs --rotate-studio-password`;
 
 const refuseReset = (
   reasons,
@@ -272,4 +275,4 @@ function main() {
   process.exitCode = result.exitCode;
 }
 
-main();
+if (import.meta.main) main();

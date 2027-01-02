@@ -1,0 +1,88 @@
+# Bootstrap the database before starting the web services (see deploy/README.md).
+# The generated database connection string belongs to the owner. Supply the
+# reviews_app TLS connection string separately to the API.
+databases:
+  - name: reviews-db
+    plan: basic-256mb
+    postgresMajorVersion: "18"
+    databaseName: reviews
+    user: reviews_owner
+    ipAllowList: []
+
+services:
+  - type: web
+    name: reviews-api
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /readyz
+    disk:
+      name: reviews-media
+      mountPath: /var/lib/archway-reviews/media
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: BILLING_MODE
+        value: disabled
+      - key: MEDIA_STORAGE_DIR
+        value: /var/lib/archway-reviews/media
+      - key: DATABASE_URL
+        sync: false
+      - key: APP_BASE_URL
+        sync: false
+      - key: KEYRING_PRIMARY_KEY_ID
+        value: k1
+      - key: KEYRING_JSON
+        sync: false
+      - key: CHECKOUT_SIGNING_SECRET
+        generateValue: true
+      - key: SENDER_HMAC_SECRET
+        generateValue: true
+      - key: ADMIN_HMAC_SECRET
+        generateValue: true
+
+  - type: web
+    name: reviews-studio
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./apps/admin/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4420"
+      - key: STUDIO_TRUST_PROXY
+        value: "true"
+      - key: BILLING_MODE
+        value: disabled
+      - key: STUDIO_PUBLIC_ORIGIN
+        sync: false
+      - key: STUDIO_DEFAULT_TENANT_ID
+        sync: false
+      - key: STUDIO_ADMIN_PASSWORD
+        sync: false
+      - key: STUDIO_SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_HMAC_SECRET
+        fromService:
+          type: web
+          name: reviews-api
+          envVarKey: ADMIN_HMAC_SECRET
+      - key: REVIEWS_API_URL
+        fromService:
+          type: web
+          name: reviews-api
+          envVarKey: APP_BASE_URL
+      - key: REVIEWS_PUBLIC_API_URL
+        fromService:
+          type: web
+          name: reviews-api
+          envVarKey: APP_BASE_URL

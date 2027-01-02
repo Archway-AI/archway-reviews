@@ -31,7 +31,7 @@ const FAKE_DOCKER = `#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 appendFileSync(process.env.FAKE_DOCKER_LOG, JSON.stringify(args) + "\\n");
-if (args[0] === "compose" && args[1] === "config") {
+if (args[0] === "compose" && args.includes("config")) {
   if (!process.env.FAKE_COMPOSE_CONFIG || process.env.FAKE_COMPOSE_CONFIG === "__FAIL__") {
     console.error("no configuration file provided: not found");
     process.exit(1);
@@ -137,7 +137,10 @@ function secretValues(f: Fixture): string[] {
     cat(join(f.dir, file))
       .split("\n")
       .map((line) => /^([A-Z][A-Z0-9_]*)=(.+)$/.exec(line))
-      .filter((m): m is RegExpExecArray => m !== null && m[1] !== "STUDIO_DEFAULT_TENANT_ID")
+      .filter(
+        (m): m is RegExpExecArray =>
+          m !== null && m[1] !== "STUDIO_DEFAULT_TENANT_ID" && !m[1]!.startsWith("REVIEWS_PUBLIC_"),
+      )
       .map((m) => m[2]!)
       .filter((value) => value.length >= 12),
   );
@@ -181,6 +184,10 @@ test("a fresh directory goes from nothing to a running demo store", () => {
     for (const expected of [
       "http://localhost:3000/readyz",
       "http://localhost:4420",
+      "http://localhost:3000/docs",
+      "nw-mug, nw-blanket, nw-organizer",
+      "grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env",
+      `pnpm demo:playground --api http://localhost:3000 --public-key ${PUBLIC_KEY} --product nw-mug`,
       UUID_A,
       PUBLIC_KEY,
       "apps/admin/.env",
@@ -355,7 +362,7 @@ test("--force --confirm-reset-secrets after a wipe backs up and replaces the env
     const saved = backups(f);
     assert.equal(saved.length, ENV_FILES.length);
     for (const backup of saved) assert.equal(statSync(backup).mode & 0o777, 0o600, backup);
-    assert.deepEqual(saved.map((backup) => cat(backup)).sort(), [...before].sort());
+    assert.deepEqual(saved.map((backup) => cat(backup)).toSorted(), before.toSorted());
     envSnapshot(f).forEach((content, i) => assert.notEqual(content, before[i], ENV_FILES[i]));
     assert.deepEqual(tenantLines(f), [`STUDIO_DEFAULT_TENANT_ID=${UUID_B}`]);
     for (const secret of secretValues(f))
@@ -588,6 +595,24 @@ test("--force follows the actual mounted PostgreSQL volume key and explicit volu
   }
 });
 
+const dualMountConfig = (environment: unknown) =>
+  JSON.stringify({
+    name: "acme",
+    services: {
+      postgres: {
+        environment,
+        volumes: [
+          { type: "volume", source: "postgres-data", target: "/var/lib/postgresql" },
+          { type: "volume", source: "pg-prod", target: "/data/pg" },
+        ],
+      },
+    },
+    volumes: {
+      "postgres-data": { name: "acme_postgres-data" },
+      "pg-prod": { name: "custom-pg" },
+    },
+  });
+
 test("--force treats explicit PGDATA as authoritative and refuses unrelated, child-only, relative or ambiguous mounts", () => {
   const f = fixture();
   try {
@@ -596,24 +621,6 @@ test("--force treats explicit PGDATA as authoritative and refuses unrelated, chi
 
     // Explicit PGDATA=/data//pg/18/docker with both /var/lib/postgresql and /data/pg mounted:
     // must inspect ONLY custom-pg (ignoring unrelated acme_postgres-data).
-    const dualMountConfig = (environment: unknown) =>
-      JSON.stringify({
-        name: "acme",
-        services: {
-          postgres: {
-            environment,
-            volumes: [
-              { type: "volume", source: "postgres-data", target: "/var/lib/postgresql" },
-              { type: "volume", source: "pg-prod", target: "/data/pg" },
-            ],
-          },
-        },
-        volumes: {
-          "postgres-data": { name: "acme_postgres-data" },
-          "pg-prod": { name: "custom-pg" },
-        },
-      });
-
     for (const envShape of [
       { PGDATA: "/data//pg/18/docker" },
       ["PGDATA=/data//pg/../pg/18/docker"],
@@ -752,5 +759,59 @@ test("scripts/quickstart.sh works with zero args under /bin/bash (Bash 3.2 set -
     assert.match(withUp.stdout.trim(), /NODE_STUB:.*quickstart\.mjs --dry-run$/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reruns normalize duplicate widget settings without changing other Studio options", () => {
+  const f = fixture();
+  try {
+    assert.equal(run(f, []).status, 0);
+    const path = studioEnvPath(f);
+    writeFileSync(
+      path,
+      cat(path) +
+        "export REVIEWS_PUBLIC_KEY = stale\n# REVIEWS_PUBLIC_API_URL=old\nSTUDIO_TIMEZONE=UTC",
+    );
+    chmodSync(path, 0o644);
+    assert.equal(run(f, []).status, 0);
+    const updated = cat(path);
+    assert.deepEqual(
+      updated.split("\n").filter((line) => line.includes("REVIEWS_PUBLIC_")),
+      [`REVIEWS_PUBLIC_KEY=${PUBLIC_KEY}`, "REVIEWS_PUBLIC_API_URL=http://localhost:3000"],
+    );
+    assert.match(updated, /STUDIO_TIMEZONE=UTC/);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(run(f, []).status, 0);
+    assert.equal(cat(path), updated);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--pull uses both files for the whole demo and still protects existing volumes", () => {
+  const f = fixture();
+  try {
+    const prefix = ["compose", "-f", "compose.yaml", "-f", "compose.prod.yaml"];
+    const plan = run(f, ["--pull", "--dry-run"]);
+    assert.ok(
+      plan.output.includes("docker " + prefix.join(" ") + " up -d --no-build --pull always"),
+    );
+    assert.deepEqual(readdirSync(f.dir), []);
+    const result = run(f, ["--pull"]);
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(dockerCalls(f), [
+      [...prefix, "up", "-d", "--no-build", "--pull", "always", "--wait"],
+      [...prefix, ...EXPECTED_CALLS[1]!.slice(1)],
+      [...prefix, "up", "-d", "--wait", "studio"],
+    ]);
+    const before = secretValues(f);
+    const guard = run(f, ["--force", "--confirm-reset-secrets", "--pull"], {
+      FAKE_VOLUME_EXISTS: "archway-reviews_postgres-data",
+    });
+    assert.notEqual(guard.status, 0);
+    assert.match(guard.output, /already exists/);
+    assert.deepEqual(secretValues(f), before);
+  } finally {
+    f.cleanup();
   }
 });

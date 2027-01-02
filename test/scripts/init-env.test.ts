@@ -46,6 +46,8 @@ test("writes all three env files with strong, matching secrets", () => {
     assert.equal(status, 0, output);
     assert.match(output, /docker compose up -d/);
     assert.match(output, /pnpm tenant:create/);
+    assert.ok(output.includes("grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env"));
+    assert.ok(output.includes("node scripts/init-env.mjs --rotate-studio-password"));
 
     for (const path of [
       join(dir, ".env"),
@@ -251,16 +253,19 @@ test("--force --confirm-reset-secrets backs up every file (0600) and replaces it
   }
 });
 
+const untouched = (content: string) =>
+  content.split("\n").filter((line) => !/^STUDIO_(ADMIN_PASSWORD|SESSION_SECRET)=/.test(line));
+
 test("--rotate-studio-password rotates only the Studio password and session secret", () => {
   const dir = mkdtempSync(join(tmpdir(), "init-env-"));
   const tenantId = "11111111-2222-4333-8444-555555555555";
   try {
     run(dir);
     const studioPath = join(dir, "apps", "admin", ".env");
-    const original = readFileSync(studioPath, "utf8").replace(
-      "# STUDIO_DEFAULT_TENANT_ID=",
-      `STUDIO_DEFAULT_TENANT_ID=${tenantId}`,
-    );
+    const original = readFileSync(studioPath, "utf8")
+      .replace("# STUDIO_DEFAULT_TENANT_ID=", `STUDIO_DEFAULT_TENANT_ID=${tenantId}`)
+      .replace("# REVIEWS_PUBLIC_KEY=", "REVIEWS_PUBLIC_KEY=pk_demo")
+      .replace("# REVIEWS_PUBLIC_API_URL=", "REVIEWS_PUBLIC_API_URL=");
     writeFileSync(studioPath, original);
     const [composeBefore, apiBefore] = snapshot(dir);
     const old = parseEnv(original);
@@ -281,8 +286,6 @@ test("--rotate-studio-password rotates only the Studio password and session secr
     assert.ok(!output.includes(fresh.get("STUDIO_ADMIN_PASSWORD")!), "the new password is printed");
     assert.equal(fresh.get("ADMIN_HMAC_SECRET"), old.get("ADMIN_HMAC_SECRET"));
     assert.equal(fresh.get("STUDIO_DEFAULT_TENANT_ID"), tenantId);
-    const untouched = (content: string) =>
-      content.split("\n").filter((line) => !/^STUDIO_(ADMIN_PASSWORD|SESSION_SECRET)=/.test(line));
     assert.deepEqual(untouched(rotated), untouched(original));
 
     const studioBackups = backupsOf(backupsIn(join(dir, "apps", "admin")), ".env");
@@ -351,20 +354,42 @@ test("docker compose config accepts the generated .env", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "init-env-"));
   try {
     run(dir);
-    const result = spawnSync(
-      "docker",
-      [
-        "compose",
-        "--env-file",
-        join(dir, ".env"),
-        "-f",
-        join(ROOT, "compose.yaml"),
-        "config",
-        "--quiet",
-      ],
-      { encoding: "utf8" },
-    );
-    assert.equal(result.status, 0, result.stderr);
+    const files: string[] = [];
+    for (const file of ["compose.yaml", "compose.prod.yaml", "deploy/caddy/compose.caddy.yaml"]) {
+      files.push("-f", join(ROOT, file));
+      const result = spawnSync(
+        "docker",
+        ["compose", "--env-file", join(dir, ".env"), ...files, "config", "--format", "json"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            ARCHWAY_REVIEWS_TAG: "test-tag",
+            ARCHWAY_REVIEWS_ENV: "production",
+          },
+        },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      const { services } = JSON.parse(result.stdout);
+      if (file === "compose.yaml") {
+        assert.ok(services.api.build);
+        continue;
+      }
+      for (const name of ["migrate", "api", "studio"]) {
+        assert.equal(services[name].build, undefined);
+        assert.equal(
+          services[name].image,
+          `ghcr.io/archway-ai/archway-reviews${name === "studio" ? "-studio" : ""}:test-tag`,
+        );
+      }
+      assert.equal(services.api.environment.NODE_ENV, "production");
+      if (services.caddy) {
+        assert.equal(services.api.ports?.length ?? 0, 0);
+        assert.equal(services.studio.ports?.length ?? 0, 0);
+        assert.equal(services.api.environment.TRUST_PROXY_HOPS, "1");
+        assert.equal(services.studio.environment.STUDIO_TRUST_PROXY, "true");
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
