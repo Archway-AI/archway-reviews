@@ -30,7 +30,11 @@ import {
   vettedIncentiveDisclosures,
   type IncentiveRewardType,
 } from "./incentive-disclosure.ts";
-import { withinRewardCap } from "./incentive-program.ts";
+import {
+  needsAmountReconciliation,
+  withinRewardCap,
+  type AmountUnitScale,
+} from "./incentive-program.ts";
 import { assembledSmsCopyIsRatingGated } from "./sms-settings.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
@@ -546,6 +550,12 @@ export interface IncentiveProgramConfigV1 {
   readonly expires_in_days: number;
   readonly require_media: boolean;
   readonly disclosure_text: string;
+  /**
+   * Present only as `legacy_hundredths`, on a program whose amounts were saved in hundredths
+   * before 0077 and read differently in the currency's minor units. A program without it is in
+   * minor units, so every other program exports exactly as before.
+   */
+  readonly amount_unit_scale?: AmountUnitScale;
 }
 
 export interface ProductReviewGroupMemberConfigV1 {
@@ -1012,10 +1022,12 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
 
 /**
  * The config section for a program. A stored reward above today's cap (100% off from an older
- * release) is exported at the cap, so the export validates and diffs clean against itself.
+ * release) is exported at the cap, so the export validates and diffs clean against itself. A
+ * program whose amounts still wait for reconciliation says so, so its export, hash and rollback
+ * snapshot never match a program confirmed in minor units.
  */
 export function incentiveProgramFromDomain(
-  stored: IncentiveProgramInput,
+  stored: IncentiveProgramInput & { readonly amountUnitScale?: AmountUnitScale },
 ): IncentiveProgramConfigV1 {
   const input = withinRewardCap(stored);
   return {
@@ -1028,6 +1040,9 @@ export function incentiveProgramFromDomain(
     expires_in_days: input.expiresInDays,
     require_media: input.requireMedia,
     disclosure_text: input.disclosureText,
+    ...(needsAmountReconciliation(stored.amountUnitScale, stored.currencyCode)
+      ? { amount_unit_scale: "legacy_hundredths" as const }
+      : {}),
   };
 }
 
@@ -1956,10 +1971,22 @@ function parseIncentiveProgramV1(
     });
     return base;
   }
-  const allowed = new Set(Object.keys(INCENTIVE_SNAKE_TO_CAMEL));
+  const allowed = new Set([...Object.keys(INCENTIVE_SNAKE_TO_CAMEL), "amount_unit_scale"]);
   const beforeCount = issues.length;
   checkAllowedKeys(raw, allowed, "resources.incentive_program", issues);
   if (issues.length > beforeCount) return base;
+  if (
+    raw.amount_unit_scale !== undefined &&
+    raw.amount_unit_scale !== "legacy_hundredths" &&
+    raw.amount_unit_scale !== "iso4217_minor"
+  ) {
+    issues.push({
+      path: "resources.incentive_program.amount_unit_scale",
+      code: "INVALID_INCENTIVE_PROGRAM",
+      message: 'incentive_program.amount_unit_scale must be "legacy_hundredths" or "iso4217_minor"',
+    });
+    return base;
+  }
 
   const mergedSnake: Record<string, unknown> = {
     ...base,
@@ -1976,7 +2003,25 @@ function parseIncentiveProgramV1(
   }
   try {
     const validated = validateIncentiveProgramInput(camel);
-    return incentiveProgramFromDomain(validated);
+    // A section that omits the unit keeps the current one, as it keeps every other term. Only an
+    // amount off in a currency whose minor unit is not hundredths can still be in hundredths.
+    const legacy =
+      mergedSnake.amount_unit_scale === "legacy_hundredths" &&
+      needsAmountReconciliation("legacy_hundredths", validated.currencyCode) &&
+      validated.rewardType === "fixed_amount_off";
+    if (raw.amount_unit_scale === "legacy_hundredths" && !legacy) {
+      issues.push({
+        path: "resources.incentive_program.amount_unit_scale",
+        code: "INVALID_INCENTIVE_PROGRAM",
+        message:
+          "incentive_program.amount_unit_scale legacy_hundredths applies only to a fixed_amount_off in a currency whose minor unit is not hundredths",
+      });
+      return base;
+    }
+    return incentiveProgramFromDomain({
+      ...validated,
+      amountUnitScale: legacy ? "legacy_hundredths" : "iso4217_minor",
+    });
   } catch (error) {
     if (error instanceof ReviewError) {
       const detail = isRecord(error.detail) ? error.detail : undefined;
@@ -3665,6 +3710,12 @@ export function getReviewsConfigJsonSchema() {
                 maxLength: 240,
                 description:
                   "Vetted FTC 16 CFR 465 catalog disclosure matching the configured reward facts (INCENTIVE_DISCLOSURE_PRESETS).",
+              },
+              amount_unit_scale: {
+                type: "string",
+                enum: ["legacy_hundredths", "iso4217_minor"],
+                description:
+                  "The unit reward_value and min_order_cents are in. An export states legacy_hundredths only for a fixed_amount_off saved in hundredths before 0077 in a currency whose minor unit is not hundredths; such a program issues nothing until a person confirms its amounts. Omitted means iso4217_minor.",
               },
             },
             allOf: [

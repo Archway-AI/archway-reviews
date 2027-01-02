@@ -21,6 +21,7 @@ import {
   validateReviewsConfigV1,
   type EcosystemIntegrationConfigV1,
   type HostSecretsConfigV1,
+  type IncentiveProgramConfigV1,
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
@@ -44,6 +45,7 @@ import {
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { IncentiveProgram } from "../domain/incentives.ts";
 import {
   needsAmountReconciliation,
   sameMonetaryTerms,
@@ -488,6 +490,40 @@ function safeCloneJsonValue<T>(value: T): T {
   }
 }
 
+/**
+ * Amounts saved in hundredths before 0077 stay tied to the store that holds them. A section marked
+ * `legacy_hundredths` applies only where the stored program is still in hundredths with the same
+ * monetary terms, and a store whose program is still in hundredths accepts no section that
+ * restates them. Returns the stored legacy program the target keeps, or null.
+ */
+function requireLegacyIncentiveProvenance(
+  stored: IncentiveProgram | null,
+  current: IncentiveProgramConfigV1,
+  target: IncentiveProgramConfigV1,
+): IncentiveProgram | null {
+  const legacy =
+    stored && needsAmountReconciliation(stored.amountUnitScale, stored.currencyCode)
+      ? stored
+      : null;
+  const targetLegacy = target.amount_unit_scale === "legacy_hundredths";
+  if (!legacy && !targetLegacy) return null;
+  if (
+    legacy &&
+    targetLegacy &&
+    current.amount_unit_scale === "legacy_hundredths" &&
+    sameMonetaryTerms(incentiveProgramToDomain(current), incentiveProgramToDomain(target))
+  )
+    return legacy;
+  throw new ConfigV1Error(
+    "LEGACY_CURRENCY_RECONCILIATION_REQUIRED",
+    legacy
+      ? "Incentive program amounts were saved in pre-0077 hundredths and must be confirmed in Studio or via PUT /v1/admin/incentives/program before changing monetary terms through Config v1."
+      : "This incentive_program carries amounts saved in pre-0077 hundredths by another store or an earlier state of this one. Confirm them in minor units and drop amount_unit_scale before applying.",
+    409,
+    { currencyCode: legacy?.currencyCode ?? target.currency_code },
+  );
+}
+
 export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
   const { pool, clock, keyring, resolveSecret, beforeCommit, getEntitlements } = deps;
 
@@ -545,10 +581,15 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
         const tenantHost = await configStore.readTenantHost(db, tenantId);
         if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
-        const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        const { doc, storedIncentiveProgram } = await readCurrentConfigInTx(
+          db,
+          tenantId,
+          tenantHost,
+        );
         const baseDoc = isNonPerson ? redactPersonOnlySections(doc) : doc;
+        let plan: ReviewsConfigDiffPlan;
         try {
-          return diffReviewsConfigV1(baseDoc, raw, {
+          plan = diffReviewsConfigV1(baseDoc, raw, {
             tenantId,
             prune: options.prune === true,
             ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
@@ -556,6 +597,12 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         } catch (error) {
           mapValidationThrow(error);
         }
+        requireLegacyIncentiveProvenance(
+          storedIncentiveProgram,
+          baseDoc.resources.incentive_program,
+          plan.effective_desired.resources.incentive_program,
+        );
+        return plan;
       });
     },
 
@@ -796,6 +843,14 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           );
         }
 
+        // Before the revision and plan checks: no diff or dry run yields a plan for this target,
+        // so a live apply must give the same reason.
+        const legacyIncentive = requireLegacyIncentiveProvenance(
+          state.storedIncentiveProgram,
+          current.resources.incentive_program,
+          plan.effective_desired.resources.incentive_program,
+        );
+
         if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
           throw new ConfigV1Error(
             "REVISION_CONFLICT",
@@ -809,31 +864,6 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             "PLAN_HASH_CONFLICT",
             "Expected plan hash does not match computed plan.",
             409,
-          );
-        }
-
-        // A program saved in hundredths before 0077 exports amounts nobody has confirmed in the
-        // currency's own unit. Config v1 may carry them unchanged but never restate them.
-        const legacyIncentive =
-          state.storedIncentiveProgram &&
-          needsAmountReconciliation(
-            state.storedIncentiveProgram.amountUnitScale,
-            state.storedIncentiveProgram.currencyCode,
-          )
-            ? state.storedIncentiveProgram
-            : null;
-        if (
-          legacyIncentive &&
-          !sameMonetaryTerms(
-            incentiveProgramToDomain(current.resources.incentive_program),
-            incentiveProgramToDomain(plan.effective_desired.resources.incentive_program),
-          )
-        ) {
-          throw new ConfigV1Error(
-            "LEGACY_CURRENCY_RECONCILIATION_REQUIRED",
-            "Incentive program amounts were saved in pre-0077 hundredths and must be confirmed in Studio or via PUT /v1/admin/incentives/program before changing monetary terms through Config v1.",
-            409,
-            { currencyCode: legacyIncentive.currencyCode },
           );
         }
 

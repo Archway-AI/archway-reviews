@@ -221,7 +221,7 @@ export interface ReviewsAppRouterDeps {
   /** Enables `GET /v1/customer-account/orders/:orderId/reviews` (Shopify Customer Accounts UI Extension). */
   readonly customerAccount?: Omit<
     CustomerAccountReviewsHandlerDeps,
-    "pool" | "clock" | "incentives"
+    "pool" | "clock" | "incentives" | "getEntitlements"
   >;
   readonly getMediaBlob?: GetMediaBlob;
   readonly getMediaBlobStream?: GetMediaBlobStream;
@@ -695,6 +695,7 @@ export function createReviewsAppHandler(
     sender: deps.requests.sender,
     authenticate: authenticateAdmin,
     ...entitled,
+    ...(deps.incentives ? { canOfferProgram: deps.incentives.canOfferProgram } : {}),
     ...rateLimited,
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.checkTestSendAdapter ? { checkSenderAdapter: deps.checkTestSendAdapter } : {}),
@@ -745,6 +746,7 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         clock: deps.clock,
         ...(deps.incentives ? { incentives: deps.incentives } : {}),
+        ...entitled,
       })
     : null;
   const checkReadyRaw =

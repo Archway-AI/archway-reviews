@@ -35,6 +35,12 @@ export interface IncentiveProgram extends IncentiveProgramInput {
   readonly amountUnitScale?: AmountUnitScale;
 }
 
+/**
+ * Whether the store's coupon provider can create what `program` promises now. An offer path given
+ * one promises nothing it refuses.
+ */
+export type CanOfferProgram = (tenantId: string, program: IncentiveProgram) => Promise<boolean>;
+
 export interface InvitationOffer {
   readonly kind: IncentiveDisclosureKind;
   readonly ref: string;

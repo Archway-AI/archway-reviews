@@ -629,25 +629,40 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         host: "commerce",
         shopKey: "no-coupon.example",
       });
-      await noShopDeps.incentives.upsertProgram(
-        t.id,
-        {
-          enabled: true,
-          rewardType: "percentage_off",
-          rewardValue: 10,
-          currencyCode: null,
-          minOrderCents: null,
-          codePrefix: "LIVE",
-          expiresInDays: 14,
-          requireMedia: false,
-          disclosureText: renderStructuredIncentiveDisclosure({
+      const disclosureText = renderStructuredIncentiveDisclosure({
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        requireMedia: false,
+        presetId: "standard",
+      });
+      // No coupon program can be turned on where no coupon can be made.
+      await expect(
+        noShopDeps.incentives.upsertProgram(
+          t.id,
+          {
+            enabled: true,
             rewardType: "percentage_off",
             rewardValue: 10,
+            currencyCode: null,
+            minOrderCents: null,
+            codePrefix: "LIVE",
+            expiresInDays: 14,
             requireMedia: false,
-            presetId: "standard",
-          }),
-        },
-        lead,
+            disclosureText,
+          },
+          lead,
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "coupon_provider_unavailable" },
+      });
+      // A row enabled before this check still issues nothing, and leaves no create unresolved.
+      await w.pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+            code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'percentage_off', 10, null, null, 'LIVE', 14, false, $2, now())`,
+        [t.id, disclosureText],
       );
       const { reviewId } = await noShopDeps.core.submitReview(t.id, {
         subject: { kind: "product", productId: "p-1" },
@@ -657,6 +672,12 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         code: "invalid_command",
         detail: { reason: "coupon_provider_unavailable" },
       });
+      const { rows: reservations } = await w.pool.query(
+        `select state, unresolved_creates::int as unresolved from incentive_issuance
+         where tenant_id = $1 and review_id = $2`,
+        [t.id, reviewId],
+      );
+      expect(reservations).toEqual([{ state: "pending", unresolved: 0 }]);
     } finally {
       await w.close();
     }

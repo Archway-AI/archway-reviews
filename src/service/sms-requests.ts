@@ -329,6 +329,18 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     return verdict.action === "send" ? { action: "send" } : verdict;
   }
 
+  /**
+   * The offer the coupon provider accepts for the program as it is now, asked before the send
+   * transaction because the provider can need its own connection. Undefined with no provider
+   * check; null when it refuses. A program changed after this offers nothing.
+   */
+  async function offerRefProviderAccepts(tenantId: string): Promise<string | null | undefined> {
+    const check = deps.billing.canOfferProgram;
+    if (!check) return undefined;
+    const program = await withTenantTransaction(pool, tenantId, (db) => getProgram(db, tenantId));
+    return program && (await check(tenantId, program)) ? invitationOffer(program).ref : null;
+  }
+
   /** Claims the idempotency row before the provider call, so a crashed attempt never resends. */
   async function dispatch(tenantId: string, orderId: string, step: SmsStep): Promise<Outcome> {
     const now = clock.now();
@@ -357,6 +369,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       return checked;
     });
     if (claimed.action !== "send") return claimed;
+    const providerOfferRef = await offerRefProviderAccepts(tenantId);
 
     // Commit the unique attempt before any external side effect. Reacquire consent
     // locks through provider invocation, then release them before awaiting the network.
@@ -403,7 +416,11 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       }
       const program = await getProgram(db, tenantId);
       const offered =
-        isProgramOfferable(program) && allowsCapability(plan, "incentiveCoupons") ? program : null;
+        isProgramOfferable(program) &&
+        allowsCapability(plan, "incentiveCoupons") &&
+        (providerOfferRef === undefined || providerOfferRef === invitationOffer(program).ref)
+          ? program
+          : null;
       const token = mintCollectionLinkToken(
         keyring,
         {

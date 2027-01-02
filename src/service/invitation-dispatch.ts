@@ -10,7 +10,12 @@ import {
   type GetEntitlements,
   type TenantEntitlements,
 } from "../domain/billing.ts";
-import { invitationOffer, isProgramOfferable, type InvitationOffer } from "../domain/incentives.ts";
+import {
+  invitationOffer,
+  isProgramOfferable,
+  type CanOfferProgram,
+  type InvitationOffer,
+} from "../domain/incentives.ts";
 import { getProgram } from "../store/incentives.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
 import type { RequestStep } from "../domain/request.ts";
@@ -30,6 +35,11 @@ export interface InvitationBilling {
   readonly getEntitlements?: GetEntitlements;
   /** Runtime billing reads the locked plan on the current dispatch transaction. */
   readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
+  /**
+   * Whether the coupon provider can create the offered coupon. It can need its own connection
+   * and the network, so it is asked before any send transaction.
+   */
+  readonly canOfferProgram?: CanOfferProgram;
 }
 
 // A standalone resolver can need its own connection. Runtime instead reads

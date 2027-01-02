@@ -1,0 +1,522 @@
+// No shopper is promised a coupon the store cannot issue (R41), and a coupon the provider refuses
+// before it sends anything never leaves a create unresolved. Every shopper surface runs through
+// the composed app: the emailed and texted invitation, the hosted form, the admin email preview and
+// Customer Accounts. The stores here cannot issue because the shop's currency is not the
+// program's, or because no coupon provider exists at all.
+import { randomBytes, randomUUID } from "node:crypto";
+import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
+import {
+  mintCollectionLinkToken,
+  verifyCollectionLinkToken,
+} from "../../src/domain/collection-link.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
+import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
+import {
+  createMemoryCouponProvider,
+  createSessionShopifyCouponProvider,
+  createUnavailableCouponProvider,
+  type CouponProvider,
+} from "../../src/service/incentives.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const secret = () => randomBytes(32).toString("base64");
+const ADMIN_SECRET = secret();
+const SHOPIFY_SECRET = secret();
+const CLIENT_ID = "r41-client";
+const APP_BASE = "https://reviews.example.org";
+
+function env(shopify: boolean) {
+  return {
+    DATABASE_URL: "postgresql://localhost/reviews",
+    APP_BASE_URL: APP_BASE,
+    KEYRING_JSON: JSON.stringify({ primary: secret() }),
+    KEYRING_PRIMARY_KEY_ID: "primary",
+    CHECKOUT_SIGNING_SECRET: secret(),
+    SENDER_HMAC_SECRET: secret(),
+    ADMIN_HMAC_SECRET: ADMIN_SECRET,
+    ...(shopify ? { SHOPIFY_CLIENT_ID: CLIENT_ID, SHOPIFY_CLIENT_SECRET: SHOPIFY_SECRET } : {}),
+  };
+}
+
+class BodyCapture extends CaptureMailProvider {
+  readonly payloads: MailProviderSendPayload[] = [];
+  override async sendRaw(payload: MailProviderSendPayload) {
+    this.payloads.push(payload);
+    return super.sendRaw(payload);
+  }
+}
+
+const usdFixed = {
+  enabled: true,
+  rewardType: "fixed_amount_off",
+  rewardValue: 500,
+  currencyCode: "USD",
+  minOrderCents: null,
+  codePrefix: "THANKS",
+  expiresInDays: 14,
+  requireMedia: false,
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "fixed_amount_off",
+    rewardValue: 500,
+    currencyCode: "USD",
+    requireMedia: false,
+  }),
+} as const;
+
+const percent = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 15,
+  currencyCode: null,
+  minOrderCents: null,
+  codePrefix: "THANKS",
+  expiresInDays: 14,
+  requireMedia: false,
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 15,
+    requireMedia: false,
+  }),
+} as const;
+
+type Program = typeof usdFixed | typeof percent;
+
+interface Rig {
+  readonly app: ReturnType<typeof composeReviewsApp>;
+  readonly handler: (request: Request) => Promise<Response>;
+  readonly mail: BodyCapture;
+  readonly sms: CaptureSmsProvider;
+}
+
+function rig(w: World, couponProvider: CouponProvider | undefined, shopify = true): Rig {
+  const mail = new BodyCapture();
+  const sms = new CaptureSmsProvider();
+  const app = composeReviewsApp(w.pool, parseRuntimeConfig(env(shopify)), w.clock, {
+    mailProvider: mail,
+    smsProvider: sms,
+    ...(couponProvider ? { couponProvider } : {}),
+  });
+  return { app, handler: createReviewsAppHandler(app), mail, sms };
+}
+
+/** A Shopify provider whose shop answers `currency`. `sent` holds every GraphQL body it received. */
+function shopifyProvider(w: World, currency: string, sent: string[]): CouponProvider {
+  return createSessionShopifyCouponProvider({
+    clock: w.clock,
+    resolveShopSession: async () => ({
+      graphqlEndpoint: "https://shop.example.org/graphql",
+      accessToken: "fixture",
+    }),
+    fetchImpl: async (_, init) => {
+      sent.push(String(init?.body));
+      return Response.json({ data: { shop: { currencyCode: currency } } });
+    },
+  });
+}
+
+const smsPolicy = {
+  schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+  requestPolicy: {
+    enabled: true,
+    delayBasis: "delivered",
+    delayDays: 7,
+    fallbackDays: 14,
+    reminders: 0,
+    reminderDelayDays: 3,
+    dedupWindowDays: 7,
+    consentMode: "subscribed_only",
+    senderName: "Test Store",
+    senderDomain: "mail.test-store.example.com",
+    postalAddress: "100 Main St, Austin, TX 78701",
+    senderAdapter: "capture",
+    sms: {
+      enabled: true,
+      provider: "capture",
+      senderNumber: "+15550001111",
+      quietHoursStart: "21:00",
+      quietHoursEnd: "09:00",
+      timeZone: "America/New_York",
+      messageTemplate: "{{storeName}}: how was your order? Share your honest review: {{link}}",
+    },
+  },
+};
+
+describe("coupon offers follow what the store can issue (R41)", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  /** A Shopify store with one delivered order, an email and SMS policy, and the given plan. */
+  async function shop(r: Rig, plan: "free" | "starter" | "growth" = "growth") {
+    const n = randomUUID();
+    const shopDomain = `${n}.myshopify.com`;
+    const { id: tenantId } = await r.app.core.createTenant({
+      host: "shopify",
+      shopKey: shopDomain,
+    });
+    w.clock.set("2027-01-04T20:00:00.000Z");
+    await w.pool.query(
+      `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+       values ($1, 'shopify', $2, now(), now())`,
+      [tenantId, shopDomain],
+    );
+    await r.app.billing.recordSubscriptionUpdate(tenantId, { planTier: plan, status: "active" });
+    await r.app.core.applyProfile(
+      tenantId,
+      smsPolicy,
+      await r.app.core.planProfile(tenantId, smsPolicy),
+      lead,
+    );
+    const customerId = "777";
+    const orderId = `order-${n}`;
+    await r.app.requests.recordOrderCreated(tenantId, {
+      orderId,
+      customerId,
+      email: `buyer-${n}@example.com`,
+      displayName: "Buyer",
+      phone: "+1 (555) 010-0001",
+      hasSmsConsent: true,
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
+    });
+    await r.app.requests.handleFulfillmentDelivered(tenantId, orderId);
+    return { tenantId, shopDomain, customerId, orderId };
+  }
+
+  /** A program row as an earlier save left it, with no provider check. */
+  async function insertEnabled(tenantId: string, p: Program) {
+    await w.pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+       values ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, now())`,
+      [
+        tenantId,
+        p.rewardType,
+        p.rewardValue,
+        p.currencyCode,
+        p.minOrderCents,
+        p.codePrefix,
+        p.expiresInDays,
+        p.requireMedia,
+        p.disclosureText,
+      ],
+    );
+  }
+
+  /** What each shopper surface promises right now. */
+  async function observe(r: Rig, s: Awaited<ReturnType<typeof shop>>, p: Program) {
+    const keyring = r.app.keyring;
+    const nowSec = () => Math.floor(w.clock.now().getTime() / 1000);
+    const offerOf = (url: string) => {
+      const claims = verifyCollectionLinkToken(
+        keyring,
+        /\/v1\/collect\/([^"?\s]+)/.exec(url)![1]!,
+        nowSec(),
+      );
+      if (!claims.ok) throw new Error("collection link did not verify");
+      return claims.offer ?? null;
+    };
+
+    w.clock.advance(7 * DAY);
+    await r.app.requests.processDueJobs("w");
+    const email = r.mail.payloads.find(
+      (m) => m.tenantKey === s.tenantId || m.workspaceId === s.tenantId,
+    );
+    const text = r.sms.sent.find((m) => m.tenantId === s.tenantId);
+    if (!email || !text) throw new Error("the invitations were not sent");
+
+    const formToken = mintCollectionLinkToken(
+      keyring,
+      {
+        tenantId: s.tenantId,
+        requestId: randomUUID(),
+        orderId: s.orderId,
+        boundIdentity: { customerId: s.customerId, emailHmac: null },
+      },
+      nowSec(),
+    );
+    const form = await r.app.collection.loadFormByToken(formToken);
+
+    const previewPath = "/v1/admin/requests/email-preview";
+    const previewBody = "{}";
+    const timestamp = nowSec();
+    const preview = await r.handler(
+      new Request(`${APP_BASE}${previewPath}`, {
+        method: "POST",
+        body: previewBody,
+        headers: {
+          "content-type": "application/json",
+          "x-archway-timestamp": String(timestamp),
+          "x-archway-tenant": s.tenantId,
+          "x-archway-actor": lead.id,
+          "x-archway-actor-kind": "person",
+          "x-archway-role": "lead",
+          "x-archway-admin-signature": signAdminS2SRequest({
+            secret: ADMIN_SECRET,
+            timestamp,
+            method: "POST",
+            pathnameAndQuery: previewPath,
+            rawBody: previewBody,
+            tenantId: s.tenantId,
+            actorId: lead.id,
+            actorKind: "person",
+            role: "lead",
+          }),
+        },
+      }),
+    );
+    expect(preview.status).toBe(200);
+    const previewText = ((await preview.json()) as { text: string }).text;
+
+    const jwt = signShopifySessionToken(
+      {
+        aud: CLIENT_ID,
+        dest: `https://${s.shopDomain}`,
+        sub: `gid://shopify/Customer/${s.customerId}`,
+        exp: nowSec() + 120,
+        iat: nowSec(),
+      },
+      SHOPIFY_SECRET,
+    );
+    const account = await r.handler(
+      new Request(`${APP_BASE}/v1/customer-account/orders/${s.orderId}/reviews`, {
+        headers: { authorization: `Bearer ${jwt}` },
+      }),
+    );
+    expect(account.status).toBe(200);
+    const { incentiveOffered } = (await account.json()) as { incentiveOffered: boolean };
+
+    return {
+      emailOffered: offerOf(email.html) !== null,
+      emailDisclosed: email.text.includes(p.disclosureText),
+      smsOffered: offerOf(text.body) !== null,
+      smsDisclosed: text.body.includes(p.disclosureText),
+      formOffered: form.incentiveDisclosure !== null || form.incentiveVersion !== undefined,
+      previewDisclosed: previewText.includes(p.disclosureText),
+      accountOffered: incentiveOffered,
+    };
+  }
+
+  const nothingOffered = {
+    emailOffered: false,
+    emailDisclosed: false,
+    smsOffered: false,
+    smsDisclosed: false,
+    formOffered: false,
+    previewDisclosed: false,
+    accountOffered: false,
+  };
+  const everythingOffered = Object.fromEntries(
+    Object.keys(nothingOffered).map((key) => [key, true]),
+  ) as typeof nothingOffered;
+
+  async function issueOnPassedReview(r: Rig, tenantId: string) {
+    const { reviewId } = await r.app.core.submitReview(tenantId, {
+      subject: { kind: "product", productId: "prod-1" },
+      content: { rating: 4, body: "Great build quality!" },
+    });
+    const issued = r.app.incentives.issueForReview(tenantId, reviewId);
+    const unresolved = async () =>
+      (
+        await w.pool.query<{ n: number }>(
+          "select unresolved_creates::int as n from incentive_issuance where tenant_id = $1 and review_id = $2",
+          [tenantId, reviewId],
+        )
+      ).rows.map((row) => row.n);
+    return { issued, unresolved };
+  }
+
+  describe("a Shopify store whose currency is not the program's", () => {
+    let sent: string[];
+    let r: Rig;
+    beforeAll(() => {
+      sent = [];
+      r = rig(w, shopifyProvider(w, "JPY", sent));
+    });
+
+    it("refuses to enable a USD amount off in a JPY shop and names the shop currency", async () => {
+      const s = await shop(r);
+      await expect(
+        r.app.incentives.upsertProgram(s.tenantId, usdFixed, lead),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "discount_currency_mismatch", shopCurrency: "JPY" },
+      });
+      const { rows } = await w.pool.query(
+        "select 1 from incentive_program where tenant_id = $1 and enabled",
+        [s.tenantId],
+      );
+      expect(rows).toHaveLength(0);
+    });
+
+    it("offers nothing on any surface when the shop changed currency after the program was saved", async () => {
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, usdFixed);
+      expect(await observe(r, s, usdFixed)).toEqual(nothingOffered);
+    });
+
+    it("refuses to issue before any discount is sent and leaves no create unresolved", async () => {
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, usdFixed);
+      sent.length = 0;
+      const { issued, unresolved } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "discount_currency_mismatch", shopCurrency: "JPY" },
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("query ShopCurrency");
+      expect(sent.join("\n")).not.toContain("mutation");
+      expect(await unresolved()).toEqual([0]);
+    });
+  });
+
+  describe("a Shopify store whose currency is the program's", () => {
+    it("lets a USD amount off be enabled and offers it on every surface", async () => {
+      const r = rig(w, shopifyProvider(w, "USD", []));
+      const s = await shop(r);
+      await r.app.incentives.upsertProgram(s.tenantId, usdFixed, lead);
+      expect(await observe(r, s, usdFixed)).toEqual(everythingOffered);
+    });
+  });
+
+  describe("a store with no coupon provider", () => {
+    let r: Rig;
+    beforeAll(() => {
+      r = rig(w, createUnavailableCouponProvider());
+    });
+
+    it("refuses to enable a coupon program", async () => {
+      const s = await shop(r);
+      await expect(r.app.incentives.upsertProgram(s.tenantId, percent, lead)).rejects.toMatchObject(
+        {
+          code: "invalid_command",
+          detail: { reason: "coupon_provider_unavailable" },
+        },
+      );
+    });
+
+    it("still saves a loyalty points program, which needs no provider to be enabled", async () => {
+      const s = await shop(r);
+      const points = {
+        ...percent,
+        rewardType: "loyalty_points",
+        rewardValue: 100,
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "loyalty_points",
+          rewardValue: 100,
+          requireMedia: false,
+        }),
+      } as const;
+      await expect(r.app.incentives.upsertProgram(s.tenantId, points, lead)).resolves.toBeDefined();
+    });
+
+    it("offers nothing on any surface for a program saved before this check", async () => {
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, percent);
+      expect(await observe(r, s, percent)).toEqual(nothingOffered);
+    });
+
+    it("refuses to issue and leaves no create unresolved", async () => {
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, percent);
+      const { issued, unresolved } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "coupon_provider_unavailable" },
+      });
+      expect(await unresolved()).toEqual([0]);
+    });
+  });
+
+  describe("an app composed with no Shopify settings and no coupon provider", () => {
+    it("refuses to enable a coupon program and promises none on the hosted form", async () => {
+      const r = rig(w, undefined, false);
+      const n = randomUUID();
+      const { id: tenantId } = await r.app.core.createTenant({
+        host: "commerce",
+        shopKey: `${n}.example.org`,
+      });
+      await expect(r.app.incentives.upsertProgram(tenantId, percent, lead)).rejects.toMatchObject({
+        detail: { reason: "coupon_provider_unavailable" },
+      });
+      await insertEnabled(tenantId, percent);
+      await r.app.requests.recordOrderCreated(tenantId, {
+        orderId: "o-1",
+        customerId: "c-1",
+        email: `buyer-${n}@example.com`,
+        displayName: "Buyer",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
+      });
+      const token = mintCollectionLinkToken(
+        r.app.keyring,
+        {
+          tenantId,
+          requestId: randomUUID(),
+          orderId: "o-1",
+          boundIdentity: { customerId: "c-1", emailHmac: null },
+        },
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+      const form = await r.app.collection.loadFormByToken(token);
+      expect(form.incentiveDisclosure).toBeNull();
+      expect(form.incentiveVersion).toBeUndefined();
+    });
+  });
+
+  describe("a store whose provider can create the coupon", () => {
+    it("offers the same program on every surface", async () => {
+      const r = rig(w, createMemoryCouponProvider());
+      const s = await shop(r);
+      await r.app.incentives.upsertProgram(s.tenantId, percent, lead);
+      expect(await observe(r, s, percent)).toEqual(everythingOffered);
+    });
+  });
+
+  describe("Customer Accounts and the plan (R40-P1-04)", () => {
+    it("offers a coupon only while the plan includes incentive coupons", async () => {
+      const r = rig(w, createMemoryCouponProvider());
+      const s = await shop(r, "free");
+      await insertEnabled(s.tenantId, percent);
+      const offered = async () => {
+        const nowSec = Math.floor(w.clock.now().getTime() / 1000);
+        const jwt = signShopifySessionToken(
+          {
+            aud: CLIENT_ID,
+            dest: `https://${s.shopDomain}`,
+            sub: `gid://shopify/Customer/${s.customerId}`,
+            exp: nowSec + 120,
+            iat: nowSec,
+          },
+          SHOPIFY_SECRET,
+        );
+        const response = await r.handler(
+          new Request(`${APP_BASE}/v1/customer-account/orders/${s.orderId}/reviews`, {
+            headers: { authorization: `Bearer ${jwt}` },
+          }),
+        );
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { incentiveOffered: boolean }).incentiveOffered;
+      };
+      expect(await offered()).toBe(false);
+      await r.app.billing.recordSubscriptionUpdate(s.tenantId, {
+        planTier: "starter",
+        status: "active",
+      });
+      expect(await offered()).toBe(true);
+    });
+  });
+});

@@ -2692,7 +2692,7 @@ CREATE TABLE public.incentive_issuance (
     unresolved_creates bigint DEFAULT 0 NOT NULL,
     amount_unit_scale text DEFAULT 'iso4217_minor'::text NOT NULL,
     min_order_cents integer,
-    min_order_snapshotted boolean DEFAULT true NOT NULL,
+    min_order_snapshotted boolean DEFAULT false NOT NULL,
     CONSTRAINT incentive_issuance_amount_unit_scale_check CHECK ((amount_unit_scale = ANY (ARRAY['legacy_hundredths'::text, 'iso4217_minor'::text]))),
     CONSTRAINT incentive_issuance_min_order_cents_check CHECK (((min_order_cents IS NULL) OR (min_order_cents >= 0))),
     CONSTRAINT incentive_issuance_reward_type_check CHECK ((reward_type = ANY (ARRAY['percentage_off'::text, 'fixed_amount_off'::text, 'free_shipping'::text, 'loyalty_points'::text]))),
@@ -2708,7 +2708,7 @@ COMMENT ON COLUMN public.incentive_issuance.amount_unit_scale IS 'The unit of re
 
 COMMENT ON COLUMN public.incentive_issuance.min_order_cents IS 'The minimum order reserved with the coupon, in the unit of amount_unit_scale. Null is no minimum.';
 
-COMMENT ON COLUMN public.incentive_issuance.min_order_snapshotted IS 'Whether min_order_cents was recorded with the reservation. False only on a reservation made before 0078 whose program had changed since; no coupon is created from it.';
+COMMENT ON COLUMN public.incentive_issuance.min_order_snapshotted IS 'Whether min_order_cents was recorded with the reservation. The default stays false, so a row written without it, such as every reservation made before 0078, creates no coupon until a person reconciles it.';
 
 CREATE TABLE public.incentive_program (
     tenant_id uuid NOT NULL,

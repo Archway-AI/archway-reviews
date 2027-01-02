@@ -3,6 +3,7 @@ import type pg from "pg";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { safeProductDisplayTitle } from "../domain/incentive-disclosure.ts";
+import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isProgramOfferable } from "../domain/incentives.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
@@ -22,7 +23,9 @@ export interface CustomerAccountReviewsHandlerDeps {
   readonly appBaseUrl: string;
   readonly shopifyClientId: string;
   readonly shopifyClientSecret: string;
-  readonly incentives?: Pick<IncentiveService, "getProgram">;
+  readonly incentives?: Pick<IncentiveService, "getProgram" | "canOfferProgram">;
+  /** The plan's `incentiveCoupons`, which hosted collection and awards also require. */
+  readonly getEntitlements?: GetEntitlements;
   readonly allowedOrigins?: readonly string[];
 }
 
@@ -222,13 +225,19 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
       });
       if (!result) return respond(404, { error: "not_found" });
 
+      // The same offer the collection form makes: the plan allows coupons and the provider can
+      // create this one.
       const program = deps.incentives ? await deps.incentives.getProgram(tenantId) : null;
+      const incentiveOffered =
+        isProgramOfferable(program) &&
+        allowsCapability(await deps.getEntitlements?.(tenantId), "incentiveCoupons") &&
+        (await deps.incentives?.canOfferProgram(tenantId, program)) === true;
       return respond(200, {
         items: result.items,
         totalLineItems: result.totalLineItems,
         hasMore: result.hasMore,
         nextOffset: result.nextOffset,
-        incentiveOffered: isProgramOfferable(program),
+        incentiveOffered,
       });
     } catch {
       return respond(500, { error: "internal_error" });

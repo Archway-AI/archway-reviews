@@ -1,8 +1,10 @@
-// Populated upgrade rehearsal for 0078: a pending coupon reservation records the minimum order it
-// was reserved with. Before 0078 a retry read the minimum from the program, so a program changed
-// between attempts made a coupon with the old reward and the new minimum. After 0078 a reservation
-// whose program still matches takes its minimum, a reservation whose program had already changed
-// has no known minimum and creates nothing, and every new reservation keeps its own minimum.
+// Populated upgrade rehearsal for 0078 and 0079: a pending coupon reservation records the minimum
+// order it was reserved with. Before 0078 a retry read the minimum from the program, so a program
+// changed between attempts made a coupon with the old reward and the new minimum. A program whose
+// reward still matches may have changed only its minimum, so 0078 guesses nothing: every pending
+// reservation made before it, and every row written without the new columns, has no known minimum
+// and creates nothing. Every reservation the app makes keeps its own minimum. 0078 adds its check
+// NOT VALID and 0079 validates it in its own transaction.
 import { randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import pg from "pg";
@@ -15,6 +17,7 @@ import { lead } from "../support/world.ts";
 
 const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
 const UPGRADE = "0078_incentive_issuance_min_order.sql";
+const VALIDATE = "0079_validate_incentive_issuance_min_order.sql";
 const clock = { now: () => new Date() };
 const DAY = 86_400_000;
 
@@ -83,15 +86,17 @@ const usdProgram = (rewardValue: number, minOrderCents: number | null) => ({
   disclosurePresetId: "standard",
 });
 
-describe("populated 0077 database upgrading through 0078 (reservation minimum order)", () => {
+describe("populated 0077 database upgrading through 0078 and 0079 (reservation minimum order)", () => {
   const adminUrl = inject("pgAdminUrl");
   const name = `upg78_${randomBytes(6).toString("hex")}`;
   let pool: pg.Pool;
   let app: pg.Pool | undefined;
-  // A: program still $100 with a $200 minimum, as when its reservation was made.
-  const matching = { tenantId: randomUUID(), reviewId: randomUUID(), couponCode: "" };
-  // B: reservation made at $100, program since changed to $5 with no minimum.
-  const diverged = { tenantId: randomUUID(), reviewId: randomUUID(), couponCode: "" };
+  let validatedAfter0078: boolean | undefined;
+  let validatedAfter0079: boolean | undefined;
+  // A: reservation made at $100 with a $200 minimum; the program still says exactly that.
+  const unchanged = { tenantId: randomUUID(), reviewId: randomUUID(), couponCode: "" };
+  // B: reservation made at $100 with a $200 minimum; only the minimum has since dropped to none.
+  const minimumDropped = { tenantId: randomUUID(), reviewId: randomUUID(), couponCode: "" };
 
   async function seedTenant(tenantId: string) {
     await pool.query(
@@ -118,47 +123,76 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
     );
   }
 
-  /** A 0077-era program and a pending $100 reservation, all in minor units. */
-  async function seed0077(
-    store: { tenantId: string; reviewId: string; couponCode: string },
-    program: { readonly rewardValue: number; readonly minOrderCents: number | null },
+  async function seedProgram(
+    tenantId: string,
+    program: {
+      readonly rewardType: "fixed_amount_off" | "percentage_off";
+      readonly rewardValue: number;
+      readonly minOrderCents: number | null;
+    },
   ) {
-    await seedTenant(store.tenantId);
-    await seedPublishedReview(store.tenantId, store.reviewId);
+    const currencyCode = program.rewardType === "fixed_amount_off" ? "USD" : null;
     await pool.query(
       `insert into incentive_program
          (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
           code_prefix, expires_in_days, require_media, disclosure_text, updated_at,
           amount_unit_scale)
-       values ($1, true, 'fixed_amount_off', $2, 'USD', $3, 'THANKS', 30, false, $4, now(),
-               'iso4217_minor')`,
+       values ($1, true, $2, $3, $4, $5, 'THANKS', 30, false, $6, now(), 'iso4217_minor')`,
       [
-        store.tenantId,
+        tenantId,
+        program.rewardType,
         program.rewardValue,
+        currencyCode,
         program.minOrderCents,
         renderStructuredIncentiveDisclosure({
-          rewardType: "fixed_amount_off",
+          rewardType: program.rewardType,
           rewardValue: program.rewardValue,
-          currencyCode: "USD",
+          currencyCode,
           presetId: "standard",
         }),
       ],
     );
+  }
+
+  /**
+   * A pending reservation written without the 0078 columns, as 0077-era code wrote it and as any
+   * legacy or partial insert still would.
+   */
+  async function insertLegacyReservation(
+    store: { tenantId: string; reviewId: string; couponCode: string },
+    rewardValue = 10_000,
+  ) {
     store.couponCode = `THANKS-${randomBytes(4).toString("hex").toUpperCase()}`;
     await pool.query(
       `insert into incentive_issuance
          (tenant_id, review_id, reward_type, reward_value, currency_code, coupon_code, provider,
           state, issued_at, expires_at, amount_unit_scale)
-       values ($1, $2, 'fixed_amount_off', 10000, 'USD', $3, 'shopify', 'pending', $4, $5,
+       values ($1, $2, 'fixed_amount_off', $3, 'USD', $4, 'shopify', 'pending', $5, $6,
                'iso4217_minor')`,
       [
         store.tenantId,
         store.reviewId,
+        rewardValue,
         store.couponCode,
         new Date(Date.now() - 3_600_000),
         new Date(Date.now() + 30 * DAY),
       ],
     );
+  }
+
+  /** A 0077-era program and a pending $100 reservation, all in minor units. */
+  async function seed0077(
+    store: { tenantId: string; reviewId: string; couponCode: string },
+    minOrderCents: number | null,
+  ) {
+    await seedTenant(store.tenantId);
+    await seedPublishedReview(store.tenantId, store.reviewId);
+    await seedProgram(store.tenantId, {
+      rewardType: "fixed_amount_off",
+      rewardValue: 10_000,
+      minOrderCents,
+    });
+    await insertLegacyReservation(store);
   }
 
   const reservation = async (tenantId: string, reviewId: string) =>
@@ -176,6 +210,15 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
       )
     ).rows[0];
 
+  const checkValidated = async () =>
+    (
+      await pool.query<{ validated: boolean }>(
+        `select convalidated as validated from pg_constraint
+         where conrelid = 'public.incentive_issuance'::regclass
+           and conname = 'incentive_issuance_min_order_cents_check'`,
+      )
+    ).rows[0]?.validated;
+
   beforeAll(async () => {
     const admin = new pg.Client({ connectionString: adminUrl });
     await admin.connect();
@@ -190,11 +233,15 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
     expect(historical.at(-1)).toBe("0077_incentive_minor_unit_scale.sql");
 
     // Stage 2: pending reservations 0077-era code wrote, with no minimum of their own.
-    await seed0077(matching, { rewardValue: 10_000, minOrderCents: 20_000 });
-    await seed0077(diverged, { rewardValue: 500, minOrderCents: null });
+    await seed0077(unchanged, 20_000);
+    await seed0077(minimumDropped, null);
 
-    // Stage 3: the upgrade and the grant script a deploy runs after migrating.
-    expect(await applyMigrations(pool, (file) => file >= UPGRADE)).toEqual([UPGRADE]);
+    // Stage 3: 0078 alone, then 0079, each in its own transaction, then the grant script a deploy
+    // runs after migrating.
+    expect(await applyMigrations(pool, (file) => file === UPGRADE)).toEqual([UPGRADE]);
+    validatedAfter0078 = await checkValidated();
+    expect(await applyMigrations(pool, (file) => file === VALIDATE)).toEqual([VALIDATE]);
+    validatedAfter0079 = await checkValidated();
     app = await reviewsAppPool(pool);
   }, 300_000);
 
@@ -207,22 +254,23 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
     await admin.end();
   });
 
-  it("records the minimum only where the program still holds the reservation's reward", async () => {
-    expect(await reservation(matching.tenantId, matching.reviewId)).toEqual({
-      state: "pending",
-      coupon: matching.couponCode,
-      minimum: 20_000,
-      snapshotted: true,
-    });
-    expect(await reservation(diverged.tenantId, diverged.reviewId)).toEqual({
-      state: "pending",
-      coupon: diverged.couponCode,
-      minimum: null,
-      snapshotted: false,
-    });
+  it("adds the minimum order check NOT VALID in 0078 and validates it in 0079", () => {
+    expect(validatedAfter0078).toBe(false);
+    expect(validatedAfter0079).toBe(true);
   });
 
-  it("marks every reservation written from here on as recording its minimum", async () => {
+  it("guesses no minimum for any pending reservation made before 0078", async () => {
+    for (const store of [unchanged, minimumDropped]) {
+      expect(await reservation(store.tenantId, store.reviewId)).toEqual({
+        state: "pending",
+        coupon: store.couponCode,
+        minimum: null,
+        snapshotted: false,
+      });
+    }
+  });
+
+  it("keeps false as the permanent default, so a row written without the columns records nothing", async () => {
     const { rows } = await pool.query(
       `select column_name as column, column_default as fallback, is_nullable as nullable
        from information_schema.columns
@@ -232,45 +280,83 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
     );
     expect(rows).toEqual([
       { column: "min_order_cents", fallback: null, nullable: "YES" },
-      { column: "min_order_snapshotted", fallback: "true", nullable: "NO" },
+      { column: "min_order_snapshotted", fallback: "false", nullable: "NO" },
     ]);
   });
 
-  it("retries the matching reservation with its $200 minimum after the program changes", async () => {
+  it.each([
+    ["the program is unchanged", unchanged],
+    ["only the minimum dropped from $200 to none", minimumDropped],
+  ])("creates no coupon from a pre-0078 reservation when %s", async (_label, store) => {
     const shop = recordingProvider();
     const service = createIncentiveService({ pool: app!, clock, couponProvider: shop.provider });
-    await service.upsertProgram(matching.tenantId, usdProgram(500, null), lead);
-
-    expect(await service.issueForReview(matching.tenantId, matching.reviewId)).toMatchObject({
-      issued: true,
-      issuance: { couponCode: matching.couponCode, rewardValue: 10_000 },
-    });
-    expect(shop.calls).toEqual([
-      expect.objectContaining({
-        code: matching.couponCode,
-        rewardType: "fixed_amount_off",
-        rewardValue: 10_000,
-        currencyCode: "USD",
-        minOrderCents: 20_000,
-      }),
-    ]);
-  });
-
-  it("creates no coupon from a reservation whose original minimum is unknown", async () => {
-    const shop = recordingProvider();
-    const service = createIncentiveService({ pool: app!, clock, couponProvider: shop.provider });
-    await expect(
-      service.issueForReview(diverged.tenantId, diverged.reviewId),
-    ).rejects.toMatchObject({
+    await expect(service.issueForReview(store.tenantId, store.reviewId)).rejects.toMatchObject({
       code: "command_conflict",
       detail: { reason: "reservation_terms_incomplete" },
     });
     expect(shop.calls).toEqual([]);
-    expect(await reservation(diverged.tenantId, diverged.reviewId)).toMatchObject({
+    expect(await reservation(store.tenantId, store.reviewId)).toMatchObject({
       state: "pending",
       snapshotted: false,
     });
   });
+
+  it("creates no coupon from a legacy-style insert written after 0079", async () => {
+    const store = { tenantId: randomUUID(), reviewId: randomUUID(), couponCode: "" };
+    await seed0077(store, 20_000);
+    expect(await reservation(store.tenantId, store.reviewId)).toMatchObject({
+      minimum: null,
+      snapshotted: false,
+    });
+    const shop = recordingProvider();
+    const service = createIncentiveService({ pool: app!, clock, couponProvider: shop.provider });
+    await expect(service.issueForReview(store.tenantId, store.reviewId)).rejects.toMatchObject({
+      code: "command_conflict",
+      detail: { reason: "reservation_terms_incomplete" },
+    });
+    expect(shop.calls).toEqual([]);
+  });
+
+  it.each([
+    ["100% off", { rewardType: "percentage_off", rewardValue: 100, currencyCode: null }],
+    [
+      "USD 1,000.01 off",
+      { rewardType: "fixed_amount_off", rewardValue: 100_001, currencyCode: "USD" },
+    ],
+  ] as const)(
+    "quarantines a pending reservation of %s saved under an older cap",
+    async (_label, reward) => {
+      const tenantId = randomUUID();
+      const reviewId = randomUUID();
+      await seedTenant(tenantId);
+      await seedPublishedReview(tenantId, reviewId);
+      await seedProgram(tenantId, { ...reward, minOrderCents: null });
+      await pool.query(
+        `insert into incentive_issuance
+           (tenant_id, review_id, reward_type, reward_value, currency_code, coupon_code, provider,
+            state, issued_at, expires_at, amount_unit_scale, min_order_cents, min_order_snapshotted)
+         values ($1, $2, $3, $4, $5, 'THANKS-OVERCAP', 'shopify', 'pending', $6, $7,
+                 'iso4217_minor', null, true)`,
+        [
+          tenantId,
+          reviewId,
+          reward.rewardType,
+          reward.rewardValue,
+          reward.currencyCode,
+          new Date(Date.now() - 3_600_000),
+          new Date(Date.now() + 30 * DAY),
+        ],
+      );
+      const shop = recordingProvider();
+      const service = createIncentiveService({ pool: app!, clock, couponProvider: shop.provider });
+      await expect(service.issueForReview(tenantId, reviewId)).rejects.toMatchObject({
+        code: "command_conflict",
+        detail: { reason: "legacy_reward_cap_reconciliation_required" },
+      });
+      expect(shop.calls).toEqual([]);
+      expect(await reservation(tenantId, reviewId)).toMatchObject({ state: "pending" });
+    },
+  );
 
   it("retries a failed $100 coupon with its own $200 minimum after the program drops to $5 with none", async () => {
     const tenantId = randomUUID();
@@ -305,6 +391,7 @@ describe("populated 0077 database upgrading through 0078 (reservation minimum or
       currencyCode: "USD",
       minOrderCents: 20_000,
     });
+    expect(formatMinorUnitAmount(retry.rewardValue, retry.currencyCode)).toBe("100.00");
     expect(formatMinorUnitAmount(retry.minOrderCents!, retry.currencyCode)).toBe("200.00");
   });
 });

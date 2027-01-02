@@ -6,6 +6,7 @@ import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createMemoryCouponProvider } from "../../src/service/incentives.ts";
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
 import { createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
@@ -61,6 +62,8 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
     w = await createWorld();
     deps = composeReviewsApp(w.pool, config, w.clock, {
       billingProvider: createMemoryBillingProvider(),
+      // Enabling a coupon program needs a provider that can create its coupons.
+      couponProvider: createMemoryCouponProvider(),
       resolveShopSession: async () => ({
         graphqlEndpoint: "https://rbac-shop.myshopify.com/admin/api/{version}/graphql.json",
         accessToken: "shpat_rbac_fixture",

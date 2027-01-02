@@ -547,6 +547,11 @@
               "minLength": 8,
               "maxLength": 240,
               "description": "Vetted FTC 16 CFR 465 catalog disclosure matching the configured reward facts (INCENTIVE_DISCLOSURE_PRESETS)."
+            },
+            "amount_unit_scale": {
+              "type": "string",
+              "enum": ["legacy_hundredths", "iso4217_minor"],
+              "description": "The unit reward_value and min_order_cents are in. An export states legacy_hundredths only for a fixed_amount_off saved in hundredths before 0077 in a currency whose minor unit is not hundredths; such a program issues nothing until a person confirms its amounts. Omitted means iso4217_minor."
             }
           },
           "allOf": [

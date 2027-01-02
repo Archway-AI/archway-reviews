@@ -19,7 +19,7 @@ import {
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
 import type { IncentiveDisclosureFacts } from "../domain/incentive-disclosure.ts";
-import { isProgramOfferable } from "../domain/incentives.ts";
+import { isProgramOfferable, type CanOfferProgram } from "../domain/incentives.ts";
 import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -49,6 +49,8 @@ export interface EmailTemplatesHandlerDeps {
   readonly sender: Pick<UnifiedSenderService, "send"> & { readonly defaultSenderDomain?: string };
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly getEntitlements?: GetEntitlements;
+  /** Whether the coupon provider can create the offered coupon; a preview shows no other offer. */
+  readonly canOfferProgram?: CanOfferProgram;
   readonly sharedRateLimit?: SharedRateLimit;
   readonly publicBaseUrl?: string;
   /**
@@ -184,7 +186,10 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       const program = await withTenantTransaction(deps.pool, tenantId, (db) =>
         getProgram(db, tenantId),
       );
-      if (isProgramOfferable(program)) {
+      if (
+        isProgramOfferable(program) &&
+        (!deps.canOfferProgram || (await deps.canOfferProgram(tenantId, program)))
+      ) {
         incentiveDisclosure = program.disclosureText;
         incentiveRewardType = program.rewardType;
         incentiveFacts = {

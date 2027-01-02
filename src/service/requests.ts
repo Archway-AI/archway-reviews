@@ -656,6 +656,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   const billing: InvitationBilling = {
     ...(getEntitlements ? { getEntitlements } : {}),
     ...(deps.getEntitlementsInTx ? { getEntitlementsInTx: deps.getEntitlementsInTx } : {}),
+    ...(deps.canOfferProgram ? { canOfferProgram: deps.canOfferProgram } : {}),
   };
   const sms = registerSmsRequestWorkflow({
     billing,
@@ -1124,7 +1125,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const nowSec = Math.floor(now.getTime() / 1000);
         const offered =
           isProgramOfferable(program) &&
-          allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+          allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons") &&
+          (!deps.canOfferProgram || (await deps.canOfferProgram(tenantId, program)))
             ? program
             : null;
         const offer = offered ? invitationOffer(offered) : null;

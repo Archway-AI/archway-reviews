@@ -33,6 +33,7 @@ const R5_MIGRATION = "0075_oss_r5_hardening.sql";
 const R6_LIFECYCLE_MIGRATION = "0076_oss_r6_lifecycle_hardening.sql";
 const R39_INCENTIVE_SCALE_MIGRATION = "0077_incentive_minor_unit_scale.sql";
 const R40_ISSUANCE_MIN_ORDER_MIGRATION = "0078_incentive_issuance_min_order.sql";
+const R41_VALIDATE_MIN_ORDER_MIGRATION = "0079_validate_incentive_issuance_min_order.sql";
 const REDACTION_TRIGGER_FUNCTION = "reviews_tenant_redacted_clear_sync_state()";
 const SELF_SCOPERS = [
   "read_checkout_cro_bundle(uuid, text, text[])",
@@ -183,7 +184,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       "1e67f31e36d83a2641a732b983f9f36335fa5ac5f5ffa1a339c3c7587eaec55f",
     );
     expect(applied).toEqual(files);
-    expect(applied).toHaveLength(79);
+    expect(applied).toHaveLength(80);
     const numbers = new Set(applied.map((file) => file.slice(0, 4)));
     for (let n = 1; n <= 73; n++) expect(numbers).toContain(String(n).padStart(4, "0"));
     expect(applied).toContain("0051_collection_command.sql");
@@ -198,7 +199,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     expect(applied).toContain("0064_order_reward_consumed.sql");
     expect(applied).toContain("0065_review_erased_order_reward.sql");
     expect(applied).toContain("0067_shop_intake_recent.sql");
-    expect(applied.slice(-11)).toEqual([
+    expect(applied.slice(-12)).toEqual([
       "0068_rls_tenant_helper_and_comments.sql",
       R0_MIGRATION,
       R6_MIGRATION,
@@ -210,6 +211,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
       R6_LIFECYCLE_MIGRATION,
       R39_INCENTIVE_SCALE_MIGRATION,
       R40_ISSUANCE_MIN_ORDER_MIGRATION,
+      R41_VALIDATE_MIN_ORDER_MIGRATION,
     ]);
     expect(
       (
@@ -334,6 +336,7 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
         R6_LIFECYCLE_MIGRATION,
         R39_INCENTIVE_SCALE_MIGRATION,
         R40_ISSUANCE_MIN_ORDER_MIGRATION,
+        R41_VALIDATE_MIN_ORDER_MIGRATION,
       ];
       await expectMigrationStage(upgrade, remaining);
       const finalLedger = await ledger();

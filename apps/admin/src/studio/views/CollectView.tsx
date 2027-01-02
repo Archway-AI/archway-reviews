@@ -2046,7 +2046,7 @@ function IncentiveEditor(props: {
               />
               {save.error ? (
                 <p role="alert" className="text-sm text-ds-danger">
-                  {describeError(save.error).title}
+                  {incentiveSaveError(save.error)}
                 </p>
               ) : null}
             </DialogContent>
@@ -2055,6 +2055,21 @@ function IncentiveEditor(props: {
       ) : null}
     </SectionCard>
   );
+}
+
+/** A program refused because no coupon could be made from it names why: no field is wrong. */
+function incentiveSaveError(error: unknown): string {
+  const detail =
+    error instanceof ReviewsAdminApiError && typeof error.detail === "object" && error.detail
+      ? (error.detail as { reason?: unknown; shopCurrency?: unknown })
+      : {};
+  if (detail.reason === "discount_currency_mismatch")
+    return typeof detail.shopCurrency === "string"
+      ? `An amount off must be in your shop's currency, ${detail.shopCurrency}.`
+      : "An amount off must be in your shop's currency.";
+  if (detail.reason === "coupon_provider_unavailable")
+    return "This store can't create discount codes yet. Offer loyalty points, or connect a store that can.";
+  return describeError(error).title;
 }
 
 const STATE_LABELS: Readonly<Record<AdminIncentiveIssuance["state"], string>> = {

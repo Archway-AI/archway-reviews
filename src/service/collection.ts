@@ -30,6 +30,7 @@ import {
 import {
   invitationOffer,
   isProgramOfferable,
+  type CanOfferProgram,
   type IncentiveProgram,
   type InvitationOffer,
 } from "../domain/incentives.ts";
@@ -82,14 +83,16 @@ import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 
-function offeredProgram(
+async function offeredProgram(
   program: IncentiveProgram | null,
   entitlements: TenantEntitlements | undefined,
   promised: InvitationOffer | null | undefined,
+  canOfferProgram: CanOfferProgram | undefined,
 ) {
   if (!isProgramOfferable(program) || !allowsCapability(entitlements, "incentiveCoupons"))
     return null;
   if (promised !== undefined && promised?.ref !== invitationOffer(program).ref) return null;
+  if (canOfferProgram && !(await canOfferProgram(program.tenantId, program))) return null;
   return program;
 }
 
@@ -174,6 +177,8 @@ export interface CollectionServiceDeps {
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   /** Resolves paid capabilities for the current offer and video uploads. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** Whether the coupon provider can create the offered coupon. */
+  readonly canOfferProgram?: CanOfferProgram;
   readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
   /** With `publicBaseUrl`, on-site reviewers who give an email get a link that can verify them. */
   readonly sender?: Pick<SenderPort, "send">;
@@ -899,7 +904,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           else productsByQuestion.set(attributeKey, [productId]);
         }
       }
-      const incentive = offeredProgram(program, entitlements, claims.offer);
+      const incentive = await offeredProgram(
+        program,
+        entitlements,
+        claims.offer,
+        deps.canOfferProgram,
+      );
       const ref = incentive ? invitationOffer(incentive).ref : null;
       const items = order.items.map((item: OrderLineItemMeta) => {
         const existing = reviewed.get(item.productId);
@@ -1118,7 +1128,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         created = false;
       };
 
-      const offer = offeredProgram(context.program, entitlements, claims.offer);
+      const offer = await offeredProgram(
+        context.program,
+        entitlements,
+        claims.offer,
+        deps.canOfferProgram,
+      );
       if (context.existing) {
         await reviseExisting(context.existing.id, context.existing.variantId);
       } else {

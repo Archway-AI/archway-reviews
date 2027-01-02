@@ -449,7 +449,11 @@ describe("Shopify single-use discounts", () => {
         rewardType: "fixed_amount_off",
         currencyCode: "USD",
       }),
-    ).rejects.toThrow("currency must match");
+    ).rejects.toMatchObject({
+      name: "CouponPreDispatchError",
+      code: "invalid_command",
+      detail: { reason: "discount_currency_mismatch", shopCurrency: "CAD", currencyCode: "USD" },
+    });
   });
 
   it("rejects invalid shop domains and fails closed on rejected or incomplete responses", async () => {

@@ -362,9 +362,22 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
     ]);
   });
 
-  it("issues the USD reservation as the same $5.00 coupon with its $25.00 minimum", async () => {
+  // 0078 guesses no minimum for a reservation made before it, so the USD one, whose amounts read
+  // the same in minor units, still waits for a person before any coupon is made.
+  it("creates no coupon from the pre-0078 USD reservation, whose minimum was never recorded", async () => {
     const shop = shopify("USD");
-    const result = await shop.service.issueForReview(usd.tenantId, usd.reviewId);
+    await expect(shop.service.issueForReview(usd.tenantId, usd.reviewId)).rejects.toMatchObject({
+      code: "command_conflict",
+      detail: { reason: "reservation_terms_incomplete" },
+    });
+    expect(shop.requests()).toBe(0);
+  });
+
+  it("issues a new USD reservation from the upgraded program as $5.00 off with its $25.00 minimum", async () => {
+    const reviewId = randomUUID();
+    await seedPublishedReview(usd.tenantId, reviewId);
+    const shop = shopify("USD");
+    const result = await shop.service.issueForReview(usd.tenantId, reviewId);
     expect(result).toMatchObject({ issued: true, alreadyIssued: false });
     expect(shop.discounts).toHaveLength(1);
     expect(shop.discounts[0]).toMatchObject({
