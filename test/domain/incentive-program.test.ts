@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { currencyMinorUnits } from "../../src/domain/attribution.ts";
+import { decimalToMinorUnits } from "../../src/service/order-webhook-payload.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
@@ -772,5 +774,53 @@ describe("rewards saved under older, higher caps (R38 P2-04)", () => {
       },
     };
     expect(validateReviewsConfigV1(asked).valid).toBe(false);
+  });
+
+  it("uses one authoritative ISO-4217 minor-unit scale across order parsing, attribution, disclosures, and coupon formatting for all supported currencies (R41-P1-01)", () => {
+    const divergentInIntl = [
+      "AFN",
+      "ALL",
+      "COP",
+      "HUF",
+      "IDR",
+      "IQD",
+      "IRR",
+      "KPW",
+      "LAK",
+      "LBP",
+      "MGA",
+      "MMK",
+      "PKR",
+      "SLL",
+      "SOS",
+      "SYP",
+      "YER",
+    ] as const;
+    for (const code of Intl.supportedValuesOf("currency")) {
+      const digits = currencyMinorUnitDigits(code);
+      expect(minorUnitDigits(code), code).toBe(digits);
+      expect(currencyMinorUnits(code), code).toBe(digits);
+      const parsedTen = decimalToMinorUnits("10", code);
+      expect(parsedTen, code).toBe(10 * 10 ** digits);
+      expect(parseMinorUnitAmount("10", code), code).toBe(parsedTen);
+      expect(formatMinorUnitAmount(parsedTen!, code), code).toBe(
+        digits === 0 ? "10" : `10.${"0".repeat(digits)}`,
+      );
+      expect(fromMinorUnits(parsedTen!, code), code).toBe(10);
+      expect(toMinorUnits(10, code), code).toBe(parsedTen);
+      const summary = rewardSummary("fixed_amount_off", parsedTen!, code);
+      expect(summary, code).toContain(digits === 0 ? "10" : `10.${"0".repeat(digits)}`);
+      const disclosure = conciseAmountOff(code, parsedTen!);
+      expect(disclosure, code).toContain(digits === 0 ? "10" : `10.${"0".repeat(digits)}`);
+    }
+    expect(currencyMinorUnitDigits("IQD")).toBe(3);
+    expect(formatMinorUnitAmount(10_000, "IQD")).toBe("10.000");
+    expect(currencyMinorUnitDigits("HUF")).toBe(2);
+    expect(formatMinorUnitAmount(1_000, "HUF")).toBe("10.00");
+    expect(currencyMinorUnitDigits("COP")).toBe(2);
+    expect(formatMinorUnitAmount(1_000, "COP")).toBe("10.00");
+    for (const code of divergentInIntl) {
+      expect(decimalToMinorUnits("10", code), code).toBe(parseMinorUnitAmount("10", code));
+    }
   });
 });

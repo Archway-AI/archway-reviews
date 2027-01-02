@@ -157,9 +157,13 @@ export function parseMinorUnitAmount(
 /** An amount in the currency's minor units (cents, yen, fils), formatted in its major unit. */
 function money(minorUnits: number, currencyCode: string | null): string {
   if (currencyCode && currencies.has(currencyCode)) {
-    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
-      fromMinorUnits(minorUnits, currencyCode),
-    );
+    const digits = currencyMinorUnitDigits(currencyCode);
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currencyCode,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }).format(fromMinorUnits(minorUnits, currencyCode));
   }
   return formatMinorUnitAmount(minorUnits, currencyCode);
 }

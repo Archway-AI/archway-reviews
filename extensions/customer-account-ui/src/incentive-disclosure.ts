@@ -48,35 +48,99 @@ export function isIncentiveDisclosurePresetId(
   return typeof value === "string" && Object.hasOwn(INCENTIVE_DISCLOSURE_PRESETS, value);
 }
 
-const minorUnitDigitsCache = new Map<string, number>();
+/**
+ * Authoritative ISO 4217 Table A.1 minor-unit exponents for the entire repository (order parsing,
+ * attribution, Shopify Flow, Studio formatting, incentive disclosures, and Shopify coupon GraphQL).
+ * `Intl.NumberFormat` display defaults differ for 17 currencies (e.g., HUF, COP, IQD) and must not
+ * be used to determine minor-unit scale.
+ */
+const ISO_4217_ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BIF",
+  "CLP",
+  "DJF",
+  "GNF",
+  "ISK",
+  "JPY",
+  "KMF",
+  "KRW",
+  "PYG",
+  "RWF",
+  "UGX",
+  "UYI",
+  "VND",
+  "VUV",
+  "XAF",
+  "XOF",
+  "XPF",
+]);
+const ISO_4217_THREE_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
+  "BHD",
+  "IQD",
+  "JOD",
+  "KWD",
+  "LYD",
+  "OMR",
+  "TND",
+]);
+const ISO_4217_FOUR_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set(["CLF", "UYW"]);
+
+let knownCurrencyCodes: ReadonlySet<string> | null = null;
+
+function isKnownCurrencyCode(upperCode: string): boolean {
+  if (!knownCurrencyCodes) {
+    const supported =
+      typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function"
+        ? Intl.supportedValuesOf("currency")
+        : [];
+    knownCurrencyCodes = new Set([
+      ...supported,
+      ...ISO_4217_ZERO_DECIMAL_CURRENCIES,
+      ...ISO_4217_THREE_DECIMAL_CURRENCIES,
+      ...ISO_4217_FOUR_DECIMAL_CURRENCIES,
+    ]);
+  }
+  return knownCurrencyCodes.has(upperCode);
+}
 
 /**
- * Decimal places in one major unit of `currencyCode` (JPY 0, USD 2, KWD 3), so an amount stored in
- * minor units divides by `10 ** digits`. Throws a RangeError for a code the runtime does not know.
+ * ISO 4217 minor-unit digits of `currencyCode`: 0, 3, or 4 for listed codes, 2 for every other
+ * code (including unknown codes, for forgiving display/parsing paths).
  */
-export function currencyMinorUnitDigits(currencyCode: string): number {
-  let digits = minorUnitDigitsCache.get(currencyCode);
-  if (digits === undefined) {
-    digits =
-      new Intl.NumberFormat("en-US", {
-        style: "currency",
-        currency: currencyCode,
-      }).resolvedOptions().maximumFractionDigits ?? 2;
-    minorUnitDigitsCache.set(currencyCode, digits);
+export function iso4217MinorUnitDigits(currencyCode: string): 0 | 2 | 3 | 4 {
+  const upper = currencyCode.toUpperCase();
+  if (ISO_4217_ZERO_DECIMAL_CURRENCIES.has(upper)) return 0;
+  if (ISO_4217_THREE_DECIMAL_CURRENCIES.has(upper)) return 3;
+  if (ISO_4217_FOUR_DECIMAL_CURRENCIES.has(upper)) return 4;
+  return 2;
+}
+
+/**
+ * ISO 4217 decimal places in one major unit of `currencyCode` (JPY 0, USD/HUF/COP 2, KWD/IQD 3,
+ * CLF 4), so an amount stored in minor units divides by `10 ** digits`. Throws a RangeError for a
+ * code that is not a known ISO 4217 currency.
+ */
+export function currencyMinorUnitDigits(currencyCode: string): 0 | 2 | 3 | 4 {
+  const upper = currencyCode.trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(upper) || !isKnownCurrencyCode(upper)) {
+    throw new RangeError(`Unsupported currency code: ${currencyCode}`);
   }
-  return digits;
+  return iso4217MinorUnitDigits(upper);
 }
 
 function positiveInteger(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/** "$5.00", "¥500", "KWD 5.000"; null for a currency code the runtime does not know. */
+/** "$5.00", "¥500", "KWD 5.000", "IQD 10.000"; null for a currency code the runtime does not know. */
 function formatIncentiveMoney(minorUnits: number, currencyCode: string): string | null {
   try {
-    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
-      minorUnits / 10 ** currencyMinorUnitDigits(currencyCode),
-    );
+    const digits = currencyMinorUnitDigits(currencyCode);
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: currencyCode,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }).format(minorUnits / 10 ** digits);
   } catch {
     return null;
   }

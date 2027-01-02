@@ -5,6 +5,7 @@
  */
 import { createHmac, randomUUID } from "node:crypto";
 import { ReviewError } from "./errors.ts";
+import { iso4217MinorUnitDigits } from "./incentive-disclosure.ts";
 import { isRecord } from "./policy.ts";
 import { canonicalUuid, isUuid } from "./uuid.ts";
 
@@ -242,40 +243,9 @@ export function buildReviewEngagementEvent(input: {
   };
 }
 
-const ZERO_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
-  "BIF",
-  "CLP",
-  "DJF",
-  "GNF",
-  "ISK",
-  "JPY",
-  "KMF",
-  "KRW",
-  "PYG",
-  "RWF",
-  "UGX",
-  "UYI",
-  "VND",
-  "VUV",
-  "XAF",
-  "XOF",
-  "XPF",
-]);
-const THREE_DECIMAL_CURRENCIES: ReadonlySet<string> = new Set([
-  "BHD",
-  "IQD",
-  "JOD",
-  "KWD",
-  "LYD",
-  "OMR",
-  "TND",
-]);
-
-/** ISO 4217 minor-unit digits of `code`: 0 or 3 for the listed codes, 2 for every other code. */
-export function currencyMinorUnits(code: string): 0 | 2 | 3 {
-  const upper = code.toUpperCase();
-  if (ZERO_DECIMAL_CURRENCIES.has(upper)) return 0;
-  return THREE_DECIMAL_CURRENCIES.has(upper) ? 3 : 2;
+/** ISO 4217 minor-unit digits of `code` from the single authoritative domain table. */
+export function currencyMinorUnits(code: string): 0 | 2 | 3 | 4 {
+  return iso4217MinorUnitDigits(code);
 }
 
 /**
