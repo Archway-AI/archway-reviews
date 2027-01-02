@@ -24,6 +24,8 @@ import {
   Search,
   Sun,
   Star,
+  Check,
+  Mail,
   Package,
   MessageCircle,
   Reply,
@@ -51,6 +53,7 @@ import {
   addressStoreId,
   extractJwtStoreId,
   isOtherStore,
+  needsStoreChoice,
   planSilentSignIn,
   safeLocalStorage,
   safeGetItem,
@@ -86,6 +89,7 @@ import { ReviewsFrame } from "./ReviewsFrame.tsx";
 import type { StudioSession } from "./session.ts";
 import {
   type ManualSetupStep,
+  moderationCommandLabel,
   applyConfirmation,
   type ConfirmationState,
   syncConfirmations,
@@ -233,14 +237,14 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
     const actions: Command[] = [
       {
         id: "act:queue",
-        icon: <Star size={16} />,
+        icon: <Check size={16} />,
         label: "Moderate pending reviews",
         group: "Actions",
         run: () => navigate("reviews", { tab: "queue" }),
       },
       {
         id: "act:request",
-        icon: <Star size={16} />,
+        icon: <Mail size={16} />,
         label: "Request reviews",
         group: "Actions",
         run: () => navigate("collect"),
@@ -722,6 +726,9 @@ function StudioFrame(props: {
   const { client, navigate } = useStudio();
   const search = useCallback(
     async (query: string, signal: AbortSignal) => {
+      // Keep the store-wide count out of query matching, especially for numeric searches.
+      const resultLabel = (command: Command) =>
+        command.id === "act:queue" ? moderationCommandLabel(command.label, setup) : command.label;
       const needle = query.trim().toLowerCase();
       const matches = commands.filter((c) =>
         needle ? c.label.toLowerCase().includes(needle) : c.group === "Actions",
@@ -735,7 +742,7 @@ function StudioFrame(props: {
           matches.push(...commands.filter((c) => c.group === "Actions" && !matches.includes(c)));
         return matches.map((c, index) => ({
           id: c.id,
-          label: c.label,
+          label: resultLabel(c),
           group: c.group === "Actions" ? "Do" : c.group,
           icon: c.icon ?? <Search size={16} />,
           detail: c.detail,
@@ -749,13 +756,13 @@ function StudioFrame(props: {
       }
       return matches.map((c) => ({
         id: c.id,
-        label: c.label,
+        label: resultLabel(c),
         group: "Do",
         icon: c.icon,
         onSelect: c.run,
       }));
     },
-    [client, navigate, commands],
+    [client, navigate, commands, setup],
   );
   const View = props.views[location.route];
   const openCommands = useCallback(() => setCommandsOpen(true), []);
@@ -873,7 +880,7 @@ function AuthScreen(props: {
   readonly centered?: boolean;
   readonly title: string;
   readonly children: ReactNode;
-  readonly gate: "sign-in" | "unauthenticated";
+  readonly gate: "sign-in" | "unauthenticated" | "choose-store";
 }) {
   return (
     <main className="grid min-h-dvh place-items-center bg-ds-background p-5 text-ds-foreground">
@@ -974,7 +981,18 @@ export function SignInScreen(props: {
     return () => window.removeEventListener("pageshow", onPageShow);
   }, [autoRedirecting]);
 
-  if (autoRedirecting || pending) {
+  // Automatic entry needs no action. Keep the previous store and sign-in controls off screen.
+  if (autoRedirecting) {
+    return (
+      <main className="grid min-h-dvh place-items-center bg-ds-background p-5">
+        <p role="status" data-sign-in-redirecting="" className="text-sm text-ds-muted">
+          Opening Reviews…
+        </p>
+      </main>
+    );
+  }
+
+  if (pending) {
     return (
       <AuthScreen title="Opening Archway Console" gate="sign-in">
         <p
@@ -1110,6 +1128,23 @@ export function StudioApp(props: StudioAppProps) {
     gate === "studio" && props.auth?.oidc
       ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
       : null;
+  if (
+    gate === "studio" &&
+    props.auth?.oidc?.resource &&
+    typeof window !== "undefined" &&
+    needsStoreChoice(window.location.search)
+  ) {
+    return (
+      <AuthScreen centered title="Choose a store" gate="choose-store">
+        <p className="text-sm text-ds-muted">
+          This link doesn’t specify a store. Choose one in Console to open its reviews.
+        </p>
+        <a className="font-medium underline" href={new URL("/stores", props.auth.oidc.issuer).href}>
+          Choose a store in Console
+        </a>
+      </AuthScreen>
+    );
+  }
   const requestedStoreId = addressStoreId();
   // Until Console has answered for the named store nothing of the other one shows, or a person
   // works in the wrong store.

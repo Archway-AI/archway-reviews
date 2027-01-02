@@ -286,6 +286,11 @@ export function isOtherStore(
   return granted !== null || Boolean(oidc?.resource);
 }
 
+/** An organization alone cannot identify a Reviews store. Never fill it from a previous visit. */
+export function needsStoreChoice(search: string): boolean {
+  return new URLSearchParams(search).has("org_id") && !storeIdParam(search);
+}
+
 /** The store that the address of this page names. */
 export function addressStoreId(): string | null {
   return typeof window === "undefined" ? null : storeIdParam(window.location.search);

@@ -282,7 +282,11 @@ describe("Wave 15 silent Console OIDC passthrough & anti-loop cooldown", () => {
     const container = mount(<SignInScreen auth={auth} />);
     await settle();
     expect(assign).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("[data-sign-in-redirecting]")).not.toBeNull();
+    expect(container.querySelector("[data-sign-in-redirecting]")?.textContent).toBe(
+      "Opening Reviews…",
+    );
+    expect(container.querySelector("button, form, [data-auth-screen]")).toBeNull();
+    expect(container.textContent).not.toContain("Use your Console account");
     expect(storage.getItem(LAUNCH_GUARD_KEY)).not.toBeNull();
 
     // Second mount within 60s cooldown renders calm non-looping fallback without redirecting again.
