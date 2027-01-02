@@ -112,9 +112,11 @@ Publish in this order. Each step depends on the one before it.
 
 1. [ ] **Push the export.** Push `main` to the new repository while it is still private. Set the
        `FORBIDDEN_BRAND_PATTERNS` repository variable. Record the URL of the passing `verify` run.
-2. [ ] **Publish `@archwayai/reviews-widgets` to npm.** The package folder already ships
-       `README.md`, `LICENSE`, `NOTICE`, `types/` and `dist/`. Run these commands from
-       `packages/reviews-widgets` and check the file list that `npm pack --dry-run` prints.
+2. [ ] **Publish `@archwayai/reviews-widgets` to npm.** In a clean Git checkout the package
+       folder tracks `README.md`, `LICENSE`, `NOTICE`, `types/` and its source files, but not
+       `dist/`. The `prepack` script in `packages/reviews-widgets/package.json` builds `dist/`
+       during `npm pack` and `npm publish`. Run these commands from `packages/reviews-widgets`
+       and check the file list that `npm pack --dry-run` prints.
 
    ```sh
    pnpm build --check

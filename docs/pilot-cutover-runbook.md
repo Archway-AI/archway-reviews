@@ -438,11 +438,23 @@ serves traffic. It grants the sequence to `reviews_app` when the role exists, an
 `REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks `usage` on the sequence. A
 previous-release process can still save a summary, but it does not order its saves.
 
-### Rehearse the current candidate through 0076
+### Rehearse the current candidate through 0080
 
 Use an isolated database on the PostgreSQL major version you run, with the intended starting
-ledger. The current checkout includes 0047 through 0076 beyond the historical procedure below. Do not mix the migration
-runner from one revision with the grants or processes from another.
+ledger. The current checkout holds 81 numbered migrations, `0001` through `0080`, counting both
+`0020` files. It includes `0047` through `0080` beyond the historical procedure below. Two pairs
+are staged: `0077` with `0080`, and `0078` with `0079`. The first file of each pair adds its check
+`NOT VALID`. The second file runs `VALIDATE CONSTRAINT` in its own transaction, so writes continue
+during the scan. Do not mix the migration runner from one revision with the grants or processes
+from another.
+
+`main` ends at `0070`. A production or staging database upgraded from `main` applies `0071`
+through `0080` forward with no checksum mismatch. A disposable release-candidate sandbox that ran
+an earlier draft commit of PR #130 can hold a migration file whose contents changed before merge.
+The runner stops on that file with `MigrationChecksumError`. Rebuild such a sandbox from a clean
+database, or restore its `0070` backup and run the current checkout forward. Do not edit
+`schema_migrations` or its `sha256` values to let the runner pass. The ledger must record the
+files that actually ran.
 
 1. Verify a restorable backup and compare the migration ledger with the checkout. Pause imports,
    checkout experiment writers, erasure workers, question and moderation writes, publication, offers and delivery. Reconcile
@@ -451,7 +463,7 @@ runner from one revision with the grants or processes from another.
 2. Follow the [answer inventory and rollback rules](notes/collection-and-queue-upgrade.md#rollout-and-rollback)
    and the [private reply upgrade procedure](notes/yotpo-overlap.md#upgrade-and-recovery). Preserve
    evidence for previously rejected exports and unknown historical permissions.
-3. Use the authorized migration owner to run the existing runner in order through 0076.
+3. Use the authorized migration owner to run the existing runner in order through 0080.
    Apply the matching [application grants](../scripts/grant-app-role.sql) only after the final
    migration. Check the restricted runtime role, including the reply and collection commands
    and private reply permissions. Follow the [checkout upgrade](notes/checkout-measurement.md). Verify readiness and both public read paths before resuming.
