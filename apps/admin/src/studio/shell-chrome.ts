@@ -15,7 +15,7 @@ const TENANT_PLACEHOLDER_RE = /^Tenant\s+[0-9a-f]{6,}$/i;
 const LEGACY_PLACEHOLDER_OPERATOR = "store operator";
 
 export const SHADOW_MODE_DESCRIPTION =
-  "Shadow mode is active. Outbound buyer emails and storefront mutations are fenced.";
+  "Before testing, confirm with your admin that customer emails and storefront changes are blocked.";
 
 export interface ActiveStoreDisplay {
   readonly name: string;
@@ -112,7 +112,8 @@ export function findMatchedConsoleStore(
     const exact = consoleFrame.stores.find(
       (store) => store.id.trim().toLowerCase() === normalizedId,
     );
-    if (exact) return exact;
+    // A lone visible store can belong to a different selection.
+    return exact ?? null;
   }
   const reviewsApp = consoleFrame.apps.find((app) => app.slug === "reviews");
   if (reviewsApp && reviewsApp.storeIds.length === 1) {
@@ -156,7 +157,11 @@ export function resolveActiveStoreDisplay(input: {
     return { name: input.tenant.store.name.trim(), host: defaultHost };
   }
 
-  if (typeof input.consoleFrame === "object" && input.consoleFrame !== null) {
+  if (
+    !input.tokenStoreId &&
+    typeof input.consoleFrame === "object" &&
+    input.consoleFrame !== null
+  ) {
     const orgName = input.consoleFrame.org.name.trim();
     if (isFriendlyStoreName(orgName)) {
       return { name: orgName, host: defaultHost };

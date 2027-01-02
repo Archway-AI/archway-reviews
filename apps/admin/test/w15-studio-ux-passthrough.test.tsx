@@ -276,13 +276,127 @@ describe("Wave 15 silent Console OIDC passthrough & anti-loop cooldown", () => {
     expect(storage.getItem(SIGNED_OUT_KEY)).toBeNull();
   });
 
+  it("offers manual sign-in again when Back restores the opening screen", async () => {
+    const auth = createStudioAuth(BETTER_AUTH_OIDC, makeAuthEnv({ search: "?signed_out=1" }).env);
+    const signIn = vi.fn(async () => "redirected" as const);
+    const container = mount(<SignInScreen auth={{ ...auth, signIn }} />);
+    const button = () => container.querySelector<HTMLButtonElement>("[data-sign-in]");
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => {});
+
+    act(() => button()!.click());
+    await settle();
+    act(() => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+    });
+    expect(button()).toBeNull();
+    expect(container.querySelector("button")?.disabled).toBe(true);
+    expect(container.querySelector("h1")?.textContent).toBe("You're signed out");
+    expect(container.textContent).toContain("Opening Archway Console");
+    act(() => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    });
+    expect(signIn).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    reload.mockRestore();
+    expect(button()?.disabled).toBe(false);
+    act(() => button()!.click());
+    await settle();
+    expect(signIn).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores focus after a failed manual start and keeps the retry status mounted", async () => {
+    const auth = createStudioAuth(BETTER_AUTH_OIDC, makeAuthEnv({ search: "?signed_out=1" }).env);
+    const signIn = vi
+      .fn(async () => "redirected" as const)
+      .mockRejectedValueOnce(new Error("offline"));
+    const container = mount(<SignInScreen auth={{ ...auth, signIn }} />);
+    act(() => container.querySelector("button")!.click());
+    await settle();
+    const retry = container.querySelector("button")!;
+    expect(document.activeElement).toBe(retry);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "could not be started",
+    );
+    const status = container.querySelector('[role="status"]');
+    act(() => retry.click());
+    await settle();
+    expect(status?.textContent).toContain("Opening Archway Console");
+    expect(container.querySelector('[role="status"]')).toBe(status);
+    expect(container.querySelector('[role="alert"]')?.getAttribute("aria-hidden")).toBe("true");
+    expect(signIn).toHaveBeenCalledTimes(2);
+    act(() => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    });
+    expect(container.querySelector("[data-sign-in-start-error]")).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector("button"));
+  });
+
+  it("explains an unavailable manual start and keeps the store link usable", async () => {
+    const auth = createStudioAuth(BETTER_AUTH_OIDC, makeAuthEnv({}).env);
+    const signIn = vi.fn(async () => "unavailable" as const);
+    const container = mount(
+      <SignInScreen
+        auth={{ ...auth, signIn }}
+        failed
+        storesUrl="/stores"
+        errorMessage="Choose a different store."
+      />,
+    );
+    act(() => container.querySelector("button")!.click());
+    await settle();
+    expect(container.querySelector("[data-sign-in-start-error]")?.textContent).toContain(
+      "unavailable",
+    );
+    expect(container.querySelector("[data-sign-in-error]")?.textContent).toBe(
+      "Choose a different store.",
+    );
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/stores");
+    expect(document.activeElement).toBe(container.querySelector("button"));
+  });
+
+  it("keeps the store guidance available when a manual attempt is interrupted", async () => {
+    const auth = createStudioAuth(BETTER_AUTH_OIDC, makeAuthEnv({}).env);
+    const signIn = vi.fn(async () => "redirected" as const);
+    const container = mount(
+      <SignInScreen
+        auth={{ ...auth, signIn }}
+        failed
+        storesUrl="/stores"
+        errorMessage="Choose a different store."
+      />,
+    );
+    const button = container.querySelector("button")!;
+    act(() => button.click());
+    await settle();
+    expect(button.disabled).toBe(true);
+    expect(container.querySelector("a")?.hasAttribute("href")).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Choose a different store.",
+    );
+    expect(container.querySelector('[role="status"]')?.closest("button")).toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      "Opening Archway Console",
+    );
+    act(() => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    });
+    expect(button.disabled).toBe(false);
+    expect(document.activeElement).toBe(button);
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/stores");
+    expect(signIn).toHaveBeenCalledTimes(1);
+  });
+
   it("auto-starts PKCE sign-in in browser SignInScreen and stops on cooldown or ?signed_out=1", async () => {
     const { env, assign, storage } = makeAuthEnv({ search: `?store_id=${STORE_A}` });
     const auth = createStudioAuth(BETTER_AUTH_OIDC, env);
     const container = mount(<SignInScreen auth={auth} />);
     await settle();
     expect(assign).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("[data-sign-in-redirecting]")).not.toBeNull();
+    expect(container.querySelector("[data-sign-in-redirecting]")?.textContent).toBe(
+      "Opening Reviews…",
+    );
+    expect(container.querySelector("button, form, [data-auth-screen]")).toBeNull();
+    expect(container.textContent).not.toContain("Use your Console account");
     expect(storage.getItem(LAUNCH_GUARD_KEY)).not.toBeNull();
 
     // Second mount within 60s cooldown renders calm non-looping fallback without redirecting again.
@@ -411,6 +525,27 @@ describe("Wave 15 unified shell chrome (initials, friendly store name, title, Sh
         tokenStoreId: null,
       }),
     ).toEqual({ name: "fieldwork-goods.myshopify.com", host: "shopify" });
+  });
+
+  it("never borrows the only other store's name, host or shadow flag", () => {
+    const other = {
+      ...FRAME_ANSWER,
+      apps: [{ ...FRAME_ANSWER.apps[0], storeIds: [STORE_B] }],
+      stores: [{ id: STORE_B, name: "Other shop", host: "archway" as const, shadow: true }],
+    };
+    const tenant = {
+      state: "verified" as const,
+      tenantId: "t-1",
+      store: { name: "Current shop", domain: "", timezone: "UTC" },
+    };
+    expect(
+      resolveActiveStoreDisplay({ consoleFrame: other, tenant, tokenStoreId: STORE_A }),
+    ).toEqual({ name: "Current shop", host: "shopify" });
+    expect(isShadowModeActive({ consoleFrame: other, storeId: STORE_A })).toBe(false);
+    expect(isShadowModeActive({ consoleFrame: other, storeId: STORE_B })).toBe(true);
+    expect(
+      isShadowModeActive({ consoleFrame: other, storeId: STORE_A, sessionShadowMode: true }),
+    ).toBe(true);
   });
 
   it("detects shadow mode from Console frame shadow flags", () => {

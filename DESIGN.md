@@ -10,9 +10,12 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
 - Inside Shopify admin or another host it draws no Archway frame. Inside Shopify, "All apps" in the header goes back to the Archway app's first page.
 - The setup list has only steps the merchant can finish. "Schedule review requests" is left out where the deployment has no mail provider.
+- Show “Opening Reviews…” until Studio is ready. If a Console link names only an organization, ask the operator to choose a store in Console before showing any reviews.
 - Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
+- While the account changes, hide the previous Console menu. A link or session naming a store must match that store before the header can use its Console name, host or Shadow flag.
+- The Reviews name and the current app in the app picker lead to the same Overview as the sidebar. They keep the app's base path and any valid store in the address, including when opening a new tab. Other apps keep the links Console provides.
 - Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
-- Reviews opens a table of decided reviews with optional cards in Filter. Waiting hides ratings. Questions and Samples have menu entries, and settings has a separate menu. Search uses the existing review and product search methods and the latest 50 questions. Results stay in memory.
+- Reviews opens a table of decided reviews with optional cards in Filter. Waiting hides ratings. Questions and Samples have menu entries, and settings has a separate menu. Shared search starts with actions. Enter 1–120 characters for up to five matches each in decided reviews, products and the latest 50 questions by text or author. The shared frame shows these limits even with no matches. Outside that range it only checks commands. Results stay in memory.
 - Standalone Studio uses the tenant store name for its single organization. The session supplies no separate organization name. Console supplies the organization and app names when available. Settings that require a plan keep their approval step.
 - Overview shows unfinished setup as one row under Needs you. The full checklist lives in Setup.
 - Dates use the store time zone. The review panel adds the time and keeps reply and moderation actions in its footer. The list beside it keeps four columns at 460 px and above.
@@ -28,7 +31,7 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - [Reviews parity and release criteria](docs/reviews-parity.md) compares the candidate with merchant workflows and records what still needs proof.
 - On Overview, stores with published reviews or shadow mode collapse the `Finish setup` card into a single-line active summary strip with an expandable `View setup` toggle.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
-- Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
+- Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve. The Product reviews preview can show sample reviews or an empty example on all three layouts. A single status describes the empty list and names the storefront controls it leaves out. Switching examples leaves the draft alone and never reads or changes published reviews.
 - On product pages shoppers can [filter reviews by variant and buyer answers](docs/storefront-filters.md). Show a variant picker when the store supplies choices. Keep the selected answers visible and removable. Clearing filters keeps the sort order. Ratings at the top always describe the full product.
 - The request schedule includes a local sample-order preview with product exclusions, marketing consent, opt-out and cancellation scenarios. The published review drawer can compare product width mentions in the latest two 28-day periods on demand. Show the denominator, opposing evidence, and sparse-data fallback.
 - Requests has an Email template tab. It edits the request email, previews it in a sandboxed frame at desktop and mobile widths, and sends a test email.
@@ -64,6 +67,6 @@ Questions opens on Waiting. When the queue is empty, See all questions clears th
 
 Drag a checkout block within its placement or focus the handle and use the up and down arrow keys. Edit opens the panel. Move up and Move down sit beside Show at checkout.
 
-A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes, Send reply emails privately, and Post and email does both.
+A reply with an invalid buyer address marks that field and keeps sending disabled. Post reply publishes. Send email is private. Post and email does both. The drawer footer repeats the selected email destination beside the action. When delivery is unconfirmed, it points to the available status check and distinguishes a matching reply from changed text or address without showing the address. A changed or unrecognized attempt warns that two emails could go out. Choosing private email does not hide an earlier public reply.
 
 For questions limited to purchased variants, Product ID and Variant IDs stay visible with their validation errors. The reward card explains a pending or failed review check beside Issue reward. Team reply templates explain an existing draft before the first template. The checkout setup warning shows how to allow another origin.

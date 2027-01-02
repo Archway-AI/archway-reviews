@@ -95,6 +95,83 @@ async function openComposer(recipient: string, ...answers: Answer[]) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 describe("sending a reply again", () => {
+  it("describes the private destination and uncertain retry beside Send email", async () => {
+    const view = await composer(inDoubt);
+    const footer = document.createElement("div");
+    view.rerender(<ReplyComposer item={view.item} footer={footer} />);
+    const send = () => byText<HTMLButtonElement>(footer, "button", "Send email");
+    const note = () => footer.querySelector("p");
+    expect(note()?.textContent).toBe("Private email only.");
+    expect(send().getAttribute("aria-describedby")).toBe(note()?.id);
+    click(send());
+    await settle();
+
+    expect(send().disabled).toBe(false);
+    expect(note()?.textContent).toContain("Private email selected. Delivery unconfirmed.");
+    expect(note()?.textContent).not.toContain("You could send two emails.");
+    expect(send().getAttribute("aria-describedby")).toBe(note()?.id);
+    expect(note()?.textContent).toContain("retries the same reply");
+    expect(note()?.textContent).toContain("Refresh email status");
+    expect(byText(view.container, "button", "Refresh email status")).toBeTruthy();
+    view.write("A different message.");
+    expect(note()?.textContent).toContain("The text changed.");
+    expect(note()?.textContent).toContain("You could send two emails.");
+    expect(note()?.textContent).not.toContain("retries the same reply");
+    view.writeTo("other@example.com");
+    expect(note()?.textContent).toContain("The text and address changed.");
+    expect(note()?.textContent).toContain("You could send two emails.");
+    view.write("Sorry.");
+    expect(note()?.textContent).toContain("The address changed.");
+    expect(note()?.textContent).toContain("You could send two emails.");
+    expect(note()?.textContent).not.toContain("other@example.com");
+    view.writeTo("sam@example.com");
+    expect(note()?.textContent).toContain("retries the same reply");
+    expect(view.posted).toHaveLength(1);
+    view.rerender(<ReplyComposer item={view.other} footer={footer} />);
+    expect(footer.textContent).not.toContain("Delivery unconfirmed.");
+    expect(footer.textContent).not.toContain("Refresh email status");
+    expect(footer.textContent).not.toContain("retries the same reply");
+  });
+
+  it("distinguishes a private selection from an earlier unconfirmed public post", async () => {
+    const view = await composer(inDoubt);
+    const footer = document.createElement("div");
+    view.rerender(<ReplyComposer item={view.item} footer={footer} />);
+    view.toggleSite();
+    click(byText(footer, "button", "Post and email"));
+    await settle();
+
+    view.toggleSite();
+    const send = byText<HTMLButtonElement>(footer, "button", "Send email");
+    const note = footer.querySelector("p");
+    expect(send.getAttribute("aria-describedby")).toBe(note?.id);
+    expect(note?.textContent).toContain("Private email selected.");
+    expect(note?.textContent).toContain("Private email does not hide earlier public replies.");
+    expect(note?.textContent).toContain("retries the same reply");
+    expect(note?.textContent).not.toContain("You could send two emails.");
+    expect(view.posted).toHaveLength(1);
+    expect(view.posted[0]).toMatchObject({ shownOnSite: true, emailed: true });
+  });
+
+  it("never infers an unchanged retry from a delivery flag alone", async () => {
+    const view = await composer();
+    const footer = document.createElement("div");
+    const item = { ...view.item, unconfirmedEmail: true };
+    view.rerender(<ReplyComposer item={item} footer={footer} />);
+    expect(footer.textContent).toContain("An earlier email may have arrived.");
+    expect(footer.textContent).toContain("You could send two emails.");
+    expect(footer.textContent).not.toContain("retries the same reply");
+    view.toggleSite();
+    expect(footer.textContent).toContain("Public post and email.");
+    expect(footer.textContent).not.toContain("Private email only.");
+    expect(footer.textContent).not.toContain("Private email does not hide");
+    view.rerender(<ReplyComposer item={view.item} footer={footer} />);
+    expect(footer.textContent).toContain("Public post and email.");
+    expect(footer.textContent).not.toContain("Delivery unconfirmed.");
+    expect(footer.textContent).not.toContain("Refresh email status");
+    expect(view.posted).toHaveLength(0);
+  });
+
   it("leaves an empty buyer address unmarked before typing and after sending", async () => {
     const view = await openComposer("", sent);
     const expectEmpty = () => {

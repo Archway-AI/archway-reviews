@@ -55,6 +55,23 @@ it("clears bulk selection when a search hides the selected reviews", async () =>
   expect(container.textContent).not.toContain("Publish selected (1)");
 });
 
+it("explains the embedded search limit if normalization exceeds the input cap", async () => {
+  vi.useFakeTimers();
+  const client = createSampleReviewsAdminClient();
+  const questions = vi.spyOn(client, "listQaQueue");
+  view = mount(<CommandDialog open onOpenChange={() => {}} commands={[]} />, { client });
+  const input = document.querySelector<HTMLInputElement>('[aria-label="Search Reviews"]')!;
+  expect(input.maxLength).toBe(120);
+  // Lowercasing a dotted capital I produces two code units.
+  setValue(input, "İ".repeat(61));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(document.body.textContent).toContain("Search text is too long. Try a shorter term.");
+  expect(document.body.textContent).not.toContain("Searching…");
+  expect(questions).not.toHaveBeenCalled();
+});
+
 it("searches one recent question page across multiple terms", async () => {
   vi.useFakeTimers();
   const client = createSampleReviewsAdminClient();

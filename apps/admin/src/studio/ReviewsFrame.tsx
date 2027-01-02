@@ -4,7 +4,9 @@ import {
   type FrameAction,
   type FrameIconName,
   type FrameNavItem,
+  type GroupedSearch,
 } from "@archwayai/ui/frame";
+import { followFrameAddress, isSameTabClick, useLeaveDraft } from "./DraftGuard.tsx";
 import { ReviewAccessContext } from "./views/reviews/ReviewAccessGate.tsx";
 import { type ComponentProps, type ReactNode, useState } from "react";
 import { addressStoreId } from "./auth.ts";
@@ -40,13 +42,21 @@ function FrameLink({
 }: ComponentProps<"a"> & { readonly href: string }) {
   const { navigate, session } = useStudio();
   const handle = useLinkHandler(navigate);
+  const leave = useLeaveDraft();
+  const absolute = /^https?:\/\//i.test(href);
 
   return (
     <a
       {...rest}
       href={href}
+      data-reviews-address={absolute ? "" : undefined}
       onClick={(event) => {
         onClick?.(event);
+        if (!isSameTabClick(event.nativeEvent, event.currentTarget)) return;
+        if (absolute) {
+          followFrameAddress(event.nativeEvent, event.currentTarget, leave);
+          return;
+        }
         if (!href.startsWith("/")) return;
         const url = new URL(href, window.location.origin);
         const to = resolveStudioLocation(url.pathname, url.search, "", session.basePath ?? "");
@@ -71,7 +81,7 @@ export function ReviewsFrame(props: {
     onChange: (value: "light" | "dark" | "auto") => void;
   };
   readonly email: string | undefined;
-  readonly search: import("@archwayai/ui/frame").AppSearch["onSearchApp"];
+  readonly search: GroupedSearch;
   readonly accountItems: readonly FrameAction[];
   readonly children: ReactNode;
 }) {
@@ -100,6 +110,17 @@ export function ReviewsFrame(props: {
     typeof props.console === "object"
       ? props.console.apps.find((entry) => entry.slug === "reviews")
       : undefined;
+  // The app picker reads its own URL even when the header has an explicit home.
+  const overview = href("overview");
+  const frame =
+    typeof props.console === "string"
+      ? props.console
+      : {
+          ...props.console,
+          apps: props.console.apps.map((app) =>
+            app.slug === "reviews" ? { ...app, url: overview } : app,
+          ),
+        };
   const questions: FrameNavItem = {
     id: "qa",
     label: "Questions",
@@ -143,8 +164,8 @@ export function ReviewsFrame(props: {
     <AppFrame
       appSlug="reviews"
       appName={currentApp?.name ?? "Reviews"}
-      console={props.console}
-      appHome={currentApp?.url ?? href("overview")}
+      console={frame}
+      appHome={overview}
       {...(props.console === "none" ? { organizationName: tenant.store.name } : {})}
       nav={
         denied
@@ -175,7 +196,7 @@ export function ReviewsFrame(props: {
         ? { back: { label: props.focusBackLabel, href: href(location.route, location.tab) } }
         : {})}
       store={{ kind: "fixed", name: props.storeName ?? tenant.store.name, host: props.host }}
-      search={{ label: "Search Reviews", shortcut: "⌘K", onSearchApp: props.search }}
+      search={props.search}
       account={{
         theme: props.theme,
         ...(props.email ? { email: props.email } : {}),

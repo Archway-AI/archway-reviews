@@ -219,10 +219,15 @@ describe("Analytics", () => {
     }
   });
 
-  it("says in shadow mode that requests are held back", () => {
+  it("distinguishes recorded requests from delivery in shadow mode", () => {
     const requests = { sent: 4, reviewed: 1, previousSent: 2 };
-    expect(render({ requests }, true)).toContain("Shadow mode holds requests back");
-    expect(render({ requests })).not.toContain("Shadow mode");
+    const html = render({ requests }, true);
+    expect(html).toContain("Requests marked sent");
+    expect(html).toContain("This count does not confirm delivery.");
+    expect(render({ requests })).not.toContain("This count does not confirm delivery.");
+    expect(render({ requests: { sent: 0, reviewed: 0, previousSent: 0 } }, true)).toContain(
+      "No requests marked sent",
+    );
   });
 
   it("names weeks and months in UTC", () => {

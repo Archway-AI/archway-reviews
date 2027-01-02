@@ -3,6 +3,7 @@ import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StudioAuth } from "../src/studio/auth.ts";
+import { useConsoleFrame } from "../src/studio/console-frame.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { STUDIO_ROUTE_IDS } from "../src/studio/routes.ts";
 import { parseStudioSession, type StudioSession } from "../src/studio/session.ts";
@@ -109,6 +110,36 @@ async function openAccount(container: HTMLElement) {
 }
 
 describe("Reviews in the shared menu", () => {
+  it("hides the last organization immediately while the next frame loads", async () => {
+    let respond!: (result: Response) => void;
+    const pending = new Promise<Response>((resolve) => (respond = resolve));
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ frame: FRAME_ANSWER })))
+      .mockReturnValueOnce(pending);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    cleanup = () => act(() => root.unmount());
+    function Header({ person }: { person: string }) {
+      const frame = useConsoleFrame({ consoleUrl: CONSOLE_URL, token: person, fetchImpl: request });
+      return <span>{typeof frame === "object" ? frame.org.name : frame}</span>;
+    }
+
+    await act(async () => root.render(<Header person="first" />));
+    expect(container.textContent).toBe("Fieldwork Group");
+    await act(async () => root.render(<Header person="second" />));
+    expect(container.textContent).toBe("loading");
+    await act(async () => {
+      const frame = {
+        ...FRAME_ANSWER,
+        org: { ...FRAME_ANSWER.org, id: "other", name: "New team" },
+      };
+      respond(new Response(JSON.stringify({ frame })));
+    });
+    expect(container.textContent).toBe("New team");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the same pages, addresses and current page, and asks with the person's token", async () => {
     const { container, frameCalls } = await open(answer);
     expect(container.querySelector("[data-rail]")).toBeNull();
@@ -196,6 +227,39 @@ describe("Reviews in the shared menu", () => {
     expect(mounts).toBe(1);
   });
 
+  it("keeps the mounted Overview address and store when Console returns a bare app URL", async () => {
+    const store = "6f2c3b1a-1111-4222-8333-944455556666";
+    const home = `/studio?store_id=${store}`;
+    const previous = window.location.href;
+    window.history.replaceState(null, "", `/studio/reviews?store_id=${store}&tab=published`);
+    try {
+      let respond!: (response: Response) => void;
+      const { container } = await open(
+        () => new Promise<Response>((resolve) => (respond = resolve)),
+        live({ basePath: "/studio" }),
+        { ...signedIn(), getStoreId: () => store },
+      );
+      const checkHome = () => {
+        expect(hrefs(container, '[data-part="apps"] a')).toContain(home);
+        expect(hrefs(container, ".aui-frame__menu a")).toContain(home);
+      };
+      checkHome();
+      const frame = {
+        ...FRAME_ANSWER,
+        stores: [{ ...FRAME_ANSWER.stores[0], id: store }],
+        apps: [{ ...FRAME_ANSWER.apps[0], name: "Store reviews", storeIds: [store] }],
+      };
+      await act(async () => respond(new Response(JSON.stringify({ frame }))));
+      await settle();
+      expect(container.querySelector('[data-part="apps"] a')?.textContent).toContain(
+        "Store reviews",
+      );
+      checkHome();
+    } finally {
+      window.history.replaceState(null, "", previous);
+    }
+  });
+
   it("names each page once and leaves its padding to the frame", async () => {
     const { container } = await open(answer);
     expect([...container.querySelectorAll("h1")].map((h1) => h1.textContent)).toEqual(["Reviews"]);
@@ -236,12 +300,28 @@ describe("Reviews in the shared menu", () => {
   });
 
   it.each([
+    ["in its own window", live({ shadowMode: true })],
+    ["in another product", live({ embedded: true, shadowMode: true })],
+    ["in Shopify", live({ embedded: true, shopifyEmbedded: true, shadowMode: true })],
+  ])("shows one Shadow warning and no Live store badge %s", async (_name, session) => {
+    const { container } = await open(answer, session);
+    expect(container.querySelector('[data-workspace-mode="live"]')).toBeNull();
+    expect(container.querySelectorAll("[data-shadow-badge]")).toHaveLength(1);
+    expect(container.querySelector("[data-shadow-banner]")?.textContent).toContain(
+      "Before testing, confirm with your admin that customer emails and storefront changes are blocked.",
+    );
+  });
+
+  it.each([
     ["inside another product's frame", live({ embedded: true })],
     ["inside Shopify", live({ embedded: true, shopifyEmbedded: true })],
   ])("leaves the menu to the host %s", async (_name, session) => {
     const { container, frameCalls } = await open(answer, session);
     expect(frameCalls()).toHaveLength(0);
     expect(container.querySelector(".aui-frame")).toBeNull();
+    expect(container.querySelector('[data-workspace-mode="live"]')).toBeNull();
+    expect(container.textContent).not.toContain("Live store");
+    expect(container.querySelector("[data-shadow-banner]")).toBeNull();
     expect(container.querySelector("[data-stub-view]")).not.toBeNull();
   });
 

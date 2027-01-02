@@ -8,7 +8,7 @@ import { setupProgress } from "../setup.ts";
 import { Empty, Page, PageHeader, ResourceView, useStoreTime } from "../ui.tsx";
 import { AttributionCard } from "./AttributionCard.tsx";
 import { changeText, stars } from "./analytics/words.ts";
-import { analyticsKey, REQUESTS_HELD_BACK } from "./analytics/words.ts";
+import { analyticsKey, SHADOW_REQUEST_NOTE } from "./analytics/words.ts";
 import { DecidedList } from "./reviews/DecidedList.tsx";
 
 type Open = (route: StudioRouteId, options?: NavigateOptions) => void;
@@ -169,6 +169,7 @@ export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus 
 
   const analytics = useResource(analyticsKey("30d"), async () => client.getAnalytics("30d"));
   const data = analytics.status === "ready" ? analytics.data : null;
+  const noRequests = shadowMode ? "No requests marked sent in this period" : "None sent";
   const missing = analytics.status === "loading" ? "Loading…" : "Not available yet";
   return (
     <MetricStrip
@@ -196,13 +197,13 @@ export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus 
             : undefined,
         },
         {
-          label: "Requests sent, 30 days",
+          label: shadowMode ? "Requests marked sent, 30 days" : "Requests sent, 30 days",
           value: data ? formatCount(data.requests.sent) : missing,
           caption: data
             ? data.requests.sent === 0
-              ? "None sent"
+              ? noRequests
               : shadowMode
-                ? REQUESTS_HELD_BACK
+                ? SHADOW_REQUEST_NOTE
                 : `${formatCount(data.requests.reviewed)} led to a review`
             : undefined,
         },

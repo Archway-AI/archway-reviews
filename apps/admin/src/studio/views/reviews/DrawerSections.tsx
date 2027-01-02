@@ -12,7 +12,7 @@ import {
   DialogDescription,
 } from "@archwayai/ui";
 import { Badge, Button, Checkbox, SelectField } from "@archwayai/ui";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
@@ -534,6 +534,15 @@ interface OpenReply {
   readonly to: string | null;
 }
 
+function changedEmailWarning(attempts: readonly OpenReply[], text: string, to: string | null) {
+  const last = attempts.findLast((attempt) => attempt.to !== null);
+  if (!last || !text || !to) return "An earlier email may have arrived.";
+  if (last.to !== to) {
+    return last.text === text ? "The address changed." : "The text and address changed.";
+  }
+  return "The text changed.";
+}
+
 type AiReview = "manual" | "stale" | { readonly source: ReplySource; readonly checked: boolean };
 
 function refusedReplySource(error: unknown): boolean {
@@ -814,10 +823,18 @@ export function ReplyComposer(props: {
   const emailInDoubt =
     props.item.unconfirmedEmail ||
     (checkDelivery && openHere.some((attempt) => attempt.to !== null));
+  const emailNoteId = useId();
+  const showEmailNote = !!props.footer && emailed;
+  const warnBeforeEmail = emailInDoubt || mayEmailTwice;
+  const privacyNote =
+    emailed && !shownOnSite && warnBeforeEmail
+      ? "Private email does not hide earlier public replies."
+      : null;
   const submit = (
     <>
       <Button
         size="sm"
+        aria-describedby={showEmailNote ? emailNoteId : undefined}
         variant={canSend && !draft.pending && !emailInDoubt ? "primary" : "secondary"}
         disabled={!canSend || send.disabled || draft.pending}
         onClick={() => void send.run()}
@@ -1096,6 +1113,7 @@ export function ReplyComposer(props: {
           : emailed
             ? "Private email to the buyer only"
             : "Choose where to send this reply"}
+        {!props.footer && privacyNote && `. ${privacyNote}`}
       </p>
       {contentErrorCopy(send.error)?.map((line) => (
         <p key={line} role="alert" className="text-sm text-ds-danger">
@@ -1126,11 +1144,29 @@ export function ReplyComposer(props: {
       {props.footer
         ? createPortal(
             <>
-              {emailInDoubt && emailed && (
-                <p className="basis-full text-[13px] leading-[18px] text-ds-warning">
-                  {same
-                    ? "Check delivery first. Trying again unchanged retries the same reply."
-                    : "Check delivery first. A new email may reach the buyer twice."}
+              {showEmailNote && (
+                <p
+                  id={emailNoteId}
+                  className={`basis-full text-[13px] leading-[18px] ${warnBeforeEmail ? "text-ds-warning" : "text-ds-muted"}`}
+                >
+                  <strong>
+                    {shownOnSite
+                      ? "Public post and email."
+                      : privacyNote
+                        ? "Private email selected."
+                        : "Private email only."}
+                  </strong>
+                  {warnBeforeEmail && (
+                    <>
+                      {" "}
+                      Delivery unconfirmed.{" "}
+                      {same
+                        ? "Sending again retries the same reply."
+                        : `${changedEmailWarning(openHere, text, to)} You could send two emails.`}{" "}
+                      {privacyNote && `${privacyNote} `}
+                      {emailInDoubt ? "Use Refresh email status above." : "Check delivery first."}
+                    </>
+                  )}
                 </p>
               )}
               {submit}

@@ -19,7 +19,7 @@ import {
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
 import {
   analyticsKey,
-  REQUESTS_HELD_BACK,
+  SHADOW_REQUEST_NOTE,
   averageText,
   changeText,
   percent,
@@ -237,7 +237,7 @@ export function AnalyticsCards(props: {
   const { data, shadowMode } = props;
   const { received, published, requests, range } = data;
   const inPeriod = range === "all" ? "" : " in this period";
-  const noneSent = `No requests sent${range === "all" ? " yet" : inPeriod}`;
+  const noneSent = `No requests ${shadowMode ? "marked sent" : "sent"}${range === "all" ? " yet" : inPeriod}`;
   return (
     <>
       <MetricStrip
@@ -257,13 +257,13 @@ export function AnalyticsCards(props: {
             caption: range === "all" ? "Published only" : "Published only · " + averageText(data),
           },
           {
-            label: "Requests sent",
+            label: shadowMode ? "Requests marked sent" : "Requests sent",
             value: requests.sent.toLocaleString("en-US"),
             caption:
               requests.sent === 0
                 ? noneSent
                 : shadowMode
-                  ? REQUESTS_HELD_BACK
+                  ? SHADOW_REQUEST_NOTE
                   : changeText(range, requests.sent, requests.previousSent),
           },
           {
@@ -400,7 +400,7 @@ export function AnalyticsView() {
               items={[
                 "Reviews received",
                 "Average rating",
-                "Requests sent",
+                shadowMode ? "Requests marked sent" : "Requests sent",
                 "Requests that led to a review",
               ].map((label) => ({
                 label,
