@@ -3,9 +3,9 @@
   "mcpServers": {
     "archway-reviews": {
       "transport": "stdio",
-      "command": "archway-reviews",
-      "args": ["mcp"],
-      "description": "Admin auth: REVIEWS_ADMIN_TOKEN (Bearer) wins when set. Otherwise standalone HMAC signs each request with REVIEWS_TENANT_ID and REVIEWS_ADMIN_HMAC_SECRET; pack audits refuse secret-named env keys, so the host must pass that secret through its own environment.",
+      "command": "node",
+      "args": ["src/cli/reviews-cli-main.ts", "mcp"],
+      "description": "Run from the repository root (node src/cli/reviews-cli-main.ts mcp, the same as pnpm cli mcp or the archway-reviews bin). With REVIEWS_URL it lists and forwards the tools that server enables; without it, it serves the 4 offline config tools. Admin auth: REVIEWS_ADMIN_TOKEN (Bearer) wins when set. Otherwise standalone HMAC signs each request with REVIEWS_TENANT_ID and REVIEWS_ADMIN_HMAC_SECRET as an agent (actor mcp-agent), so person-only tools stay refused; acting as a person needs REVIEWS_ADMIN_ACTOR_KIND=person and REVIEWS_ADMIN_ROLE=lead or moderator. Pack audits refuse secret-named env keys, so the host must pass the HMAC secret through its own environment.",
       "env": {
         "REVIEWS_URL": "${REVIEWS_URL}",
         "REVIEWS_ADMIN_TOKEN": "${REVIEWS_ADMIN_TOKEN}",
