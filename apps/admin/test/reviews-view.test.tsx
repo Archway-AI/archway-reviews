@@ -268,6 +268,8 @@ function runtime(tab: string): StudioRuntime {
     operator: { name: "Alex Doe", initials: "AD" },
     publicKey: null,
     publicApiUrl: null,
+    widgetApiUrl: null,
+    playgroundUrl: null,
     oidc: null,
     checkoutAllowedOrigins: ["https://reviews.your-store.com"],
     customerAccountAllowedOrigins: ["https://reviews.your-store.com"],

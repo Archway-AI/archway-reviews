@@ -37,6 +37,7 @@ import {
 } from "./local-auth.ts";
 import { LEGACY_ROUTE_ALIASES, STUDIO_ROUTES } from "./routes.ts";
 import {
+  browserReachableUrl,
   CONNECTED_STORE_NAME,
   DEFAULT_OIDC_SCOPES,
   DEFAULT_OPERATOR_NAME,
@@ -44,6 +45,7 @@ import {
   isShopifyHostParam,
   isShopifyShopDomain,
   isTimeZone,
+  loopbackUrl,
   parseBasePath,
   parseOidcConfig,
   parseOriginList,
@@ -58,6 +60,10 @@ import {
 } from "./session.ts";
 
 export type StudioEnv = Readonly<Record<string, string | undefined>>;
+
+const SAMPLE_PUBLIC_API_URL = "https://reviews.fieldworkgoods.example.com";
+/** Where `pnpm demo:playground` serves (`examples/playground/serve.mjs`). */
+const LOCAL_PLAYGROUND_URL = "http://localhost:4430/";
 
 export interface ReviewsStudioHandlerOptions {
   readonly env?: StudioEnv;
@@ -406,6 +412,12 @@ export function buildStudioSession(
     frame.kind === "shopify" ? "none" : localAuthFor(env) ? "local" : oidc ? "console" : "none";
   const publicApiUrl = safeHttpsUrl(env.REVIEWS_PUBLIC_API_URL);
   const publicApiOrigin = publicApiUrl ? new URL(publicApiUrl).origin : null;
+  // Compose points REVIEWS_API_URL at the private `http://api:3000`, which no shopper can reach, so
+  // only a loopback REVIEWS_API_URL stands in for an unset or unreachable REVIEWS_PUBLIC_API_URL.
+  const widgetApiUrl =
+    browserReachableUrl(env.REVIEWS_PUBLIC_API_URL) ??
+    loopbackUrl(env.REVIEWS_API_URL) ??
+    (live ? null : SAMPLE_PUBLIC_API_URL);
   const operatorName = env.REVIEWS_OPERATOR_NAME?.trim() || DEFAULT_OPERATOR_NAME;
   return parseStudioSession({
     storeName: store.name,
@@ -422,7 +434,11 @@ export function buildStudioSession(
     basePath: parseBasePath(basePath),
     operator: { name: operatorName, initials: initialsOf(operatorName) },
     publicKey: env.REVIEWS_PUBLIC_KEY ?? (live ? null : "pk_sample_fieldwork"),
-    publicApiUrl: publicApiUrl ?? (live ? null : "https://reviews.fieldworkgoods.example.com"),
+    publicApiUrl: publicApiUrl ?? (live ? null : SAMPLE_PUBLIC_API_URL),
+    widgetApiUrl,
+    playgroundUrl:
+      browserReachableUrl(env.STUDIO_PLAYGROUND_URL) ??
+      (widgetApiUrl && loopbackUrl(widgetApiUrl) ? LOCAL_PLAYGROUND_URL : null),
     oidc: oidc
       ? {
           issuer: oidc.issuer,

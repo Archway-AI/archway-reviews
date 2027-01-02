@@ -88,6 +88,13 @@ export interface StudioSession {
   readonly publicKey: string | null;
   /** Public origin of the Reviews API for storefront, checkout, and customer-account snippets. */
   readonly publicApiUrl: string | null;
+  /**
+   * The Reviews API address a shopper's browser calls from the widget snippets: HTTPS, or plain
+   * HTTP on a loopback host for a local stack. Never a private hostname such as `http://api:3000`.
+   */
+  readonly widgetApiUrl: string | null;
+  /** The storefront widget playground, when this browser can reach one. */
+  readonly playgroundUrl: string | null;
   /** Console sign-in for standalone live Studio, or null when an edge gateway authenticates. */
   readonly oidc: StudioOidcConfig | null;
   /**
@@ -147,6 +154,22 @@ export function safeHttpsUrl(value: unknown): string | null {
   const url = URL.parse(value);
   if (!url || url.protocol !== "https:" || url.username || url.password || url.hash) return null;
   return url.href;
+}
+
+const LOOPBACK_HOSTS: readonly string[] = ["localhost", "127.0.0.1", "[::1]"];
+
+/** An HTTP or HTTPS URL on this computer (`localhost`, `127.0.0.1` or `[::1]`), or null. */
+export function loopbackUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048 || /[\s\\\p{Cc}]/u.test(value)) return null;
+  const url = URL.parse(value);
+  if (!url || !["http:", "https:"].includes(url.protocol) || !LOOPBACK_HOSTS.includes(url.hostname))
+    return null;
+  return url.username || url.password || url.hash ? null : url.href;
+}
+
+/** An address any browser can reach: public HTTPS, or a loopback URL on a local stack. */
+export function browserReachableUrl(value: unknown): string | null {
+  return safeHttpsUrl(value) ?? loopbackUrl(value);
 }
 
 /** An OIDC issuer: HTTPS, or plain HTTP on localhost for tests. No credentials, query or fragment. */
@@ -341,6 +364,8 @@ export function parseStudioSession(raw: unknown): StudioSession {
     operator: { name: operatorName, initials: initialsOf(operatorName) },
     publicKey: plainText(record.publicKey, 128),
     publicApiUrl: safeHttpsUrl(record.publicApiUrl),
+    widgetApiUrl: browserReachableUrl(record.widgetApiUrl),
+    playgroundUrl: browserReachableUrl(record.playgroundUrl),
     oidc: mode === "live" && !shopifyEmbedded ? parseOidcConfig(record.oidc) : null,
     checkoutAllowedOrigins,
     customerAccountAllowedOrigins,
@@ -395,6 +420,7 @@ export function sampleStudioSession(overrides: Partial<StudioSession> = {}): Stu
     ...parseStudioSession({}),
     publicKey: "pk_sample_fieldwork",
     publicApiUrl: "https://reviews.fieldworkgoods.example.com",
+    widgetApiUrl: "https://reviews.fieldworkgoods.example.com",
     ...overrides,
   };
 }

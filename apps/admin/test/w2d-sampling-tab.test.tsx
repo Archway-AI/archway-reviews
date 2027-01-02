@@ -28,6 +28,16 @@ function field(root: ParentNode, label: string): HTMLInputElement | HTMLTextArea
   return element;
 }
 
+function radio(root: ParentNode, label: string): HTMLInputElement {
+  const found = [...root.querySelectorAll("label")].find((l) => l.textContent?.trim() === label);
+  const input = found?.querySelector("input[type=radio]");
+  if (!(input instanceof HTMLInputElement)) throw new Error(`No radio labelled ${label}`);
+  return input;
+}
+
+const previews = () =>
+  [...document.querySelectorAll("[data-disclosure-preview]")].map((p) => p.textContent);
+
 describe("disclosure lint copy", () => {
   it("accepts the standard text and explains a gated or missing disclosure", () => {
     expect(
@@ -74,13 +84,37 @@ describe("sampling tab", () => {
     await settle();
     setValue(field(document, "Name"), "Gated");
     setValue(field(document, "Product IDs"), "sku-walnut-tray");
+    click(radio(document, "Custom"));
     setValue(
-      field(document, "Shown beside every review"),
+      field(document, "Disclosure text"),
       "Received free product. Please leave a 5 star review.",
     );
     expect(document.body.textContent).toMatch(/positive|filtered/);
     const create = byText<HTMLButtonElement>(document.body, "button", "Create campaign");
     expect(create.disabled).toBe(true);
+  });
+
+  it("creates a campaign with the chosen FTC preset and previews what shoppers see", async () => {
+    const { client, view } = open();
+    await settle();
+    click(byText(view.container, "button", "New campaign"));
+    await settle();
+    expect(previews()).toEqual([
+      "Invitation email and sample formReceived free product in exchange for an honest review",
+      "Badge on every review from this campaignReceived free product in exchange for an honest review",
+    ]);
+    expect(() => field(document, "Disclosure text")).toThrow();
+    click(radio(document, "Complimentary sample"));
+    const complimentary =
+      "Reviewer received a complimentary product sample in exchange for an honest review.";
+    expect(previews()[0]).toContain(complimentary);
+    expect(previews()[1]).toContain("Received free product in exchange for an honest review");
+    setValue(field(document, "Name"), "Preset");
+    setValue(field(document, "Product IDs"), "sku-walnut-tray");
+    click(byText(document.body, "button", "Create campaign"));
+    await settle();
+    const [campaign] = await client.listSamplingCampaigns();
+    expect(campaign?.disclosureText).toBe(complimentary);
   });
 
   it("activates a campaign, enrolls pasted recipients and marks one shipped", async () => {

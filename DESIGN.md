@@ -56,15 +56,26 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - **Release source hold.** A review an import kept offline because of its status in the source app shows **Release source hold** in the review panel's History and details, where other decided reviews show Revert. It asks first, then publishes the review as its own recorded decision. The import's decision stays in the history.
 - **Archway integrations are opt-in.** Integrations and sending methods that exist only inside Archway's suite, such as the Archway help desk and Archway Campaigns, show only with `STUDIO_ENABLE_ARCHWAY_INTEGRATIONS=true`. Without it, a non-Shopify store is labelled Standalone.
 
+## Install code and disclosures, 2 January 2027
+
+- **Widgets → Add to your store, Your own storefront.** A framework switcher offers HTML, React & Hydrogen, Next.js and Shopify Liquid. Each code block uses the `<archway-reviews>` and `<archway-star-badge>` Web Components. The block already holds the store's public key, API address, page size, color scheme and default language. HTML sets `window.ArchwayReviewsConfig` and loads `archway-reviews.js`. React and Next.js import the elements inside `useEffect`, so the component is safe to render on the server. Next.js starts with `"use client"`. Liquid relies on the Reviews Core app embed and follows `product.id` and the shopper's language. Shopify stores open on Liquid, and other stores open on HTML.
+- **Browser API address.** The code uses `REVIEWS_PUBLIC_API_URL` when it is HTTPS or a localhost address, so the quickstart's `http://localhost:3000` shows at once. Without it, Studio uses `REVIEWS_API_URL` only when that is a localhost address. It never shows a private address such as `http://api:3000`. When the address or key is unknown, the card shows the `apps/admin/.env` lines to copy. Checkout and customer account guides still accept only HTTPS.
+- **Interactive playground.** When the API address is a localhost one, or `STUDIO_PLAYGROUND_URL` is set, Widgets and Quick links show **Open interactive playground**. The link opens the playground with this store's API address and key. A local playground also shows the `pnpm demo:playground` command to start it.
+- **Quick links.** On a store outside Shopify, Overview and Settings → Setup show a Quick links card. It has the copyable public widget key, **Add widgets to your store** and the playground. Setup always offers **Import a CSV from Judge.me, Okendo or Yotpo**. Overview shows the card while setup steps remain or the store has fewer than 10 published reviews, and offers the importer only in the second case. Shopify stores and Shopify-embedded Studio never show it, because the theme app embed carries the key.
+- **Incentive disclosure.** Collect → Incentives picks a **Disclosure style**: Standard, Concise, Photo/video required or Custom. The three presets are vetted FTC 16 CFR 465 wording built from the reward type. Concise also states the amount, for example "Received a 10% off coupon for an honest review (same reward for any rating)." A preset follows later changes to the reward. A read-only preview shows the exact sentence shoppers see in review requests and beside the review. The card also explains why the wording is fixed. Custom opens the text box, and saved wording that matches no preset opens on Custom unchanged.
+- **Sampling disclosure.** New campaign picks a **Free-product disclosure**: Standard, Complimentary sample, Free product (explicit), Free product, shipping paid separately, or Custom. Two previews show the sentence for the invitation email and sample form, and the fixed badge on every review from the campaign: "Received free product in exchange for an honest review".
+
 ## Where it is in the code
 
-| Part                 | Path                                     |
-| -------------------- | ---------------------------------------- |
-| Frame                | `apps/admin/src/studio/ReviewsFrame.tsx` |
-| Shell chrome helpers | `apps/admin/src/studio/shell-chrome.ts`  |
-| What Console knows   | `apps/admin/src/studio/console-frame.ts` |
-| Sign-in from Console | `apps/admin/src/studio/auth.ts`          |
-| Pages and addresses  | `apps/admin/src/studio/routes.ts`        |
+| Part                 | Path                                                 |
+| -------------------- | ---------------------------------------------------- |
+| Frame                | `apps/admin/src/studio/ReviewsFrame.tsx`             |
+| Shell chrome helpers | `apps/admin/src/studio/shell-chrome.ts`              |
+| What Console knows   | `apps/admin/src/studio/console-frame.ts`             |
+| Sign-in from Console | `apps/admin/src/studio/auth.ts`                      |
+| Pages and addresses  | `apps/admin/src/studio/routes.ts`                    |
+| Install code         | `apps/admin/src/studio/views/install.tsx`            |
+| Disclosure presets   | `apps/admin/src/studio/views/disclosure-presets.tsx` |
 
 ## The design for this app
 

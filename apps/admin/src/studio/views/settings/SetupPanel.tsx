@@ -15,6 +15,7 @@ import { Mono, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
 import { BackfillCard } from "./BackfillCard.tsx";
 import { CutoverCard } from "./CutoverCard.tsx";
 import { SetupChecklistCard } from "../SetupChecklist.tsx";
+import { QuickLinksCard } from "../QuickLinksCard.tsx";
 import { RoleBadge } from "../LeadOnlyNotice.tsx";
 
 function Row(props: { readonly label: string; readonly children: ReactNode }) {
@@ -390,6 +391,7 @@ export function SetupPanel() {
               onOpenRoute={(target) => navigate(target.route, { tab: target.tab ?? null })}
             />
             {status.host.kind === "shopify" ? <BackfillCard /> : null}
+            <QuickLinksCard status={status} showImport />
           </HostSummaryCard>
         </div>
       )}

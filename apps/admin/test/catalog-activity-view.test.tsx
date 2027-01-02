@@ -45,6 +45,8 @@ const session: StudioSession = {
   operator: { name: "Sam Rivera", initials: "SR" },
   publicKey: null,
   publicApiUrl: "https://reviews.fieldworkgoods.example.com",
+  widgetApiUrl: null,
+  playgroundUrl: null,
   oidc: null,
   checkoutAllowedOrigins: ["https://reviews.your-store.com"],
   customerAccountAllowedOrigins: ["https://reviews.your-store.com"],
