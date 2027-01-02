@@ -522,6 +522,11 @@ export function createIncentiveService(deps: {
    * FTC disclosure stamp and the queued award commit together or not at all. The award carries
    * references only; the delivery engine sends it to the merchant's loyalty platform later.
    */
+  /** The loyalty connector that can award points: enabled and holding a credential. */
+  async function readyLoyaltyConnector(db: Db, tenantId: string) {
+    const connector = await getConnector(db, tenantId, "loyalty");
+    return connector?.enabled && connector.hasCredential ? connector : null;
+  }
   async function awardPoints(
     db: Db,
     tenantId: string,
@@ -529,10 +534,8 @@ export function createIncentiveService(deps: {
     review: { readonly state: string; readonly productId: string | null },
     program: IncentiveProgram,
   ): Promise<IssuedCouponResult> {
-    const connector = await getConnector(db, tenantId, "loyalty");
-    if (!connector?.enabled || !connector.hasCredential) {
-      return { issued: false, reason: "loyalty_connector_missing" };
-    }
+    const connector = await readyLoyaltyConnector(db, tenantId);
+    if (!connector) return { issued: false, reason: "loyalty_connector_missing" };
     const now = clock.now();
     await store.reserveIssuance(db, tenantId, {
       reviewId,
@@ -633,13 +636,20 @@ export function createIncentiveService(deps: {
   }
   return {
     /**
-     * Whether a buyer may be promised `program` now: it is offerable and the coupon provider can
-     * create its coupon. A provider that cannot answer counts as refusing, so no invitation, form
-     * or page promises a coupon that would not be issued.
+     * Whether a buyer may be promised `program` now: it is offerable, and the coupon provider can
+     * create its coupon or, for points, the loyalty connector can award them. A check that cannot
+     * answer counts as refusing, so no invitation, form or page promises a reward that would not
+     * be given.
      */
     async canOfferProgram(tenantId: string, program: IncentiveProgram | null): Promise<boolean> {
       if (!isProgramOfferable(program)) return false;
       try {
+        if (program.rewardType === "loyalty_points") {
+          const connector = await withTenantTransaction(pool, tenantId, (db) =>
+            readyLoyaltyConnector(db, tenantId),
+          );
+          return connector !== null;
+        }
         return (await couponCompatibility(tenantId, program)).ok;
       } catch {
         return false;

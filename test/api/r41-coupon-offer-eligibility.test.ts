@@ -14,6 +14,7 @@ import {
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import type { IncentiveProgramInput } from "../../src/domain/incentive-program.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
+import { encryptTenantText } from "../../src/domain/keyring.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -26,6 +27,8 @@ import {
   type CouponProvider,
 } from "../../src/service/incentives.ts";
 import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { upsertConnector } from "../../src/store/ecosystem-integrations.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const secret = () => randomBytes(32).toString("base64");
@@ -543,6 +546,68 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       expect(withMinimum.disclosureText).toContain("$100.00 off on orders of $200.00 or more");
       await r.app.incentives.upsertProgram(s.tenantId, withMinimum, lead);
       expect(await observe(r, s, withMinimum)).toEqual(everythingOffered);
+    });
+  });
+
+  describe("a loyalty points program (R41-P1-03)", () => {
+    const points = {
+      ...percent,
+      rewardType: "loyalty_points",
+      rewardValue: 100,
+      disclosureText: renderStructuredIncentiveDisclosure({
+        rewardType: "loyalty_points",
+        rewardValue: 100,
+        requireMedia: false,
+      }),
+    } as const;
+
+    async function connectLoyalty(r: Rig, tenantId: string) {
+      await withTenantTransaction(w.pool, tenantId, (db) =>
+        upsertConnector(
+          db,
+          tenantId,
+          {
+            kind: "loyalty",
+            enabled: true,
+            settings: { provider: "smile", endpointUrl: "https://loyalty.example.com/hooks" },
+            credential: {
+              action: "replace",
+              sealed: encryptTenantText(
+                r.app.keyring,
+                tenantId,
+                "integration_credential",
+                "loyalty-signing-secret-for-tests-only",
+              ),
+              secretRef: null,
+            },
+          },
+          w.clock.now(),
+        ),
+      );
+    }
+
+    // Points need no coupon provider, so a store with none still offers them once it can award them.
+    let r: Rig;
+    beforeAll(() => {
+      r = rig(w, createUnavailableCouponProvider());
+    });
+
+    it("promises no points on any surface while no loyalty connector can award them", async () => {
+      const s = await shop(r);
+      await r.app.incentives.upsertProgram(s.tenantId, points, lead);
+      expect(await observe(r, s, points)).toEqual(nothingOffered);
+    });
+
+    it("promises points on every surface and awards them once a loyalty connector is ready", async () => {
+      const s = await shop(r);
+      await r.app.incentives.upsertProgram(s.tenantId, points, lead);
+      await connectLoyalty(r, s.tenantId);
+      expect(await observe(r, s, points)).toEqual(everythingOffered);
+      const { issued } = await issueOnPassedReview(r, s.tenantId);
+      await expect(issued).resolves.toMatchObject({
+        issued: true,
+        issuance: { rewardType: "loyalty_points", rewardValue: 100 },
+      });
     });
   });
 
