@@ -1995,12 +1995,10 @@ const SCHEMAS: Record<string, JsonObject> = {
       obj(
         {
           ...rpcFields,
-          method: {
-            enum: ["initialize", "ping", "tools/list", "resources/list", "resources/read"],
-          },
-          params: { type: "object", additionalProperties: true },
+          method: { const: "resources/read" },
+          params: ref("McpResourceReadParams"),
         },
-        ["jsonrpc", "method"],
+        ["jsonrpc", "method", "params"],
         {
           examples: [
             {
@@ -2012,8 +2010,28 @@ const SCHEMAS: Record<string, JsonObject> = {
           ],
         },
       ),
+      obj(
+        {
+          ...rpcFields,
+          method: { enum: ["initialize", "ping", "tools/list", "resources/list"] },
+          params: { type: "object", additionalProperties: true },
+        },
+        ["jsonrpc", "method"],
+        { examples: [{ jsonrpc: "2.0", id: 3, method: "resources/list" }] },
+      ),
     ],
   },
+  McpResourceReadParams: obj(
+    {
+      uri: { type: "string", minLength: 1 },
+      _meta: { type: "object", additionalProperties: true },
+    },
+    ["uri"],
+    {
+      additionalProperties: false,
+      examples: [{ uri: CONFIG_SCHEMA_RESOURCE_URI }],
+    },
+  ),
   McpToolCallParams: obj(
     {
       name: ref("McpToolName"),

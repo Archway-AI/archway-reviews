@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import { createConfigV1HttpHandler } from "../../src/api/config-v1.ts";
 import { createMcpHttpHandler } from "../../src/api/mcp.ts";
 import { STOREFRONT_ROUTES } from "../../src/api/public-routes.ts";
+import { getReviewsConfigJsonSchema } from "../../src/domain/config-v1.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createReviewsConfigService } from "../../src/service/config-v1.ts";
 import { createWorld, lead } from "../support/world.ts";
@@ -13,6 +14,7 @@ interface Schema {
   type?: string | string[];
   const?: unknown;
   enum?: unknown[];
+  minLength?: number;
   minimum?: number;
   maximum?: number;
   pattern?: string;
@@ -54,6 +56,7 @@ function matches(s: Schema, value: unknown): boolean {
     (value < (s.minimum ?? -Infinity) || value > (s.maximum ?? Infinity))
   )
     return false;
+  if (typeof value === "string" && [...value].length < (s.minLength ?? 0)) return false;
   if (typeof value === "string" && s.pattern && !new RegExp(s.pattern, "u").test(value))
     return false;
   if (s.not && matches(s.not, value)) return false;
@@ -141,10 +144,47 @@ it("requires params.name only on tools/call", async () => {
   expect(matches(schema, rpc)).toBe(false);
   const params = { name: "reviews_moderation_queue" };
   expect(matches(schema, { ...rpc, params })).toBe(true);
-  for (const method of ["initialize", "ping", "tools/list", "resources/list", "resources/read"]) {
+  for (const method of ["initialize", "ping", "tools/list", "resources/list"]) {
     expect(matches(schema, { ...rpc, method })).toBe(true);
     expect(matches(schema, { ...rpc, method, params })).toBe(true);
   }
+});
+
+it("requires params.uri for resources/read in OpenAPI and POST /v1/mcp", async () => {
+  const path = "/v1/mcp";
+  const schema = requestSchema(path, "JsonRpcRequest");
+  const rpc = { jsonrpc: "2.0", id: 1, method: "resources/read" };
+  const resource = {
+    uri: "archway://reviews/schemas/reviews-config-v1.schema.json",
+    mimeType: "application/schema+json",
+    text: JSON.stringify(getReviewsConfigJsonSchema()),
+  };
+  const handler = createMcpHttpHandler({
+    authenticate: async () => ({ tenantId: "test", actor: lead }),
+    mcp: {
+      authorize: async () => {},
+      listTools: () => [],
+      callTool: async () => null,
+      readResource: (uri) => (uri === resource.uri ? resource : null),
+    },
+  });
+
+  for (const body of [rpc, { ...rpc, params: {} }, { ...rpc, params: { uri: "" } }]) {
+    expect(matches(schema, body)).toBe(false);
+    const response = await handler(post(path, body));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: 1, error: { code: -32602 } });
+  }
+
+  const valid = { ...rpc, params: { uri: resource.uri } };
+  expect(matches(schema, valid)).toBe(true);
+  const response = await handler(post(path, valid));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { contents: [resource] },
+  });
 });
 
 const program = {

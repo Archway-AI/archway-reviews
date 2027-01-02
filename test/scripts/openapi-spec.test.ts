@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
 import { buildOpenApiDocument } from "../../scripts/generate-openapi.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
-import { REVIEWS_MCP_TOOLS } from "../../src/domain/mcp-catalog.ts";
+import { CONFIG_SCHEMA_RESOURCE_URI, REVIEWS_MCP_TOOLS } from "../../src/domain/mcp-catalog.ts";
 
 type Node = { [key: string]: unknown };
 
@@ -335,7 +335,7 @@ describe("OpenAPI document", () => {
     expect(branches.length).toBeGreaterThanOrEqual(6);
   });
 
-  it("separates the config request documents from wrappers and MCP tool calls from other methods", () => {
+  it("separates bare config documents from wrappers and reply visibility from reply text", () => {
     const bare = { schema: "archway.reviews.config.v1", schema_version: "1", resources: {} };
     for (const name of ["ConfigValidateRequest", "ConfigDiffRequest"] as const) {
       const branches = (schemas[name]!.oneOf as Node[]).map((branch) => deref(branch));
@@ -350,25 +350,6 @@ describe("OpenAPI document", () => {
     }
     expect(matches(schemas.ConfigValidateRequest!, { config: bare, prune: false })).toBe(false);
     expect(matches(schemas.ConfigDiffRequest!, { config: bare, prune: false })).toBe(true);
-    const rpcBranches = (schemas.JsonRpcRequest!.oneOf as Node[]).map((branch) => deref(branch));
-    const call = {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "reviews_moderation_queue", arguments: {} },
-    };
-    const emptyCall = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {} };
-    const list = { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} };
-    const read = {
-      jsonrpc: "2.0",
-      id: 3,
-      method: "resources/read",
-      params: { uri: "archway://x" },
-    };
-    expect(rpcBranches.map((branch) => matches(branch, call))).toEqual([true, false]);
-    expect(rpcBranches.map((branch) => matches(branch, emptyCall))).toEqual([false, false]);
-    expect(rpcBranches.map((branch) => matches(branch, list))).toEqual([false, true]);
-    expect(rpcBranches.map((branch) => matches(branch, read))).toEqual([false, true]);
     const reply = (schemas.ReplyUpdateRequest!.oneOf as Node[]).map((branch) => deref(branch));
     expect(reply.map((branch) => matches(branch, { shownOnSite: true }))).toEqual([true, false]);
     expect(reply.map((branch) => matches(branch, { body: "x" }))).toEqual([false, true]);
@@ -376,6 +357,38 @@ describe("OpenAPI document", () => {
       false,
       false,
     ]);
+  });
+
+  it("requires method-specific params for MCP tool calls and resource reads", () => {
+    const schema = schemas.JsonRpcRequest!;
+    const rpc = { jsonrpc: "2.0", id: 1 };
+    for (const method of ["initialize", "ping", "tools/list", "resources/list"]) {
+      expect(matches(schema, { ...rpc, method }), method).toBe(true);
+      expect(matches(schema, { ...rpc, method, params: {} }), method).toBe(true);
+    }
+
+    const call = { ...rpc, method: "tools/call" };
+    expect(matches(schema, call)).toBe(false);
+    expect(matches(schema, { ...call, params: {} })).toBe(false);
+    expect(
+      matches(schema, { ...call, params: { name: "reviews_moderation_queue", arguments: {} } }),
+    ).toBe(true);
+
+    const read = { ...rpc, method: "resources/read" };
+    expect(matches(schema, read)).toBe(false);
+    for (const params of [
+      {},
+      { uri: "" },
+      { uri: 1 },
+      { uri: CONFIG_SCHEMA_RESOURCE_URI, extra: true },
+    ]) {
+      expect(matches(schema, { ...read, params }), JSON.stringify(params)).toBe(false);
+    }
+    const uri = "archway://reviews/schemas/reviews-config-v1.schema.json";
+    expect(matches(schema, { ...read, params: { uri } })).toBe(true);
+    expect(
+      matches(schema, { ...read, params: { uri: CONFIG_SCHEMA_RESOURCE_URI, _meta: {} } }),
+    ).toBe(true);
   });
 
   it("validates every documented example against its schema, with oneOf matching exactly one branch", () => {

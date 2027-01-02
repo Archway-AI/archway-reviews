@@ -58,7 +58,7 @@ async function liveStatus(page: string, body: unknown, type = "application/json"
 
 const empty = { reviews: [], summary: { count: 0, average: null } };
 const one = {
-  reviews: [{ id: "r1", rating: 5, body: "Great" }],
+  reviews: [{ id: "rev-1", rating: 5 }],
   summary: { count: 1, average: 5 },
 };
 for (const [name, page] of [
@@ -75,6 +75,10 @@ for (const [name, page] of [
     test.each([
       { reviews: [false], summary: { count: "oops" } },
       { reviews: [{ id: "", rating: 6 }], summary: { count: 1 } },
+      { reviews: [{ id: " ", rating: 3.5 }], summary: { count: 0, average: -8 } },
+      { reviews: [{ id: "rev-1", rating: 3.5 }], summary: { count: 1, average: 3.5 } },
+      { reviews: [{ id: "   ", rating: 5 }], summary: { count: 1, average: 5 } },
+      { reviews: one.reviews, summary: empty.summary },
       ...[
         false,
         null,
@@ -83,12 +87,16 @@ for (const [name, page] of [
         { id: "r2", rating: 0 },
         { id: "r2", rating: 6 },
         { id: "r2", rating: "5" },
-      ].map((review) => ({ ...one, reviews: [...one.reviews, review] })),
+      ].map((review) => ({ reviews: [...one.reviews, review], summary: { count: 2 } })),
       ...[
         null,
         [],
         {},
         { count: 0, average: "5" },
+        { count: 0, average: -1 },
+        { count: 0, average: 1 },
+        { count: 1, average: 0.5 },
+        { count: 1, average: 999 },
         ...[-1, 0.5, 2 ** 53, "oops"].map((count) => ({ count })),
       ].map((summary) => ({ reviews: [], summary })),
     ])("rejects malformed response %j", async (body) => {
@@ -96,7 +104,14 @@ for (const [name, page] of [
     });
     test.each([
       ["application/json", empty, "0 reviews"],
+      ["application/json", { reviews: [], summary: { count: 0, average: 0 } }, "0 reviews"],
+      ["application/json", { reviews: [], summary: { count: 0 } }, "0 reviews"],
       ["application/json", one, "1 review "],
+      [
+        "application/json",
+        { reviews: [{ id: "rev-1", rating: 4 }], summary: { count: 2, average: 4.5 } },
+        "2 reviews",
+      ],
       ["Application/Vnd.Reviews+JSON ; charset=utf-8", one, "1 review "],
     ] as const)("accepts %s with %j", async (type, body, count) => {
       expect(await liveStatus(page, body, type)).toEqual({

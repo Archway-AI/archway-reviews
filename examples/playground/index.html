@@ -1380,10 +1380,20 @@
         const isReview = (review) =>
           isObject(review) &&
           typeof review.id === "string" &&
-          review.id.length > 0 &&
-          Number.isFinite(review.rating) &&
+          review.id.trim().length > 0 &&
+          Number.isInteger(review.rating) &&
           review.rating >= 1 &&
           review.rating <= 5;
+        const isValidSummary = (summary, reviewCount) => {
+          if (!isObject(summary)) return false;
+          const { count, average } = summary;
+          if (!Number.isSafeInteger(count) || count < reviewCount) return false;
+          return (
+            average == null ||
+            (Number.isFinite(average) &&
+              (count === 0 ? average === 0 : average >= 1 && average <= 5))
+          );
+        };
         let body;
         try {
           const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
@@ -1394,10 +1404,7 @@
             !isObject(body) ||
             !Array.isArray(body.reviews) ||
             !body.reviews.every(isReview) ||
-            !isObject(body.summary) ||
-            !Number.isSafeInteger(body.summary.count) ||
-            body.summary.count < 0 ||
-            (body.summary.average != null && !Number.isFinite(body.summary.average))
+            !isValidSummary(body.summary, body.reviews.length)
           )
             throw new Error("Expected reviews and summary");
         } catch {

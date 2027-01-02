@@ -7057,7 +7057,7 @@
           },
           {
             "type": "object",
-            "required": ["jsonrpc", "method"],
+            "required": ["jsonrpc", "method", "params"],
             "properties": {
               "jsonrpc": {
                 "const": "2.0"
@@ -7066,11 +7066,10 @@
                 "type": ["string", "number", "null"]
               },
               "method": {
-                "enum": ["initialize", "ping", "tools/list", "resources/list", "resources/read"]
+                "const": "resources/read"
               },
               "params": {
-                "type": "object",
-                "additionalProperties": true
+                "$ref": "#/components/schemas/McpResourceReadParams"
               }
             },
             "examples": [
@@ -7081,6 +7080,32 @@
                 "params": {
                   "uri": "archway://reviews/config/schema"
                 }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+              "jsonrpc": {
+                "const": "2.0"
+              },
+              "id": {
+                "type": ["string", "number", "null"]
+              },
+              "method": {
+                "enum": ["initialize", "ping", "tools/list", "resources/list"]
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "examples": [
+              {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/list"
               }
             ]
           }
@@ -7127,6 +7152,26 @@
             "type": "string"
           }
         }
+      },
+      "McpResourceReadParams": {
+        "type": "object",
+        "required": ["uri"],
+        "properties": {
+          "uri": {
+            "type": "string",
+            "minLength": 1
+          },
+          "_meta": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": false,
+        "examples": [
+          {
+            "uri": "archway://reviews/config/schema"
+          }
+        ]
       },
       "McpToolCallParams": {
         "type": "object",
