@@ -73,6 +73,7 @@ import { insertRequestPolicy } from "../store/profiles.ts";
 import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
 import { integrationCustodySecretRef, readCurrentConfigInTx } from "./config-limits.ts";
+import type { CouponCompatibility } from "./incentives.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -145,6 +146,14 @@ export interface ReviewsConfigServiceDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Called with the apply transaction's client, so the plan check needs no second connection. */
   readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
+  /**
+   * Whether the store's coupon provider can create a program's coupons, as a direct program save
+   * asks. Without it, an apply enables a coupon program unchecked.
+   */
+  readonly checkIncentiveCompatibility?: (
+    tenantId: string,
+    program: Pick<IncentiveProgram, "rewardType" | "currencyCode">,
+  ) => Promise<CouponCompatibility>;
 }
 
 export interface ReviewsConfigService {
@@ -524,8 +533,48 @@ function requireLegacyIncentiveProvenance(
   );
 }
 
+/**
+ * Raised inside an apply transaction that would write an enabled coupon program the provider was
+ * not asked about. The provider can need its own connection and the network, so the apply rolls
+ * back, asks it outside any transaction, and runs again.
+ */
+class UncheckedCouponProgram extends Error {
+  readonly program: IncentiveProgramConfigV1;
+  constructor(program: IncentiveProgramConfigV1) {
+    super("The coupon provider has not checked this incentive program");
+    this.program = program;
+  }
+}
+
+function incompatibleCouponProgram(
+  target: IncentiveProgramConfigV1,
+  compatibility: Extract<CouponCompatibility, { ok: false }>,
+): ConfigV1Error {
+  return new ConfigV1Error(
+    "INCENTIVE_PROGRAM_INCOMPATIBLE",
+    compatibility.reason === "discount_currency_mismatch"
+      ? `The incentive program's amount off is in ${target.currency_code ?? "no currency"}, but the shop's currency is ${compatibility.shopCurrency ?? "unknown"}. Shopify applies an amount off in the shop's currency.`
+      : "This store has no coupon provider that can create the incentive program's coupons. Disable the program or reward loyalty points.",
+    400,
+    {
+      reason: compatibility.reason,
+      ...(compatibility.shopCurrency ? { shopCurrency: compatibility.shopCurrency } : {}),
+    },
+  );
+}
+
 export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
   const { pool, clock, keyring, resolveSecret, beforeCommit, getEntitlements } = deps;
+  const { checkIncentiveCompatibility } = deps;
+
+  /** Refuses coupons the store's provider cannot create, as a direct program save does. */
+  async function requireCreatableCoupons(tenantId: string, target: IncentiveProgramConfigV1) {
+    const compatibility = await checkIncentiveCompatibility!(tenantId, {
+      rewardType: target.reward_type,
+      currencyCode: target.currency_code,
+    });
+    if (!compatibility.ok) throw incompatibleCouponProgram(target, compatibility);
+  }
 
   return {
     async exportConfigV1(rawTenantId, actor) {
@@ -725,7 +774,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       );
       const idempotencyKeySha256 = idempotencyKey ? sha256Hex(idempotencyKey) : null;
 
-      const runInTx = async (db: Db): Promise<ReviewsConfigApplyReceipt> => {
+      const runInTx = async (
+        db: Db,
+        checkedCouponProgram: string | null,
+      ): Promise<ReviewsConfigApplyReceipt> => {
         const tenantHost = dryRun
           ? await configStore.readTenantHost(db, tenantId)
           : await configStore.lockTenantConfig(db, tenantId);
@@ -910,6 +962,23 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               requireCapability(entitlements, requirement.capability);
             }
           }
+        }
+
+        // An incentive_program the caller sent that enables coupons asks the provider, as a direct
+        // save does. Points need no provider, and a legacy program issues nothing.
+        const incentive = target.resources.incentive_program;
+        if (
+          checkIncentiveCompatibility &&
+          plan.has_changes &&
+          specified.has("incentive_program") &&
+          (state.incentiveProgramRepaired ||
+            canonicalJson(current.resources.incentive_program) !== canonicalJson(incentive)) &&
+          incentive.enabled &&
+          incentive.reward_type !== "loyalty_points" &&
+          !legacyIncentive &&
+          canonicalJson(incentive) !== checkedCouponProgram
+        ) {
+          throw new UncheckedCouponProgram(incentive);
         }
 
         // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
@@ -1358,9 +1427,29 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
         return receipt;
       };
-      return dryRun
-        ? withRepeatableReadTenantTransaction(pool, tenantId, runInTx)
-        : withTenantTransaction(pool, tenantId, runInTx, beforeCommit);
+      if (dryRun) {
+        return withRepeatableReadTenantTransaction(pool, tenantId, (db) => runInTx(db, null));
+      }
+      try {
+        return await withTenantTransaction(pool, tenantId, (db) => runInTx(db, null), beforeCommit);
+      } catch (error) {
+        if (!(error instanceof UncheckedCouponProgram)) throw error;
+        await requireCreatableCoupons(tenantId, error.program);
+        const checked = canonicalJson(error.program);
+        return withTenantTransaction(
+          pool,
+          tenantId,
+          (db) => runInTx(db, checked),
+          beforeCommit,
+        ).catch((retryError: unknown) => {
+          if (!(retryError instanceof UncheckedCouponProgram)) throw retryError;
+          throw new ConfigV1Error(
+            "REVISION_CONFLICT",
+            "The incentive program changed while its coupon provider was checked. Diff again.",
+            409,
+          );
+        });
+      }
     },
   };
 }

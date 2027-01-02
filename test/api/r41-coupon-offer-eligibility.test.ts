@@ -219,6 +219,37 @@ describe("coupon offers follow what the store can issue (R41)", () => {
     );
   }
 
+  /** A POST a signed-in lead makes through the admin proxy. */
+  function adminPost(r: Rig, tenantId: string, path: string, body: unknown) {
+    const rawBody = JSON.stringify(body);
+    const timestamp = Math.floor(w.clock.now().getTime() / 1000);
+    return r.handler(
+      new Request(`${APP_BASE}${path}`, {
+        method: "POST",
+        body: rawBody,
+        headers: {
+          "content-type": "application/json",
+          "x-archway-timestamp": String(timestamp),
+          "x-archway-tenant": tenantId,
+          "x-archway-actor": lead.id,
+          "x-archway-actor-kind": "person",
+          "x-archway-role": "lead",
+          "x-archway-admin-signature": signAdminS2SRequest({
+            secret: ADMIN_SECRET,
+            timestamp,
+            method: "POST",
+            pathnameAndQuery: path,
+            rawBody,
+            tenantId,
+            actorId: lead.id,
+            actorKind: "person",
+            role: "lead",
+          }),
+        },
+      }),
+    );
+  }
+
   /** What each shopper surface promises right now. */
   async function observe(r: Rig, s: Awaited<ReturnType<typeof shop>>, p: Program) {
     const keyring = r.app.keyring;
@@ -234,7 +265,8 @@ describe("coupon offers follow what the store can issue (R41)", () => {
     };
 
     w.clock.advance(7 * DAY);
-    await r.app.requests.processDueJobs("w");
+    // Every store in this file shares the queue, and one call runs at most 50 jobs.
+    while ((await r.app.requests.processDueJobs("w")) > 0);
     const email = r.mail.payloads.find(
       (m) => m.tenantKey === s.tenantId || m.workspaceId === s.tenantId,
     );
@@ -253,34 +285,7 @@ describe("coupon offers follow what the store can issue (R41)", () => {
     );
     const form = await r.app.collection.loadFormByToken(formToken);
 
-    const previewPath = "/v1/admin/requests/email-preview";
-    const previewBody = "{}";
-    const timestamp = nowSec();
-    const preview = await r.handler(
-      new Request(`${APP_BASE}${previewPath}`, {
-        method: "POST",
-        body: previewBody,
-        headers: {
-          "content-type": "application/json",
-          "x-archway-timestamp": String(timestamp),
-          "x-archway-tenant": s.tenantId,
-          "x-archway-actor": lead.id,
-          "x-archway-actor-kind": "person",
-          "x-archway-role": "lead",
-          "x-archway-admin-signature": signAdminS2SRequest({
-            secret: ADMIN_SECRET,
-            timestamp,
-            method: "POST",
-            pathnameAndQuery: previewPath,
-            rawBody: previewBody,
-            tenantId: s.tenantId,
-            actorId: lead.id,
-            actorKind: "person",
-            role: "lead",
-          }),
-        },
-      }),
-    );
+    const preview = await adminPost(r, s.tenantId, "/v1/admin/requests/email-preview", {});
     expect(preview.status).toBe(200);
     const previewText = ((await preview.json()) as { text: string }).text;
 
@@ -386,6 +391,131 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       expect(sent[0]).toContain("query ShopCurrency");
       expect(sent.join("\n")).not.toContain("mutation");
       expect(await unresolved()).toEqual([0]);
+    });
+  });
+
+  describe("Config v1 apply enables only coupons the provider can create (R41-P2-01)", () => {
+    /** The incentive_program section for `p`, in Config v1's spelling. */
+    const section = (p: Program) => ({
+      enabled: p.enabled,
+      reward_type: p.rewardType,
+      reward_value: p.rewardValue,
+      currency_code: p.currencyCode,
+      min_order_cents: p.minOrderCents,
+      code_prefix: p.codePrefix,
+      expires_in_days: p.expiresInDays,
+      require_media: p.requireMedia,
+      disclosure_text: p.disclosureText,
+    });
+    const points = {
+      ...percent,
+      rewardType: "loyalty_points",
+      rewardValue: 100,
+      disclosureText: renderStructuredIncentiveDisclosure({
+        rewardType: "loyalty_points",
+        rewardValue: 100,
+        requireMedia: false,
+      }),
+    } as const;
+
+    /** A live apply over HTTP of the store's own export with `p` as its incentive program. */
+    async function applyProgram(r: Rig, tenantId: string, p: Program) {
+      const exported = await r.app.configV1.exportConfigV1(tenantId, lead);
+      const config = {
+        ...exported.config,
+        resources: { ...exported.config.resources, incentive_program: section(p) },
+      };
+      const plan = await r.app.configV1.diffConfigV1(tenantId, config);
+      expect(plan.has_changes).toBe(true);
+      const dry = await r.app.configV1.applyConfigV1(tenantId, lead, config);
+      expect(dry).toMatchObject({ dry_run: true, applied: false });
+      const response = await adminPost(r, tenantId, "/v1/config/apply", {
+        config,
+        dry_run: false,
+        expected_revision: plan.base_revision,
+        plan_hash: plan.plan_hash,
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    }
+
+    const enabledRows = async (tenantId: string) =>
+      (
+        await w.pool.query("select 1 from incentive_program where tenant_id = $1 and enabled", [
+          tenantId,
+        ])
+      ).rows.length;
+
+    it("refuses a USD amount off on a JPY shop as the program save does, naming the shop currency", async () => {
+      const r = rig(w, shopifyProvider(w, "JPY", []));
+      const s = await shop(r);
+      const applied = await applyProgram(r, s.tenantId, usdFixed);
+      expect(applied).toMatchObject({
+        status: 400,
+        body: {
+          error: {
+            code: "INCENTIVE_PROGRAM_INCOMPATIBLE",
+            details: { reason: "discount_currency_mismatch", shopCurrency: "JPY" },
+          },
+        },
+      });
+      expect(await enabledRows(s.tenantId)).toBe(0);
+      await expect(
+        r.app.incentives.upsertProgram(s.tenantId, usdFixed, lead),
+      ).rejects.toMatchObject({
+        detail: { reason: "discount_currency_mismatch", shopCurrency: "JPY" },
+      });
+    });
+
+    it("refuses a coupon program on a store with no coupon provider", async () => {
+      const r = rig(w, createUnavailableCouponProvider());
+      const s = await shop(r);
+      expect(await applyProgram(r, s.tenantId, percent)).toMatchObject({
+        status: 400,
+        body: { error: { details: { reason: "coupon_provider_unavailable" } } },
+      });
+      expect(await enabledRows(s.tenantId)).toBe(0);
+    });
+
+    it.each([
+      ["a disabled USD amount off on a JPY shop", "JPY", { ...usdFixed, enabled: false }],
+      ["a loyalty points program on a JPY shop", "JPY", points],
+      ["a USD amount off on a USD shop", "USD", usdFixed],
+    ] as const)("applies %s", async (_label, currency, p) => {
+      const r = rig(w, shopifyProvider(w, currency, []));
+      const s = await shop(r);
+      const applied = await applyProgram(r, s.tenantId, p);
+      expect(applied).toMatchObject({ status: 200, body: { applied: true } });
+      expect(await enabledRows(s.tenantId)).toBe(p.enabled ? 1 : 0);
+    });
+
+    it("applies a change to another section on a store whose saved coupon program it could not enable now", async () => {
+      const r = rig(w, createUnavailableCouponProvider());
+      const s = await shop(r);
+      await insertEnabled(s.tenantId, percent);
+      const exported = await r.app.configV1.exportConfigV1(s.tenantId, lead);
+      const { publish_policy } = exported.config.resources;
+      const config = {
+        schema: exported.config.schema,
+        schema_version: exported.config.schema_version,
+        resources: { publish_policy: { ...publish_policy, decision_sla_hours: 72 } },
+      };
+      const plan = await r.app.configV1.diffConfigV1(s.tenantId, config);
+      const response = await adminPost(r, s.tenantId, "/v1/config/apply", {
+        config,
+        dry_run: false,
+        expected_revision: plan.base_revision,
+        plan_hash: plan.plan_hash,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ applied: true });
+      expect(await enabledRows(s.tenantId)).toBe(1);
+    });
+
+    it("applies a disabled program on a store with no coupon provider", async () => {
+      const r = rig(w, createUnavailableCouponProvider());
+      const s = await shop(r);
+      const applied = await applyProgram(r, s.tenantId, { ...percent, enabled: false });
+      expect(applied).toMatchObject({ status: 200, body: { applied: true } });
     });
   });
 

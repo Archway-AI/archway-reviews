@@ -681,6 +681,8 @@ export function createIncentiveService(deps: {
         return false;
       }
     },
+    /** Whether the coupon provider can create what `program` promises, as a save asks it. */
+    checkProgramCompatibility: couponCompatibility,
     async getProgram(tenantId: string): Promise<IncentiveProgram> {
       const program = await withTenantTransaction(pool, tenantId, (db) =>
         store.getProgram(db, tenantId),

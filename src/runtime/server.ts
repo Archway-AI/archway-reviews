@@ -2488,6 +2488,7 @@ export function composeReviewsApp(
     clock,
     keyring,
     getEntitlements: (tenantId, db) => billing.entitlementsInTx(db, tenantId),
+    checkIncentiveCompatibility: incentives.checkProgramCompatibility,
   });
   // Also applies a profile revision, so it refreshes the widget metafield like `core.applyProfile`.
   // The receipt holds the settings before and after, so an apply that leaves the widgets alone
