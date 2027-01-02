@@ -1,0 +1,58 @@
+name: Bug report
+description: Something in Archway Reviews does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems go through private reporting instead: see SECURITY.md.
+        Never paste customer data, tokens, secrets or a filled-in `.env` here.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - API
+        - Studio (admin)
+        - Storefront widgets
+        - Shopify extension (theme, checkout, customer account, Flow)
+        - CLI, Config-as-Code or MCP
+        - Migrations or database
+        - Docker or compose
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      placeholder: v0.1.0 or a commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the error and any log lines, with secrets removed.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: Node 24.11, PostgreSQL 18.1, Docker 28, Shopify Plus
