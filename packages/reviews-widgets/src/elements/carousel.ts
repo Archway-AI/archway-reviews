@@ -3,7 +3,8 @@
 // host width (1 / 2 / 3 / 4) and never exceeds `per-view`.
 
 import { CARD_CSS, CAROUSEL_CSS } from "./styles.ts";
-import { ArchwayElement, boolAttr, intAttr, starShape } from "./base.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { boolAttr, intAttr, starShape } from "./base.ts";
 import { reviewCard } from "./card.ts";
 import { h, icon, ICONS } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -12,7 +13,7 @@ import { DEFAULT_QUERY, type ReviewPage, type Scope } from "./types.ts";
 
 export const CAROUSEL_TAG = "archway-reviews-carousel";
 
-export class ArchwayReviewsCarousel extends ArchwayElement {
+export class ArchwayReviewsCarousel extends ArchwayApiElement {
   static readonly observedAttributes = [
     "product-id",
     "scope",

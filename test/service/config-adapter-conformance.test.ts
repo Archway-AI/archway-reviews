@@ -17,6 +17,7 @@ import {
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
 import {
@@ -183,7 +184,12 @@ function buildSeededConfig(shopDomain: string): ReviewsConfigDocumentV1 {
         code_prefix: "NORTHWIND",
         expires_in_days: 30,
         require_media: false,
-        disclosure_text: "Customers receive 10% off regardless of rating or sentiment.",
+        disclosure_text: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       },
       product_review_groups: [
         {

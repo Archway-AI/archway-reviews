@@ -2,10 +2,17 @@ import { Button } from "@archwayai/ui";
 import { useState, useEffect, useRef } from "react";
 import type { ImportPreview } from "../../../../../../src/service/importers.ts";
 import type { ReviewsAdminClient } from "../../../client.ts";
-import { splitCsv } from "./parts.ts";
+import { csvParts, type LargeCsv } from "./parts.ts";
 import type { CheckedSource } from "./file-check.ts";
 
-type Inputs = { client: ReviewsAdminClient; format: CheckedSource; payload: string };
+type Inputs = {
+  client: ReviewsAdminClient;
+  format: CheckedSource;
+  /** The file as text, or a large file read in slices. */
+  payload: string | LargeCsv;
+  /** Replies without a visibility column count as public only when the merchant confirms it. */
+  confirmPublicReplies?: boolean;
+};
 type Result = Inputs & { status: "busy" | "failed" | "ready"; previews: ImportPreview[] };
 function download(previews: ImportPreview[]) {
   const url = URL.createObjectURL(
@@ -17,7 +24,7 @@ function download(previews: ImportPreview[]) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-export function ServerPreview({ client, format, payload }: Inputs) {
+export function ServerPreview({ client, format, payload, confirmPublicReplies = false }: Inputs) {
   const [result, set] = useState<Result>();
   const active = useRef(0);
   useEffect(() => {
@@ -25,23 +32,27 @@ export function ServerPreview({ client, format, payload }: Inputs) {
     return () => {
       active.current++;
     };
-  }, [client, format, payload]);
+  }, [client, format, payload, confirmPublicReplies]);
   const current =
-    result?.client === client && result.format === format && result.payload === payload
+    result?.client === client &&
+    result.format === format &&
+    result.payload === payload &&
+    result.confirmPublicReplies === confirmPublicReplies
       ? result
       : null;
   const check = async () => {
     const token = ++active.current;
     const previews: ImportPreview[] = [];
-    const inputs = { client, format, payload };
+    const inputs = { client, format, payload, confirmPublicReplies };
     set({ ...inputs, status: "busy", previews: [] });
     try {
-      for (const part of splitCsv(payload)) {
+      for await (const part of csvParts(payload)) {
         if (active.current !== token) return;
         const response = await client.previewImport({
           format,
           payload: part.payload,
           ...(part.part ? { part: part.part } : {}),
+          ...(confirmPublicReplies ? { confirmPublicReplies: true } : {}),
         });
         if (response.rows.length !== part.rows) throw new Error("Incomplete check");
         previews.push(response);

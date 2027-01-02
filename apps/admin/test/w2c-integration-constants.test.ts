@@ -9,7 +9,9 @@ import {
   INTEGRATION_KINDS as SERVER_KINDS,
   INTEGRATION_SETTINGS_V1_KEYS as SERVER_V1_KEYS,
   LOW_RATING_MAX as SERVER_LOW_RATING_MAX,
+  LOW_RATING_MAX_CHOICES as SERVER_LOW_RATING_MAX_CHOICES,
   LOYALTY_PROVIDERS as SERVER_LOYALTY_PROVIDERS,
+  NATIVE_API_LOYALTY_PROVIDERS as SERVER_NATIVE_API_LOYALTY_PROVIDERS,
   MAX_INTEGRATION_CREDENTIAL_LENGTH as SERVER_MAX_CREDENTIAL,
   parseIntegrationSettings,
   type IntegrationKind,
@@ -26,8 +28,10 @@ import {
   INTEGRATION_SETTINGS_V1_KEYS,
   isSingleEmailAddress,
   LOW_RATING_MAX,
+  LOW_RATING_MAX_CHOICES,
   LOYALTY_PROVIDERS,
   MAX_INTEGRATION_CREDENTIAL_LENGTH,
+  NATIVE_API_LOYALTY_PROVIDERS,
   validateIntegrationSettings,
 } from "../src/integrations.ts";
 
@@ -45,6 +49,8 @@ describe("W2-C Studio keeps the integration constants equal to the server", () =
     expect(INTEGRATION_CREDENTIAL_LABELS).toEqual(SERVER_LABELS);
     expect(HELPDESK_FTC_REMINDER).toBe(SERVER_FTC_REMINDER);
     expect(LOW_RATING_MAX).toBe(SERVER_LOW_RATING_MAX);
+    expect([...LOW_RATING_MAX_CHOICES]).toEqual([...SERVER_LOW_RATING_MAX_CHOICES]);
+    expect([...NATIVE_API_LOYALTY_PROVIDERS]).toEqual([...SERVER_NATIVE_API_LOYALTY_PROVIDERS]);
     expect(MAX_INTEGRATION_CREDENTIAL_LENGTH).toBe(SERVER_MAX_CREDENTIAL);
   });
 
@@ -92,6 +98,36 @@ const CASES: readonly (readonly [IntegrationKind, Record<string, unknown>])[] = 
   ["loyalty", { provider: "points4u", endpointUrl: "https://points.example.com/award" }],
   ["loyalty", { provider: "custom", endpointUrl: "" }],
   ["loyalty", { provider: "smile", endpointUrl: "https://points.example.com/award?sig=1" }],
+  ["loyalty", { provider: "smile", endpointUrl: "" }],
+  ["loyalty", { provider: "loyaltylion", endpointUrl: null }],
+  ["loyalty", { provider: "loyaltylion" }],
+  ["loyalty", { provider: "yotpo_loyalty", endpointUrl: null }],
+  [
+    "zendesk",
+    {
+      triggerOn: "new_question",
+      triggers: ["low_rating_published"],
+      lowRatingMax: 3,
+      subdomain: "acme",
+      apiUserEmail: "a@acme.com",
+    },
+  ],
+  [
+    "gorgias",
+    { triggerOn: "new_question", triggers: [], account: "acme", apiUserEmail: "a@acme.com" },
+  ],
+  [
+    "archway_helpdesk",
+    {
+      triggerOn: "all_published",
+      triggers: ["sometimes"],
+      endpointUrl: "https://help.example.com/t",
+    },
+  ],
+  [
+    "archway_helpdesk",
+    { triggerOn: "all_published", lowRatingMax: 4, endpointUrl: "https://help.example.com/t" },
+  ],
 ];
 
 describe("W2-C Studio settings validation matches the server", () => {
@@ -103,6 +139,22 @@ describe("W2-C Studio settings validation matches the server", () => {
       serverAccepts = false;
     }
     expect(validateIntegrationSettings(kind, raw).ok).toBe(serverAccepts);
+  });
+
+  it("keeps routing set elsewhere and sends no address for a native-only loyalty connector", () => {
+    const raw = {
+      triggerOn: "new_question",
+      triggers: ["new_question", "all_published"],
+      lowRatingMax: 3,
+      subdomain: "acme",
+      apiUserEmail: "a@acme.com",
+    };
+    const studio = validateIntegrationSettings("zendesk", raw);
+    expect(studio).toEqual({ ok: true, settings: parseIntegrationSettings("zendesk", raw) });
+    expect(validateIntegrationSettings("loyalty", { provider: "smile", endpointUrl: "" })).toEqual({
+      ok: true,
+      settings: { provider: "smile", endpointUrl: null },
+    });
   });
 
   it("returns a sentence for each failing field", () => {

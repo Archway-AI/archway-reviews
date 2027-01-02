@@ -190,6 +190,19 @@ export function resolveEntitlements(sub: {
   };
 }
 
+/**
+ * What every tenant gets under `BILLING_MODE=disabled` (self-hosted): every capability, every
+ * syndication channel and no monthly order limit. No plan or subscription row is consulted.
+ */
+export const FULL_ENTITLEMENTS: TenantEntitlements = Object.freeze({
+  planTier: "enterprise",
+  status: "active",
+  active: true,
+  inGracePeriod: false,
+  monthlyOrderLimit: null,
+  capabilities: ALL_ON,
+});
+
 export function hasCapability(entitlements: TenantEntitlements, cap: BooleanCapability): boolean {
   return entitlements.active && entitlements.capabilities[cap];
 }

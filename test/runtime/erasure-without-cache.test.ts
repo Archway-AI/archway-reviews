@@ -6,7 +6,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
-import { createWorld, DAY, reviewInput, type World } from "../support/world.ts";
+import {
+  createWorld,
+  DAY,
+  enableMetafieldSync,
+  reviewInput,
+  type World,
+} from "../support/world.ts";
 
 const secret = () => randomBytes(32).toString("base64");
 const baseEnv = {
@@ -110,6 +116,7 @@ describe("erasure on a server that cannot deliver every outbox job", () => {
       host,
       shopKey: `cache-${n}.example.com`,
     });
+    await enableMetafieldSync(w.pool, tenantId, w.clock.now());
     const customerId = `buyer-${n}`;
     for (const [i, subject] of [
       { kind: "product", productId: `mug-${n}` } as const,

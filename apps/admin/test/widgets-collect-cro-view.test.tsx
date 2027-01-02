@@ -32,12 +32,8 @@ import {
   isHostname,
   validateRequestPolicy,
 } from "../src/studio/views/profile-edit.tsx";
-import {
-  buildEmbedSnippet,
-  buildHydrationSnippet,
-  WidgetPreview,
-  WidgetsView,
-} from "../src/studio/views/WidgetsView.tsx";
+import { buildEmbedSnippets } from "../src/studio/views/install.tsx";
+import { WidgetPreview, WidgetsView } from "../src/studio/views/WidgetsView.tsx";
 import { setupStatus } from "./setup-fixture.ts";
 
 const widgets: WidgetsConfig = { ...DEFAULT_REVIEWS_PROFILE.widgets };
@@ -160,7 +156,7 @@ describe("WidgetsView", () => {
     for (const label of ["Desktop", "Phone", "Side by side"]) expect(displayHtml).toContain(label);
     expect(displayHtml).toContain('aria-pressed="true"');
     expect(displayHtml).not.toContain("archway-order-reviews");
-    expect(displayHtml).not.toContain("hydrateReviewsWidgets");
+    expect(displayHtml).not.toContain("archway-star-badge");
   });
 
   it("offers an element menu in Look and keeps the ordering note below the display preview", () => {
@@ -177,7 +173,7 @@ describe("WidgetsView", () => {
     );
   });
 
-  it("renders Install tab with theme editor links, order status setup, and HTML plus JS headless embed", () => {
+  it("renders Install tab with theme editor links, order status setup, and the Liquid embed for Shopify", () => {
     expect(installHtml).toContain("fieldwork-goods.myshopify.com/admin/themes/current/editor");
     expect(installHtml).toContain("archway-order-reviews");
     expect(installHtml).toContain("https://reviews.fieldworkgoods.example.com");
@@ -185,8 +181,9 @@ describe("WidgetsView", () => {
     expect(installHtml).not.toContain("{orderId}");
     expect(installHtml).toContain("api_base_url");
     expect(installHtml).toContain("pk_sample_fieldwork");
-    expect(installHtml).toContain("@archwayai/reviews-widgets");
-    expect(installHtml).toContain("hydrateReviewsWidgets");
+    expect(installHtml).toContain("&lt;archway-reviews");
+    expect(installHtml).toContain("{{ product.id }}");
+    expect(installHtml).not.toContain("hydrateReviewsWidgets");
     expect(installHtml).not.toContain("Focus mode");
   });
 
@@ -211,11 +208,17 @@ describe("WidgetsView", () => {
     );
   });
 
-  it("escapes single quotes in the embed snippet and strips trailing slashes in the loader snippet", () => {
-    expect(buildEmbedSnippet("pk_'<test>", 10)).toContain("&#39;&lt;test&gt;");
-    expect(buildHydrationSnippet("https://ms-pilot-reviews-api.archwayai.com/")).toContain(
-      'apiOrigin: "https://ms-pilot-reviews-api.archwayai.com"',
-    );
+  it("keeps a hostile key inside its script string and strips trailing slashes from the origin", () => {
+    const { html } = buildEmbedSnippets({
+      publicKey: "pk_</script><b>",
+      apiUrl: "https://reviews-api.example.com/",
+      pageSize: 10,
+      theme: "light",
+      locale: "en",
+    });
+    expect(html).not.toContain("</script><b>");
+    expect(html).toContain('publicKey: "pk_\\u003c/script>\\u003cb>"');
+    expect(html).toContain('apiOrigin: "https://reviews-api.example.com",');
   });
 
   it("widens the preview column in focus mode", () => {
@@ -314,7 +317,8 @@ describe("CollectView", () => {
     codePrefix: "THANKS",
     expiresInDays: 30,
     requireMedia: false,
-    disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+    disclosureText:
+      "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).",
     updatedAt: new Date("2026-12-01T12:00:00Z"),
   };
 

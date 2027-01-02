@@ -1,0 +1,28 @@
+services:
+  api:
+    ports: !reset []
+    environment:
+      APP_BASE_URL: https://${REVIEWS_DOMAIN:-localhost}
+      TRUST_PROXY_HOPS: "1"
+  studio:
+    ports: !reset []
+    environment:
+      STUDIO_TRUST_PROXY: "true"
+      STUDIO_PUBLIC_ORIGIN: https://${REVIEWS_DOMAIN:-localhost}
+      REVIEWS_PUBLIC_API_URL: https://${REVIEWS_DOMAIN:-localhost}
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      REVIEWS_DOMAIN: ${REVIEWS_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -4,8 +4,11 @@ import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createAdminAuthenticator } from "../../src/api/auth.ts";
 import { signAdminS2SRequest, verifyAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signS3PutRequest } from "../../src/domain/s3-sigv4.ts";
@@ -16,6 +19,7 @@ import {
   createS3MediaStorage,
 } from "../../src/service/media-storage.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
+import { TestPool } from "../support/db.ts";
 import { createWorld, DAY, lead, reviewInput, TestClock } from "../support/world.ts";
 
 const secret = () => randomBytes(32).toString("base64");
@@ -249,7 +253,7 @@ it("runs one bounded poll, publishes overdue reviews and upserts daily sessions 
     const deps = composeReviewsApp(w.pool, config, w.clock, { mailProvider });
     const profile = JSON.parse(
       readFileSync(
-        new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
+        new URL("../../examples/northwind-goods.reviews-profile.json", import.meta.url),
         "utf8",
       ),
     );
@@ -313,6 +317,36 @@ it("runs one bounded poll, publishes overdue reviews and upserts daily sessions 
       ).toEqual([{ state: "published" }]);
     }
   } finally {
+    await w.close();
+  }
+});
+
+it("refuses an admin HMAC nonce that another app instance on the same database accepted", async () => {
+  const w = await createWorld();
+  const otherPool = new TestPool({ connectionString: w.pool.options.connectionString, max: 2 });
+  try {
+    const id = (await w.tenant()).id;
+    const first = createReviewsAppHandler(composeReviewsApp(w.pool, config, w.clock));
+    const second = createReviewsAppHandler(composeReviewsApp(otherPool, config, w.clock));
+    const nonce = `cluster-${randomUUID()}`;
+    const signed = () =>
+      new Request(env.APP_BASE_URL + fields.pathnameAndQuery, {
+        headers: {
+          "X-Archway-Actor": lead.id,
+          "X-Archway-Actor-Kind": "person",
+          "X-Archway-Role": lead.role,
+          "X-Archway-Tenant": id,
+          "X-Archway-Timestamp": String(timestamp),
+          "X-Archway-Nonce": nonce,
+          "X-Archway-Admin-Signature": signAdminS2SRequest({ ...fields, tenantId: id, nonce }),
+        },
+      });
+    expect((await first(signed())).status).toBe(200);
+    const replay = await second(signed());
+    expect(replay.status).toBe(401);
+    expect(await replay.json()).toEqual({ error: "nonce_replayed" });
+  } finally {
+    await otherPool.end();
     await w.close();
   }
 });
@@ -453,6 +487,7 @@ const clusterReviewBody = (n: number) =>
 
 it("serves from two HTTP workers that share the port and each rate limit, and drains an in-flight request on SIGTERM", async () => {
   const w = await createWorld();
+  const mediaDir = mkdtempSync(join(tmpdir(), "reviews-cluster-media-"));
   try {
     const tenant = await w.tenant("cluster.myshopify.com");
     const host = "127.0.0.1";
@@ -471,6 +506,7 @@ it("serves from two HTTP workers that share the port and each rate limit, and dr
         PORT: String(address.port),
         DATABASE_URL: w.pool.options.connectionString,
         HTTP_WORKERS: "2",
+        MEDIA_STORAGE_DIR: mediaDir,
         TRUST_PROXY_HOPS: "1",
         PUBLIC_READ_RATE_LIMIT_PER_MINUTE: String(CLUSTER_READ_LIMIT),
       },
@@ -563,6 +599,7 @@ it("serves from two HTTP workers that share the port and each rate limit, and dr
       expect(await exit).toEqual([0, null]);
     }
   } finally {
+    rmSync(mediaDir, { recursive: true, force: true });
     await w.close();
   }
 });

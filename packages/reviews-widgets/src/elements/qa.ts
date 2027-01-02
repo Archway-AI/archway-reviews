@@ -1,7 +1,7 @@
 // The Questions & Answers panel for <archway-reviews>: published questions with their answers and
 // a button that opens the inline Ask-a-Question form (ask-question.ts).
 
-import type { ReviewsApi } from "./api.ts";
+import type { StorefrontApi } from "./api.ts";
 import { formatDate, h } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { withForms } from "./lazy-forms.ts";
@@ -11,7 +11,7 @@ export { QA_CSS } from "./styles.ts";
 
 export interface QaContext {
   readonly locale?: string | null;
-  readonly api: ReviewsApi;
+  readonly api: StorefrontApi;
   readonly productId: string;
   readonly questions: readonly Question[];
   /** The merchant's verified-badge toggle. A buyer answer shows no badge when it is off. */

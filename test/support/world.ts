@@ -7,6 +7,8 @@ import {
   type ReviewCore,
   type SubmitReviewInput,
 } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { activeProfileRevision, insertProfileRevision } from "../../src/store/profiles.ts";
 import { createTestDb, type TestDb } from "./db.ts";
 
 export const DAY = 24 * 60 * 60 * 1000;
@@ -51,6 +53,28 @@ export async function installTestShop(w: World, tenantId: string) {
   if (result.rowCount !== 1) throw new Error("Expected one Shopify tenant");
 }
 
+/**
+ * Turn rating metafield sync on, as a store does once it has cut over from its old reviews app.
+ * New tenants start in migration mode (sync off), which queues no `sync_rating` job.
+ */
+export async function enableMetafieldSync(pool: pg.Pool, tenantId: string, now: Date) {
+  await withTenantTransaction(pool, tenantId, async (db) => {
+    const active = await activeProfileRevision(db, tenantId);
+    if (!active) throw new Error("Expected a profile revision");
+    if (active.profile.widgets.metafieldSyncEnabled) return;
+    await insertProfileRevision(db, {
+      tenantId,
+      profile: {
+        ...active.profile,
+        widgets: { ...active.profile.widgets, metafieldSyncEnabled: true },
+      },
+      approvedById: "test",
+      approvedByRole: "owner",
+      now,
+    });
+  });
+}
+
 export interface World {
   readonly db: TestDb;
   readonly pool: pg.Pool;
@@ -58,6 +82,8 @@ export interface World {
   readonly core: ReviewCore;
   /** A fresh tenant, so tests in one file never see each other's reviews. */
   tenant(shopKey?: string): Promise<{ id: string; publicKey: string }>;
+  /** A fresh tenant past cutover: rating metafield sync is on. */
+  liveTenant(shopKey?: string): Promise<{ id: string; publicKey: string }>;
   /**
    * `core.decide` for a test that means "decide what is there now": it fills in the revision a
    * moderator who had just read the item would send. Race tests call `core.decide` directly.
@@ -115,6 +141,11 @@ export async function createWorld(
     decide,
     async tenant(shopKey = `shop-${(counter += 1)}.myshopify.com`) {
       const tenant = await core.createTenant({ host: "shopify", shopKey });
+      return { id: tenant.id, publicKey: tenant.publicKey };
+    },
+    async liveTenant(shopKey = `shop-${(counter += 1)}.myshopify.com`) {
+      const tenant = await core.createTenant({ host: "shopify", shopKey });
+      await enableMetafieldSync(db.pool, tenant.id, clock.now());
       return { id: tenant.id, publicKey: tenant.publicKey };
     },
     close: () => db.drop(),

@@ -4,7 +4,8 @@
 
 import { STAR_BADGE_CSS } from "./styles.ts";
 import { once } from "./all-reviews.ts";
-import { ArchwayElement, boolAttr, starShape } from "./base.ts";
+import { ArchwayApiElement } from "./api-element.ts";
+import { boolAttr, starShape } from "./base.ts";
 import { requestRating } from "./batch.ts";
 import { h, ratingLabel, reviewCount, safeUrl, stars } from "./dom.ts";
 import { t } from "./i18n.ts";
@@ -12,7 +13,7 @@ import type { RatingBadge } from "./types.ts";
 
 export const STAR_BADGE_TAG = "archway-star-badge";
 
-export class ArchwayStarBadge extends ArchwayElement {
+export class ArchwayStarBadge extends ArchwayApiElement {
   static readonly observedAttributes = ["product-id", "rating", "count"];
   protected readonly css = STAR_BADGE_CSS;
   #run = 0;

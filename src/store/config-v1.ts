@@ -9,7 +9,12 @@ import type {
   RetailSyndicationPartner,
   SyndicationTransport,
 } from "../domain/retail-syndication-delivery.ts";
-import { profileSha256, type ReviewsProfileV1 } from "../domain/reviews-profile.ts";
+import {
+  normalizeStoredProfile,
+  profileSha256,
+  storedRequestPolicyWasRepaired,
+  type ReviewsProfileV1,
+} from "../domain/reviews-profile.ts";
 import type { SyndicationChannel } from "../domain/syndication-feed.ts";
 import type { Db } from "./db.ts";
 
@@ -18,6 +23,7 @@ export interface StoredProfileRevisionWithRefs {
   readonly profile: ReviewsProfileV1;
   readonly profileSha256: string;
   readonly hostSecretRefs: Partial<Record<keyof HostSecretsConfigV1, string | null>> | null;
+  readonly requestPolicyRepaired?: boolean;
 }
 
 export interface StoredProductGroupWithMembers {
@@ -99,7 +105,19 @@ export async function activeProfileRevisionWithRefs(
      limit 1`,
     [tenantId],
   );
-  return rows[0];
+  const row = rows[0];
+  if (!row) return undefined;
+  const rawProfile = row.profile as unknown;
+  const requestPolicyRepaired =
+    typeof rawProfile === "object" &&
+    rawProfile !== null &&
+    "requestPolicy" in rawProfile &&
+    storedRequestPolicyWasRepaired((rawProfile as { requestPolicy?: unknown }).requestPolicy);
+  return {
+    ...row,
+    profile: normalizeStoredProfile(row.profile),
+    requestPolicyRepaired,
+  };
 }
 
 export async function insertProfileRevisionWithRefs(

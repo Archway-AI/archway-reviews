@@ -1,7 +1,7 @@
 // The inline Ask-a-Question form in the Q&A panel. The storefront build ships it in the forms
 // chunk that loads on first use (see lazy-forms.ts).
 
-import type { ReviewsApi } from "./api.ts";
+import { askQuestion, type StorefrontApi } from "./api.ts";
 import { h } from "./dom.ts";
 import { t } from "./i18n.ts";
 import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
@@ -10,7 +10,7 @@ import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./fo
 const MIN_QUESTION_LENGTH = 8;
 
 export interface AskQuestionContext {
-  readonly api: ReviewsApi;
+  readonly api: StorefrontApi;
   readonly productId: string;
   /** The form goes here. */
   readonly slot: HTMLElement;
@@ -42,7 +42,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     ),
   });
   const emailField = field(t("qa_email", "Email (optional)"), email, {
-    hint: t("qa_email_hint", "For a reply notification. It is kept private."),
+    hint: t("qa_email_hint", "Optional. It is kept private and never shown."),
   });
   const trap = honeypot();
   const alert = h("div");
@@ -122,7 +122,7 @@ export function openAskQuestion(ctx: AskQuestionContext): void {
     setPending(true);
     alert.replaceChildren();
     try {
-      await ctx.api.askQuestion(ctx.productId, {
+      await askQuestion(ctx.api, ctx.productId, {
         ...(submissionId ? { submissionId } : {}),
         body: asked,
         authorDisplayName: name.value.trim(),

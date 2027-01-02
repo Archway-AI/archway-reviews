@@ -9,7 +9,7 @@ import { withTenantTransaction } from "../../src/store/db.ts";
 import { saveReplyRestrictions } from "../../src/store/import-reply-restrictions.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
-import { createWorld, type World } from "../support/world.ts";
+import { createWorld, enableMetafieldSync, type World } from "../support/world.ts";
 
 const header =
   "reviewId,productId,rating,body,status,dateCreated,name,reply,replyIsPublic,reply_email_only,variantId";
@@ -80,6 +80,7 @@ it.each(["shopify", "commerce"] as const)(
   "withdraws the exact legacy reply after its private Okendo reference links on %s",
   async (host) => {
     const { id } = await core.createTenant({ host, shopKey: "legacy-private-" + host });
+    await enableMetafieldSync(w.pool, id, w.clock.now());
     await legacy(id, [row("prior", "First", "Older text"), row("control", "Other", "Older text")]);
     // Simulate the response accepted before the current reply checks.
     await w.pool.query("update reply set body=$2 where tenant_id=$1 and author_id='import'", [
@@ -88,12 +89,14 @@ it.each(["shopify", "commerce"] as const)(
     ]);
     const correction = csv(row("future", "First", flagged, true));
     const veto = await importer.importOkendoCsv(id, correction);
-    expect(veto.unmapped).toEqual([{ rowIndex: 0, reason: "invalid_content" }]);
-    expect(await visible(id)).toEqual(["First", "Other"]);
+    expect(veto.counts).toMatchObject({ repliesDropped: 1 });
+    expect(veto.unmapped).toEqual([]);
+    // The refused reply no longer blocks the row, so it links the review and withdraws the reply.
+    expect(await visible(id)).toEqual(["Other"]);
     const link = csv(row("future", "First"));
     const preview = await importer.previewCsv!(id, "okendo_csv", link);
-    expect(preview.rows).toMatchObject([{ action: "merge", reason: "content_match" }]);
-    expect(await visible(id)).toEqual(["First", "Other"]);
+    expect(preview.rows).toMatchObject([{ action: "merge", reason: "external_id" }]);
+    expect(await visible(id)).toEqual(["Other"]);
     const result = await importer.importOkendoCsv(id, link);
     expect(result.counts).toMatchObject({ merged: 1, created: 0 });
     expect(await visible(id)).toEqual(["Other"]);

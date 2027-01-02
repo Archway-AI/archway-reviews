@@ -13,7 +13,7 @@ import {
   queryProductGroupRollup,
   querySharedProductReviews,
 } from "../../src/store/product-groups.ts";
-import { createWorld, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
+import { createWorld, lead, MINUTE, moderator, reviewInput, type World } from "../support/world.ts";
 
 describe("Product review groups: SKU families, bundles and multi-store sharing (R6)", () => {
   let w: World;
@@ -122,6 +122,35 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         );
       }
     });
+  });
+
+  it("deletes a group lead-only, re-syncs former members' rollups and 404s a missing group", async () => {
+    const { id: t } = await w.tenant();
+    const other = await w.tenant();
+    await seedReview(t, "tee-red", 5);
+    await seedReview(t, "tee-blue", 2);
+    await groups.createGroup(t, { groupKey: "tee", scope: "sku_family", title: "Tee" }, [
+      { productId: "tee-red", role: "primary" },
+      { productId: "tee-blue", role: "variant" },
+    ]);
+    expect((await groups.rollup(t, "tee-red")).publishedCount).toBe(2);
+
+    await expect(groups.deleteGroup(t, "tee", moderator)).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    await expect(groups.deleteGroup(other.id, "tee", lead)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    expect(await groups.listGroups(t)).toHaveLength(1);
+
+    expect(await groups.deleteGroup(t, "tee", lead)).toEqual({
+      deleted: true,
+      productIds: ["tee-blue", "tee-red"],
+    });
+    expect(await groups.listGroups(t)).toEqual([]);
+    expect(await groups.rollup(t, "tee-red")).toMatchObject({ publishedCount: 1, groupKeys: [] });
+    expect(await groups.rollup(t, "tee-blue")).toMatchObject({ publishedCount: 1, groupKeys: [] });
+    await expect(groups.deleteGroup(t, "tee", lead)).rejects.toMatchObject({ code: "not_found" });
   });
 
   it("shares verified reviews and histogram across a SKU family (Red + Blue)", async () => {

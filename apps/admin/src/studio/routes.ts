@@ -89,6 +89,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
       { id: "moderation", label: "Review rules" },
       { id: "integrations", label: "Services" },
       { id: "billing", label: "Billing" },
+      { id: "privacy", label: "Privacy requests" },
       { id: "config", label: "Import and export" },
     ],
   },
@@ -160,6 +161,35 @@ const TAB_ALIASES: Partial<Record<StudioRouteId, Readonly<Record<string, string>
   reviews: { all: "published" },
 };
 
+/** Query params that name the store a page belongs to. Dropping one lands the session in the wrong store. */
+export const ADDRESS_PARAMS = ["shop", "host", "store_id"] as const;
+
+/** A review or question id carried in a link. Bounded and plain, so it is safe in a URL and an element id. */
+const ITEM_ID = /^[\w.:-]{1,128}$/;
+
+/** Which list tab opens which kind of linked item. The query param is named after the kind. */
+const ITEM_LINKS = {
+  review: { tab: "published" },
+  question: { tab: "qa" },
+} as const satisfies Record<"review" | "question", { readonly tab: string }>;
+
+/** The review or question a Reviews URL names with `?review=` or `?question=`, when its tab shows it. */
+function linkedItem(
+  route: StudioRouteId,
+  tab: string | null,
+  params: URLSearchParams,
+): { readonly target: SearchTarget } | null {
+  if (route !== "reviews") return null;
+  const shown = tab ?? STUDIO_ROUTES.reviews.tabs[0]?.id;
+  const review = params.get("review");
+  if (shown === ITEM_LINKS.review.tab && review && ITEM_ID.test(review))
+    return { target: { kind: "review", id: review, query: "" } };
+  const question = params.get("question");
+  if (shown === ITEM_LINKS.question.tab && question && ITEM_ID.test(question))
+    return { target: { kind: "question", id: question } };
+  return null;
+}
+
 const ROUTE_BY_PATH = new Map(Object.values(STUDIO_ROUTES).map((r) => [r.path, r.id]));
 
 /** The canonical tab id for `tab` on `route`, or null when the route has no such tab. */
@@ -206,7 +236,8 @@ export function resolveStudioLocation(
     const moved = MOVED_TABS[canonical];
     const target = requested && moved && Object.hasOwn(moved, requested) ? moved[requested] : null;
     if (target) return { route: target.route, tab: target.tab, focus, embedded };
-    return { route: canonical, tab: validTab(canonical, requested), focus, embedded };
+    const tab = validTab(canonical, requested);
+    return { route: canonical, tab, focus, embedded, ...linkedItem(canonical, tab, params) };
   }
   const alias = Object.hasOwn(LEGACY_ROUTE_ALIASES, path.slice(1))
     ? LEGACY_ROUTE_ALIASES[path.slice(1)]
@@ -240,6 +271,29 @@ export function studioHref(
   const routePath = STUDIO_ROUTES[route].path;
   const fullPath = prefix ? (routePath === "/" ? prefix : `${prefix}${routePath}`) : routePath;
   return `${fullPath}${query ? `?${query}` : ""}`;
+}
+
+/**
+ * The href of a review or question inside Reviews. The Delivery Log renders it as a link, and a click
+ * navigates in the page instead. It keeps the store addressing (`shop`, `host`, `store_id`) and
+ * `embedded` from `search`, so a new tab or a Shopify or Console frame opens the same store.
+ */
+export function studioItemHref(
+  item: { readonly kind: "review" | "question"; readonly id: string },
+  options: { readonly basePath?: string; readonly search?: string } = {},
+): string {
+  const base = studioHref("reviews", {
+    tab: ITEM_LINKS[item.kind].tab,
+    basePath: options.basePath ?? "",
+  });
+  const url = new URL(base, "https://studio.invalid");
+  const current = new URLSearchParams(options.search ?? "");
+  for (const key of [...ADDRESS_PARAMS, "embedded"]) {
+    const value = current.get(key);
+    if (value) url.searchParams.set(key, value);
+  }
+  url.searchParams.set(item.kind, item.id);
+  return url.pathname + url.search;
 }
 
 export function activeTab(location: StudioLocation): string | null {

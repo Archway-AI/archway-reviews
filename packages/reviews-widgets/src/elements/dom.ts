@@ -199,6 +199,27 @@ export function wrapTab(
   }
 }
 
+/**
+ * Holds the page still behind a modal (`overflow: hidden` on the root element) and puts the
+ * page's own value back when the last one closes. The count lives on `<html>`, so the drawer in
+ * the main script and the lightbox in the forms chunk, which each have their own copy of this
+ * module, share it.
+ */
+export function lockScroll(on: boolean): void {
+  const { style, dataset } = document.documentElement;
+  const count = Number(dataset.arLock ?? 0) + (on ? 1 : -1);
+  if (on && count === 1) {
+    dataset.arOverflow = style.overflow;
+    style.overflow = "hidden";
+  }
+  if (count > 0) dataset.arLock = `${count}`;
+  else if (dataset.arLock) {
+    style.overflow = dataset.arOverflow ?? "";
+    delete dataset.arLock;
+    delete dataset.arOverflow;
+  }
+}
+
 /** The focused element inside a shadow root. Some DOMs throw when the page focus is detached. */
 export function activeIn(root: ShadowRoot): Element | null {
   try {
@@ -223,10 +244,10 @@ export function langDir(tag: string): { lang: string; dir: "rtl" | "ltr" } {
   return { lang: tag, dir: widgetDirection(tag.split("-")[0]!.toLowerCase()) };
 }
 
-/** "French" for "fr", in English like the rest of the element chrome. Falls back to the tag. */
-export function languageName(tag: string): string {
+/** The language's name in `locale` (English when it is unknown), else the tag itself. */
+export function languageName(tag: string, locale?: string | null): string {
   try {
-    return new Intl.DisplayNames(["en"], { type: "language" }).of(tag) ?? tag;
+    return new Intl.DisplayNames([locale || "en", "en"], { type: "language" }).of(tag) ?? tag;
   } catch {
     return tag;
   }

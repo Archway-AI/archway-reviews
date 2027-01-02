@@ -1,0 +1,142 @@
+# Local bring-up and evaluation: PostgreSQL, migrations and grants, the API and Studio.
+#
+#   1. pnpm init:env        writes .env, .env.api and apps/admin/.env with random secrets
+#   2. docker compose up -d
+#   3. API: http://localhost:3000/healthz   Studio: http://localhost:4420
+#
+# Settings written as ${NAME:-default} below come from .env (or the shell), not from .env.api,
+# because `environment` wins over `env_file`. The API runs with NODE_ENV=development by default
+# because the bundled PostgreSQL has no TLS. Uploaded media is kept on disk in the reviews_media
+# volume. For production use NODE_ENV=production, a TLS database URL (sslmode=require or
+# stricter) and HTTPS origins. See .env.example.
+name: archway-reviews
+
+x-reviews-image: &reviews-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: archway-reviews:local
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: reviews
+      # The owner. It runs migrations and grants only; the API never connects as it.
+      POSTGRES_USER: reviews_owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Read by scripts/docker-init-db.sql on first boot to create the reviews_app role.
+      REVIEWS_APP_PASSWORD: ${REVIEWS_APP_PASSWORD:?set REVIEWS_APP_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./scripts/docker-init-db.sql:/docker-entrypoint-initdb.d/10-reviews-app-role.sql:ro
+    healthcheck:
+      # Over TCP, not the socket: during first boot the init server listens only on the socket,
+      # so a socket check passes before the real server accepts the connections migrate makes.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U reviews_owner -d reviews"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # Without this, a host reboot brings the API and Studio back but not their database.
+    restart: unless-stopped
+
+  # One-shot: applies every pending migration, then the reviews_app grants, as the owner. Both are
+  # safe to repeat, so every `docker compose up` runs them again before the API starts.
+  migrate:
+    <<: *reviews-image
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://reviews_owner:${POSTGRES_PASSWORD}@postgres:5432/reviews
+    command:
+      - sh
+      - -c
+      - >-
+        node scripts/migrate.ts &&
+        node --input-type=module -e "import pg from 'pg';
+        import { readFileSync } from 'node:fs';
+        const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+        await client.connect();
+        try { await client.query(readFileSync('scripts/grant-app-role.sql', 'utf8')); }
+        finally { await client.end(); }
+        console.log('grants applied to reviews_app');"
+    restart: "no"
+
+  api:
+    <<: *reviews-image
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Optional: any other setting from .env.example (mail, Shopify, OAuth, S3). Values in
+    # `environment` below win over this file.
+    env_file:
+      - path: .env.api
+        required: false
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      DATABASE_URL: postgres://reviews_app:${REVIEWS_APP_PASSWORD}@postgres:5432/reviews
+      # Refuse to start unless reviews_app is NOSUPERUSER NOBYPASSRLS and holds every grant.
+      REQUIRE_STRICT_DB_ROLE: "true"
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:${PORT:-3000}}
+      KEYRING_JSON: '{"k1":"${KEYRING_MASTER_KEY:?set KEYRING_MASTER_KEY in .env}"}'
+      KEYRING_PRIMARY_KEY_ID: k1
+      CHECKOUT_SIGNING_SECRET: ${CHECKOUT_SIGNING_SECRET:?set CHECKOUT_SIGNING_SECRET in .env}
+      SENDER_HMAC_SECRET: ${SENDER_HMAC_SECRET:?set SENDER_HMAC_SECRET in .env}
+      # Uploaded review media is written here, in the reviews_media volume. To use S3-compatible
+      # storage instead, delete this line and set the MEDIA_S3_* settings in .env.api.
+      MEDIA_STORAGE_DIR: ${MEDIA_STORAGE_DIR:-/var/lib/archway-reviews/media}
+      # "disabled" gives every store every feature with no plan or order limit (self-hosted).
+      # "shopify" bills through Shopify app subscriptions.
+      BILLING_MODE: ${BILLING_MODE:-disabled}
+    volumes:
+      - reviews_media:/var/lib/archway-reviews/media
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+
+  studio:
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+    image: archway-reviews-studio:local
+    depends_on:
+      api:
+        condition: service_healthy
+    # Optional Studio settings (sign-in, Shopify embedding). See apps/admin/.env.example.
+    env_file:
+      - path: apps/admin/.env
+        required: false
+    environment:
+      # Set STUDIO_REVIEWS_API_URL= (empty) in .env to browse the bundled sample store instead.
+      REVIEWS_API_URL: ${STUDIO_REVIEWS_API_URL-http://api:3000}
+      # Studio and API share the private Compose bridge network, so plain HTTP to http://api:3000
+      # survives `docker compose restart api` without breaking Studio's listening port.
+      STUDIO_ALLOW_HTTP_API: "true"
+      # Matches the API, so Studio shows the self-hosted billing panel instead of plans.
+      BILLING_MODE: ${BILLING_MODE:-disabled}
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:4420/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-4420}:4420"
+
+volumes:
+  postgres-data:
+  reviews_media:

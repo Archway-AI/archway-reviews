@@ -19,5 +19,8 @@ allowed-tools: reviews_config_export reviews_config_validate reviews_config_diff
 ## Approval guards
 
 - Review every deletion in the diff before passing `prune: true`. When the diff removes something, the live apply also needs `authorize_destructive: true`, from a signed-in lead.
-- Review the `high` risk warning with a human lead before weakening moderation checks or enabling `auto_publish_clean`.
+- Review the `high` risk warning with a human lead before weakening moderation checks, widening auto-publishing (`auto_publish_clean`, or `auto_publish_verified_only` when nothing auto-published before) or enabling `auto_publish_clean_media`. Removing `custom_profanity_words` is a `medium` risk.
+- SMS: `request_policy.sms.sms_delay_hours_after_email` (0 to 168, omit for 0) holds the first text back after the order's first email.
+- Helpdesks: `triggers` adds more triggers on top of `trigger_on`, and `low_rating_max` (1, 2 or 3, omit for 2) sets the top rating of `low_rating_published`.
+- Loyalty: a `smile` or `loyaltylion` connector whose credential is the native API envelope may leave `endpoint_url` out; it exports as `null`. Every other provider needs it.
 - Give every integration credential as `credential_ref: { "$secretRef": "env:..." }`. Only a person may change `outbound_webhooks`, `retail_syndication_targets` or `ecosystem_integrations`; an agent export shows them as `redacted_sections`.

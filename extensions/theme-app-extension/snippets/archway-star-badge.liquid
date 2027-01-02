@@ -1,0 +1,36 @@
+{%- comment -%}
+  Archway Reviews: a star badge for collection, search and featured-product cards.
+
+  Usage, inside a product card (for example a theme's snippets/card-product.liquid):
+    {% render 'archway-star-badge', product: card_product %}
+  Optional: star_style ('star', 'heart' or 'circle'), theme ('light', 'dark' or 'auto'),
+  hide_empty (default true).
+
+  It reads only Shopify's standard `reviews.rating` and `reviews.rating_count` product metafields, which
+  the app keeps in sync, so a 48-product grid makes no request at all. The stars and count are plain
+  HTML; when the Archway Reviews app embed is on, archway-reviews.js redraws them with the store's star
+  style and theme. A product with no reviews prints nothing unless hide_empty is false, and then passes
+  rating="0" count="0" so the element never asks the API. It uses no app translation keys, so it works
+  unchanged when copied into a theme.
+{%- endcomment -%}
+{%- assign badge_rating_obj = product.metafields.reviews.rating.value -%}
+{%- assign badge_count = product.metafields.reviews.rating_count.value | default: 0 | plus: 0 -%}
+{%- assign badge_style = star_style | default: 'star' -%}
+{%- assign badge_theme = theme | default: 'light' -%}
+{%- if badge_count > 0 and badge_rating_obj -%}
+  {%- assign badge_scale = badge_rating_obj.scale_max | default: 5 | plus: 0 -%}
+  {%- if badge_scale < 1 -%}{%- assign badge_scale = 5 -%}{%- endif -%}
+  {%- assign badge_value = badge_rating_obj.rating | default: 0 | plus: 0 -%}
+  {%- assign badge_filled = badge_value | times: 5.0 | divided_by: badge_scale | round -%}
+  {%- assign badge_five = badge_value | times: 5.0 | divided_by: badge_scale | round: 2 -%}
+  <archway-star-badge product-id="{{ product.id | escape }}" rating="{{ badge_five | escape }}" count="{{ badge_count | escape }}" show-value="false" star-style="{{ badge_style | escape }}" theme="{{ badge_theme | escape }}" locale="{{ request.locale.iso_code | escape }}">
+    <span class="archway-star-rating" data-rating="{{ badge_five | escape }}" data-count="{{ badge_count | escape }}">
+      <span class="archway-stars" role="img" aria-label="{{ badge_five | escape }} / 5">
+        {%- for star in (1..5) -%}{%- if star <= badge_filled -%}★{%- else -%}☆{%- endif -%}{%- endfor -%}
+      </span>
+      <span class="archway-rating-count">({{ badge_count | escape }})</span>
+    </span>
+  </archway-star-badge>
+{%- elsif hide_empty == false -%}
+  <archway-star-badge product-id="{{ product.id | escape }}" rating="0" count="0" hide-empty="false" show-value="false" star-style="{{ badge_style | escape }}" theme="{{ badge_theme | escape }}" locale="{{ request.locale.iso_code | escape }}"></archway-star-badge>
+{%- endif -%}

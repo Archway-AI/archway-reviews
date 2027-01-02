@@ -559,10 +559,10 @@ it.each([
         .toSorted();
     expect(await visible()).toEqual(["edited", "other", "withdraw"]);
     const preview = await importer.previewCsv!(id, `${vendor}_csv`, b.csv.toString());
-    expect(preview.rows.every((r) => r.privateReply && r.reason === "invalid_content")).toBe(true);
+    expect(preview.rows.every((r) => r.privateReply && r.action === "merge")).toBe(true);
     expect(await visible()).toEqual(["edited", "other", "withdraw"]);
     const update = await receive(b);
-    expect(update.counts).toMatchObject({ unmapped: 4, created: 0, merged: 0 });
+    expect(update.counts).toMatchObject({ unmapped: 0, created: 0, merged: 4, repliesDropped: 4 });
     expect(await visible()).toEqual(["edited", "other"]);
     const held = await world.pool.query(
       `select 1 from import_reply_restriction
@@ -620,12 +620,10 @@ it.each(cases)(
       replies: true,
     });
     const result = await receive(a);
-    expect(result.unmapped).toEqual([
-      { rowIndex: 0, reason: "invalid_content" },
-      { rowIndex: 2, reason: "invalid_content" },
-    ]);
+    expect(result.unmapped).toEqual([]);
+    expect(result.counts).toMatchObject({ created: 4, repliesDropped: 2 });
     const page = await createPublicReads(pool).productPage(id, "17", {});
-    expect(page.reviews.map((r) => r.rating).toSorted()).toEqual([1, 5]);
+    expect(page.reviews.map((r) => r.rating).toSorted()).toEqual([1, 1, 5, 5]);
     expect(page.reviews.flatMap((r) => r.replies.map((x) => x.body))).toEqual([
       "Gracias por tu reseña.",
       "Gracias por tu reseña.",
@@ -973,7 +971,7 @@ it.each(vendors)("flags a retained %s hold after an explicit pending update", as
   expect(report.examples).toContainEqual({ before: 1, after: 1, reason: "holdDifferences" });
 });
 
-it("keeps sparse removal records visible in the gap count even if the importer omitted them", async () => {
+it("keeps sparse removal records visible in the gap count and unmapped total", async () => {
   const { a, b, pin, receive } = await fixture(
     "judgeme",
     "shopify",
@@ -985,7 +983,7 @@ it("keeps sparse removal records visible in the gap count even if the importer o
   expect(await reconcileReviewLedger(pool, pin, a, b)).toMatchObject({
     needsReview: true,
     source: { deletionLabels: 1 },
-    batches: { final: { matchedParts: 1, missingRows: 1, total: 1 } },
+    batches: { final: { matchedParts: 1, missingRows: 0, total: 2, unmapped: 1 } },
     snapshot: { linked: 2, visibilityDifferences: 1, uncomparable: 1 },
   });
 });

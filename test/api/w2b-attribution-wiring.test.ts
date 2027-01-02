@@ -240,7 +240,7 @@ describe("Wave 2-B attribution wiring through the composed app", () => {
   it("forwards beacon events and checkout_block_viewed to the pixel ingest, and none in shadow mode", async () => {
     const pilotProfile = JSON.parse(
       readFileSync(
-        join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
+        join(import.meta.dirname, "..", "..", "examples", "northwind-goods.reviews-profile.json"),
         "utf8",
       ),
     ) as Record<string, unknown>;

@@ -22,12 +22,19 @@ import {
 } from "../../../../../src/domain/widget-theme.ts";
 import { DEFAULT_LOCALE, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS } from "../locale-options.ts";
-import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
-import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
+import { PLACEHOLDER_API_ORIGIN, checkExtensionApiUrl, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
 import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
 import { themeEditorLinks } from "../setup.ts";
+import {
+  buildEmbedSnippets,
+  clampPageSize,
+  EMBED_FRAMEWORKS,
+  type EmbedFramework,
+  EnvironmentHint,
+  PlaygroundLink,
+} from "./install.tsx";
 import {
   ToolbarSelect,
   CopyableCodeBlock,
@@ -208,11 +215,6 @@ export function previewCssVars(
 ): Readonly<Record<string, string>> {
   const { cssVars, autoDarkCssVars } = publicWidgetTheme(theme);
   return prefersDark && autoDarkCssVars ? { ...cssVars, ...autoDarkCssVars } : cssVars;
-}
-
-function clampPageSize(value: number): number {
-  if (!Number.isFinite(value)) return 10;
-  return Math.min(50, Math.max(1, Math.trunc(value)));
 }
 
 export function previewSummary(): { readonly average: number; readonly count: number } {
@@ -1041,10 +1043,8 @@ export function CustomerAccountCard(props: {
   readonly allowedOrigins?: readonly string[];
 }) {
   const [open, setOpen] = useState(false);
-  const allowed = props.allowedOrigins ?? [CHECKOUT_CANONICAL_API_ORIGIN];
-  const checked = props.publicApiUrl
-    ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
-    : null;
+  const allowed = props.allowedOrigins ?? [];
+  const checked = props.publicApiUrl ? checkExtensionApiUrl(props.publicApiUrl, allowed) : null;
   const api = extensionApiBase(props.publicApiUrl, allowed, { fallback: false });
   const originMismatch =
     checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
@@ -1082,90 +1082,96 @@ export function CustomerAccountCard(props: {
           <p className="font-medium text-ds-foreground">API URL not accepted by this block</p>
           <p className="mt-0.5 text-xs text-ds-muted">
             {!originMismatch ? `${checked.reason} ` : ""}
-            Allowed: <span className="font-mono">{allowed.join(", ")}</span>. Current URL (
-            <span className="font-mono">{props.publicApiUrl}</span>) is blocked.
+            {allowed.length > 0 ? (
+              <>
+                Allowed: <span className="font-mono">{allowed.join(", ")}</span>.{" "}
+              </>
+            ) : null}
+            Current URL (<span className="font-mono">{props.publicApiUrl}</span>) is blocked.
           </p>
         </div>
       ) : (
-        <p className="text-xs text-ds-muted">Set your public API URL to copy it here.</p>
+        <p className="text-xs text-ds-muted">
+          Set <span className="font-mono">REVIEWS_PUBLIC_API_URL</span> to this deployment&apos;s
+          public HTTPS API address, for example{" "}
+          <span className="font-mono">{PLACEHOLDER_API_ORIGIN}</span>, to copy it here.
+        </p>
       )}
     </SectionCard>
   );
 }
 
-function escapeSingleQuotedAttr(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("'", "&#39;");
-}
-
-export function buildEmbedSnippet(publicKey: string | null, pageSize: number): string {
-  const config = escapeSingleQuotedAttr(
-    JSON.stringify({
-      publicKey: publicKey ?? "YOUR_PUBLIC_KEY",
-      productId: "YOUR_PRODUCT_ID",
-      limit: clampPageSize(pageSize),
-    }),
-  );
-  return `<section class="archway-reviews-widget" data-archway-reviews-widget data-archway-reviews-config='${config}'></section>`;
-}
-
-export function buildHydrationSnippet(publicApiUrl: string | null): string {
-  const origin = (publicApiUrl ?? CHECKOUT_CANONICAL_API_ORIGIN).replace(/\/+$/, "");
-  return [
-    'import { hydrateReviewsWidgets } from "@archwayai/reviews-widgets";',
-    "",
-    "await hydrateReviewsWidgets({",
-    "  root: document,",
-    `  apiOrigin: ${JSON.stringify(origin)},`,
-    "});",
-  ].join("\n");
-}
+const EMBED_CODE_LABEL: Readonly<Record<EmbedFramework, string>> = {
+  html: "Product page (HTML)",
+  react: "ProductReviews component (React and Hydrogen)",
+  next: "Client component (Next.js App Router)",
+  liquid: "Product section (Shopify Liquid)",
+};
 
 export function HeadlessEmbedCard(props: {
   readonly publicKey: string | null;
-  readonly publicApiUrl?: string | null;
+  readonly apiUrl: string | null;
+  readonly playgroundUrl?: string | null;
   readonly pageSize: number;
+  readonly theme?: WidgetThemeConfig["colorScheme"];
+  readonly locale?: Locale;
+  readonly framework?: EmbedFramework;
   readonly defaultOpen?: boolean;
 }) {
-  const htmlSnippet = buildEmbedSnippet(props.publicKey, props.pageSize);
-  const loaderSnippet = buildHydrationSnippet(props.publicApiUrl ?? null);
-  const content = (
-    <div className="min-w-0 space-y-4">
-      <p className="text-xs text-ds-muted">
-        Install <span className="font-mono">@archwayai/reviews-widgets</span>, place the section on
-        your product page (replacing <span className="font-mono">YOUR_PRODUCT_ID</span>), and run
-        the loader on page load. For server-side rendering and JSON-LD, render with{" "}
-        <span className="font-mono">renderReviewsWidgetSectionHtml</span> first.
-      </p>
-      <CopyableCodeBlock label="1. Product page container (HTML)" code={htmlSnippet} />
-      <CopyableCodeBlock label="2. Client loader (JavaScript)" code={loaderSnippet} wrap={false} />
-      <p className="text-xs text-ds-muted">
-        The public key is safe to ship to browsers. The section tag stays empty until the loader
-        runs or you render reviews server-side.
-      </p>
-    </div>
-  );
   const [open, setOpen] = useState(props.defaultOpen ?? false);
+  const [framework, setFramework] = useState<EmbedFramework>(props.framework ?? "html");
+  const snippets = buildEmbedSnippets({
+    publicKey: props.publicKey,
+    apiUrl: props.apiUrl,
+    pageSize: props.pageSize,
+    theme: props.theme ?? DEFAULT_WIDGET_THEME.colorScheme,
+    locale: props.locale ?? DEFAULT_LOCALE,
+  });
   return (
     <SectionCard title="Your own storefront">
       <div className="flex items-center justify-between gap-2 text-sm">
         <div>
-          Add reviews with code<p className="text-xs text-ds-muted">For a headless store</p>
+          Add reviews with code
+          <p className="text-xs text-ds-muted">HTML, React, Hydrogen, Next.js or Liquid</p>
         </div>
         <Button size="sm" variant="secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
           See the code
         </Button>
       </div>
-      <div hidden={!open}>{content}</div>
+      <div hidden={!open} className="min-w-0 space-y-4">
+        <p className="text-xs text-ds-muted">
+          Pick your stack and copy the code. It already holds this store&apos;s public key and API
+          address. Put a real product ID where the code asks for one.
+        </p>
+        <Segmented
+          label="Framework"
+          options={EMBED_FRAMEWORKS}
+          value={framework}
+          onChange={setFramework}
+        />
+        <CopyableCodeBlock
+          label={EMBED_CODE_LABEL[framework]}
+          code={snippets[framework]}
+          wrap={false}
+        />
+        <EnvironmentHint apiUrl={props.apiUrl} publicKey={props.publicKey} />
+        <PlaygroundLink
+          playgroundUrl={props.playgroundUrl ?? null}
+          apiUrl={props.apiUrl}
+          publicKey={props.publicKey}
+        />
+        <p className="text-xs text-ds-muted">
+          The public key is safe to ship to browsers. Remove{" "}
+          <span className="font-mono">theme</span> or <span className="font-mono">locale</span> to
+          follow your Studio look and the page language instead.
+        </p>
+      </div>
     </SectionCard>
   );
 }
 function InstallTab(props: {
   readonly setup: Resource<AdminSetupStatus> & { readonly reload: () => void };
-  readonly pageSize: number;
+  readonly widgets: WidgetsConfig | null;
 }) {
   const { session, confirmedSteps } = useStudio();
   return (
@@ -1176,8 +1182,12 @@ function InstallTab(props: {
           const headless = (
             <HeadlessEmbedCard
               publicKey={publicKey}
-              publicApiUrl={session.publicApiUrl}
-              pageSize={props.pageSize}
+              apiUrl={session.widgetApiUrl}
+              playgroundUrl={session.playgroundUrl}
+              pageSize={props.widgets?.pageSize ?? 10}
+              theme={resolveWidgetTheme(props.widgets?.theme).colorScheme}
+              locale={props.widgets?.defaultLocale ?? DEFAULT_LOCALE}
+              framework={status.host.kind === "shopify" ? "liquid" : "html"}
               defaultOpen={status.host.kind !== "shopify"}
             />
           );
@@ -1432,7 +1442,7 @@ export function WidgetsView() {
 
   const exported = useProfileExport();
   const tab = activeTab(location) ?? "display";
-  const pageSize = exported.status === "ready" ? exported.data.profile.widgets.pageSize : 10;
+  const widgets = exported.status === "ready" ? exported.data.profile.widgets : null;
   return (
     <Page wide={tab !== "install"}>
       <PageHeader title="Widgets" />
@@ -1459,7 +1469,7 @@ export function WidgetsView() {
               {(data) => <DisplayTab key={data.version} exported={data} groups="theme" />}
             </ResourceView>
           ),
-          install: <InstallTab setup={setup} pageSize={pageSize} />,
+          install: <InstallTab setup={setup} widgets={widgets} />,
         }}
       />
     </Page>

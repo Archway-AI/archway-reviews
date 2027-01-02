@@ -48,7 +48,8 @@ describe("parseLooxCsv", () => {
 
   it("maps every Loox column, keeps low stars and stores verified only as a claim", () => {
     const rows = parseLooxCsv(csv);
-    expect(rows.map((r) => r.sourceId)).toEqual(["lx-1", "lx-2", "lx-3", "lx-4"]);
+    expect(rows.map((r) => r.sourceId)).toEqual(["lx-1", "lx-2", "lx-3", "lx-4", "lx-6"]);
+    expect(rows[4]).toMatchObject({ body: "", rating: 4, ratingOnly: true });
     expect(rows[0]).toEqual({
       source: "import_loox",
       sourceId: "lx-1",
@@ -65,13 +66,20 @@ describe("parseLooxCsv", () => {
       sourceStatus: "published",
       replyBody: "Sorry, Ann",
       replyDate: new Date("2026-11-02T10:00:00Z"),
-      replyIsPublic: true,
+      // Loox names no reply visibility, so the reply stays private unless a person confirms it.
+      replyIsPublic: undefined,
       imageUrls: ["https://cdn.loox.io/a.jpg", "https://cdn.loox.io/b.jpg"],
       vendorVerifiedClaim: true,
     });
     expect(rows[1]!.imageUrls).toEqual(["https://cdn.loox.io/c.jpg", "https://cdn.loox.io/d.jpg"]);
     expect(rows[1]!.vendorVerifiedClaim).toBe(false);
-    expect(rows.map((r) => r.sourceStatus)).toEqual(["published", "hidden", "pending", "rejected"]);
+    expect(rows.map((r) => r.sourceStatus)).toEqual([
+      "published",
+      "hidden",
+      "pending",
+      "rejected",
+      "published",
+    ]);
     expect(rows[2]).toMatchObject({ authorEmail: null, imageUrls: [], replyBody: null });
   });
 
@@ -331,13 +339,16 @@ describe("a status or reply setting that is not clear", () => {
     ["Junip", parseJunipCsv, "body,rating,state"],
     ["Klaviyo", parseKlaviyoCsv, "content,rating,status"],
     ["REVIEWS.io", parseReviewsIoCsv, "review,rating,status"],
-  ])("waits for moderation when the %s status is empty", (_app, parse, header) => {
+  ])("holds a review offline when the %s status is empty or missing", (_app, parse, header) => {
     const withoutStatus = header.split(",").slice(0, 2).join(",");
-    const guarded = ["Yotpo", "Judge.me", "Okendo"].includes(_app);
-    expect(parse(`${header}\nGood,5,\n`)[0]?.sourceStatus).toBe(guarded ? "hidden" : "pending");
-    expect(parse(`${withoutStatus}\nGood,5\n`)[0]?.sourceStatus).toBe(
-      guarded ? "hidden" : "published",
-    );
+    expect(parse(`${header}\nGood,5,\n`)[0]).toMatchObject({
+      sourceStatus: "hidden",
+      visibilityUnconfirmed: true,
+    });
+    expect(parse(`${withoutStatus}\nGood,5\n`)[0]).toMatchObject({
+      sourceStatus: "hidden",
+      visibilityUnconfirmed: true,
+    });
   });
 
   it.each([
@@ -399,13 +410,14 @@ describe("a status or reply setting that is not clear", () => {
     ["Public", true],
     ["f", false],
     ["internal", false],
-    ["", false],
+    ["", undefined],
   ])("shows a Yotpo reply marked %j on the site: %s", (value, shown) => {
     const csv = `Review Content,Review Score,Comment Content,Comment Public\nGood,5,Hi,${value}\n`;
     expect(parseYotpoCsv(csv)[0]?.replyIsPublic).toBe(shown);
+    // No visibility column: private unless a person confirms the old app showed it.
     expect(
       parseYotpoCsv("Review Content,Review Score,Comment Content\nGood,5,Hi\n")[0]?.replyIsPublic,
-    ).toBe(false);
+    ).toBeUndefined();
   });
 
   it("reads column names with spaces in every format", () => {

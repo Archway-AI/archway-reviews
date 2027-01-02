@@ -41,6 +41,10 @@ describe("Studio sample request email language", () => {
       expect(config.resources.widgets.default_locale).toBe("es");
       expect((await client.diffConfigV1(config)).has_changes).toBe(false);
 
+      // With the incentive program turned off, custom draft fields render alongside localized defaults.
+      const program = await client.getIncentiveProgram();
+      await client.updateIncentiveProgram({ ...program, enabled: false });
+
       const reminder = await client.previewRequestEmail({ step: "reminder", locale: "ar" });
       expect(reminder.subject).toBe("تذكير سريع: شارك مراجعتك مع Fieldwork Goods");
       expect(reminder.html).toContain('<html lang="ar" dir="rtl">');
@@ -57,8 +61,26 @@ describe("Studio sample request email language", () => {
     },
   );
 
-  it("keeps draft copy while localizing untouched fields", async () => {
+  it("enforces vetted localized copy when an incentive program is enabled", async () => {
     const client = createSampleReviewsAdminClient();
+    const email = await client.previewRequestEmail({
+      locale: "es",
+      emailTemplate: {
+        ...DEFAULT_EMAIL_TEMPLATE,
+        subjectTemplate: "Tell us about your order",
+        ctaLabel: "Share your thoughts",
+      },
+    });
+    expect(email.subject).toBe("¿Qué tal tu pedido de Fieldwork Goods?");
+    expect(email.text).not.toContain("Share your thoughts");
+    expect(email.text).toContain("Tu opinión sincera sobre tu pedido reciente");
+    expect(email.text).toContain("Escribir una reseña");
+  });
+
+  it("keeps draft copy while localizing untouched fields when no incentive is offered", async () => {
+    const client = createSampleReviewsAdminClient();
+    const program = await client.getIncentiveProgram();
+    await client.updateIncentiveProgram({ ...program, enabled: false });
     const email = await client.previewRequestEmail({
       locale: "es",
       emailTemplate: {

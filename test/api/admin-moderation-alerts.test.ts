@@ -20,6 +20,7 @@ const config = parseRuntimeConfig({
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
+  BILLING_MODE: "shopify",
   ADMIN_HMAC_SECRET: adminSecret,
 });
 const FORBIDDEN = /rating|star|score|sentiment|title|body|span|author|email|customer/i;
@@ -269,8 +270,18 @@ const ALERTS_INPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
   properties: {
-    limit: { type: "integer", minimum: 1, maximum: 500, default: 100 },
-    activeOnly: { type: "boolean", default: false },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 500,
+      default: 100,
+      description: "Most alerts to return.",
+    },
+    activeOnly: {
+      type: "boolean",
+      default: false,
+      description: "Only alerts that are still open.",
+    },
   },
 };
 

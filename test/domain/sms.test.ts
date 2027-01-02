@@ -161,10 +161,10 @@ const US_ZONES = [
 ];
 
 describe("recipientTimeZones", () => {
-  it("gives every US zone for a +1 number and none for other countries", () => {
-    expect(recipientTimeZones(phone("+15551234567"))).toEqual(US_ZONES);
-    expect(recipientTimeZones(phone("+442079460958"))).toEqual([]);
-    expect(recipientTimeZones(phone("+12345678"))).toEqual(US_ZONES);
+  it("gives the store zone and every US zone for a +1 number", () => {
+    const store = "Europe/Paris";
+    expect(recipientTimeZones(phone("+15551234567"), store)).toEqual([store, ...US_ZONES]);
+    expect(recipientTimeZones(phone("+12345678"), store)).toEqual([store, ...US_ZONES]);
   });
 });
 

@@ -1,3 +1,16 @@
+import { randomUUID } from "node:crypto";
+import {
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  unlink,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
+import { basename, dirname, join, resolve as resolvePath, sep } from "node:path";
+import { Readable } from "node:stream";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import type { AllowedMediaMime } from "../domain/media-upload.ts";
@@ -317,6 +330,126 @@ export function createS3MediaStorage({ clock, fetchImpl = fetch, ...config }: S3
     await response.body?.cancel();
     if (response.status !== 200 && response.status !== 204 && response.status !== 404) {
       throw new Error(`S3 delete failed (HTTP ${response.status})`);
+    }
+  };
+  return { putMediaBlob, getMediaBlob, getMediaBlobStream, deleteMediaBlob };
+}
+
+const MEDIA_KEY =
+  /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*(?:\/[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*)*$/;
+const MEDIA_MIME = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/;
+const MAX_MEDIA_HEADER_BYTES = 128;
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
+/** Refuses startup over a media directory that cannot be created or written. */
+export async function checkMediaStorageDir(rootDir: string): Promise<void> {
+  const probe = join(rootDir, `.write-check-${randomUUID()}`);
+  try {
+    await mkdir(rootDir, { recursive: true, mode: 0o700 });
+    await writeFile(probe, "", { flag: "wx", mode: 0o600 });
+    await unlink(probe);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+    throw new Error(`MEDIA_STORAGE_DIR ${rootDir} is not writable (${code})`, { cause: error });
+  }
+}
+
+/**
+ * `MEDIA_STORAGE_DIR`: media on local disk for self-hosting. A key maps to a path under the root
+ * only when every segment is a plain name (no `.`/`..`, no leading dot, no backslash), and the
+ * resolved parent directory must still sit inside the canonical root, so neither `..` nor a
+ * symlink can escape it. Writes go to a unique temp file and rename into place, so a reader never
+ * sees a partial blob. Each file starts with its MIME type and a newline, then the bytes.
+ */
+export function createFileSystemMediaStorage(rootDir: string) {
+  let canonicalRoot: Promise<string> | undefined;
+  const root = () =>
+    (canonicalRoot ??= mkdir(rootDir, { recursive: true, mode: 0o700 })
+      .then(() => realpath(rootDir))
+      .catch((error: unknown) => {
+        // A failed mount may recover; the next call tries again.
+        canonicalRoot = undefined;
+        throw error;
+      }));
+
+  async function pathFor(storageKey: string, createParent: boolean): Promise<string> {
+    if (storageKey.length > 512 || !MEDIA_KEY.test(storageKey))
+      throw new Error("Invalid media key");
+    const base = await root();
+    const target = resolvePath(base, storageKey);
+    const parent = dirname(target);
+    if (!target.startsWith(base + sep)) throw new Error("Invalid media key");
+    if (createParent) await mkdir(parent, { recursive: true, mode: 0o700 });
+    const realParent = await realpath(parent);
+    if (realParent !== base && !realParent.startsWith(base + sep))
+      throw new Error("Invalid media key");
+    return join(realParent, basename(target));
+  }
+
+  function parseHeader(head: Uint8Array): { mimeType: string; offset: number } {
+    const end = head.indexOf(0x0a);
+    const mimeType = end > 0 ? Buffer.from(head.subarray(0, end)).toString("latin1") : "";
+    if (!MEDIA_MIME.test(mimeType)) throw new Error("Corrupt media file");
+    return { mimeType, offset: end + 1 };
+  }
+
+  const putMediaBlob: PutMediaBlob = async ({ storageKey, mimeType, bytes }) => {
+    if (!MEDIA_MIME.test(mimeType) || mimeType.length >= MAX_MEDIA_HEADER_BYTES)
+      throw new Error("Invalid media type");
+    const target = await pathFor(storageKey, true);
+    const temp = `${target}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, Buffer.concat([Buffer.from(`${mimeType}\n`, "latin1"), bytes]), {
+        flag: "wx",
+        mode: 0o600,
+      });
+      await rename(temp, target);
+    } catch (error) {
+      await unlink(temp).catch(() => {});
+      throw error;
+    }
+  };
+  const getMediaBlob: GetMediaBlob = async (storageKey) => {
+    let data: Buffer;
+    try {
+      data = await readFile(await pathFor(storageKey, false));
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw error;
+    }
+    const { mimeType, offset } = parseHeader(data.subarray(0, MAX_MEDIA_HEADER_BYTES));
+    return { mimeType, bytes: new Uint8Array(data.subarray(offset)) };
+  };
+  const getMediaBlobStream: GetMediaBlobStream = async (storageKey) => {
+    let handle: FileHandle;
+    try {
+      handle = await open(await pathFor(storageKey, false), "r");
+    } catch (error) {
+      if (isMissing(error)) return null;
+      throw error;
+    }
+    try {
+      const head = new Uint8Array(MAX_MEDIA_HEADER_BYTES);
+      const { bytesRead } = await handle.read(head, 0, head.length, 0);
+      const { mimeType, offset } = parseHeader(head.subarray(0, bytesRead));
+      const { size } = await handle.stat();
+      const stream = Readable.toWeb(
+        handle.createReadStream({ start: offset, autoClose: true }),
+      ) as ReadableStream<Uint8Array>;
+      return { mimeType, stream, contentLength: size - offset };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  };
+  const deleteMediaBlob: DeleteMediaBlob = async (storageKey) => {
+    try {
+      await unlink(await pathFor(storageKey, false));
+    } catch (error) {
+      if (!isMissing(error)) throw error;
     }
   };
   return { putMediaBlob, getMediaBlob, getMediaBlobStream, deleteMediaBlob };

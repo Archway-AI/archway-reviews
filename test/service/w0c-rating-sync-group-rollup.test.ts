@@ -85,7 +85,7 @@ describe("Shopify rating sync scope: product or group rollup", () => {
   }
 
   it("writes each product's own rating when the scope is not set or is `product`", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     await publish(id, "A", 5);
     await publish(id, "A", 5);
     await publish(id, "B", 1);
@@ -107,7 +107,7 @@ describe("Shopify rating sync scope: product or group rollup", () => {
   });
 
   it("writes the deduplicated rollup, fans one job out to the sibling, and the sibling does not fan back", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     await publish(id, "A", 5);
     await publish(id, "A", 5);
     await publish(id, "B", 1);
@@ -149,7 +149,7 @@ describe("Shopify rating sync scope: product or group rollup", () => {
   });
 
   it("counts a 1 star review like any other, and a product in no group reads as its own summary", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     await publish(id, "A", 1);
     await publish(id, "B", 1);
     await twoOverlappingGroups(id);
@@ -170,7 +170,7 @@ describe("Shopify rating sync scope: product or group rollup", () => {
   });
 
   it("skips a sibling that already has an open sync job", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     await publish(id, "A", 4);
     await publish(id, "B", 2);
     await twoOverlappingGroups(id);
@@ -187,7 +187,7 @@ describe("Shopify rating sync scope: product or group rollup", () => {
   });
 
   it("queues no fan-out in `product` scope", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     await publish(id, "A", 4);
     await publish(id, "B", 2);
     await twoOverlappingGroups(id);

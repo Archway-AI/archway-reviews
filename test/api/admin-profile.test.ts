@@ -7,7 +7,7 @@ import { agent, createWorld, lead, type World } from "../support/world.ts";
 
 const pilotFixture = JSON.parse(
   readFileSync(
-    join(import.meta.dirname, "..", "..", "examples", "merchant-pilot.reviews-profile.json"),
+    join(import.meta.dirname, "..", "..", "examples", "northwind-goods.reviews-profile.json"),
     "utf8",
   ),
 ) as Record<string, unknown>;
@@ -133,7 +133,7 @@ describe("Admin Profile HTTP API (/v1/admin/profile)", () => {
       }),
     );
     expect(leadApply.status).toBe(200);
-    expect(await leadApply.json()).toEqual({ version: 2, changed: true });
+    expect(await leadApply.json()).toEqual({ version: 2, changed: true, ratingSyncQueued: 0 });
 
     // Stale expectedVersion returns 409
     const staleApply = await handler(

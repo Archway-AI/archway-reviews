@@ -9,6 +9,7 @@ import type {
   CheckoutCroConfig,
   CheckoutCroExperimentConfig,
 } from "../../../../../../src/domain/reviews-profile.ts";
+import { isExperimentSlot } from "./model.ts";
 
 /**
  * Plain-English field errors for the editor, keyed by field path (`title`, `items.0.title`,
@@ -155,6 +156,12 @@ export function experimentErrors(
   const total = weightTotal(experiment);
   const errors = collect([
     ["name", textProblem(experiment.name, 1, 120)],
+    [
+      "slot",
+      isExperimentSlot(experiment.slot)
+        ? null
+        : "Experiments cannot run on the Thank You or Order Status pages. Choose a pre-purchase slot, or use a static block.",
+    ],
     [
       "experimentId",
       !SLUG_ID.test(experiment.experimentId)

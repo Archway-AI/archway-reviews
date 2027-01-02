@@ -21,6 +21,7 @@ import {
   validateReviewsConfigV1,
   type EcosystemIntegrationConfigV1,
   type HostSecretsConfigV1,
+  type IncentiveProgramConfigV1,
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
@@ -34,6 +35,7 @@ import {
   integrationSettingsFromV1,
   isAcceptableIntegrationCredential,
   parseIntegrationSettings,
+  type LoyaltySettings,
 } from "../domain/ecosystem-integrations.ts";
 import {
   requireCapability,
@@ -44,6 +46,12 @@ import {
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { IncentiveProgram } from "../domain/incentives.ts";
+import {
+  needsAmountReconciliation,
+  sameMonetaryTerms,
+  withRewardValue,
+} from "../domain/incentive-program.ts";
 import { encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
@@ -53,6 +61,7 @@ import { canonicalJson } from "../domain/reviews-profile.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import * as configStore from "../store/config-v1.ts";
+import { reconcileWidgetRefreshJob } from "../store/widget-refresh.ts";
 import {
   withRepeatableReadTenantTransaction,
   withTenantTransaction,
@@ -60,11 +69,13 @@ import {
 } from "../store/db.ts";
 import * as integrationStore from "../store/ecosystem-integrations.ts";
 import * as incentiveStore from "../store/incentives.ts";
-import { enqueueWidgetThemeRefresh } from "../store/outbox.ts";
+import { enqueueRatingSyncForRatedProducts, enqueueWidgetThemeRefresh } from "../store/outbox.ts";
 import { insertRequestPolicy } from "../store/profiles.ts";
 import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
 import { integrationCustodySecretRef, readCurrentConfigInTx } from "./config-limits.ts";
+import type { CouponCompatibility } from "./incentives.ts";
+import { loyaltyConnectorReadiness } from "./loyalty-incentives.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -137,6 +148,14 @@ export interface ReviewsConfigServiceDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Called with the apply transaction's client, so the plan check needs no second connection. */
   readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
+  /**
+   * Whether the store's coupon provider can create a program's coupons, as a direct program save
+   * asks. Without it, an apply enables a coupon program unchecked.
+   */
+  readonly checkIncentiveCompatibility?: (
+    tenantId: string,
+    program: Pick<IncentiveProgram, "rewardType" | "currencyCode">,
+  ) => Promise<CouponCompatibility>;
 }
 
 export interface ReviewsConfigService {
@@ -482,8 +501,82 @@ function safeCloneJsonValue<T>(value: T): T {
   }
 }
 
+/**
+ * Amounts saved in hundredths before 0077 stay tied to the store that holds them. A section marked
+ * `legacy_hundredths` applies only where the stored program is still in hundredths with the same
+ * monetary terms, and a store whose program is still in hundredths accepts no section that
+ * restates them. Returns the stored legacy program the target keeps, or null.
+ */
+function requireLegacyIncentiveProvenance(
+  stored: IncentiveProgram | null,
+  current: IncentiveProgramConfigV1,
+  target: IncentiveProgramConfigV1,
+): IncentiveProgram | null {
+  const legacy =
+    stored && needsAmountReconciliation(stored.amountUnitScale, stored.currencyCode)
+      ? stored
+      : null;
+  const targetLegacy = target.amount_unit_scale === "legacy_hundredths";
+  if (!legacy && !targetLegacy) return null;
+  if (
+    legacy &&
+    targetLegacy &&
+    current.amount_unit_scale === "legacy_hundredths" &&
+    sameMonetaryTerms(incentiveProgramToDomain(current), incentiveProgramToDomain(target))
+  )
+    return legacy;
+  throw new ConfigV1Error(
+    "LEGACY_CURRENCY_RECONCILIATION_REQUIRED",
+    legacy
+      ? "Incentive program amounts were saved in pre-0077 hundredths and must be confirmed in Studio or via PUT /v1/admin/incentives/program before changing monetary terms through Config v1."
+      : "This incentive_program carries amounts saved in pre-0077 hundredths by another store or an earlier state of this one. Confirm them in minor units and drop amount_unit_scale before applying.",
+    409,
+    { currencyCode: legacy?.currencyCode ?? target.currency_code },
+  );
+}
+
+/**
+ * Raised inside an apply transaction that would write an enabled coupon program the provider was
+ * not asked about. The provider can need its own connection and the network, so the apply rolls
+ * back, asks it outside any transaction, and runs again.
+ */
+class UncheckedCouponProgram extends Error {
+  readonly program: IncentiveProgramConfigV1;
+  constructor(program: IncentiveProgramConfigV1) {
+    super("The coupon provider has not checked this incentive program");
+    this.program = program;
+  }
+}
+
+function incompatibleCouponProgram(
+  target: IncentiveProgramConfigV1,
+  compatibility: Extract<CouponCompatibility, { ok: false }>,
+): ConfigV1Error {
+  return new ConfigV1Error(
+    "INCENTIVE_PROGRAM_INCOMPATIBLE",
+    compatibility.reason === "discount_currency_mismatch"
+      ? `The incentive program's amount off is in ${target.currency_code ?? "no currency"}, but the shop's currency is ${compatibility.shopCurrency ?? "unknown"}. Shopify applies an amount off in the shop's currency.`
+      : "This store has no coupon provider that can create the incentive program's coupons. Disable the program or reward loyalty points.",
+    400,
+    {
+      reason: compatibility.reason,
+      ...(compatibility.shopCurrency ? { shopCurrency: compatibility.shopCurrency } : {}),
+    },
+  );
+}
+
 export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
   const { pool, clock, keyring, resolveSecret, beforeCommit, getEntitlements } = deps;
+  const { checkIncentiveCompatibility } = deps;
+
+  /** Refuses coupons the store's provider cannot create, as a direct program save does. */
+  async function requireCreatableCoupons(tenantId: string, target: IncentiveProgramConfigV1) {
+    const compatibility = await checkIncentiveCompatibility!(tenantId, {
+      rewardType: target.reward_type,
+      currencyCode: target.currency_code,
+    });
+    if (!compatibility.ok) throw incompatibleCouponProgram(target, compatibility);
+  }
 
   return {
     async exportConfigV1(rawTenantId, actor) {
@@ -539,10 +632,15 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
         const tenantHost = await configStore.readTenantHost(db, tenantId);
         if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
-        const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        const { doc, storedIncentiveProgram } = await readCurrentConfigInTx(
+          db,
+          tenantId,
+          tenantHost,
+        );
         const baseDoc = isNonPerson ? redactPersonOnlySections(doc) : doc;
+        let plan: ReviewsConfigDiffPlan;
         try {
-          return diffReviewsConfigV1(baseDoc, raw, {
+          plan = diffReviewsConfigV1(baseDoc, raw, {
             tenantId,
             prune: options.prune === true,
             ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
@@ -550,6 +648,12 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         } catch (error) {
           mapValidationThrow(error);
         }
+        requireLegacyIncentiveProvenance(
+          storedIncentiveProgram,
+          baseDoc.resources.incentive_program,
+          plan.effective_desired.resources.incentive_program,
+        );
+        return plan;
       });
     },
 
@@ -672,7 +776,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       );
       const idempotencyKeySha256 = idempotencyKey ? sha256Hex(idempotencyKey) : null;
 
-      const runInTx = async (db: Db): Promise<ReviewsConfigApplyReceipt> => {
+      const runInTx = async (
+        db: Db,
+        checkedCouponProgram: string | null,
+      ): Promise<ReviewsConfigApplyReceipt> => {
         const tenantHost = dryRun
           ? await configStore.readTenantHost(db, tenantId)
           : await configStore.lockTenantConfig(db, tenantId);
@@ -790,6 +897,14 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           );
         }
 
+        // Before the revision and plan checks: no diff or dry run yields a plan for this target,
+        // so a live apply must give the same reason.
+        const legacyIncentive = requireLegacyIncentiveProvenance(
+          state.storedIncentiveProgram,
+          current.resources.incentive_program,
+          plan.effective_desired.resources.incentive_program,
+        );
+
         if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
           throw new ConfigV1Error(
             "REVISION_CONFLICT",
@@ -851,6 +966,23 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           }
         }
 
+        // An incentive_program the caller sent that enables coupons asks the provider, as a direct
+        // save does. Points need no provider, and a legacy program issues nothing.
+        const incentive = target.resources.incentive_program;
+        if (
+          checkIncentiveCompatibility &&
+          plan.has_changes &&
+          specified.has("incentive_program") &&
+          (state.incentiveProgramRepaired ||
+            canonicalJson(current.resources.incentive_program) !== canonicalJson(incentive)) &&
+          incentive.enabled &&
+          incentive.reward_type !== "loyalty_points" &&
+          !legacyIncentive &&
+          canonicalJson(incentive) !== checkedCouponProgram
+        ) {
+          throw new UncheckedCouponProgram(incentive);
+        }
+
         // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
         if (plan.has_changes) {
           if (
@@ -866,10 +998,11 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             });
           }
 
-          if (
+          const requestPolicyChanged =
+            state.requestPolicyRepaired ||
             canonicalJson(current.resources.request_policy) !==
-            canonicalJson(target.resources.request_policy)
-          ) {
+              canonicalJson(target.resources.request_policy);
+          if (requestPolicyChanged) {
             const targetProfile = toReviewsProfileV1(target);
             await insertRequestPolicy(db, {
               tenantId,
@@ -882,11 +1015,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
           const profileSectionChanged =
             !state.hasProfileRevision ||
+            requestPolicyChanged ||
             canonicalJson(current.resources.host) !== canonicalJson(target.resources.host) ||
             canonicalJson(current.resources.publish_policy) !==
               canonicalJson(target.resources.publish_policy) ||
-            canonicalJson(current.resources.request_policy) !==
-              canonicalJson(target.resources.request_policy) ||
             canonicalJson(current.resources.widgets) !== canonicalJson(target.resources.widgets) ||
             canonicalJson(current.resources.checkout_cro) !==
               canonicalJson(target.resources.checkout_cro);
@@ -902,6 +1034,11 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               now,
             });
             if (
+              canonicalJson(current.resources.widgets) !== canonicalJson(target.resources.widgets)
+            ) {
+              await reconcileWidgetRefreshJob(db, tenantId, "widget_settings_changed", now);
+            }
+            if (
               !sameWidgetTheme(
                 toReviewsProfileV1(current).widgets.theme,
                 targetProfile.widgets.theme,
@@ -909,17 +1046,36 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             ) {
               await enqueueWidgetThemeRefresh(db, tenantId, now);
             }
+            if (
+              !toReviewsProfileV1(current).widgets.metafieldSyncEnabled &&
+              targetProfile.widgets.metafieldSyncEnabled
+            ) {
+              await enqueueRatingSyncForRatedProducts(db, tenantId, now);
+            }
           }
 
           if (
+            state.incentiveProgramRepaired ||
             canonicalJson(current.resources.incentive_program) !==
-            canonicalJson(target.resources.incentive_program)
+              canonicalJson(target.resources.incentive_program)
           ) {
+            const input = incentiveProgramToDomain(target.resources.incentive_program);
+            // The export capped the stored amounts as if they were minor units. Write back the
+            // stored hundredths, still marked as such, so they wait for the merchant to confirm.
             await incentiveStore.upsertProgram(
               db,
               tenantId,
-              incentiveProgramToDomain(target.resources.incentive_program),
+              legacyIncentive
+                ? {
+                    ...withRewardValue(
+                      { ...input, amountUnitScale: "legacy_hundredths" as const },
+                      legacyIncentive.rewardValue,
+                    ),
+                    minOrderCents: legacyIncentive.minOrderCents,
+                  }
+                : input,
               now,
+              legacyIncentive ? { amountUnitScale: "legacy_hundredths" } : {},
             );
           }
 
@@ -1185,24 +1341,39 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             for (const entry of desired) {
               const prev = currentByKind.get(entry.kind);
               if (prev && canonicalJson(prev) === canonicalJson(entry)) continue;
+              const settings = parseIntegrationSettings(
+                entry.kind,
+                integrationSettingsFromV1(entry.kind, entry.settings),
+              );
+              const credential = integrationCredentialChange(
+                keyring,
+                tenantId,
+                entry,
+                storedByKind.get(entry.kind),
+                resolveSecret,
+              );
+              // An enabled loyalty connector is what lets every surface promise points.
+              if (entry.kind === "loyalty" && entry.enabled) {
+                const readiness = await loyaltyConnectorReadiness(
+                  db,
+                  keyring,
+                  tenantId,
+                  settings as LoyaltySettings,
+                  credential,
+                );
+                if (!readiness.ready) {
+                  throw new ConfigV1Error(
+                    "LOYALTY_CONNECTOR_NOT_READY",
+                    `The loyalty integration cannot send an award (${readiness.reason})`,
+                    400,
+                    { kind: entry.kind, reason: readiness.reason },
+                  );
+                }
+              }
               await integrationStore.upsertConnector(
                 db,
                 tenantId,
-                {
-                  kind: entry.kind,
-                  enabled: entry.enabled,
-                  settings: parseIntegrationSettings(
-                    entry.kind,
-                    integrationSettingsFromV1(entry.kind, entry.settings),
-                  ),
-                  credential: integrationCredentialChange(
-                    keyring,
-                    tenantId,
-                    entry,
-                    storedByKind.get(entry.kind),
-                    resolveSecret,
-                  ),
-                },
+                { kind: entry.kind, enabled: entry.enabled, settings, credential },
                 now,
               );
             }
@@ -1219,6 +1390,13 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           });
         }
         const afterRevision = revisionForConfigDocument(afterState.doc);
+        if (plan.has_changes && afterRevision !== plan.desired_revision) {
+          throw new ConfigV1Error(
+            "CONFIG_INVALID",
+            `Applied configuration revision (${afterRevision}) did not converge to desired revision (${plan.desired_revision}).`,
+            409,
+          );
+        }
         const receipt: ReviewsConfigApplyReceipt = {
           schema: REVIEWS_CONFIG_SCHEMA_ID,
           schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
@@ -1269,9 +1447,29 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
         return receipt;
       };
-      return dryRun
-        ? withRepeatableReadTenantTransaction(pool, tenantId, runInTx)
-        : withTenantTransaction(pool, tenantId, runInTx, beforeCommit);
+      if (dryRun) {
+        return withRepeatableReadTenantTransaction(pool, tenantId, (db) => runInTx(db, null));
+      }
+      try {
+        return await withTenantTransaction(pool, tenantId, (db) => runInTx(db, null), beforeCommit);
+      } catch (error) {
+        if (!(error instanceof UncheckedCouponProgram)) throw error;
+        await requireCreatableCoupons(tenantId, error.program);
+        const checked = canonicalJson(error.program);
+        return withTenantTransaction(
+          pool,
+          tenantId,
+          (db) => runInTx(db, checked),
+          beforeCommit,
+        ).catch((retryError: unknown) => {
+          if (!(retryError instanceof UncheckedCouponProgram)) throw retryError;
+          throw new ConfigV1Error(
+            "REVISION_CONFLICT",
+            "The incentive program changed while its coupon provider was checked. Diff again.",
+            409,
+          );
+        });
+      }
     },
   };
 }

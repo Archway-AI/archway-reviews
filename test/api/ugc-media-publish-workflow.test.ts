@@ -10,7 +10,7 @@ import {
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
-import { agent, createWorld, DAY, lead, moderator } from "../support/world.ts";
+import { agent, createWorld, DAY, enableMetafieldSync, lead, moderator } from "../support/world.ts";
 
 function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
@@ -88,9 +88,9 @@ function renderWidgetForPdp(pdp: {
     summary: pdp.summary,
     reviews: pdp.reviews,
     jsonLd: {
-      productName: "Stoneware Mug",
-      productUrl: "https://ugc-workflow.myshopify.com/products/prod-stoneware-1",
-      productId: "prod-stoneware-1",
+      productName: "Bedtime Storybook",
+      productUrl: "https://ugc-workflow.myshopify.com/products/7001001",
+      productId: "7001001",
     },
   });
 }
@@ -142,6 +142,7 @@ async function createUgcHarness() {
     readonly webhookPrefix: string;
   }) {
     const tenant = await deps.core.createTenant({ host: "shopify", shopKey: opts.shopDomain });
+    await enableMetafieldSync(w.pool, tenant.id, w.clock.now());
 
     const exportRes = await fetch(`${baseUrl}/v1/admin/profile`, {
       headers: adminHeaders(
@@ -217,7 +218,7 @@ async function createUgcHarness() {
         email: `buyer-${opts.orderNum}@ugc.example.com`,
         buyer_accepts_marketing: true,
         customer: { id: opts.customerNum, first_name: "Maya" },
-        line_items: [{ id: 101, product_id: "prod-stoneware-1", title: "Stoneware Mug" }],
+        line_items: [{ id: 101, product_id: "7001001", title: "Bedtime Storybook" }],
       },
     });
     expect(
@@ -261,7 +262,7 @@ async function createUgcHarness() {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        productId: "prod-stoneware-1",
+        productId: "7001001",
         rating: 5,
         title: "Our kids read it nightly",
         body: "Gorgeous illustrations and sturdy binding — sharing a photo of the cover!",
@@ -324,7 +325,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       });
 
       const prePageRes = await fetch(
-        `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-stoneware-1/reviews`,
+        `${h.baseUrl}/v1/${tenant.publicKey}/products/7001001/reviews`,
       );
       expect(prePageRes.status).toBe(200);
       const prePdp = (await prePageRes.json()) as {
@@ -374,27 +375,20 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       });
       expect(decideRes.status).toBe(200);
 
-      const pdpRes = await fetch(
-        `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-stoneware-1/reviews`,
-      );
+      const pdpRes = await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/7001001/reviews`);
       expect(pdpRes.status).toBe(200);
-      expect(pdpRes.headers.get("cache-tag")).toBe(`product:prod-stoneware-1,review:${reviewId}`);
+      expect(pdpRes.headers.get("cache-tag")).toBe(`product:7001001,review:${reviewId}`);
       const group = await h.deps.productGroups.upsertGroup(tenant.id, {
         groupKey: "books",
         scope: "sku_family",
         title: "Books",
       });
-      await h.deps.productGroups.addMembers(tenant.id, "books", [
-        { productId: "prod-stoneware-1" },
-      ]);
+      await h.deps.productGroups.addMembers(tenant.id, "books", [{ productId: "7001001" }]);
       for (const view of ["group-rollup", "group-reviews", "qa"]) {
         const res = await fetch(
-          `${h.baseUrl}/v1/public/${tenant.publicKey}/products/prod-stoneware-1/${view}`,
+          `${h.baseUrl}/v1/public/${tenant.publicKey}/products/7001001/${view}`,
         );
-        const tags =
-          view === "qa"
-            ? ["product:prod-stoneware-1"]
-            : ["product:prod-stoneware-1", `group:${group.id}`];
+        const tags = view === "qa" ? ["product:7001001"] : ["product:7001001", `group:${group.id}`];
         expect(res.headers.get("surrogate-key")).toBe(tags.join(" "));
         expect(res.headers.get("cache-tag")).toBe(tags.join(","));
       }
@@ -582,7 +576,10 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       const feedXml = await feedRes.text();
       expect(feedXml).toContain(reviewId);
       expect(feedXml).toContain("<is_spam>false</is_spam>");
-      expect(feedXml).not.toContain(uploaded.mediaId);
+      // The published photo is already public on the storefront; the feed lists it as a reviewer image.
+      expect(feedXml).toContain(
+        `<reviewer_image><url>https://reviews.example.org/v1/${tenant.publicKey}/media/${uploaded.mediaId}</url></reviewer_image>`,
+      );
     } finally {
       await h.close();
     }
@@ -625,7 +622,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       ).toBe(200);
 
       const rejPdpRes = await fetch(
-        `${h.baseUrl}/v1/${rej.tenant.publicKey}/products/prod-stoneware-1/reviews`,
+        `${h.baseUrl}/v1/${rej.tenant.publicKey}/products/7001001/reviews`,
       );
       const rejPdp = (await rejPdpRes.json()) as {
         reviews: WidgetReviewItem[];
@@ -671,7 +668,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            productId: "prod-stoneware-1",
+            productId: "7001001",
             rating: 5,
             body: "Late revision after rejection.",
           }),
@@ -827,7 +824,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       await h.deps.core.eraseReview(tenant.id, reviewId);
 
       const stage1Pdp = (await (
-        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/prod-stoneware-1/reviews`)
+        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/7001001/reviews`)
       ).json()) as { reviews: WidgetReviewItem[]; summary: WidgetRatingSummary };
       expect(stage1Pdp.reviews).toHaveLength(0);
       expect(h.renderWidgetForPdp(stage1Pdp)).toContain('data-count="0"');
@@ -930,7 +927,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            productId: "prod-stoneware-1",
+            productId: "7001001",
             rating: 5,
             body: "Resubmit after customers/redact.",
           }),
@@ -952,7 +949,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         webhookPrefix: "wh-ugc-cors",
       });
 
-      const pdpPath = `/v1/${tenant.publicKey}/products/prod-stoneware-1/reviews`;
+      const pdpPath = `/v1/${tenant.publicKey}/products/7001001/reviews`;
       const preflight = await fetch(`${h.baseUrl}${pdpPath}`, {
         method: "OPTIONS",
         headers: { origin: "https://storefront.example.com" },
@@ -1145,7 +1142,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(rejDeliveries.rows[0]!.payload.hasMedia).toBe(false);
 
       const rejPdp = (await (
-        await fetch(`${h.baseUrl}/v1/${rejCase.tenant.publicKey}/products/prod-stoneware-1/reviews`)
+        await fetch(`${h.baseUrl}/v1/${rejCase.tenant.publicKey}/products/7001001/reviews`)
       ).json()) as { reviews: WidgetReviewItem[] };
       expect(rejPdp.reviews).toHaveLength(1);
       expect(rejPdp.reviews[0]!.media).toEqual([]);
@@ -1405,7 +1402,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       ).toBe(200);
 
       const pdp = (await (
-        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/prod-stoneware-1/reviews`)
+        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/7001001/reviews`)
       ).json()) as { reviews: WidgetReviewItem[]; summary: WidgetRatingSummary };
       expect(pdp.reviews).toHaveLength(1);
       expect(pdp.reviews[0]!.media.map((m) => m.id)).toEqual([photoKeep.mediaId]);
@@ -1446,11 +1443,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
           kind: "purge_cdn",
           cause: "unpublish",
           payload: expect.objectContaining({
-            surrogateKeys: [
-              `review:${reviewId}`,
-              "product:prod-stoneware-1",
-              `media:${photoKeep.mediaId}`,
-            ],
+            surrogateKeys: [`review:${reviewId}`, "product:7001001", `media:${photoKeep.mediaId}`],
           }),
         }),
       );

@@ -5,7 +5,7 @@ import {
   parseReviewContent,
   type ReviewContent,
 } from "./content.ts";
-import { okendoProductId } from "./import-key.ts";
+import { okendoProductId, type ImportSource } from "./import-key.ts";
 import { resolveCanonicalImportStatus, type CanonicalTargetState } from "./import-status.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
@@ -145,9 +145,21 @@ export interface CanonicalTicketRecord extends CanonicalMigrationEnvelope {
   readonly payload_json: NullableJsonObject;
 }
 
+/** Review apps a canonical file may name, each with the review source it imports as. */
+export const CANONICAL_REVIEW_SOURCES = {
+  okendo: "import_okendo",
+  yotpo: "import_yotpo",
+  judgeme: "import_judgeme",
+  loox: "import_loox",
+  junip: "import_junip",
+  reviewsio: "import_reviewsio",
+  powerreviews: "import_powerreviews",
+} as const satisfies Record<string, ImportSource>;
+export type CanonicalReviewSourceSystem = keyof typeof CANONICAL_REVIEW_SOURCES;
+
 export interface CanonicalReviewRecord extends CanonicalMigrationEnvelope {
   readonly entity_type: "review";
-  readonly source_system: "okendo";
+  readonly source_system: CanonicalReviewSourceSystem;
   readonly product_external_id: NullableString;
   readonly product_name: NullableString;
   readonly reviewer_display_name: NullableString;
@@ -385,7 +397,7 @@ const ENTITY_SPECS: Readonly<Record<CanonicalMigrationEntityType, EntitySpec>> =
     last_message_at: "nullableTimestamp",
     payload_json: "nullableJsonObject",
   }),
-  review: buildSpec(["okendo"], {
+  review: buildSpec(Object.keys(CANONICAL_REVIEW_SOURCES), {
     product_external_id: "nullableString",
     product_name: "nullableString",
     reviewer_display_name: "nullableString",
@@ -559,8 +571,8 @@ export function validateCanonicalMigrationRecord(
 
 export interface NormalizedCanonicalReview {
   readonly importKey: string;
-  readonly sourceSystem: "okendo";
-  readonly reviewSource: "import_okendo";
+  readonly sourceSystem: CanonicalReviewSourceSystem;
+  readonly reviewSource: (typeof CANONICAL_REVIEW_SOURCES)[CanonicalReviewSourceSystem];
   readonly externalId: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
@@ -607,7 +619,14 @@ export function parseCanonicalReviewInput(
   const resolvedStatus = resolveCanonicalImportStatus(record.status, record.is_deleted);
   const { isDeleted } = resolvedStatus;
 
-  const trimmedProductId = okendoProductId(record.product_external_id?.trim() ?? "") || null;
+  // Only Okendo writes `shopify-<digits>`. Another app's ID is kept as it came.
+  const productExternalId = (record.product_external_id?.trim() ?? "").replace(
+    /^gid:\/\/shopify\/Product\/(?=\d{1,20}$)/,
+    "",
+  );
+  const trimmedProductId =
+    (record.source_system === "okendo" ? okendoProductId(productExternalId) : productExternalId) ||
+    null;
   const subjectKind: "product" | "store" = trimmedProductId !== null ? "product" : "store";
 
   const parsedName = parseAuthorDisplayName(record.reviewer_display_name);
@@ -666,7 +685,7 @@ export function parseCanonicalReviewInput(
   return ok({
     importKey: `${record.source_system}:${record.external_id}`,
     sourceSystem: record.source_system,
-    reviewSource: "import_okendo",
+    reviewSource: CANONICAL_REVIEW_SOURCES[record.source_system],
     externalId: record.external_id,
     subjectKind,
     productId: trimmedProductId,

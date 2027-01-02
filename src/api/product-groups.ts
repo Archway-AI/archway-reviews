@@ -80,6 +80,7 @@ async function findShareTarget(
  * Admin, lead-only for writes (`:groupId` is the tenant's stable `groupKey`):
  *   GET    /v1/admin/product-groups
  *   POST   /v1/admin/product-groups                              { groupKey, scope, title, members? }
+ *   DELETE /v1/admin/product-groups/:groupId                     (deletes the group, its members and shares)
  *   POST   /v1/admin/product-groups/:groupId/members             { members }
  *   DELETE /v1/admin/product-groups/:groupId/members/:productId
  *   DELETE /v1/admin/product-groups/:groupId/members?productId=  (slash-safe, e.g. Shopify GIDs)
@@ -195,6 +196,17 @@ export function createProductGroupsHandler(
           return jsonResponse(200, await productGroups.createGroup(tenantId, group, members));
         }
         return jsonResponse(200, await productGroups.upsertGroup(tenantId, group, members));
+      }
+
+      if (
+        request.method === "DELETE" &&
+        parts.length === 4 &&
+        groupKey &&
+        first !== "members" &&
+        first !== "shares" &&
+        first !== "incoming-shares"
+      ) {
+        return jsonResponse(200, await productGroups.deleteGroup(tenantId, groupKey, actor));
       }
 
       if (request.method === "POST" && sub === "members" && rawItem === undefined) {

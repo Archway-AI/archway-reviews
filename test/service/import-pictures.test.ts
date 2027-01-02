@@ -5,7 +5,7 @@ import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
-import { createImportPictures } from "../../src/service/import-pictures.ts";
+import { createImportPictures, type ImportPictures } from "../../src/service/import-pictures.ts";
 import { createImportService, type CsvImportFormat } from "../../src/service/importers.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
@@ -47,6 +47,12 @@ const jpeg = (width: number) =>
     0xff,
     0xd9,
   ]);
+
+/** This suite pins the moderation path: a person approves each photo, even on a live review. */
+const moderated = (inner: ImportPictures): ImportPictures => ({
+  copyPictures: (tenantId, input) =>
+    inner.copyPictures(tenantId, { ...input, publishApprovedMedia: false }),
+});
 
 const picture = (n: number) => `https://pictures.example.com/${n}.jpg`;
 const yotpoPictureFile = (alias: number) =>
@@ -134,7 +140,14 @@ describe("pictures of imported reviews", () => {
         from = 0,
         startFetchesForMs?: number,
         source: CsvImportFormat = "judgeme_csv",
-      ) => pictures(startFetchesForMs).copyPictures(tenantId, { source, payload, from }),
+        publishApprovedMedia?: boolean,
+      ) =>
+        pictures(startFetchesForMs).copyPictures(tenantId, {
+          source,
+          payload,
+          from,
+          ...(publishApprovedMedia === undefined ? {} : { publishApprovedMedia }),
+        }),
       media: () =>
         read<{ width: number; status: string; state: string }>(
           `select m.width, m.status::text, r.state::text from review_media m
@@ -152,7 +165,14 @@ describe("pictures of imported reviews", () => {
     await s.import(payload);
     const before = await s.read("select id from outbox where tenant_id = $1");
 
-    expect(await s.copy(payload)).toEqual({ next: null, added: 3, refused: 0, failed: 0 });
+    // This test pins the moderation path: a person approves each photo.
+    expect(await s.copy(payload, 0, undefined, "judgeme_csv", false)).toEqual({
+      next: null,
+      nextIndex: null,
+      added: 3,
+      refused: 0,
+      failed: 0,
+    });
     expect(await s.media()).toEqual([
       { width: 1, status: "pending", state: "published" },
       { width: 2, status: "pending", state: "published" },
@@ -176,6 +196,7 @@ describe("pictures of imported reviews", () => {
     s.fetched.length = 0;
     expect(await s.copy(payload)).toEqual({
       next: null,
+      nextIndex: null,
       added: 1,
       refused: 0,
       failed: 0,
@@ -196,6 +217,7 @@ describe("pictures of imported reviews", () => {
     s.fetched.length = 0;
     expect(await s.copy(file(row("same", [picture(1), picture(3)])))).toEqual({
       next: null,
+      nextIndex: null,
       added: 0,
       refused: 0,
       failed: 0,
@@ -213,7 +235,7 @@ describe("pictures of imported reviews", () => {
     );
     await s.import(payload);
     const first = await s.copy(payload, 0, 0);
-    expect(first).toEqual({ next: 3, added: 6, refused: 0, failed: 0 });
+    expect(first).toEqual({ next: 3, nextIndex: 3, added: 6, refused: 0, failed: 0 });
     expect(await s.copy(payload, first.next!, 0)).toMatchObject({ next: null, added: 3 });
     expect(await s.media()).toHaveLength(9);
   });
@@ -224,7 +246,13 @@ describe("pictures of imported reviews", () => {
     );
     const payload = file(row("many", [1, 2, 3, 4, 5, 6, 7].map(picture)));
     await s.import(payload);
-    expect(await s.copy(payload)).toEqual({ next: null, added: 4, refused: 1, failed: 2 });
+    expect(await s.copy(payload)).toEqual({
+      next: null,
+      nextIndex: null,
+      added: 4,
+      refused: 1,
+      failed: 2,
+    });
   });
 
   it("counts what a review cannot hold once, also next to pictures it had before", async () => {
@@ -233,9 +261,16 @@ describe("pictures of imported reviews", () => {
     expect(await s.copy(file(row("full", [1, 2, 3].map(picture))))).toMatchObject({ added: 3 });
 
     const more = file(row("full", [4, 5, 6, 7, 8, 9].map(picture)));
-    expect(await s.copy(more)).toEqual({ next: null, added: 2, refused: 0, failed: 4 });
     expect(await s.copy(more)).toEqual({
       next: null,
+      nextIndex: null,
+      added: 2,
+      refused: 0,
+      failed: 4,
+    });
+    expect(await s.copy(more)).toEqual({
+      next: null,
+      nextIndex: null,
       added: 0,
       refused: 0,
       failed: 1,
@@ -252,6 +287,37 @@ describe("pictures of imported reviews", () => {
     });
     expect(s.fetched).toEqual([]);
     expect(await s.copy(file(row("same", [picture(1)], "ok", "")))).toMatchObject({ added: 1 });
+  });
+
+  it("finds products through the catalog lookup the review import used", async () => {
+    const shop = await setup("pictures-catalog.example.com");
+    const catalogLookup = async (_tenantId: string, refs: readonly { handle: string | null }[]) =>
+      refs.map((ref) =>
+        ref.handle === "hat" ? { productId: "900", productTitle: "Hat", productUrl: null } : null,
+      );
+    const deps = {
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+      resolveProductId: ({ productId }: { productId: string | null }) => productId,
+      resolveProductRefs: catalogLookup,
+    };
+    const payload = [
+      "id,product_handle,rating,body,review_date,reviewer_name,curated,picture_urls",
+      `h1,hat,5,Fits well,2026-12-01 10:00:00 UTC,Ada,ok,${picture(1)}`,
+    ].join("\n");
+    await createImportService({ ...deps, core: w.core }).importJudgemeCsv(shop.tenantId, payload);
+    const copied = await createImportPictures({
+      ...deps,
+      media: createRemoteMediaImporter({
+        putMediaBlob: createInMemoryMediaStorage().putMediaBlob,
+        resolveHostIps: async () => ["93.184.216.34"],
+        fetchImpl: async () => new Response(jpeg(1)),
+      }),
+    }).copyPictures(shop.tenantId, { source: "judgeme_csv", payload });
+
+    expect(copied).toMatchObject({ added: 1, failed: 0 });
+    expect(await shop.media()).toHaveLength(1);
   });
 
   it("finds an Okendo review stored under the older form of its product ID", async () => {
@@ -330,6 +396,7 @@ describe("pictures of imported reviews", () => {
     ] as const) {
       expect(await s.copy(csv, from)).toEqual({
         next: null,
+        nextIndex: null,
         added: 0,
         refused: 0,
         failed: 0,
@@ -448,12 +515,14 @@ describe("CSV picture recovery through the admin API", () => {
             requests: { healthCard: () => Promise.reject(new Error("not used")) },
             authenticate: async () => auth,
             importer: createImportService({ ...deps, core }),
-            importPictures: createImportPictures({
-              ...deps,
-              media,
-              deleteMediaBlob: storage.deleteMediaBlob,
-              startFetchesForMs: 0,
-            }),
+            importPictures: moderated(
+              createImportPictures({
+                ...deps,
+                media,
+                deleteMediaBlob: storage.deleteMediaBlob,
+                startFetchesForMs: 0,
+              }),
+            ),
           });
         const owner = { tenantId: tenant.id, actor: lead };
         const client = createReviewsAdminClient({
@@ -508,21 +577,22 @@ describe("CSV picture recovery through the admin API", () => {
           await (
             await post("imports/pictures", { format, payload }, { tenantId: other.id, actor: lead })
           ).json(),
-        ).toEqual({ next: null, added: 0, failed: 0, refused: 0 });
+        ).toEqual({ next: null, nextIndex: null, added: 0, failed: 0, refused: 0 });
         expect(fetched).toEqual([]);
         const before = performance.now();
         const cpu = process.cpuUsage();
         const report = await transfer(payload);
-        expect(report).toEqual({ next: 2, added: 5, refused: 1, failed: 0 });
+        expect(report).toEqual({ next: 2, nextIndex: 2, added: 5, refused: 1, failed: 0 });
         expect(storage.listKeys()).toHaveLength(5);
         const resumed = await transfer(payload, report.next!);
-        expect(resumed).toEqual({ next: null, added: 1, refused: 0, failed: 0 });
+        expect(resumed).toEqual({ next: null, nextIndex: null, added: 1, refused: 0, failed: 0 });
         const refreshed = pictureFile(15);
         const retry = await client.runImport({ format, payload: refreshed });
         expect(retry).toMatchObject({ counts: { merged: 4, created: 0 } });
         expect(await transfer(refreshed)).toEqual({
           unverifiedRows: 2,
           next: null,
+          nextIndex: null,
           added: 1,
           refused: 0,
           failed: 0,
@@ -554,6 +624,7 @@ describe("CSV picture recovery through the admin API", () => {
               ? { unverifiedRows: 3 }
               : { withheldRows: 2 }),
             next: null,
+            nextIndex: null,
             added: 0,
             refused: 0,
             failed: 0,

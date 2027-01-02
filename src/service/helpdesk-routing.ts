@@ -32,6 +32,8 @@ export interface HelpdeskTicket {
   readonly body: string;
   readonly orderId: string | null;
   readonly productId: string | null;
+  /** The cached catalog title of the product, when one is known. */
+  readonly productTitle: string | null;
   readonly reviewId: string | null;
   readonly questionId: string | null;
   readonly studioUrl: string | null;
@@ -46,6 +48,7 @@ export type HelpdeskTicketInput =
       readonly reviewId: string;
       readonly orderId: string | null;
       readonly productId: string | null;
+      readonly productTitle: string | null;
       /** The rating of the published revision: public data. */
       readonly rating: number;
       readonly text: string;
@@ -56,6 +59,7 @@ export type HelpdeskTicketInput =
       readonly type: "product_question";
       readonly questionId: string;
       readonly productId: string;
+      readonly productTitle: string | null;
       readonly text: string;
       readonly studioBaseUrl: string | null;
       readonly requesterEmail: string | null;
@@ -73,6 +77,7 @@ export function buildHelpdeskTicket(input: HelpdeskTicketInput): HelpdeskTicket 
   const base = input.studioBaseUrl ? trimTrailingSlashes(input.studioBaseUrl) : null;
   const excerpt = helpdeskExcerpt(input.text);
   const product = input.productId ?? "unknown";
+  const titleLine = input.productTitle ? [`Product: ${input.productTitle}`] : [];
   if (input.type === "review_follow_up") {
     const studioUrl = base
       ? `${base}/reviews?tab=published&review=${encodeURIComponent(input.reviewId)}`
@@ -81,6 +86,7 @@ export function buildHelpdeskTicket(input: HelpdeskTicketInput): HelpdeskTicket 
       "A customer published a review that may need a follow-up.",
       "",
       ...(input.orderId ? [`Order ID: ${input.orderId}`] : []),
+      ...titleLine,
       `Product ID: ${product}`,
       `Review ID: ${input.reviewId}`,
       `Rating: ${input.rating}/5`,
@@ -95,6 +101,7 @@ export function buildHelpdeskTicket(input: HelpdeskTicketInput): HelpdeskTicket 
       body: lines.join("\n"),
       orderId: input.orderId,
       productId: input.productId,
+      productTitle: input.productTitle,
       reviewId: input.reviewId,
       questionId: null,
       studioUrl,
@@ -108,6 +115,7 @@ export function buildHelpdeskTicket(input: HelpdeskTicketInput): HelpdeskTicket 
   const lines = [
     "A customer asked a new product question.",
     "",
+    ...titleLine,
     `Product ID: ${product}`,
     `Question ID: ${input.questionId}`,
     `Question: ${excerpt}`,
@@ -121,6 +129,7 @@ export function buildHelpdeskTicket(input: HelpdeskTicketInput): HelpdeskTicket 
     body: lines.join("\n"),
     orderId: null,
     productId: input.productId,
+    productTitle: input.productTitle,
     reviewId: null,
     questionId: input.questionId,
     studioUrl,
@@ -251,6 +260,7 @@ export function archwayHelpdeskTicketCall(
         body: ticket.body,
         orderId: ticket.orderId,
         productId: ticket.productId,
+        ...(ticket.productTitle ? { productTitle: ticket.productTitle } : {}),
         ...subjectRef,
         studioUrl: ticket.studioUrl,
         ftcReminder: ticket.ftcReminder,
@@ -301,6 +311,15 @@ export function helpdeskTestCall<K extends HelpdeskKind>(
 
 const skip = (reason: string): DeliveryPreparation => ({ kind: "skip", reason });
 
+async function productTitle(ctx: DeliveryContext, productId: string | null) {
+  if (productId === null) return null;
+  const { rows } = await ctx.db.query<{ name: string }>(
+    "select name from product_name where tenant_id = $1 and product_id = $2",
+    [ctx.tenantId, productId],
+  );
+  return rows[0]?.name ?? null;
+}
+
 async function reviewTicket(ctx: DeliveryContext, reviewId: string) {
   const subject = await ctx.loadReviewSubject(reviewId);
   if (!subject || subject.erased) return skip("erased");
@@ -320,6 +339,7 @@ async function reviewTicket(ctx: DeliveryContext, reviewId: string) {
     reviewId,
     orderId: subject.orderId,
     productId: subject.productId,
+    productTitle: await productTitle(ctx, subject.productId),
     rating: revision.rating,
     text: revision.body,
     studioBaseUrl: ctx.studioBaseUrl,
@@ -339,6 +359,7 @@ async function questionTicket(ctx: DeliveryContext, questionId: string) {
     type: "product_question",
     questionId,
     productId: question.productId,
+    productTitle: await productTitle(ctx, question.productId),
     text: question.body,
     studioBaseUrl: ctx.studioBaseUrl,
     requesterEmail: ctx.subjectEmail,

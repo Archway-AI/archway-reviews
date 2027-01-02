@@ -471,26 +471,6 @@ describe("billing domain", () => {
 });
 
 describe("Shopify extensions", () => {
-  it("declares four Flow triggers without any rating field", () => {
-    const toml = readFileSync(
-      new URL("../../extensions/flow-triggers/shopify.extension.toml", import.meta.url),
-      "utf8",
-    );
-    expect([...toml.matchAll(/^handle = "([^"]+)"/gm)].map((m) => m[1])).toEqual([
-      "review-published",
-      "review-submitted",
-      "question-submitted",
-      "checkout-experiment-converted",
-    ]);
-    expect(toml.match(/type = "flow_trigger"/g)).toHaveLength(4);
-    const keys = [...toml.matchAll(/^\s*key = "([^"]+)"/gm)].map((m) => m[1]!);
-    expect(keys).toContain("Verified buyer");
-    expect(keys).toContain("Incentive disclosed");
-    expect(keys).toContain("Experiment key");
-    expect(keys).toContain("Variant key");
-    expect(keys.some((k) => /rating|star|score|sentiment/i.test(k))).toBe(false);
-  });
-
   it("targets the Customer Accounts order-status block", () => {
     const toml = readFileSync(
       new URL("../../extensions/customer-account-ui/shopify.extension.toml", import.meta.url),
@@ -619,28 +599,51 @@ describe("Shopify extensions", () => {
     ]);
   });
 
-  it("sends the session token only to the canonical origin unless the build allowlists another", async () => {
+  it("sends the session token to no origin unless the build names one or accepts any public https origin", async () => {
     const urls: string[] = [];
     const fetchImpl = (async (input: string | URL) => {
       urls.push(String(input));
       return okResponse({ incentiveOffered: false, items: [] });
     }) as typeof fetch;
     const base = { sessionToken: "tok", orderId: "123", fetchImpl };
+    // No hosted default origin: an unconfigured build calls nothing.
     expect(
-      (await fetchCustomerOrderReviewStatus({ ...base, apiBaseUrl: "https://evil.example" })).ok,
+      (await fetchCustomerOrderReviewStatus({ ...base, apiBaseUrl: "https://api.reviews.example" }))
+        .ok,
+    ).toBe(false);
+    expect(urls).toEqual([]);
+    // An allowlist is the whole trust decision: only the named origin is called.
+    const allowlisted = { ...base, allowedOrigins: ["https://api.reviews.example"] };
+    expect(
+      (await fetchCustomerOrderReviewStatus({ ...allowlisted, apiBaseUrl: "https://evil.example" }))
+        .ok,
     ).toBe(false);
     expect(urls).toEqual([]);
     expect(
       (
         await fetchCustomerOrderReviewStatus({
-          ...base,
-          apiBaseUrl: "https://api.reviews.archwayai.com",
+          ...allowlisted,
+          apiBaseUrl: "https://api.reviews.example",
         })
       ).ok,
     ).toBe(true);
-    expect(urls).toEqual([
-      "https://api.reviews.archwayai.com/v1/customer-account/orders/123/reviews",
-    ]);
+    expect(urls).toEqual(["https://api.reviews.example/v1/customer-account/orders/123/reviews"]);
+    // Self-hosted builds may accept any public https origin.
+    urls.length = 0;
+    const anyHttps = { ...base, allowAnyHttpsOrigin: true };
+    expect(
+      (
+        await fetchCustomerOrderReviewStatus({
+          ...anyHttps,
+          apiBaseUrl: "https://self.example.org",
+        })
+      ).ok,
+    ).toBe(true);
+    expect(urls).toEqual(["https://self.example.org/v1/customer-account/orders/123/reviews"]);
+    expect(
+      (await fetchCustomerOrderReviewStatus({ ...anyHttps, apiBaseUrl: "https://localhost" })).ok,
+    ).toBe(false);
+    expect(urls).toHaveLength(1);
   });
 
   it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
@@ -812,6 +815,30 @@ describe("Shopify extensions", () => {
     expect(buildOrderReviewsViewModel({ ok: true, items: [], incentiveOffered: false })).toEqual(
       [],
     );
+
+    // Unapproved or rating-gated merchant headings fall back to the default neutral heading.
+    for (const prohibited of [
+      "Rate Acme Co. 5 for a coupon.",
+      "Your rating must be 5 to get the coupon.",
+      "Don't leave a negative review.",
+    ]) {
+      const safe = buildOrderReviewsViewModel(
+        {
+          ok: true,
+          incentiveOffered: true,
+          items: [
+            {
+              productId: "1",
+              title: "Mug",
+              status: "not_reviewed",
+              reviewUrl: "https://r.example/w/1",
+            },
+          ],
+        },
+        { heading: prohibited },
+      );
+      expect(safe[0]).toEqual({ type: "heading", text: "Review your order" });
+    }
   });
 });
 

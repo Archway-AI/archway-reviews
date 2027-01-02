@@ -16,12 +16,152 @@ import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import {
   catalogFeedFields,
   resolveCatalogOrEmpty,
+  type CatalogProductMeta,
   type CatalogResolver,
 } from "./catalog-and-media-import.ts";
+import {
+  DEFAULT_ADMIN_API_VERSION,
+  postAdminGraphql,
+  toProductGid,
+  type ResolveShopSession,
+} from "./host-rating-adapters.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
+
+/** Variants read per product. A product past this many variants is cut off, never failed. */
+export const MAX_FEED_VARIANTS_PER_PRODUCT = 50;
+/** Products per variant lookup, kept small so one query stays under Shopify's query cost limit. */
+export const FEED_VARIANT_BATCH_SIZE = 10;
+const VARIANT_CACHE_TTL_MS = 15 * 60 * 1000;
+const MAX_VARIANT_CACHE_ENTRIES = 5_000;
+
+export interface CatalogVariantIds {
+  readonly sku: string | null;
+  readonly gtin: string | null;
+}
+
+/** A catalog product that also lists every variant's SKU and barcode. */
+export interface CatalogProductWithVariants extends CatalogProductMeta {
+  readonly variants: readonly CatalogVariantIds[];
+}
+
+export const FEED_VARIANTS_QUERY = `query ReviewsFeedVariants($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Product {
+      id
+      variants(first: ${MAX_FEED_VARIANTS_PER_PRODUCT}) { nodes { sku barcode } }
+    }
+  }
+}`;
+
+export interface FeedVariantCatalogDeps {
+  /** The catalog that supplies title, URL, brand and MPN. Its products gain `variants`. */
+  readonly base: Pick<CatalogResolver, "resolveProducts">;
+  readonly resolveShopSession: ResolveShopSession;
+  readonly fetchImpl?: typeof fetch;
+  readonly apiVersion?: string;
+  readonly now?: () => number;
+  /** Told when the variant lookup fails; products then keep their first-variant SKU and GTIN. */
+  readonly onError?: (error: unknown) => void;
+}
+
+function trimmedOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/**
+ * Wraps a catalog resolver so each product it returns also lists all variants (SKU and barcode).
+ * A failed variant lookup leaves the base products untouched.
+ */
+export function createFeedVariantCatalog(
+  deps: FeedVariantCatalogDeps,
+): Pick<CatalogResolver, "resolveProducts"> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const now = deps.now ?? Date.now;
+  const cache = new Map<string, { variants: readonly CatalogVariantIds[]; expiresAt: number }>();
+
+  return {
+    async resolveProducts(tenantId, productIds, options = {}) {
+      const base = await deps.base.resolveProducts(tenantId, productIds, options);
+      const at = now();
+      const variantsById = new Map<string, readonly CatalogVariantIds[]>();
+      const missing: string[] = [];
+      for (const id of base.keys()) {
+        const hit = cache.get(`${tenantId}\0${id}`);
+        if (hit && hit.expiresAt > at) variantsById.set(id, hit.variants);
+        else missing.push(id);
+      }
+
+      if (missing.length > 0) {
+        try {
+          const session = await deps.resolveShopSession(tenantId);
+          if (!session) throw new Error("No host session for tenant");
+          for (let i = 0; i < missing.length; i += FEED_VARIANT_BATCH_SIZE) {
+            options.signal?.throwIfAborted();
+            const gidToIds = new Map<string, string[]>();
+            for (const id of missing.slice(i, i + FEED_VARIANT_BATCH_SIZE)) {
+              const gid = toProductGid(id, session.productGidPrefix);
+              gidToIds.set(gid, [...(gidToIds.get(gid) ?? []), id]);
+            }
+            const data = await postAdminGraphql<{
+              nodes?: readonly ({
+                id?: string;
+                variants?: { nodes?: readonly { sku?: unknown; barcode?: unknown }[] } | null;
+              } | null)[];
+            }>(
+              fetchImpl,
+              session,
+              apiVersion,
+              FEED_VARIANTS_QUERY,
+              { ids: [...gidToIds.keys()] },
+              undefined,
+              options.signal,
+            );
+            for (const node of data.nodes ?? []) {
+              const ids = node?.id ? gidToIds.get(node.id) : undefined;
+              if (!ids) continue;
+              const variants = (node?.variants?.nodes ?? []).map((v) => ({
+                sku: trimmedOrNull(v.sku),
+                gtin: trimmedOrNull(v.barcode),
+              }));
+              for (const id of ids) {
+                variantsById.set(id, variants);
+                const key = `${tenantId}\0${id}`;
+                cache.delete(key);
+                if (cache.size >= MAX_VARIANT_CACHE_ENTRIES) {
+                  const oldest = cache.keys().next().value;
+                  if (oldest !== undefined) cache.delete(oldest);
+                }
+                cache.set(key, { variants, expiresAt: at + VARIANT_CACHE_TTL_MS });
+              }
+            }
+          }
+        } catch (error) {
+          if (options.signal?.aborted) throw error;
+          try {
+            deps.onError?.(error);
+          } catch {
+            // A failing logger must not break the feed.
+          }
+        }
+      }
+
+      const enriched = new Map<string, CatalogProductWithVariants>();
+      for (const [id, meta] of base) {
+        enriched.set(id, { ...meta, variants: variantsById.get(id) ?? [] });
+      }
+      return enriched;
+    },
+  };
+}
+
+function variantsOf(meta: CatalogProductMeta | undefined): readonly CatalogVariantIds[] {
+  const variants = (meta as Partial<CatalogProductWithVariants> | undefined)?.variants;
+  return Array.isArray(variants) ? variants : [];
+}
 
 export interface GoogleFeedServiceDeps {
   readonly pool: pg.Pool;
@@ -34,6 +174,14 @@ export interface GoogleFeedServiceDeps {
   readonly catalogTimeoutMs?: number;
   /** Told when a catalog lookup fails; the feed still renders with product IDs. */
   readonly onCatalogError?: (error: unknown) => void;
+  /**
+   * Public URL of one review photo. Without it the feed carries no `<reviewer_images>`. The
+   * public key is the tenant's, as in the storefront media route.
+   */
+  readonly mediaUrlFor?: (input: {
+    readonly publicKey: string;
+    readonly mediaId: string;
+  }) => string;
 }
 
 export interface GoogleFeedService {
@@ -161,11 +309,40 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
             await markFeedEntriesSent(db, { tenantId, reviewIds: notSentIds, now });
           }
         }
-        return { rows, storefrontBase, publisherName };
+
+        const imagesByReview = new Map<string, string[]>();
+        if (deps.mediaUrlFor && rows.length > 0) {
+          const { rows: keyRows } = await db.query<{ publicKey: string }>(
+            `select public_key as "publicKey" from tenant where id = $1`,
+            [tenantId],
+          );
+          const publicKey = keyRows[0]?.publicKey;
+          if (publicKey) {
+            // Same visibility rule as the storefront media route: a published image of a published review.
+            const { rows: media } = await db.query<{ reviewId: string; mediaId: string }>(
+              `select m.review_id as "reviewId", m.id as "mediaId"
+               from review_media m
+               join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
+               where m.tenant_id = $1
+                 and m.review_id = any($2::uuid[])
+                 and m.kind = 'image'
+                 and m.status = 'published'
+                 and r.state = 'published'
+               order by m.review_id, m.id`,
+              [tenantId, rows.map((r) => r.reviewId)],
+            );
+            for (const m of media) {
+              const urls = imagesByReview.get(m.reviewId) ?? [];
+              urls.push(deps.mediaUrlFor({ publicKey, mediaId: m.mediaId }));
+              imagesByReview.set(m.reviewId, urls);
+            }
+          }
+        }
+        return { rows, storefrontBase, publisherName, imagesByReview };
       });
 
       if (!loaded) return null;
-      const { rows, storefrontBase, publisherName } = loaded;
+      const { rows, storefrontBase, publisherName, imagesByReview } = loaded;
       const catalog = await resolveCatalogOrEmpty(
         deps.catalog,
         tenantId,
@@ -175,25 +352,36 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
           ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
         },
       );
-      const items: GoogleFeedReviewItem[] = rows.map((r) => ({
-        reviewId: r.reviewId,
-        reviewerName: r.authorName,
-        timestampIso: r.submittedAt.toISOString(),
-        title: r.title,
-        content: r.body,
-        ...catalogFeedFields(r.productId, catalog.get(r.productId), {
+      const items: GoogleFeedReviewItem[] = rows.map((r) => {
+        const meta = catalog.get(r.productId);
+        const { sku, gtin, ...fields } = catalogFeedFields(r.productId, meta, {
           storefrontBase,
           publisherName,
-        }),
-        rating: r.rating,
-        isVerifiedPurchase: r.verified,
-        collectionMethod: r.collectionMethod,
-        transactionId: r.orderId,
-        isIncentivized: isIncentivizedReview(r.incentive),
-        incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
-        isSpam: r.feedState === "sent_as_spam",
-        insiderLabel: insiderLabel(r.affiliation),
-      }));
+        });
+        const variants = variantsOf(meta);
+        const variantSkus = variants.flatMap((v) => (v.sku ? [v.sku] : []));
+        return {
+          reviewId: r.reviewId,
+          reviewerName: r.authorName,
+          timestampIso: r.submittedAt.toISOString(),
+          title: r.title,
+          content: r.body,
+          ...fields,
+          sku: variantSkus.length > 0 ? (meta?.sku ?? null) : sku,
+          skus: variantSkus,
+          ...(gtin ? { gtin } : {}),
+          gtins: variants.map((v) => v.gtin),
+          reviewerImageUrls: imagesByReview.get(r.reviewId) ?? [],
+          rating: r.rating,
+          isVerifiedPurchase: r.verified,
+          collectionMethod: r.collectionMethod,
+          transactionId: r.orderId,
+          isIncentivized: isIncentivizedReview(r.incentive),
+          incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
+          isSpam: r.feedState === "sent_as_spam",
+          insiderLabel: insiderLabel(r.affiliation),
+        };
+      });
       return renderGoogleProductReviewsFeedV24({ publisherName, reviews: items });
     },
   };

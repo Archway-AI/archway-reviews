@@ -15,6 +15,8 @@ export interface NamedProduct {
   readonly productId: string;
   readonly name: string;
   readonly namedAt: Date;
+  /** The product's storefront URL, when the record knows it. */
+  readonly productUrl?: string | null;
 }
 
 /** One name per product: the newest record's, and of two from the same time the later one. */

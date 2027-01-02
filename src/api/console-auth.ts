@@ -12,6 +12,7 @@ import { request as httpRequest, type IncomingMessage, type Server } from "node:
 import { request as httpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import type { Clock } from "../domain/deadline.ts";
+import type { ReplayNonceStore } from "../store/replay-nonces.ts";
 import {
   CONSOLE_IDENTIFIER_RE as IDENTIFIER,
   canonicalConsoleStoreId,
@@ -1199,6 +1200,19 @@ export function createMemoryNonceStore(
   };
 }
 
+/** One process's replay nonces: a bounded `createMemoryNonceStore` per scope. */
+export function createMemoryReplayNonceStore(clock: Clock): ReplayNonceStore {
+  const nowMs = () => clock.now().getTime();
+  const scopes = new Map<string, S2sNonceStore>();
+  return {
+    async claim(scope, nonce, expiresAt) {
+      let store = scopes.get(scope);
+      if (!store) scopes.set(scope, (store = createMemoryNonceStore({ nowMs })));
+      return store.consume(nonce, expiresAt.getTime() - nowMs());
+    },
+  };
+}
+
 export interface VerifiedConsoleS2s {
   readonly ok: true;
   readonly orgId: string;
@@ -1298,19 +1312,21 @@ export async function verifyConsoleS2sRequest(input: {
 export interface ConsoleS2sOptions {
   readonly secret: Uint8Array;
   readonly bindings?: readonly ConsoleStoreBinding[];
-  readonly nonceStore?: S2sNonceStore;
   readonly maxSkewSeconds?: number;
 }
 
 export function createConsoleS2sAuthenticator(
   options: ConsoleS2sOptions,
   clock: Clock,
+  replayNonceStore: ReplayNonceStore = createMemoryReplayNonceStore(clock),
 ): (request: Request) => Promise<AdminAuthResult> {
   const maxSkewSeconds = options.maxSkewSeconds ?? DEFAULT_MAX_SKEW_SECONDS;
   if (!isValidSkew(maxSkewSeconds)) throw new RangeError("maxSkewSeconds must be 0..3600");
   const bindings = options.bindings ? indexStoreBindings(options.bindings) : undefined;
-  const nonceStore =
-    options.nonceStore ?? createMemoryNonceStore({ nowMs: () => clock.now().getTime() });
+  const nonceStore: S2sNonceStore = {
+    consume: (nonce, ttlMs) =>
+      replayNonceStore.claim("console-s2s", nonce, new Date(clock.now().getTime() + ttlMs)),
+  };
   return async (request) => {
     const pathname = new URL(request.url).pathname;
     if (!pathname.startsWith("/v1/config/") && pathname !== "/v1/import/canonical-ndjson")

@@ -169,7 +169,7 @@ describe("ratings through the Shopify app", () => {
       parseRuntimeConfig({ ...env, REVIEWS_SHOPIFY_SHELL_URL: origin }),
       w.clock,
     );
-    const tenant = await w.tenant();
+    const tenant = await w.liveTenant();
     await w.pool.query(
       `insert into host_install
          (tenant_id, host, deployment, shop_domain, install_state, scopes, installed_at, updated_at)

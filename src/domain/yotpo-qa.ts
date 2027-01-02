@@ -94,8 +94,13 @@ export function parseYotpoQa(value: unknown, actor: Actor, now: Date) {
     const answers = q.answers.map((input: unknown) => {
       const a = fields(input, [...common, "authorKind"]);
       const answer = authored(a, answerIds, now);
-      if (a.authorKind !== "merchant" || answer.createdAt < question.createdAt) invalid();
-      return { ...answer, body: validateAnswerBody(a.body, "merchant", actor) };
+      const authorKind = a.authorKind;
+      if (
+        (authorKind !== "merchant" && authorKind !== "community") ||
+        answer.createdAt < question.createdAt
+      )
+        invalid();
+      return { ...answer, authorKind, body: validateAnswerBody(a.body, authorKind, actor) };
     });
     return { ...question, body: validateQuestionBody(q.body), authorEmail: q.authorEmail, answers };
   });

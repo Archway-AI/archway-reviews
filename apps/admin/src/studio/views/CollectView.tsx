@@ -1,8 +1,8 @@
 import { analyticsKey } from "./analytics/words.ts";
 import { RequestPreview } from "./RequestPreview.tsx";
+import { OneOffRequestCard } from "./OneOffRequest.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@archwayai/ui/ui";
 import { Badge, RadioGroup, Disclosure } from "@archwayai/ui";
-import { fromHundredths, toHundredths } from "../../hundredths.ts";
 import { rewardLabel } from "./reward.ts";
 export { rewardLabel } from "./reward.ts";
 import { DraftGuard } from "../DraftGuard.tsx";
@@ -27,6 +27,7 @@ import { trimTrailingSlashes } from "../../../../../src/domain/base-url.ts";
 import {
   DEFAULT_EMAIL_TEMPLATE,
   EMAIL_TEXT_FIELDS,
+  assembledEmailCopyIsRatingGated,
   type EmailAccentColor,
   type EmailCopyProblem,
   emailCopyProblem,
@@ -40,8 +41,32 @@ import {
 } from "../../../../../src/domain/email-template.ts";
 import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
-import { disclosureProblem } from "../../../../../src/domain/incentive-disclosure.ts";
-import { isSupportedCurrencyCode } from "../../../../../src/domain/incentive-program.ts";
+import {
+  canonicalIncentiveDisclosureFallback,
+  disclosureProblem,
+  INCENTIVIZED_REVIEW_LABEL,
+  isDefaultIncentiveDisclosure,
+  vettedIncentiveDisclosureFor,
+} from "../../../../../src/domain/incentive-disclosure.ts";
+import {
+  INCENTIVE_DISCLOSURE_STYLES,
+  type IncentiveDisclosureStyle,
+  incentiveDisclosureEntryOf,
+  incentiveDisclosureStyleOf,
+  DisclosurePreview,
+  incentiveDisclosureText,
+  MATERIAL_CONNECTION_NOTE,
+} from "./disclosure-presets.tsx";
+import {
+  formatMinorUnitAmount,
+  fromMinorUnits,
+  isSupportedCurrencyCode,
+  minorUnitDigits,
+  needsAmountReconciliation,
+  parseMinorUnitAmount,
+  toMinorUnits,
+  withinRewardCap,
+} from "../../../../../src/domain/incentive-program.ts";
 import type {
   ProfileExport,
   RequestPolicyConfig,
@@ -275,7 +300,23 @@ const SENDER_OPTIONS = [
   readonly label: string;
 }[];
 
+/**
+ * Drops the Archway Campaigns option when Archway's own apps are off. A setting already saved as
+ * Campaigns stays listed so the select never shows a blank.
+ */
+function sendingOptions<T extends { readonly value: string }>(
+  options: readonly T[],
+  archwayIntegrations: boolean,
+  current: string,
+): readonly T[] {
+  return archwayIntegrations
+    ? options
+    : options.filter((option) => option.value !== "campaigns" || option.value === current);
+}
+
 export function RequestPolicyForm(props: {
+  /** False hides Archway-only sending methods. Defaults to true. */
+  readonly archwayIntegrations?: boolean;
   readonly products?: ReturnType<typeof useCatalogProducts>;
   readonly details?: React.ReactNode;
   readonly seeEmail?: () => void;
@@ -390,7 +431,11 @@ export function RequestPolicyForm(props: {
           <PolicySelect
             label="Sending method"
             value={draft.senderAdapter}
-            options={SENDER_OPTIONS}
+            options={sendingOptions(
+              SENDER_OPTIONS,
+              props.archwayIntegrations !== false,
+              draft.senderAdapter,
+            )}
             onChange={(value) => set("senderAdapter", value)}
           />
           <PolicySelect
@@ -518,7 +563,7 @@ function RequestPolicyEditor(props: {
   readonly details: React.ReactNode;
 }) {
   const products = useCatalogProducts();
-  const { client, setTab } = useStudio();
+  const { client, setTab, session } = useStudio();
   const program = useResource(INCENTIVE_PROGRAM_KEY, () => client.getIncentiveProgram());
   const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
   const saved = props.exported.profile.requestPolicy;
@@ -544,6 +589,7 @@ function RequestPolicyEditor(props: {
       ) : null}
       {props.health}
       <RequestPolicyForm
+        archwayIntegrations={session.archwayIntegrationsEnabled}
         details={props.details}
         products={products}
         seeEmail={() => setTab("email")}
@@ -613,6 +659,8 @@ function smsErrors(sms: SmsRequestSettings): Partial<Record<keyof SmsRequestSett
 }
 
 export function SmsPolicyForm(props: {
+  /** False hides Archway-only sending methods. Defaults to true. */
+  readonly archwayIntegrations?: boolean;
   readonly sms: SmsRequestSettings;
   readonly children?: ReactNode;
   readonly onChange: (next: SmsRequestSettings) => void;
@@ -655,7 +703,11 @@ export function SmsPolicyForm(props: {
           <PolicySelect
             label="Sending method"
             value={sms.provider}
-            options={SMS_PROVIDER_OPTIONS}
+            options={sendingOptions(
+              SMS_PROVIDER_OPTIONS,
+              props.archwayIntegrations !== false,
+              sms.provider,
+            )}
             onChange={(value) => set("provider", value)}
           />
           <Field
@@ -718,12 +770,17 @@ export function SmsPolicyForm(props: {
   );
 }
 function SmsPolicyEditor(props: { readonly exported: ProfileExport }) {
+  const { session } = useStudio();
   const saved = props.exported.profile.requestPolicy;
   const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
   const sms = draft.sms ?? DEFAULT_SMS_SETTINGS;
   const errors = smsErrors(sms);
   return (
-    <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })}>
+    <SmsPolicyForm
+      archwayIntegrations={session.archwayIntegrationsEnabled}
+      sms={sms}
+      onChange={(next) => setDraft({ ...draft, sms: next })}
+    >
       {" "}
       <ProfileApplyFlow
         exported={props.exported}
@@ -779,6 +836,7 @@ function RequestsTab() {
           />
         )}
       </ResourceView>
+      <OneOffRequestCard />
     </>
   );
 }
@@ -818,6 +876,9 @@ const COPY_FIELDS: readonly {
 
 export function validateEmailTemplate(
   template: EmailTemplateConfig,
+  senderName?: string | null,
+  incentiveDisclosure?: string | null,
+  postalAddress?: string | null,
 ): FieldErrors<EmailTemplateConfig> {
   const errors: { -readonly [K in keyof EmailTemplateConfig]?: string } = {};
   for (const { field } of COPY_FIELDS) {
@@ -825,6 +886,12 @@ export function validateEmailTemplate(
     if (problem === "length")
       errors[field] = `Write 1 to ${EMAIL_TEXT_FIELDS[field].max} characters.`;
     else if (problem) errors[field] = COPY_PROBLEM_COPY[problem];
+  }
+  if (
+    !errors.introBody &&
+    assembledEmailCopyIsRatingGated(template, senderName, null, incentiveDisclosure, postalAddress)
+  ) {
+    errors.introBody = COPY_PROBLEM_COPY.rating_gated;
   }
   if (template.logoUrl !== null && safeHttpsUrl(template.logoUrl) === null)
     errors.logoUrl = "Use an https:// link to an image, without a password or # part.";
@@ -1255,6 +1322,7 @@ function TestSendCard(props: {
 function EmailTemplateEditor(props: {
   readonly exported: ProfileExport;
   readonly incentiveDisclosure: string | null;
+  readonly incentiveRewardType?: string | null;
 }) {
   const { session } = useStudio();
   const policy = props.exported.profile.requestPolicy;
@@ -1264,7 +1332,12 @@ function EmailTemplateEditor(props: {
   const [override, setOverride] = useState<Locale | null>(null);
   const storeLocale = props.exported.profile.widgets.defaultLocale ?? DEFAULT_LOCALE;
   const locale = override ?? storeLocale;
-  const errors = validateEmailTemplate(draft);
+  const errors = validateEmailTemplate(
+    draft,
+    policy.senderName,
+    props.incentiveDisclosure,
+    policy.postalAddress,
+  );
   const invalid = hasErrors(errors);
   const email = renderReviewRequestEmail({
     template: draft,
@@ -1276,6 +1349,7 @@ function EmailTemplateEditor(props: {
       : previewCollectPath(locale),
     items: SAMPLE_EMAIL_ITEMS,
     incentiveDisclosure: props.incentiveDisclosure,
+    incentiveRewardType: props.incentiveRewardType ?? null,
     postalAddress: policy.postalAddress,
     unsubscribeUrl: null,
   });
@@ -1344,7 +1418,7 @@ function EmailTab() {
   );
   // The program can stay enabled after a downgrade. Match the sender's active-plan check.
   const billing = useResource("getBillingSubscription", () => client.getBillingSubscription());
-  const disclosure =
+  const activeProgram =
     program.status === "ready" &&
     !program.stale &&
     program.data.enabled &&
@@ -1352,12 +1426,19 @@ function EmailTab() {
     !billing.stale &&
     billing.data.entitlements.active &&
     billing.data.entitlements.capabilities.incentiveCoupons
-      ? program.data.disclosureText
+      ? program.data
       : null;
+  const disclosure = activeProgram ? activeProgram.disclosureText : null;
+  const rewardType = activeProgram ? activeProgram.rewardType : null;
   return (
     <ResourceView resource={exported} label="email template">
       {(data) => (
-        <EmailTemplateEditor key={data.version} exported={data} incentiveDisclosure={disclosure} />
+        <EmailTemplateEditor
+          key={data.version}
+          exported={data}
+          incentiveDisclosure={disclosure}
+          incentiveRewardType={rewardType}
+        />
       )}
     </ResourceView>
   );
@@ -1386,7 +1467,7 @@ export function validateIncentive(
       input.rewardValue < 1 ||
       input.rewardValue > MAX_FIXED_CENTS
     )
-      errors.rewardValue = "Enter an amount from 0.01 to 1,000.00.";
+      errors.rewardValue = amountRangeError(input.currencyCode);
     if (input.currencyCode === null || !isSupportedCurrencyCode(input.currencyCode))
       errors.currencyCode = "Use a supported 3-letter currency code such as USD.";
   } else if (input.rewardType === "loyalty_points") {
@@ -1412,23 +1493,66 @@ export function validateIncentive(
     input.expiresInDays > 365
   )
     errors.expiresInDays = "Enter a number of days from 1 to 365.";
+  const entry = incentiveDisclosureEntryOf(input.disclosureText, input);
   const problem = disclosureProblem(input.disclosureText);
-  if (problem === "length") errors.disclosureText = "Write 8 to 240 characters.";
+  if (input.requireMedia && !entry)
+    errors.disclosureText =
+      "Use the Photo/video required disclosure while Ask for a photo or video first is turned on.";
+  else if (problem === "length") errors.disclosureText = "Write 8 to 240 characters.";
   else if (problem === "markup") errors.disclosureText = "Use plain text without HTML.";
   else if (problem === "rating_gated")
     errors.disclosureText =
       "The disclosure cannot tie the reward to a rating. Every reviewer gets the same reward.";
+  else if (!entry && !isDefaultIncentiveDisclosure(input.disclosureText)) {
+    errors.disclosureText =
+      vettedIncentiveDisclosureFor(input.disclosureText, { ...input, requireMedia: true })
+        ?.presetId === "media_required"
+        ? "Turn on Ask for a photo or video first to use the photo/video disclosure."
+        : "Choose one of the vetted FTC 16 CFR 465 disclosure presets for this reward.";
+  }
   return errors;
 }
 
-function amountText(cents: number | null): string {
-  return cents === null || !Number.isFinite(cents) ? "" : fromHundredths(cents).toFixed(2);
+/** "Enter a whole amount from 1 to 100,000." for JPY, "... from 0.01 to 1,000.00." for USD. */
+function amountRangeError(currencyCode: string | null): string {
+  const digits = minorUnitDigits(currencyCode);
+  const major = new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  const range = `from ${major.format(fromMinorUnits(1, currencyCode))} to ${major.format(fromMinorUnits(MAX_FIXED_CENTS, currencyCode))}`;
+  return digits === 0
+    ? `Enter a whole amount ${range}.`
+    : `Enter an amount with up to ${digits} decimals ${range}.`;
 }
 
-function parseHundredths(text: string): number | null {
-  if (text.trim() === "") return null;
-  const value = Number(text);
-  return Number.isFinite(value) ? toHundredths(value) : Number.NaN;
+/** Minor units as the merchant types them: "100" JPY, "5.00" USD, "10.000" KWD. */
+function amountText(minorUnits: number | null, currencyCode: string | null): string {
+  return minorUnits === null || !Number.isFinite(minorUnits)
+    ? ""
+    : formatMinorUnitAmount(minorUnits, currencyCode);
+}
+
+/** What an amount input shows, with the draft value and currency that text was read as. */
+interface TypedAmount {
+  readonly text: string;
+  readonly value: number | null;
+  readonly currencyCode: string | null;
+}
+
+/**
+ * The text an amount input shows. It is the merchant's own text while that text still reads as
+ * the draft's value in the draft's currency, and the draft's value otherwise (a reset, a new reward
+ * type), so the input always shows the amount that is saved and sent to the discount provider.
+ */
+function shownAmount(
+  typed: TypedAmount,
+  value: number | null,
+  currencyCode: string | null,
+): string {
+  return Object.is(typed.value, value) && typed.currencyCode === currencyCode
+    ? typed.text
+    : amountText(value, currencyCode);
 }
 
 export function EqualRewardNotice() {
@@ -1449,26 +1573,62 @@ export function IncentiveForm(props: {
   readonly errors: FieldErrors<AdminIncentiveProgramInput>;
 }) {
   const { draft, onChange, errors } = props;
+  const [typedAmount, setTypedAmount] = useState<TypedAmount>(() => ({
+    text: amountText(draft.rewardValue, draft.currencyCode),
+    value: draft.rewardValue,
+    currencyCode: draft.currencyCode,
+  }));
+  const [typedMinOrder, setTypedMinOrder] = useState<TypedAmount>(() => ({
+    text: amountText(draft.minOrderCents, draft.currencyCode),
+    value: draft.minOrderCents,
+    currencyCode: draft.currencyCode,
+  }));
+  const amountInput = shownAmount(typedAmount, draft.rewardValue, draft.currencyCode);
+  const minOrderInput = shownAmount(typedMinOrder, draft.minOrderCents, draft.currencyCode);
+  const style = incentiveDisclosureStyleOf(draft.disclosureText, draft);
+  // A preset follows the reward, so a new value, currency or media rule rewrites the disclosure.
+  const emit = (next: AdminIncentiveProgramInput) => {
+    if (next.requireMedia) {
+      onChange({ ...next, disclosureText: incentiveDisclosureText("media_required", next) });
+      return;
+    }
+    if (!style) {
+      onChange(next);
+      return;
+    }
+    const nextPreset = style === "media_required" ? "standard" : style;
+    onChange({ ...next, disclosureText: incentiveDisclosureText(nextPreset, next) });
+  };
   const set = <K extends keyof AdminIncentiveProgramInput>(
     key: K,
     value: AdminIncentiveProgramInput[K],
-  ) => onChange({ ...draft, [key]: value });
-  const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) =>
-    onChange({
+  ) => emit({ ...draft, [key]: value });
+  const pickStyle = (next: IncentiveDisclosureStyle) => {
+    const updated = { ...draft, requireMedia: next === "media_required" };
+    onChange({ ...updated, disclosureText: incentiveDisclosureText(next, updated) });
+  };
+  const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) => {
+    const currencyCode = rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null;
+    // The minimum keeps its text and is read again in the new currency's decimals: ¥5,000 stays
+    // 5000 of the major unit. A points reward has no order threshold, so it keeps none.
+    const minOrderText = rewardType === "loyalty_points" ? "" : minOrderInput;
+    const minOrderCents = parseMinorUnitAmount(minOrderText, currencyCode);
+    setTypedMinOrder({ text: minOrderText, value: minOrderCents, currencyCode });
+    emit({
       ...draft,
       rewardType,
       rewardValue:
         rewardType === "percentage_off"
           ? 10
           : rewardType === "fixed_amount_off"
-            ? 500
+            ? toMinorUnits(5, currencyCode)
             : rewardType === "loyalty_points"
               ? 100
               : 0,
-      currencyCode: rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null,
-      // A points reward has no order threshold, so the saved program must not keep one.
-      minOrderCents: rewardType === "loyalty_points" ? null : draft.minOrderCents,
+      currencyCode,
+      minOrderCents,
     });
+  };
   return (
     <div className="min-w-0 space-y-4">
       <PolicySelect
@@ -1483,7 +1643,11 @@ export function IncentiveForm(props: {
         onChange={changeType}
       />
       <p className="text-sm">
-        A coupon is issued after a review is submitted and passes checks, one per order.
+        {draft.rewardType === "loyalty_points"
+          ? "Loyalty points are awarded after a review is submitted and passes checks, one per order."
+          : draft.rewardType === "free_shipping"
+            ? "A free-shipping reward is issued after a review is submitted and passes checks, one per order."
+            : "A coupon is issued after a review is submitted and passes checks, one per order."}
       </p>
       <EqualRewardNotice />
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">
@@ -1521,10 +1685,12 @@ export function IncentiveForm(props: {
                   id={id}
                   inputMode="decimal"
                   className={`${inputClass} tabular-nums`}
-                  defaultValue={amountText(draft.rewardValue)}
+                  value={amountInput}
                   onChange={(event) => {
-                    const cents = parseHundredths(event.currentTarget.value);
-                    set("rewardValue", cents ?? Number.NaN);
+                    const text = event.currentTarget.value;
+                    const value = parseMinorUnitAmount(text, draft.currencyCode) ?? Number.NaN;
+                    setTypedAmount({ text, value, currencyCode: draft.currencyCode });
+                    set("rewardValue", value);
                   }}
                 />
               )}
@@ -1540,7 +1706,17 @@ export function IncentiveForm(props: {
                   className={`${inputClass} uppercase`}
                   maxLength={3}
                   value={draft.currencyCode ?? ""}
-                  onChange={(event) => set("currencyCode", event.currentTarget.value.toUpperCase())}
+                  onChange={(event) => {
+                    // The amounts keep their text and are read again in the new currency's
+                    // decimals: "100" is ¥100 once the code is JPY, KWD 100.000 once it is KWD.
+                    const currencyCode = event.currentTarget.value.toUpperCase();
+                    const rewardValue =
+                      parseMinorUnitAmount(amountInput, currencyCode) ?? Number.NaN;
+                    const minOrderCents = parseMinorUnitAmount(minOrderInput, currencyCode);
+                    setTypedAmount({ text: amountInput, value: rewardValue, currencyCode });
+                    setTypedMinOrder({ text: minOrderInput, value: minOrderCents, currencyCode });
+                    emit({ ...draft, currencyCode, rewardValue, minOrderCents });
+                  }}
                 />
               )}
             </Field>
@@ -1558,10 +1734,13 @@ export function IncentiveForm(props: {
                 inputMode="decimal"
                 className={`${inputClass} tabular-nums`}
                 placeholder="None"
-                defaultValue={amountText(draft.minOrderCents)}
-                onChange={(event) =>
-                  set("minOrderCents", parseHundredths(event.currentTarget.value))
-                }
+                value={minOrderInput}
+                onChange={(event) => {
+                  const text = event.currentTarget.value;
+                  const value = parseMinorUnitAmount(text, draft.currencyCode);
+                  setTypedMinOrder({ text, value, currencyCode: draft.currencyCode });
+                  set("minOrderCents", value);
+                }}
               />
             )}
           </Field>
@@ -1599,21 +1778,30 @@ export function IncentiveForm(props: {
           Reviewers must attach media to earn the reward, whatever their rating.
         </p>
       ) : null}
-      <Field
-        label="Shown beside the review"
-        hint="Disclose the reward. Never require a positive review."
-        error={errors.disclosureText ?? null}
-      >
-        {(id) => (
-          <textarea
-            id={id}
-            rows={3}
-            className={inputClass}
-            value={draft.disclosureText}
-            onChange={(event) => set("disclosureText", event.currentTarget.value)}
-          />
-        )}
-      </Field>
+      <div className="min-w-0 space-y-3" data-incentive-disclosure="">
+        <Segmented
+          label="Disclosure style"
+          options={INCENTIVE_DISCLOSURE_STYLES}
+          value={style ?? ""}
+          onChange={(next) => {
+            if (next) pickStyle(next as IncentiveDisclosureStyle);
+          }}
+        />
+        <DisclosurePreview
+          title="Review requests and collection form"
+          text={draft.disclosureText}
+        />
+        <DisclosurePreview
+          title="Badge shown beside incentivized reviews"
+          text={INCENTIVIZED_REVIEW_LABEL}
+        />
+        {errors.disclosureText ? (
+          <p role="alert" className="text-xs text-ds-danger">
+            {errors.disclosureText}
+          </p>
+        ) : null}
+        <p className="text-xs text-ds-muted">{MATERIAL_CONNECTION_NOTE}</p>
+      </div>
     </div>
   );
 }
@@ -1633,20 +1821,75 @@ function toInput(program: AdminIncentiveProgram): AdminIncentiveProgramInput {
 }
 
 /**
+ * A program whose amount off was saved in hundredths before migration 0077, in minor units as
+ * Studio showed it then: JPY 10000 was ¥100.00, so it is 100. An amount with no exact reading
+ * (¥10.50) is left for the merchant to enter.
+ */
+function reconciledInput(program: AdminIncentiveProgram): AdminIncentiveProgramInput {
+  const saved = toInput(program);
+  if (!needsAmountReconciliation(program.amountUnitScale, program.currencyCode)) return saved;
+  const digits = minorUnitDigits(program.currencyCode);
+  const minorUnits = (hundredths: number) => {
+    const value = (hundredths * 10 ** digits) / 100;
+    return Number.isSafeInteger(value) ? value : Number.NaN;
+  };
+  const converted: AdminIncentiveProgramInput = {
+    ...saved,
+    rewardValue: minorUnits(saved.rewardValue),
+    minOrderCents: saved.minOrderCents === null ? null : minorUnits(saved.minOrderCents),
+  };
+  const style =
+    incentiveDisclosureStyleOf(saved.disclosureText, saved) ??
+    (converted.requireMedia ? "media_required" : "standard");
+  return { ...converted, disclosureText: incentiveDisclosureText(style, converted) };
+}
+
+/** "¥100.00": a hundredths amount the way Studio showed it before migration 0077. */
+function legacyAmountText(hundredths: number, currencyCode: string): string {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: currencyCode,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(hundredths / 100);
+}
+
+/**
  * What saving may send. Turning the program off never needs a valid draft: it saves the stored
- * program, switched off, so a bad edit cannot block it or reach the API.
+ * program as stored, switched off and within today's caps, so a bad edit, a value saved under an
+ * older, higher cap, or a legacy amount with no reading in minor units (¥10.50) cannot block it.
+ * `saved` is what the form started from, and `stored` the program as the API returned it.
  */
 export function incentiveSubmission(
   draft: AdminIncentiveProgramInput,
   saved: AdminIncentiveProgramInput,
+  stored: AdminIncentiveProgramInput = saved,
 ): {
   readonly blocking: FieldErrors<AdminIncentiveProgramInput>;
   readonly payload: AdminIncentiveProgramInput;
 } {
   const errors = validateIncentive(draft);
   if (draft.enabled) return { blocking: errors, payload: draft };
-  if (saved.enabled) return { blocking: {}, payload: { ...saved, enabled: false } };
-  return { blocking: {}, payload: hasErrors(errors) ? { ...saved, enabled: false } : draft };
+  if (!saved.enabled && !hasErrors(errors)) return { blocking: {}, payload: draft };
+  const base = {
+    ...stored,
+    rewardValue:
+      Number.isSafeInteger(stored.rewardValue) && stored.rewardValue >= 1
+        ? stored.rewardValue
+        : stored.rewardType === "free_shipping"
+          ? 0
+          : 1,
+    minOrderCents:
+      stored.minOrderCents !== null &&
+      (!Number.isSafeInteger(stored.minOrderCents) || stored.minOrderCents < 0)
+        ? null
+        : stored.minOrderCents,
+  };
+  const capped = withinRewardCap(base);
+  const disclosureText =
+    incentiveDisclosureEntryOf(capped.disclosureText, capped)?.text ??
+    canonicalIncentiveDisclosureFallback(capped);
+  return { blocking: {}, payload: { ...capped, enabled: false, disclosureText } };
 }
 
 function IncentiveEditor(props: {
@@ -1657,10 +1900,19 @@ function IncentiveEditor(props: {
   const { client } = useStudio();
   const [confirm, setConfirm] = useState(false);
   const block = tenantBlock(useTenant());
-  const saved = toInput(props.program);
+  const stored = toInput(props.program);
+  // A legacy amount starts as its old reading, so saving it unchanged confirms it.
+  const saved = reconciledInput(props.program);
+  const legacyCurrency = needsAmountReconciliation(
+    props.program.amountUnitScale,
+    props.program.currencyCode,
+  )
+    ? props.program.currencyCode
+    : null;
   const [draft, setDraft] = useState<AdminIncentiveProgramInput>(saved);
   const errors = validateIncentive(draft);
-  const { blocking, payload } = incentiveSubmission(draft, saved);
+  const { blocking, payload } = incentiveSubmission(draft, saved, stored);
+  const unchanged = JSON.stringify(payload) === JSON.stringify(stored);
   const save = useAction(
     (input: AdminIncentiveProgramInput) => client.updateIncentiveProgram(input),
     {
@@ -1685,11 +1937,24 @@ function IncentiveEditor(props: {
         dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
         discard={() => setDraft(saved)}
       />
+      {legacyCurrency ? (
+        <div
+          role="alert"
+          data-legacy-amount=""
+          className="rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <TriangleAlert aria-hidden className="inline size-4 text-ds-warning" />{" "}
+          <strong>Confirm the amount in {legacyCurrency}.</strong> It was saved before Studio used{" "}
+          {legacyCurrency}&apos;s own decimals, when it showed as{" "}
+          {legacyAmountText(props.program.rewardValue, legacyCurrency)} off. Check the amount and
+          save. No new codes are issued until you do.
+        </div>
+      ) : null}
       {props.openRewards ? (
         <>
           <p className="text-sm">
             {draft.enabled
-              ? rewardLabel(props.program) +
+              ? rewardLabel(saved) +
                 (props.program.requireMedia
                   ? ", for a review with a photo or video."
                   : ", for any review.") +
@@ -1710,18 +1975,13 @@ function IncentiveEditor(props: {
           <p>{block.description}</p>
         </div>
       ) : null}
-      {props.writable &&
-      (!props.openRewards || JSON.stringify(payload) !== JSON.stringify(saved)) ? (
+      {props.writable && (!props.openRewards || !unchanged) ? (
         <>
           {props.openRewards ? (
             <Button
               size="sm"
               variant="primary"
-              disabled={
-                hasErrors(blocking) ||
-                save.disabled ||
-                JSON.stringify(payload) === JSON.stringify(saved)
-              }
+              disabled={hasErrors(blocking) || save.disabled || unchanged}
               onClick={() => setConfirm(true)}
             >
               Save reward
@@ -1731,11 +1991,7 @@ function IncentiveEditor(props: {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={
-                  hasErrors(blocking) ||
-                  save.disabled ||
-                  JSON.stringify(payload) === JSON.stringify(saved)
-                }
+                disabled={hasErrors(blocking) || save.disabled || unchanged}
                 onClick={() => setConfirm(true)}
               >
                 Save
@@ -1761,7 +2017,8 @@ function IncentiveEditor(props: {
                       <p>{rewardLabel(payload)} for every eligible rating.</p>
                       {payload.minOrderCents !== null ? (
                         <p>
-                          Minimum order {amountText(payload.minOrderCents)} {payload.currencyCode}
+                          Minimum order {amountText(payload.minOrderCents, payload.currencyCode)}{" "}
+                          {payload.currencyCode}
                         </p>
                       ) : null}
                       {payload.requireMedia ? <p>Photo or video required.</p> : null}
@@ -1782,12 +2039,12 @@ function IncentiveEditor(props: {
                   </Button>
                 }
                 pending={save.pending}
-                disabled={hasErrors(blocking) || JSON.stringify(payload) === JSON.stringify(saved)}
+                disabled={hasErrors(blocking) || unchanged}
                 onApprove={() => void save.run(payload)}
               />
               {save.error ? (
                 <p role="alert" className="text-sm text-ds-danger">
-                  {describeError(save.error).title}
+                  {incentiveSaveError(save.error)}
                 </p>
               ) : null}
             </DialogContent>
@@ -1796,6 +2053,21 @@ function IncentiveEditor(props: {
       ) : null}
     </SectionCard>
   );
+}
+
+/** A program refused because no coupon could be made from it names why: no field is wrong. */
+function incentiveSaveError(error: unknown): string {
+  const detail =
+    error instanceof ReviewsAdminApiError && typeof error.detail === "object" && error.detail
+      ? (error.detail as { reason?: unknown; shopCurrency?: unknown })
+      : {};
+  if (detail.reason === "discount_currency_mismatch")
+    return typeof detail.shopCurrency === "string"
+      ? `An amount off must be in your shop's currency, ${detail.shopCurrency}.`
+      : "An amount off must be in your shop's currency.";
+  if (detail.reason === "coupon_provider_unavailable")
+    return "This store can't create discount codes yet. Offer loyalty points, or connect a store that can.";
+  return describeError(error).title;
 }
 
 const STATE_LABELS: Readonly<Record<AdminIncentiveIssuance["state"], string>> = {

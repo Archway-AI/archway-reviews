@@ -9,6 +9,7 @@ import { contentErrorCopy, LINT_COPY } from "./content-errors.ts";
 const AUTHOR_LABELS: Readonly<Record<AdminQaListedAnswer["authorKind"], string>> = {
   merchant: "Merchant",
   verified_buyer: "Verified buyer",
+  community: "Shopper",
 };
 
 const ANSWER_STATES: Readonly<

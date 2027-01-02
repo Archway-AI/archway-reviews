@@ -5,6 +5,7 @@ import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { isRecord } from "../../src/domain/policy.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { reviewsAppPool } from "../support/db.ts";
@@ -377,6 +378,35 @@ describe("Yotpo historical Q&A, separate from CSV reviews", () => {
         ).rejects.toMatchObject({ code: "invalid_command" });
     }
   }, 120000);
+
+  it("imports a shopper's reply as a community answer and shows it as one once published", async () => {
+    const batch = source("shopify", "community-qa.example.org");
+    const reply = {
+      ...batch.questions[0]!.answers[0]!,
+      authorKind: "community",
+      authorDisplayName: "Sam",
+      body: "Mine fits a 14 inch laptop.",
+    };
+    batch.questions[0]!.answers = [reply];
+    const { id } = await w.tenant(batch.shopKey);
+    auth = { tenantId: id, actor: lead };
+    const key = await previewHash(batch);
+    expect((await post(batch, key)).data).toMatchObject({ inserted: 1, answersInserted: 1 });
+    expect((await post(batch, key)).data).toMatchObject({ unchanged: 1, conflicts: 0 });
+
+    const [question] = await qa.listAdminQuestions(
+      id,
+      { state: "all", limit: 10, offset: 0 },
+      lead,
+    );
+    await qa.moderateQuestion(id, question!.id, "published", lead);
+    await qa.updateAnswer(id, question!.answers[0]!.id, { state: "published" }, moderator);
+
+    const shown = { authorKind: "community", authorDisplayName: "Sam", body: reply.body };
+    expect(await qa.listPublishedQa(id, batch.productId)).toMatchObject([{ answers: [shown] }]);
+    const widget = await createPublicReads(pool).productWidgetBundle(id, batch.productId, {});
+    expect(widget.qa).toMatchObject([{ answers: [shown] }]);
+  });
 
   it("joins a matching open erasure and never includes the address in the receipt", async () => {
     const batch = source("shopify", "privacy-qa.example.org");

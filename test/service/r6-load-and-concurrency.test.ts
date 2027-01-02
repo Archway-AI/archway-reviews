@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
 import { createWebhooksHandler } from "../../src/api/webhooks.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring, type KeyPurpose, type Keyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
@@ -80,7 +81,12 @@ const PROGRAM = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: false,
+    presetId: "standard",
+  }),
 } as const;
 
 interface PoolLog {

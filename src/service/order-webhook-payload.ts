@@ -176,6 +176,8 @@ export interface ParsedCheckoutAttribution {
   readonly cartToken: string | null;
   readonly alternateCartTokens?: readonly string[];
   readonly totalCents: number;
+  /** `subtotal_price` (after discounts, before shipping, duties and taxes) in minor units. */
+  readonly subtotalMinor: number | null;
   readonly currencyCode: string;
   readonly checkoutExperiments: Record<string, string>;
 }
@@ -211,6 +213,7 @@ export function extractCheckoutAttribution(
     cartToken: primaryToken,
     ...(alternateCartTokens ? { alternateCartTokens } : {}),
     totalCents,
+    subtotalMinor: decimalToMinorUnits(body.subtotal_price, body.currency),
     currencyCode: body.currency,
     checkoutExperiments,
   };

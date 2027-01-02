@@ -28,7 +28,40 @@ export interface CardOptions {
 
 export { CARD_CSS } from "./styles.ts";
 
-const votedReviews = new Map<string, HelpfulVote>();
+const VOTES_KEY = "archway_rev_votes";
+
+let votes: Map<string, HelpfulVote> | undefined;
+
+/**
+ * Votes cast on this device. `localStorage` keeps them across reloads where it is allowed. Read on
+ * first use, so importing this module on a server touches no storage.
+ */
+function votedReviews(): Map<string, HelpfulVote> {
+  return (votes ??= new Map(
+    (() => {
+      try {
+        const saved: unknown = JSON.parse(localStorage.getItem(VOTES_KEY) ?? "{}");
+        return Object.entries(Object(saved) as Record<string, unknown>).filter(
+          (entry): entry is [string, HelpfulVote] => entry[1] === "yes" || entry[1] === "no",
+        );
+      } catch {
+        return [];
+      }
+    })(),
+  ));
+}
+
+/** Best effort: keeps the newest 500 votes. */
+function saveVotes(): void {
+  try {
+    localStorage.setItem(
+      VOTES_KEY,
+      JSON.stringify(Object.fromEntries([...votedReviews()].slice(-500))),
+    );
+  } catch {
+    // Private mode, a full quota or a sandboxed frame: votes last for this page only.
+  }
+}
 
 /** Keep disclosures readable without opening a second control. */
 export function disclosureBadges(review: Review, showVerified: boolean, tile = false): HTMLElement {
@@ -89,7 +122,10 @@ export function profileLine(review: Review): HTMLElement | null {
     ? h(
         "p",
         { class: "ar-card-profile", part: "review-profile" },
-        review.reviewerAttributes.map((a) => `${a.label}: ${a.value}`).join(" · "),
+        review.reviewerAttributes.map((a, i) => [
+          i ? " · " : "",
+          h("bdi", null, `${a.label}: ${a.value}`),
+        ]),
       )
     : null;
 }
@@ -126,7 +162,7 @@ export function retryNotice(message: string, retry: () => void): HTMLElement {
     "div",
     { class: "ar-error", role: "alert" },
     h("p", null, message),
-    h("button", { type: "button", class: "ar-btn", onClick: retry }, "Try again"),
+    h("button", { type: "button", class: "ar-btn", onClick: retry }, t("try_again", "Try again")),
   );
 }
 
@@ -136,11 +172,17 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
   const up = h("button", { type: "button", class: "ar-vote", part: "vote-up" });
   const down = h("button", { type: "button", class: "ar-vote", part: "vote-down" });
   const paint = () => {
-    const voted = votedReviews.get(review.id);
-    up.textContent = "Yes " + yes;
-    down.textContent = "No " + no;
-    up.setAttribute("aria-label", `Helpful (${yes})`);
-    down.setAttribute("aria-label", `Not helpful (${no})`);
+    const voted = votedReviews().get(review.id);
+    up.textContent = `${t("helpful_yes", "Yes")} ${yes}`;
+    down.textContent = `${t("helpful_no", "No")} ${no}`;
+    up.setAttribute(
+      "aria-label",
+      t("vote_yes_label", "Helpful ({count})").replace("{count}", `${yes}`),
+    );
+    down.setAttribute(
+      "aria-label",
+      t("vote_no_label", "Not helpful ({count})").replace("{count}", `${no}`),
+    );
     up.setAttribute("aria-pressed", String(voted === "yes"));
     down.setAttribute("aria-pressed", String(voted === "no"));
     // `aria-disabled`, not `disabled`: a disabled button drops keyboard focus to <body>.
@@ -149,8 +191,9 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
     down.setAttribute("aria-disabled", String(voted !== undefined));
   };
   const cast = async (choice: HelpfulVote) => {
-    if (votedReviews.has(review.id)) return;
-    votedReviews.set(review.id, choice);
+    if (votedReviews().has(review.id)) return;
+    votedReviews().set(review.id, choice);
+    saveVotes();
     const step = (n: number) => (choice === "yes" ? (yes += n) : (no += n));
     step(1);
     paint();
@@ -158,7 +201,8 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
       const counts = await vote(review, choice);
       if (counts) ({ helpfulYesCount: yes, helpfulNoCount: no } = counts);
     } catch {
-      votedReviews.delete(review.id);
+      votedReviews().delete(review.id);
+      saveVotes();
       step(-1);
     }
     paint();
@@ -168,7 +212,7 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
   paint();
   return h(
     "span",
-    { role: "group", "aria-label": "Was this review helpful?" },
+    { role: "group", "aria-label": t("helpful", "Helpful?") },
     t("helpful", "Helpful?"),
     " ",
     up,
@@ -209,7 +253,7 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
  * Title, body and, for a machine translation, the disclosure with a "Show original" toggle that
  * swaps in the unaltered text (marked with its own `lang` and `dir`).
  */
-function reviewText(review: Review): Node[] {
+function reviewText(review: Review, locale: string | null | undefined): Node[] {
   const title = h(
     "h3",
     { class: "ar-card-title", dir: "auto", part: "review-title" },
@@ -250,7 +294,9 @@ function reviewText(review: Review): Node[] {
     h(
       "p",
       { class: "ar-card-tl", part: "translation-note" },
-      `Translated from ${languageName(tr.from)} by AI`,
+      t("translated_from", "Translated from {language} by AI").replace("{language}", () =>
+        languageName(tr.from, locale),
+      ),
       toggle,
     ),
     title,
@@ -274,7 +320,11 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       "header",
       { class: "ar-card-head" },
       stars(review.rating, { shape: options.shape }),
-      h("span", { class: "ar-card-author", part: "review-author" }, authorName(review)),
+      h(
+        "span",
+        { class: "ar-card-author", part: "review-author", dir: "auto" },
+        authorName(review),
+      ),
       disclosureBadges(review, options.showVerified),
       h(
         "time",
@@ -291,7 +341,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
           productUrl ? h("a", { href: productUrl }, review.productTitle) : review.productTitle,
         )
       : null,
-    reviewText(review),
+    reviewText(review, options.locale),
     media.length
       ? h(
           "div",
@@ -315,7 +365,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
             options.storeName ? "{store} replied" : "Response from the store",
           ).replace("{store}", () => options.storeName || "Store"),
         ),
-        reply.body,
+        h("div", { dir: "auto" }, reply.body),
       ),
     ),
     actions?.vote || actions?.report
@@ -331,5 +381,6 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
 
 /** Test hook: forget session votes. */
 export function resetVotes(): void {
-  votedReviews.clear();
+  votedReviews().clear();
+  saveVotes();
 }

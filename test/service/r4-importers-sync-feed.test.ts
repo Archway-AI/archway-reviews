@@ -50,7 +50,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   afterAll(() => w.close());
 
   it("imports Judge.me & Okendo CSV+API idempotently across +/-1 UTC day, re-moderates hidden rows, honors erasure tombstones, and rejects SSRF media", async () => {
-    const { id: tenantId } = await w.tenant("importer.example.com");
+    const { id: tenantId } = await w.liveTenant("importer.example.com");
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 
     const importer = createImportService({
@@ -62,8 +62,8 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
         if (productId === "101" || handle === "hero-book") return "prod-hero";
         return null;
       },
-      verifyOrderMatch: async ({ email, productId }) =>
-        email === "alice@example.com" && productId === "prod-hero",
+      verifyOrderMatch: async ({ email, claims }) =>
+        claims.map(({ productId }) => email === "alice@example.com" && productId === "prod-hero"),
     });
 
     const csv = [
@@ -94,14 +94,14 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       );
       return rows[0];
     };
-    const { id: uninstalledId } = await w.tenant("importer-uninstalled.example.com");
+    const { id: uninstalledId } = await w.liveTenant("importer-uninstalled.example.com");
     await uninstall(uninstalledId);
     await expect(importer.importJudgemeCsv(uninstalledId, csv)).rejects.toMatchObject({
       code: "illegal_transition",
     });
     expect(await imported(uninstalledId)).toEqual({ reviews: 0, batches: [] });
 
-    const { id: leavingId } = await w.tenant("importer-leaving.example.com");
+    const { id: leavingId } = await w.liveTenant("importer-leaving.example.com");
     const midImport = createImportService({
       pool: w.pool,
       clock: w.clock,
@@ -113,7 +113,9 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
         return true;
       },
     });
-    await expect(midImport.importJudgemeCsv(leavingId, csv)).rejects.toMatchObject({
+    // Dated before now, so the host is asked about them.
+    const pastCsv = csv.replaceAll("2026-12-01 ", "2026-11-30 ");
+    await expect(midImport.importJudgemeCsv(leavingId, pastCsv)).rejects.toMatchObject({
       code: "illegal_transition",
     });
     expect(await imported(leavingId)).toEqual({ reviews: 0, batches: ["failed"] });
@@ -124,7 +126,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       { source: "import_judgeme", status: "completed", counts: { created: 2 } },
     ]);
 
-    const { id: partsId } = await w.tenant("importer-parts.example.com");
+    const { id: partsId } = await w.liveTenant("importer-parts.example.com");
     const sendPart = (offset: number, text: string) =>
       importer.importCsvStream(partsId, {
         source: "junip_csv",
@@ -242,7 +244,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("serializes concurrent neighbouring-day imports and enqueues public-change outbox jobs for published imports and replies", async () => {
-    const { id: tenantId } = await w.tenant("importer-race.example.com");
+    const { id: tenantId } = await w.liveTenant("importer-race.example.com");
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
     const importer = createImportService({
       pool: w.pool,
@@ -298,7 +300,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("never re-creates a review whose erasure is finalized while an import runs, across a key rotation", async () => {
-    const { id: tenantId } = await w.tenant("importer-erase-race.example.com");
+    const { id: tenantId } = await w.liveTenant("importer-erase-race.example.com");
     const k1 = new Uint8Array(32).fill(7);
     const k2 = new Uint8Array(32).fill(8);
     const base = {
@@ -308,9 +310,10 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       resolveProductId: () => "prod-erase-race",
     };
     const importer = createImportService({ ...base, keyring: derivedKeyring({ k1 }, "k1") });
+    // Dated before now, so the host is asked about them.
     const rows = [
-      raceRow("2026-12-01T12:00:00.000Z"),
-      raceRow("2026-12-10T12:00:00.000Z", { body: "A second review to erase" }),
+      raceRow("2026-11-01T12:00:00.000Z"),
+      raceRow("2026-11-10T12:00:00.000Z", { body: "A second review to erase" }),
     ];
     await importer.importNormalizedRows(tenantId, {
       source: "import_okendo",
@@ -399,7 +402,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("drains outbox to sync Shopify-format reviews.rating metafields and chunks storefront revalidation in batches of 20", async () => {
-    const { id: tenantId } = await w.tenant("sync-shop.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-shop.myshopify.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({
@@ -445,7 +448,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("resumes only unconfirmed CDN and storefront batches after a 429", async () => {
-    const { id: tenantId } = await w.tenant();
+    const { id: tenantId } = await w.liveTenant();
     const expected = new Set<string>();
     const reviewIds: string[] = [];
     for (let i = 0; i < 40; i++) {
@@ -505,7 +508,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("keeps a single purge job pending until all of its keys have succeeded", async () => {
-    const { id: tenantId } = await w.tenant();
+    const { id: tenantId } = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, "publish-many-groups");
     const keys = Array.from({ length: 257 }, (_, i) => `group:${i}`);
@@ -539,7 +542,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("records no sync receipt and leaves the job pending when the host metafield write rejects", async () => {
-    const { id: tenantId } = await w.tenant("sync-fail.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-fail.myshopify.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({ subject: { kind: "product", productId: "prod-fail" } }),
@@ -571,7 +574,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("leaves jobs pending when their required external callback is not configured", async () => {
-    const { id: tenantId } = await w.tenant("sync-partial.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-partial.myshopify.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({ subject: { kind: "product", productId: "prod-partial" } }),
@@ -602,7 +605,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("clears the rating metafield (null, count 0) when a product has no published reviews", async () => {
-    const { id: tenantId } = await w.tenant("sync-empty.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-empty.myshopify.com");
     const written: unknown[] = [];
     const sync = createRatingSyncService({
       pool: w.pool,
@@ -624,7 +627,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("purges store-review jobs under the tenant's own store surrogate key", async () => {
-    const { id: tenantId } = await w.tenant("sync-store.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-store.myshopify.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({ subject: { kind: "store" } }),
@@ -645,7 +648,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("serializes concurrent syncs of one product so a stale summary never lands last", async () => {
-    const { id: tenantId } = await w.tenant("sync-order.myshopify.com");
+    const { id: tenantId } = await w.liveTenant("sync-order.myshopify.com");
     const productId = "prod-order";
     const first = await w.core.submitReview(
       tenantId,
@@ -718,7 +721,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("serves rotating path-token Google v2.4 XML feed with 7-day grace period and Machine 3 feed state transitions", async () => {
-    const { id: tenantId } = await w.tenant("feed-shop.example.com");
+    const { id: tenantId } = await w.liveTenant("feed-shop.example.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({
@@ -793,7 +796,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("serializes concurrent Google token rotations so exactly one token stays active", async () => {
-    const { id: tenantId } = await w.tenant("feed-rotate-race.example.com");
+    const { id: tenantId } = await w.liveTenant("feed-rotate-race.example.com");
     const feedService = createGoogleFeedService({ pool: w.pool, clock: w.clock, core: w.core });
     const rotated = await Promise.all(
       Array.from({ length: 6 }, () => feedService.rotateToken(tenantId)),
@@ -808,7 +811,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
   });
 
   it("resolves rotating feed tokens for a NOBYPASSRLS role via resolve_feed_token while feed_token stays hidden", async () => {
-    const { id: tenantId } = await w.tenant("feed-nobypassrls.example.com");
+    const { id: tenantId } = await w.liveTenant("feed-nobypassrls.example.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({

@@ -11,8 +11,10 @@ import { requestItems } from "../domain/request-preview.ts";
 import type { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { allowsCapability } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { invitationOffer, isProgramOfferable } from "../domain/incentives.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { requestStepEnabled } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
@@ -28,16 +30,18 @@ import {
 import {
   renderSmsRequestText,
   resolveSmsSettings,
-  type SmsRequestSettings,
+  type ResolvedSmsSettings,
 } from "../domain/sms-settings.ts";
 import { canonicalUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   findRequestByOrderStep,
   hasExistingReviewForProducts,
   hasOrderReviewForInvitation,
   readRequestOrder,
+  type RequestRow,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import {
@@ -48,14 +52,16 @@ import {
   isSmsSuppressed,
   lockSmsPhone,
   readSmsSend,
+  readTenantSmsCredential,
   upsertSmsSuppression,
 } from "../store/sms.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
 import { invitationPlanReader, type InvitationBilling } from "./invitation-dispatch.ts";
-import type { SmsProvider, SmsSendResult } from "./sms-providers.ts";
+import { createTwilioSmsProvider, type SmsProvider, type SmsSendResult } from "./sms-providers.ts";
 
 export const WORKFLOW_SEND_SMS_REQUEST = "reviews.send_sms_request";
-const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 /** Quiet-hours passes before a run gives up. One pass always suffices: `resumeAt` is exact. */
 const MAX_PASSES = 4;
 
@@ -75,8 +81,10 @@ export type SmsExitReason =
   | "send_failed_retryable"
   | "interrupted"
   | "quiet_hours"
-  /** Twilio only: the policy's sender number is not bound to this tenant. */
-  | "sender_not_bound";
+  /** Twilio only: the policy's sender number is not bound to this tenant or on its own account. */
+  | "sender_not_bound"
+  /** The tenant's own Twilio account SID or token is malformed. */
+  | "invalid_credential";
 
 /** Step results are stored in `workflow_steps`, so none of them carries a phone or a body. */
 type Verdict =
@@ -96,7 +104,9 @@ interface Sendable {
   readonly action: "send";
   readonly phone: E164Phone;
   readonly hmac: string;
-  readonly settings: SmsRequestSettings;
+  readonly settings: ResolvedSmsSettings;
+  /** The tenant's own Twilio account when it has one, else the runtime provider. */
+  readonly transport: SmsProvider;
   readonly policy: RequestPolicyConfig;
   readonly firstRequestId: string;
   readonly orderCustomerId: string | null;
@@ -135,18 +145,45 @@ async function readPolicy(db: Pick<Db, "query">, tenantId: string): Promise<Requ
   );
 }
 
-function quietHours(
-  at: Date,
-  settings: SmsRequestSettings,
+/**
+ * The first text waits `smsDelayHoursAfterEmail` after the order's first email: its send time, or
+ * its due time while it is still scheduled. No email to send means no wait.
+ */
+function afterEmail(step: SmsStep, email: RequestRow, settings: ResolvedSmsSettings): Date | null {
+  if (step !== "first" || settings.smsDelayHoursAfterEmail === 0) return null;
+  const emailAt =
+    email.sentAt ?? (email.state === "scheduled" && email.emailHmac ? email.scheduledAt : null);
+  return emailAt && new Date(emailAt.getTime() + settings.smsDelayHoursAfterEmail * HOUR_MS);
+}
+
+/** Defers to the first instant at or after `notBefore` outside quiet hours in every zone. */
+function sendWindow(
+  now: Date,
+  notBefore: Date | null,
+  settings: ResolvedSmsSettings,
   phone: E164Phone,
 ): Exclude<Verdict, { action: "send" }> | null {
-  const quiet = quietHoursDecisionAcross(at, settings, recipientTimeZones(phone));
+  const at = notBefore && notBefore > now ? notBefore : now;
+  const [timeZone, ...others] = recipientTimeZones(phone, settings.timeZone);
+  const quiet = quietHoursDecisionAcross(at, { ...settings, timeZone }, others);
   if (!quiet.allowed) {
     return quiet.resumeAt
       ? { action: "defer", resumeAt: quiet.resumeAt.toISOString() }
       : { action: "exit", reason: "quiet_hours" };
   }
-  return null;
+  return at === now ? null : { action: "defer", resumeAt: at.toISOString() };
+}
+
+// Synchronous throws and early rejections both leave the durable claim in place.
+async function startDelivery(
+  transport: SmsProvider,
+  input: Parameters<SmsProvider["send"]>[0],
+): Promise<SmsSendResult> {
+  try {
+    return await transport.send(input);
+  } catch {
+    return { ok: false, reason: "failed", retryable: true };
+  }
 }
 
 export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsRequestWorkflow {
@@ -194,6 +231,19 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     if (hmac) await lockSmsPhone(db, tenantId, hmac);
     const policy = await readPolicy(db, tenantId);
     const settings = resolveSmsSettings(policy.sms);
+    // Shadow Mode never reaches a real account, the tenant's own included.
+    const own =
+      settings.provider === "twilio" && provider.name !== "shadow_sink"
+        ? await readTenantSmsCredential(db, keyring, tenantId)
+        : undefined;
+    let transport = provider;
+    if (own) {
+      try {
+        transport = createTwilioSmsProvider(own);
+      } catch {
+        return { action: "exit", reason: "invalid_credential" };
+      }
+    }
     const productIds = requestItems(policy, order.items).map((item) => item.productId);
     const firstRequest = await findRequestByOrderStep(db, tenantId, orderId, "first");
     const reviewed =
@@ -211,7 +261,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       orderClosed: order.cancelledAt !== null || order.revokedAt !== null,
       policyEnabled: requestStepEnabled(policy, step),
       smsEnabled: settings.enabled,
-      providerMatches: deps.bypassProviderCheck || settings.provider === provider.name,
+      providerMatches: deps.bypassProviderCheck || settings.provider === transport.name,
       hasPhone: phone !== null,
       hasSmsConsent: order.hasSmsConsent,
       eligibleItemCount: productIds.length,
@@ -234,7 +284,10 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     if (!decision.send) return { action: "exit", reason: decision.reason };
     if (!phone || !hmac) return { action: "exit", reason: "no_phone" };
     if (!firstRequest) return { action: "exit", reason: "no_request" };
-    if (provider.name === "twilio" && !senderBound(tenantId, settings.senderNumber)) {
+    const senderOk = own
+      ? settings.senderNumber !== null && own.senderNumbers.includes(settings.senderNumber)
+      : senderBound(tenantId, settings.senderNumber);
+    if (transport.name === "twilio" && !senderOk) {
       return { action: "exit", reason: "sender_not_bound" };
     }
     if (claimed) {
@@ -248,7 +301,12 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       }
       // The final quiet-hours check follows the claim row lock.
     } else {
-      const blocked = quietHours(clock.now(), settings, phone);
+      const blocked = sendWindow(
+        clock.now(),
+        afterEmail(step, firstRequest, settings),
+        settings,
+        phone,
+      );
       if (blocked) return blocked;
     }
     return {
@@ -256,6 +314,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       phone,
       hmac,
       settings,
+      transport,
       policy,
       firstRequestId: firstRequest.id,
       orderCustomerId: order.customerId,
@@ -270,13 +329,16 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     return verdict.action === "send" ? { action: "send" } : verdict;
   }
 
-  // Synchronous throws and early rejections both leave the durable claim in place.
-  async function startDelivery(input: Parameters<SmsProvider["send"]>[0]): Promise<SmsSendResult> {
-    try {
-      return await provider.send(input);
-    } catch {
-      return { ok: false, reason: "failed", retryable: true };
-    }
+  /**
+   * The offer the coupon provider accepts for the program as it is now, asked before the send
+   * transaction because the provider can need its own connection. Undefined with no provider
+   * check; null when it refuses. A program changed after this offers nothing.
+   */
+  async function offerRefProviderAccepts(tenantId: string): Promise<string | null | undefined> {
+    const check = deps.billing.canOfferProgram;
+    if (!check) return undefined;
+    const program = await withTenantTransaction(pool, tenantId, (db) => getProgram(db, tenantId));
+    return program && (await check(tenantId, program)) ? invitationOffer(program).ref : null;
   }
 
   /** Claims the idempotency row before the provider call, so a crashed attempt never resends. */
@@ -291,7 +353,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         tenantId,
         idempotencyKey: key,
         phoneHmac: checked.hmac,
-        provider: provider.name,
+        provider: checked.transport.name,
         at: now,
       });
       if (!fresh) {
@@ -307,6 +369,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       return checked;
     });
     if (claimed.action !== "send") return claimed;
+    const providerOfferRef = await offerRefProviderAccepts(tenantId);
 
     // Commit the unique attempt before any external side effect. Reacquire consent
     // locks through provider invocation, then release them before awaiting the network.
@@ -329,7 +392,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           ? current
           : plan && !plan.active
             ? { action: "exit" as const, reason: "paused" as const }
-            : quietHours(at, current.settings, current.phone);
+            : sendWindow(at, null, current.settings, current.phone);
       if (blocked?.action === "defer") {
         // Only this fresh, locked claim is known never to have reached the provider.
         // A replay finding an earlier dispatching row exits before entering this transaction.
@@ -351,31 +414,56 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         });
         return blocked ?? ({ action: "exit", reason: "interrupted" } as const);
       }
+      const program = await getProgram(db, tenantId);
+      const offered =
+        isProgramOfferable(program) &&
+        allowsCapability(plan, "incentiveCoupons") &&
+        (providerOfferRef === undefined || providerOfferRef === invitationOffer(program).ref)
+          ? program
+          : null;
       const token = mintCollectionLinkToken(
         keyring,
         {
           tenantId,
           requestId: current.firstRequestId,
+          offer: offered ? invitationOffer(offered) : null,
           orderId,
           boundIdentity: {
             customerId: current.orderCustomerId,
             emailHmac: current.orderEmailHmac,
           },
+          channel: "sms",
         },
         Math.floor(at.getTime() / 1000),
       );
+      // With a reward, unvetted copy is replaced by the vetted preset in the store's language.
+      const locale = offered
+        ? ((await activeProfileRevision(db, tenantId))?.profile.widgets.defaultLocale ?? null)
+        : null;
       const body = renderSmsRequestText({
         template: current.settings.messageTemplate,
+        locale,
         storeName: current.policy.senderName ?? "Store Reviews",
         link: `${appBaseUrl}/v1/collect/${token}`,
+        incentiveDisclosure: offered?.disclosureText ?? null,
+        incentiveRewardType: offered?.rewardType ?? null,
+        incentiveFacts: offered
+          ? {
+              rewardType: offered.rewardType,
+              rewardValue: offered.rewardValue,
+              currencyCode: offered.currencyCode,
+              minOrderCents: offered.minOrderCents,
+              requireMedia: offered.requireMedia,
+            }
+          : null,
       });
-      const delivery = startDelivery({
+      const delivery = startDelivery(current.transport, {
         tenantId,
         idempotencyKey: key,
         to: current.phone,
         from: current.settings.senderNumber,
         body,
-        ...(provider.name === "twilio" && publicKey
+        ...(current.transport.name === "twilio" && publicKey
           ? {
               statusCallbackUrl: `${appBaseUrl}/v1/webhooks/sms/twilio?t=${encodeURIComponent(publicKey)}`,
             }
@@ -398,7 +486,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
           tenantId,
           phoneHmac: claimed.hmac,
           reason: result.reason === "opted_out" ? "carrier_opt_out" : "invalid_number",
-          source: provider.name,
+          source: claimed.transport.name,
           at,
         });
       }

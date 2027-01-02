@@ -257,6 +257,8 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
     const flow = createShopifyFlowActionService({
       pool: db.pool,
       clock,
+      keyring: app.keyring,
+      senderHmacSecret: "flow-action-sender-hmac-secret-32-bytes",
       requests: app.requests,
       incentives: app.incentives,
       qaAndAi: app.qaAndAi,
@@ -907,7 +909,8 @@ describe("a thank-you coupon needs a review that passed the checks, once per ord
       s.tenantId,
       [
         "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
-        `Old,${FLAGGED},2,2024-03-05 10:00:00 UTC,Maya,${s.email},prod-1,pending`,
+        // Dated after the stored order's delivery, so that order verifies the buyer.
+        `Old,${FLAGGED},2,${clock.now().toISOString().replace("T", " ").slice(0, 19)} UTC,Maya,${s.email},prod-1,pending`,
       ].join("\n"),
     );
     const { rows } = await db.pool.query<{ id: string; verified: boolean }>(

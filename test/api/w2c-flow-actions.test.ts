@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
 import {
   createShopifyFlowActionsHandler,
   FLOW_HMAC_HEADER,
@@ -18,6 +19,8 @@ import {
 } from "../../src/store/ecosystem-integrations.ts";
 import { createWorld, type World } from "../support/world.ts";
 
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(3) }, "k1");
+
 const SECRET = "flow-client-secret-for-tests";
 const URL_BASE = "https://reviews.example.com/v1/shopify/flow/actions/";
 
@@ -33,6 +36,8 @@ describe("Shopify Flow action endpoint", () => {
     createShopifyFlowActionService({
       pool: w.pool,
       clock: w.clock,
+      keyring,
+      senderHmacSecret: "flow-action-sender-hmac-secret-32-bytes",
       requests: { handleOrderFulfilled },
       incentives: { issueForReview },
       qaAndAi: { generateProductSummary: summaries },
@@ -132,6 +137,15 @@ describe("Shopify Flow action endpoint", () => {
 
   it("runs once per action_run_id and replays the stored result", async () => {
     handleOrderFulfilled.mockClear();
+    handleOrderFulfilled.mockImplementationOnce(async () => {
+      await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query(
+          `insert into request (tenant_id, order_id, step, state, scheduled_at)
+           values ($1, '1001', 'first', 'scheduled', $2)`,
+          [tenantId, w.clock.now()],
+        ),
+      );
+    });
     const h = handler();
     const body = payload("send-review-request", { order_id: "gid://shopify/Order/1001" });
     const first = await call(h, "send-review-request", body);
@@ -292,6 +306,8 @@ describe("Shopify Flow action endpoint", () => {
     const service = createShopifyFlowActionService({
       pool: w.pool,
       clock: w.clock,
+      keyring,
+      senderHmacSecret: "flow-action-sender-hmac-secret-32-bytes",
       requests: { handleOrderFulfilled },
       incentives: { issueForReview },
       qaAndAi: { generateProductSummary: slow },

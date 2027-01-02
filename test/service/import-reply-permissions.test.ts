@@ -5,7 +5,7 @@ import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { createWorld } from "../support/world.ts";
+import { createWorld, enableMetafieldSync } from "../support/world.ts";
 
 const header =
   "Review ID,Product ID,Review Score,Rating,Review Content,Published,Comment Content,Comment Public,Variant ID,Reviewer Email,Review Creation Date";
@@ -55,6 +55,7 @@ it.each(["shopify", "commerce"] as const)(
     const { w, pool, core, upload, reads, close, service } = await setup();
     try {
       const { id } = await core.createTenant({ host, shopKey: "reply.example.org" });
+      await enableMetafieldSync(w.pool, id, w.clock.now());
       const other = await core.createTenant({ host, shopKey: "other.example.org" });
       const veto = [
         row("first", "41", "Thanks", "false", "21"),
@@ -776,9 +777,10 @@ it.each(["shopify", "commerce"] as const)(
       expect(preview.rows.slice(0, cases.length).map((r) => r.privateReply)).toEqual(
         cases.map((c) => c[3]),
       );
+      // One address, so each slice makes one lookup.
       let calls = 0;
       const interrupted = service(async () => {
-        if (++calls > cases.length) throw new Error("second slice interrupted");
+        if (++calls > 1) throw new Error("second slice interrupted");
         return false;
       });
       await expect(interrupted.importCsvStream(id, stream)).rejects.toThrow(

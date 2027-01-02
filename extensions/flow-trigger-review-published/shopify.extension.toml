@@ -1,0 +1,41 @@
+# Shopify Flow trigger emitted by Archway Reviews. One extension per directory: Shopify CLI applies
+# the top-level [settings] to every [[extensions]] entry in a file.
+#
+# FTC 16 CFR 465.7: no trigger carries a star rating, score or sentiment. Flow can branch on
+# verification, incentive disclosure and experiment assignment, never on how positive a review
+# is, so a merchant cannot build "publish / request / reward only happy reviewers" workflows.
+api_version = "2026-10"
+
+[[extensions]]
+name = "Review published"
+type = "flow_trigger"
+handle = "review-published"
+description = "A product review passed moderation and is now public."
+
+[settings]
+
+  [[settings.fields]]
+  type = "product_reference"
+
+  [[settings.fields]]
+  type = "customer_reference"
+
+  [[settings.fields]]
+  type = "single_line_text_field"
+  key = "Review ID"
+  description = "Archway Reviews review ID."
+
+  [[settings.fields]]
+  type = "boolean"
+  key = "Verified buyer"
+  description = "The reviewer bought this product from the store."
+
+  [[settings.fields]]
+  type = "boolean"
+  key = "Incentive disclosed"
+  description = "The reviewer received an incentive and the review shows the disclosure."
+
+  [[settings.fields]]
+  type = "boolean"
+  key = "Has media"
+  description = "The review includes photos or video."

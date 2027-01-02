@@ -1,7 +1,20 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
-import { parseEmailTemplate, type EmailTemplateConfig } from "./email-template.ts";
-import { parseSmsSettings, type SmsRequestSettings } from "./sms-settings.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+  emailCopyProblem,
+  parseEmailTemplate,
+  type EmailTemplateConfig,
+} from "./email-template.ts";
+import { isRatingGatedCopy } from "./incentive-disclosure.ts";
+import {
+  DEFAULT_SMS_SETTINGS,
+  assembledSmsCopyIsRatingGated,
+  parseSmsSettings,
+  smsCopyProblem,
+  type StoredSmsSettings,
+} from "./sms-settings.ts";
 import { parseWidgetTheme, type WidgetThemeConfig } from "./widget-theme.ts";
 import { ReviewError } from "./errors.ts";
 import { assertSafeJsonStructure, MAX_JSON_DEPTH } from "./json-structure.ts";
@@ -13,6 +26,10 @@ import {
   parsePublishPolicy,
   type PublishPolicyConfig,
 } from "./policy.ts";
+import {
+  CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS,
+  isCheckoutExperimentSlot,
+} from "./checkout-cro-spec.ts";
 import { isUuid } from "./uuid.ts";
 import { trimTrailingSlashes } from "./base-url.ts";
 
@@ -75,7 +92,7 @@ export interface RequestPolicyConfig {
   /** Branded request email. Absent means `DEFAULT_EMAIL_TEMPLATE`, so older profiles are unchanged. */
   readonly emailTemplate?: EmailTemplateConfig;
   /** SMS requests. Absent means off (`DEFAULT_SMS_SETTINGS`), so older profiles are unchanged. */
-  readonly sms?: SmsRequestSettings;
+  readonly sms?: StoredSmsSettings;
 }
 
 export interface WidgetsConfig {
@@ -249,7 +266,7 @@ export const DEFAULT_WIDGETS_CONFIG: WidgetsConfig = {
   showPhotos: true,
   richSnippetsProductJsonLd: true,
   richSnippetsStoreReviewsJsonLd: false,
-  metafieldSyncEnabled: true,
+  metafieldSyncEnabled: false,
 };
 
 export const DEFAULT_CHECKOUT_CRO_CONFIG: CheckoutCroConfig = {
@@ -716,6 +733,11 @@ export function parseRequestPolicy(
       raw.senderName === null
         ? null
         : checkPlainText(raw.senderName, 1, 100, "requestPolicy.senderName", issues);
+    if (senderName !== null && isRatingGatedCopy(senderName)) {
+      issues.push(
+        "requestPolicy.senderName must be a neutral store or sender name and never ask for or reward a particular rating",
+      );
+    }
   }
 
   let senderDomain = base.senderDomain;
@@ -734,6 +756,15 @@ export function parseRequestPolicy(
       raw.postalAddress === null
         ? null
         : checkPlainText(raw.postalAddress, 5, 240, "requestPolicy.postalAddress", issues);
+    if (postalAddress !== null && isLegacyPostalPlaceholder(postalAddress)) {
+      issues.push(
+        "requestPolicy.postalAddress must be a real physical mailing address, not a placeholder",
+      );
+    } else if (postalAddress !== null && isRatingGatedCopy(postalAddress)) {
+      issues.push(
+        "requestPolicy.postalAddress must be a mailing address and never ask for or reward a particular rating",
+      );
+    }
   }
 
   const senderAdapter = raw.senderAdapter === undefined ? base.senderAdapter : raw.senderAdapter;
@@ -756,6 +787,29 @@ export function parseRequestPolicy(
     issues,
   );
   const sms = parseSmsSettings(raw.sms, base.sms, "requestPolicy.sms", issues);
+
+  const composedTemplate = emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+  if (senderName !== null) {
+    for (const field of EMAIL_TEXT_FIELDS) {
+      const composed = composedTemplate[field].replace(/\{\{\s*storeName\s*\}\}/gi, senderName);
+      if (isRatingGatedCopy(composed)) {
+        issues.push(
+          `requestPolicy.emailTemplate.${field} combines with requestPolicy.senderName to ask for or reward a particular rating`,
+        );
+      }
+    }
+    const smsTemplate = sms?.messageTemplate ?? DEFAULT_SMS_SETTINGS.messageTemplate;
+    if (assembledSmsCopyIsRatingGated(smsTemplate, senderName)) {
+      issues.push(
+        "requestPolicy.sms.messageTemplate combines with requestPolicy.senderName to ask for or reward a particular rating",
+      );
+    }
+  }
+  if (assembledEmailCopyIsRatingGated(composedTemplate, senderName, null, null, postalAddress)) {
+    issues.push(
+      "requestPolicy.emailTemplate combines across fields to ask for or reward a particular rating",
+    );
+  }
 
   if (enabled === true) {
     if (!postalAddress || postalAddress.trim().length < 5) {
@@ -1101,11 +1155,19 @@ function parseSlot(raw: unknown, label: string, issues: string[]): CheckoutBlock
   return "before_express_checkout";
 }
 
+function parseExperimentSlot(raw: unknown, label: string, issues: string[]): CheckoutBlockSlot {
+  if (isCheckoutExperimentSlot(raw)) return raw;
+  issues.push(`${label} must be one of ${CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS.join(", ")}`);
+  return "before_express_checkout";
+}
+
 function parseCheckoutCro(
   raw: unknown,
   base: CheckoutCroConfig,
   issues: string[],
   parseBlock: typeof parseBlockSpec,
+  /** Stored profiles may still hold an experiment on a slot that is no longer eligible. */
+  keepStoredExperimentSlots: boolean,
 ): CheckoutCroConfig {
   if (raw === undefined) return base;
   if (!isRecord(raw)) {
@@ -1189,7 +1251,11 @@ function parseCheckoutCro(
         }
         seenExp.add(experimentId);
         const name = checkPlainText(entry.name, 1, 120, `${p}.name`, issues);
-        const slot = parseSlot(entry.slot, `${p}.slot`, issues);
+        const slot = (keepStoredExperimentSlots ? parseSlot : parseExperimentSlot)(
+          entry.slot,
+          `${p}.slot`,
+          issues,
+        );
         const status = entry.status;
         if (
           status !== "draft" &&
@@ -1317,6 +1383,7 @@ function parseProfileWithBlocks(
   raw: unknown,
   base: ReviewsProfileV1,
   parseBlock: typeof parseBlockSpec,
+  keepStoredExperimentSlots = false,
 ): ReviewsProfileV1 {
   assertSafeProfileJson(raw);
   const secretFindings = scanSecretsAndPii(raw);
@@ -1357,7 +1424,13 @@ function parseProfileWithBlocks(
   const requestPolicy = parseRequestPolicy(raw.requestPolicy, base.requestPolicy);
   const host = parseHostBinding(raw.host, base.host, issues);
   const widgets = parseWidgetsConfig(raw.widgets, base.widgets, issues);
-  const checkoutCro = parseCheckoutCro(raw.checkoutCro, base.checkoutCro, issues, parseBlock);
+  const checkoutCro = parseCheckoutCro(
+    raw.checkoutCro,
+    base.checkoutCro,
+    issues,
+    parseBlock,
+    keepStoredExperimentSlots,
+  );
 
   if (issues.length > 0) failInvalid(issues);
 
@@ -1378,22 +1451,362 @@ export function parseProfile(
   return parseProfileWithBlocks(raw, base, parseBlockSpec);
 }
 
+const EMAIL_TEXT_FIELDS = [
+  "subjectTemplate",
+  "reminderSubjectTemplate",
+  "heading",
+  "introBody",
+  "ctaLabel",
+] as const;
+
+const LEGACY_POSTAL_PLACEHOLDERS = new Set([
+  "address on file",
+  "on file",
+  "n/a",
+  "n a",
+  "na",
+  "tbd",
+  "tba",
+  "none",
+  "null",
+  "unknown",
+  "pending",
+  "placeholder",
+  "not set",
+  "not provided",
+  "not available",
+  "not applicable",
+  "coming soon",
+  "store address",
+  "company address",
+  "business address",
+  "mailing address",
+  "postal address",
+  "physical address",
+  "your address",
+  "your address here",
+  "address here",
+  "address pending",
+  "address not provided",
+  "address not set",
+  "address not available",
+  "address tbd",
+  "address tba",
+  "to be determined",
+  "to be announced",
+  "to be added",
+  "todo",
+  "fixme",
+]);
+
+/**
+ * Pure placeholder vocabulary: when every non-numeric token in a postal address comes from this
+ * set, the value is a placeholder even when digits appear (e.g. "Address: unknown 123",
+ * "Not available 123", "Address: T-B-C 123"). Words that also occur in real/test street names
+ * ("street", "example", "sample", "private", "hidden", "request") stay outside this set and are
+ * only treated as placeholder vocabulary when the address has no digits at all.
+ */
+const STRICT_POSTAL_PLACEHOLDER_WORDS = new Set([
+  "address",
+  "postal",
+  "mailing",
+  "physical",
+  "store",
+  "shop",
+  "company",
+  "business",
+  "merchant",
+  "your",
+  "our",
+  "my",
+  "the",
+  "a",
+  "here",
+  "on",
+  "upon",
+  "by",
+  "for",
+  "file",
+  "no",
+  "without",
+  "not",
+  "provided",
+  "supplied",
+  "available",
+  "unavailable",
+  "applicable",
+  "set",
+  "specified",
+  "unspecified",
+  "configured",
+  "entered",
+  "given",
+  "listed",
+  "unlisted",
+  "shared",
+  "yet",
+  "none",
+  "nothing",
+  "null",
+  "unknown",
+  "pending",
+  "placeholder",
+  "coming",
+  "soon",
+  "later",
+  "follow",
+  "forthcoming",
+  "will",
+  "tbd",
+  "tba",
+  "tbc",
+  "to",
+  "be",
+  "determined",
+  "announced",
+  "added",
+  "updated",
+  "confirmed",
+  "confirm",
+  "n",
+  "na",
+  "todo",
+  "fixme",
+  "missing",
+  "omitted",
+  "redacted",
+  "withheld",
+  "withhold",
+  "undisclosed",
+  "unprovided",
+  "blank",
+  "empty",
+  "ask",
+  "contact",
+  "email",
+  "message",
+  "us",
+]);
+
+/** Words that only form a placeholder when an entire numberless string consists solely of them. */
+const POSTAL_PLACEHOLDER_WORDS = new Set([
+  ...STRICT_POSTAL_PLACEHOLDER_WORDS,
+  "street",
+  "enter",
+  "insert",
+  "add",
+  "put",
+  "fill",
+  "in",
+  "replace",
+  "with",
+  "change",
+  "me",
+  "update",
+  "required",
+  "hidden",
+  "masked",
+  "private",
+  "confidential",
+  "request",
+  "test",
+  "sample",
+  "dummy",
+  "fake",
+  "example",
+  "default",
+]);
+
+/** Explicit placeholder phrases/markers that invalidate an address even when digits or punctuation appear (e.g. "Address TBD 123", "Address: T-B-C 123", "Address: unknown 123", "Not available 123"). */
+const EXPLICIT_POSTAL_PLACEHOLDER_RE =
+  /\b(?:tbd|tba|tbc|t\s*[.-]\s*b\s*[.-]\s*[dac]\.?|n\s*[/. -]\s*a\.?|todo|fixme|placeholder|coming\s+soon|forthcoming|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared|entered|configured)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|(?:no|without)\s+(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+){0,2}address(?:\s+(?:on\s+file|provided|supplied|available|given|listed|set|specified|configured|entered|yet))?|(?:(?:mailing|postal|physical|street|store|shop|business|company|merchant)\s+)?address\s+(?:on\s+file|on\s+request|upon\s+request|by\s+request|pending|unknown|unavailable|missing|omitted|redacted|withheld|hidden|private|confidential|undisclosed|unlisted|masked|blank|empty|forthcoming|to\s+follow|to\s+be\s+(?:determined|announced|added|provided|supplied|confirmed|updated|shared)|not\s+(?:yet\s+)?(?:provided|supplied|available|applicable|set|specified|entered|configured|listed|given|confirmed|disclosed)|will\s+(?:follow|be\s+(?:provided|supplied|added|updated|confirmed|shared)))|(?:available|provided|supplied|given|shared)\s+(?:on|upon|by)\s+request|(?:contact|email|message|ask)(?:\s+us)?\s+for\s+(?:(?:our|the|a|mailing|postal|physical|street|store|business|company)\s+){0,2}address)\b/iu;
+
+function isLegacyPostalPlaceholder(value: string): boolean {
+  const normalized = value.normalize("NFKC");
+  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(normalized)) return true;
+  const words = normalized
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+  if (!words) return true;
+  const canonicalWords = words.replace(/\bt\s+b\s+([dac])\b/g, "tb$1").replace(/\bn\s+a\b/g, "na");
+  if (EXPLICIT_POSTAL_PLACEHOLDER_RE.test(canonicalWords)) return true;
+  if (LEGACY_POSTAL_PLACEHOLDERS.has(canonicalWords)) return true;
+  const compact = canonicalWords.replace(/\s+/g, "");
+  if (compact === "na" || compact === "tbd" || compact === "tba" || compact === "tbc") return true;
+  const tokens = canonicalWords.split(" ");
+  const nonNumericTokens = tokens.filter((token) => !/^\p{N}+$/u.test(token));
+  if (nonNumericTokens.length === 0) return true;
+  if (nonNumericTokens.every((token) => STRICT_POSTAL_PLACEHOLDER_WORDS.has(token))) return true;
+  if (
+    !/\p{N}/u.test(canonicalWords) &&
+    tokens.every((token) => POSTAL_PLACEHOLDER_WORDS.has(token))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isInvalidStoredPostalAddress(value: unknown): boolean {
+  if (typeof value !== "string") return true;
+  const trimmed = value.trim();
+  if (trimmed.length < 5 || trimmed.length > 240 || /\p{Cc}/u.test(trimmed)) return true;
+  if (isLegacyPostalPlaceholder(trimmed)) return true;
+  return isRatingGatedCopy(trimmed);
+}
+
+/**
+ * Sanitizes rating-gated copy and malformed postal addresses inside an already-persisted historical
+ * request policy so upgrading copy-guard rules never crashes storefront review reads or locks
+ * operators out of profile export and remediation. Strict write validation (`parseProfile` /
+ * `validateProfile`) never calls this.
+ */
+function sanitizeStoredRequestCopy(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  let next: Record<string, unknown> | null = null;
+  let effectiveEnabled = raw.enabled === true;
+  let effectivePostalAddress = typeof raw.postalAddress === "string" ? raw.postalAddress : null;
+  if (
+    (raw.postalAddress !== undefined &&
+      raw.postalAddress !== null &&
+      isInvalidStoredPostalAddress(raw.postalAddress)) ||
+    (effectiveEnabled &&
+      (effectivePostalAddress === null || isInvalidStoredPostalAddress(effectivePostalAddress)))
+  ) {
+    next ??= { ...raw };
+    // Never invent a fake CAN-SPAM placeholder address; clear invalid values and pause requests.
+    effectivePostalAddress = null;
+    effectiveEnabled = false;
+    next.postalAddress = null;
+    next.enabled = false;
+  }
+  let effectiveSenderName = typeof raw.senderName === "string" ? raw.senderName : null;
+  if (effectiveSenderName !== null && isRatingGatedCopy(effectiveSenderName)) {
+    next ??= { ...raw };
+    effectiveSenderName = effectiveEnabled ? "Store Reviews" : null;
+    next.senderName = effectiveSenderName;
+  }
+  if (isRecord(raw.emailTemplate)) {
+    let emailPatch: Record<string, unknown> | null = null;
+    for (const field of EMAIL_TEXT_FIELDS) {
+      const value = raw.emailTemplate[field];
+      const composed =
+        typeof value === "string" && effectiveSenderName
+          ? value.replace(/\{\{\s*storeName\s*\}\}/gi, effectiveSenderName)
+          : value;
+      if (
+        typeof value === "string" &&
+        (emailCopyProblem(field, value) === "rating_gated" ||
+          (typeof composed === "string" && isRatingGatedCopy(composed)))
+      ) {
+        emailPatch ??= { ...raw.emailTemplate };
+        emailPatch[field] = DEFAULT_EMAIL_TEMPLATE[field];
+      }
+    }
+    const candidateTemplate = emailPatch ?? raw.emailTemplate;
+    const textOf = (field: (typeof EMAIL_TEXT_FIELDS)[number]): string =>
+      typeof candidateTemplate[field] === "string"
+        ? (candidateTemplate[field] as string)
+        : DEFAULT_EMAIL_TEMPLATE[field];
+    if (
+      assembledEmailCopyIsRatingGated(
+        {
+          subjectTemplate: textOf("subjectTemplate"),
+          reminderSubjectTemplate: textOf("reminderSubjectTemplate"),
+          heading: textOf("heading"),
+          introBody: textOf("introBody"),
+          ctaLabel: textOf("ctaLabel"),
+        },
+        effectiveSenderName,
+        null,
+        null,
+        effectivePostalAddress,
+      )
+    ) {
+      emailPatch ??= { ...raw.emailTemplate };
+      for (const field of EMAIL_TEXT_FIELDS) {
+        emailPatch[field] = DEFAULT_EMAIL_TEMPLATE[field];
+      }
+      if (
+        effectiveSenderName !== null &&
+        assembledEmailCopyIsRatingGated(
+          DEFAULT_EMAIL_TEMPLATE,
+          effectiveSenderName,
+          null,
+          null,
+          effectivePostalAddress,
+        )
+      ) {
+        next ??= { ...raw };
+        effectiveSenderName = effectiveEnabled ? "Store Reviews" : null;
+        next.senderName = effectiveSenderName;
+      }
+    }
+    if (emailPatch) {
+      next ??= { ...raw };
+      next.emailTemplate = emailPatch;
+    }
+  } else if (
+    effectiveSenderName !== null &&
+    assembledEmailCopyIsRatingGated(
+      DEFAULT_EMAIL_TEMPLATE,
+      effectiveSenderName,
+      null,
+      null,
+      effectivePostalAddress,
+    )
+  ) {
+    next ??= { ...raw };
+    effectiveSenderName = effectiveEnabled ? "Store Reviews" : null;
+    next.senderName = effectiveSenderName;
+  }
+  if (isRecord(raw.sms)) {
+    const value = raw.sms.messageTemplate;
+    if (
+      typeof value === "string" &&
+      (smsCopyProblem(value) === "rating_gated" ||
+        assembledSmsCopyIsRatingGated(value, effectiveSenderName))
+    ) {
+      next ??= { ...raw };
+      next.sms = { ...raw.sms, messageTemplate: DEFAULT_SMS_SETTINGS.messageTemplate };
+    }
+  }
+  return next ?? raw;
+}
+
+export function storedRequestPolicyWasRepaired(raw: unknown): boolean {
+  return sanitizeStoredRequestCopy(raw) !== raw;
+}
+
+export function normalizeStoredRequestPolicy(raw: RequestPolicyConfig): RequestPolicyConfig {
+  return sanitizeStoredRequestCopy(raw) as RequestPolicyConfig;
+}
+
 export function normalizeStoredProfile(raw: unknown): ReviewsProfileV1 {
-  return parseProfileWithBlocks(raw, DEFAULT_REVIEWS_PROFILE, (block, prefix, issues) => {
-    if (!isRecord(block) || block.type !== "rating_banner") {
-      return parseBlockSpec(block, prefix, issues);
-    }
-    const banner = { ...block };
-    delete banner.fallbackScore;
-    if (banner.scoreMode === "fixed") banner.scoreMode = "live";
-    if (typeof banner.minReviewsToShow === "number" && banner.minReviewsToShow < 1) {
-      banner.minReviewsToShow = 1;
-    }
-    if (typeof banner.labelTemplate !== "string" || !isRatingBannerLabel(banner.labelTemplate)) {
-      banner.labelTemplate = "{count} reviews";
-    }
-    return parseBlockSpec(banner, prefix, issues);
-  });
+  const sanitized =
+    isRecord(raw) && raw.requestPolicy !== undefined
+      ? { ...raw, requestPolicy: sanitizeStoredRequestCopy(raw.requestPolicy) }
+      : raw;
+  return parseProfileWithBlocks(
+    sanitized,
+    DEFAULT_REVIEWS_PROFILE,
+    (block, prefix, issues) => {
+      if (!isRecord(block) || block.type !== "rating_banner") {
+        return parseBlockSpec(block, prefix, issues);
+      }
+      const banner = { ...block };
+      delete banner.fallbackScore;
+      if (banner.scoreMode === "fixed") banner.scoreMode = "live";
+      if (typeof banner.minReviewsToShow === "number" && banner.minReviewsToShow < 1) {
+        banner.minReviewsToShow = 1;
+      }
+      if (typeof banner.labelTemplate !== "string" || !isRatingBannerLabel(banner.labelTemplate)) {
+        banner.labelTemplate = "{count} reviews";
+      }
+      return parseBlockSpec(banner, prefix, issues);
+    },
+    true,
+  );
 }
 
 export function validateProfile(raw: unknown): ReviewsProfileV1 {

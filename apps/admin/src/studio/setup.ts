@@ -1,6 +1,6 @@
 import { safeGetItem, safeLocalStorage, safeSetItem } from "./auth.ts";
 import { isShopifyShopDomain } from "./session.ts";
-import type { SetupStatus } from "../../../../src/service/setup-status.ts";
+import type { AdminSetupStatus } from "../client.ts";
 
 export const SETUP_STEP_IDS = [
   "connect",
@@ -54,7 +54,7 @@ export interface SetupProgress {
  */
 export function themeEditorLinks(
   shopDomain: string | null,
-  extensions: SetupStatus["shopifyExtensions"],
+  extensions: AdminSetupStatus["shopifyExtensions"],
   apiKey: string | null,
 ): {
   readonly appEmbed: string | null;
@@ -72,8 +72,59 @@ export function themeEditorLinks(
   };
 }
 
+/**
+ * Whether Archway can act on the store. `needs_reconnect` is an installed app whose access token
+ * does not work (or whose last token exchange failed): it is never "connected".
+ */
+export type HostConnection = "connected" | "needs_reconnect" | "not_installed";
+
+export interface HostHealth {
+  readonly connection: HostConnection;
+  readonly installed: boolean;
+  readonly authorized: boolean;
+  /** Null when the API does not report scopes. */
+  readonly scopesGranted: readonly string[] | null;
+  /** Why the last token exchange failed, when it did. */
+  readonly error: string | null;
+}
+
+/** An API older than this Studio reports only `connected`; it then stands for both. */
+export function hostHealth(host: AdminSetupStatus["host"]): HostHealth {
+  const installed = host.installed ?? host.connected;
+  const authorized = host.authorized ?? host.connected;
+  const error = host.tokenExchangeError ?? null;
+  const connection: HostConnection = !installed
+    ? "not_installed"
+    : host.connected && authorized && error === null
+      ? "connected"
+      : "needs_reconnect";
+  return {
+    connection,
+    installed,
+    authorized,
+    scopesGranted: host.scopesGranted ?? null,
+    error,
+  };
+}
+
+/** The store's name for the reconnect button and copy. */
+export const reconnectLabel = (kind: AdminSetupStatus["host"]["kind"]): string =>
+  kind === "shopify" ? "Reconnect Shopify" : "Reconnect store";
+
+function connectDescription(host: AdminSetupStatus["host"]): string {
+  const store = host.shopDomain ?? "your store";
+  switch (hostHealth(host).connection) {
+    case "connected":
+      return `Connected to ${store}.`;
+    case "needs_reconnect":
+      return `Installed on ${store}, but Archway could not get access. Use ${reconnectLabel(host.kind)} in Setup.`;
+    case "not_installed":
+      return "Install the app on your store so orders and products can sync.";
+  }
+}
+
 export function setupProgress(
-  status: SetupStatus,
+  status: AdminSetupStatus,
   confirmed: ReadonlySet<ManualSetupStep>,
   apiKey: string | null,
 ): SetupProgress {
@@ -83,10 +134,8 @@ export function setupProgress(
     {
       id: "connect",
       title: "Connect your store",
-      description: status.host.connected
-        ? `Connected to ${status.host.shopDomain ?? "your store"}.`
-        : "Install the app on your store so orders and products can sync.",
-      done: status.host.connected,
+      description: connectDescription(status.host),
+      done: hostHealth(status.host).connection === "connected",
       manual: false,
       links: [],
       route: { route: "settings", tab: "setup" },
@@ -124,7 +173,7 @@ export function setupProgress(
       title: "Sync ratings to product metafields",
       description: status.metafieldSync.enabled
         ? `${status.metafieldSync.syncedProducts} products synced so far.`
-        : "Turn on metafield sync so themes and search show your ratings.",
+        : "Migration mode is on, so rating sync is off. Activate live cutover in Setup when your previous reviews app is off.",
       done: status.metafieldSync.enabled && status.metafieldSync.syncedProducts > 0,
       manual: false,
       links: [],

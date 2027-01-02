@@ -111,6 +111,7 @@ describe("helpdesk ticket builder", () => {
       reviewId: "rev-1",
       orderId: "order-1",
       productId: "p-1",
+      productTitle: null,
       rating: 2,
       text: "Broke after a week.",
       studioBaseUrl: "https://studio.example.com/",
@@ -136,6 +137,7 @@ describe("helpdesk ticket builder", () => {
       type: "product_question",
       questionId: "q-1",
       productId: "p-1",
+      productTitle: null,
       text: "Is it dishwasher safe?",
       studioBaseUrl: null,
       requesterEmail: null,
@@ -144,6 +146,7 @@ describe("helpdesk ticket builder", () => {
     expect(ticket.studioUrl).toBeNull();
     expect(ticket.body).not.toContain("Studio");
     expect(ticket.body).not.toContain("Rating");
+    expect(ticket.body).not.toContain("Product:");
     expect(ticket.body).toContain(HELPDESK_FTC_REMINDER);
   });
 

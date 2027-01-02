@@ -294,7 +294,7 @@ describe("person-only reads", () => {
     const { get, setupStatus } = setup(moderator);
     const res = await get("/v1/admin/setup");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ tenantId });
+    expect(await res.json()).toEqual({ tenantId, actorRole: "moderator" });
     expect(setupStatus).toHaveBeenCalledWith(tenantId);
   });
 });
@@ -391,6 +391,9 @@ describe("setup status service", () => {
             shopDomain: "merchant.myshopify.com",
             deployment: "shopify",
             connected: true,
+            authorizedAt: new Date("2026-12-01T00:00:00.000Z"),
+            tokenExchangeError: null,
+            scopes: ["read_orders", "write_products"],
           },
         ];
       }
@@ -410,6 +413,11 @@ describe("setup status service", () => {
           },
         ];
       }
+      if (sql.includes("from widget_refresh_job")) {
+        return [
+          { pendingJobs: 1, processedProducts: 200, failedProducts: 0, latestStatus: "pending" },
+        ];
+      }
       if (sql.includes("pendingModeration")) {
         return [
           {
@@ -421,6 +429,7 @@ describe("setup status service", () => {
             productGroups: 2,
             outboundWebhooks: 1,
             retailTargets: 0,
+            openRemoderationItems: 5,
           },
         ];
       }
@@ -438,6 +447,8 @@ describe("setup status service", () => {
     const { pool, tenantIds } = fakePool({
       ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
       enabled: true,
+      senderName: "Merchant Reviews",
+      postalAddress: "123 Market St, Austin, TX 78701",
       senderAdapter: "resend",
       delayDays: 9,
     });
@@ -447,19 +458,33 @@ describe("setup status service", () => {
     expect(status).toEqual({
       tenantId,
       publicKey: "pk_public",
+      migrationMode: true,
       host: {
         kind: "shopify",
         shopDomain: "merchant.myshopify.com",
         storefrontBaseUrl: "https://shop.example.com",
         deployment: "shopify",
+        installed: true,
+        authorized: true,
+        scopesGranted: ["read_orders", "write_products"],
+        missingScopes: ["read_customers", "read_fulfillments", "write_discounts"],
+        capabilityScopes: { orders: false, metafields: true, discounts: false },
+        tokenExchangeError: null,
         connected: true,
       },
       metafieldSync: {
-        enabled: true,
+        enabled: false,
         syncedProducts: 7,
         pendingProducts: 2,
         failedProducts: 1,
         lastSyncedAt: new Date("2026-12-20T00:00:00.000Z"),
+        refreshProgress: { pendingJobs: 1, processedProducts: 200, failedProducts: 0 },
+        widgetRefresh: {
+          pendingJobs: 1,
+          processedProducts: 200,
+          failedProducts: 0,
+          latestStatus: "pending",
+        },
       },
       requests: {
         enabled: true,
@@ -484,6 +509,7 @@ describe("setup status service", () => {
         runningExperiments: 2,
         outboundWebhooks: 1,
         retailTargets: 0,
+        openRemoderationItems: 5,
       },
       shopifyExtensions: {
         appEmbed: "reviews-core",
@@ -492,11 +518,17 @@ describe("setup status service", () => {
         checkoutBlock: "archway-checkout-social-proof",
         customerAccountBlock: "archway-order-reviews",
       },
+      pendingOrderEvents: { exhausted: 0 },
     });
     const json = JSON.stringify(status);
     expect(json).not.toContain("SLOT_CLIENT_SECRET");
     expect(json).not.toContain("SLOT_SIGNING");
-    expect(keysDeep(JSON.parse(json)).filter((key) => SECRET_KEY.test(key))).toEqual([]);
+    // `tokenExchangeError` names a failure code such as `exchange_refused`, never a token.
+    expect(
+      keysDeep(JSON.parse(json)).filter(
+        (key) => SECRET_KEY.test(key) && key !== "tokenExchangeError",
+      ),
+    ).toEqual([]);
   });
 
   it("falls back to the profile's request policy and reports an unconfigured sender", async () => {

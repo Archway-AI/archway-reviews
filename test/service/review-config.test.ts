@@ -102,6 +102,29 @@ describe("Reviews settings", () => {
     expect(await w.core.outbox(id)).toEqual([]);
   });
 
+  it("plans and applies a change to only the auto-publish options and custom words", async () => {
+    const { id } = await w.tenant();
+    const options = {
+      schema: "archway.reviews.config.v1" as const,
+      publish_policy: {
+        auto_publish_verified_only: true,
+        auto_publish_clean_media: true,
+        custom_profanity_words: ["blorp"],
+      },
+    };
+    const plan = await w.core.planConfig(id, options);
+    expect(plan.changes).toEqual([
+      { path: "publish_policy.auto_publish_verified_only", before: null, after: true },
+      { path: "publish_policy.auto_publish_clean_media", before: null, after: true },
+      { path: "publish_policy.custom_profanity_words", before: null, after: ["blorp"] },
+    ]);
+    expect(await w.core.applyConfig(id, options, plan, lead)).toMatchObject({ changed: true });
+    expect((await w.core.exportConfig(id)).config.publish_policy).toMatchObject(
+      options.publish_policy,
+    );
+    expect((await w.core.planConfig(id, options)).changes).toEqual([]);
+  });
+
   it("binds approval to the person-only path, tenant, revision and requested result", async () => {
     const { id } = await w.tenant();
     const other = (await w.core.createTenant({ host: "commerce", shopKey: "other" })).id;

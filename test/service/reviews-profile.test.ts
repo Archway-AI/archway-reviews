@@ -15,7 +15,7 @@ const pilotFixturePath = join(
   "..",
   "..",
   "examples",
-  "merchant-pilot.reviews-profile.json",
+  "northwind-goods.reviews-profile.json",
 );
 const pilotFixture = JSON.parse(readFileSync(pilotFixturePath, "utf8")) as Record<string, unknown>;
 
@@ -35,7 +35,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
   it("exports, plans, applies, syncs publish_policy & request_policy, and rolls back cleanly", async () => {
     const { id } = await w.core.createTenant({
       host: "commerce",
-      shopKey: "fieldwork-goods.example.com",
+      shopKey: "northwind-goods.example.com",
     });
     const before = await w.core.exportProfile(id);
     expect(before.version).toBe(1);
@@ -95,7 +95,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     // Rollback to `before.profile`.
     const rollbackPlan = await w.core.planProfile(id, before.profile);
     const rolledBack = await w.core.applyProfile(id, before.profile, rollbackPlan, lead);
-    expect(rolledBack).toEqual({ version: 4, changed: true });
+    expect(rolledBack).toEqual({ version: 4, changed: true, ratingSyncQueued: 0 });
     expect((await w.core.exportProfile(id)).profile).toEqual(before.profile);
   });
 
@@ -147,6 +147,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     await expect(w.core.applyProfile(id, update, plan, lead)).resolves.toEqual({
       version: 3,
       changed: true,
+      ratingSyncQueued: 0,
     });
     expect((await w.core.exportProfile(id)).profile).toMatchObject({
       widgets: { pageSize: 25 },
@@ -191,6 +192,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     await expect(w.core.applyProfile(id, pilotFixture, plan, lead)).resolves.toEqual({
       version: 2,
       changed: true,
+      ratingSyncQueued: 0,
     });
     const baseline = await w.pool.query(
       "select profile from tenant_profile_revision where tenant_id = $1 and version = 1",

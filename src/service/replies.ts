@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   ActiveDispatchInFlightError,
   deriveWorkspaceEmailHmac,
@@ -16,6 +16,7 @@ import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { assertReplySource, parseReplySource, type ReplySource } from "../domain/reply-source.ts";
 import { canonicalUuid, isUuid, sameId } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { restrictedReplies } from "../store/import-reply-restrictions.ts";
 import { decidedReview } from "../store/qa-and-ai.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive, lockActiveTenantGeneration } from "../store/tenants.ts";
@@ -28,6 +29,7 @@ import {
   sendSupportEmail,
 } from "./mail-providers.ts";
 import { replyMailKeys } from "./reply-mail-key.ts";
+import { UNCONFIGURED_SENDER_DOMAIN, readPolicy } from "./requests.ts";
 import { ReplyDispatchRemovedError } from "./sender-stores.ts";
 
 export interface ReplyRecord {
@@ -83,6 +85,10 @@ export interface ReplyServiceDeps {
   readonly senderHmacSecret?: string;
   /** True when the transactional provider reads Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
+  /** `DEFAULT_SUPPORT_EMAIL`: the From address when the tenant names no `senderDomain`. */
+  readonly defaultSupportEmail?: string;
 }
 
 export interface ReplyService {
@@ -92,8 +98,19 @@ export interface ReplyService {
     input: PostReplyInput,
     actor: Actor,
   ): Promise<PostedReply>;
-  /** Shows an emailed reply on the site. Sends nothing, and may be repeated. */
+  /**
+   * Shows a reply on the site. Sends nothing, and may be repeated. Any person may show one they or
+   * a colleague wrote. Only a lead may show an imported one, and not one the old app marked email-only.
+   */
   showReply(
+    tenantId: string,
+    replyId: string,
+    actor: Actor,
+    /** With `reviewId`, a reply on another review is `not_found`. */
+    options?: { readonly reviewId?: string },
+  ): Promise<ReplyRecord>;
+  /** Takes a reply off the site. Any person may. Sends nothing, and may be repeated. */
+  hideReply(
     tenantId: string,
     replyId: string,
     actor: Actor,
@@ -145,6 +162,7 @@ interface LockedReview {
   readonly authorEmailHmac: string | null;
   readonly authorCustomerId: string | null;
   readonly orderId: string | null;
+  readonly variantId: string | null;
 }
 
 async function lockLiveReview(
@@ -155,7 +173,8 @@ async function lockLiveReview(
 ): Promise<LockedReview> {
   const { rows } = await db.query<LockedReview & { state: string }>(
     `select state, product_id as "productId", author_email_hmac as "authorEmailHmac",
-            author_customer_id as "authorCustomerId", order_id as "orderId"
+            author_customer_id as "authorCustomerId", order_id as "orderId",
+            variant_id as "variantId"
      from review
      where tenant_id = $1 and id = $2 for update`,
     [tenantId, reviewId],
@@ -184,17 +203,18 @@ async function lockReplyReview(db: Db, tenantId: string, replyId: string, expect
   return { reviewId, review: await lockLiveReview(db, tenantId, reviewId) };
 }
 
-async function showOnSite(
+async function setShownOnSite(
   db: Db,
   tenantId: string,
   reviewId: string,
   replyId: string,
   productId: string | null,
   now: Date,
+  shown: boolean,
 ): Promise<void> {
   await db.query(
-    "update reply set shown_on_site = true where tenant_id = $1 and id = $2 and review_id = $3",
-    [tenantId, replyId, reviewId],
+    "update reply set shown_on_site = $4 where tenant_id = $1 and id = $2 and review_id = $3",
+    [tenantId, replyId, reviewId, shown],
   );
   await enqueue(db, {
     tenantId,
@@ -204,6 +224,30 @@ async function showOnSite(
     decisionId: null,
     now,
   });
+}
+
+/**
+ * Whether the old app kept this imported reply to email. The import saved that as a restriction
+ * on the review's source references, its product and variant, and the reply text.
+ */
+async function importedEmailOnly(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  review: LockedReview,
+  body: string,
+): Promise<boolean> {
+  const blocked = await restrictedReplies(db, tenantId, [
+    {
+      id: reviewId,
+      source: "import",
+      sourceId: null,
+      productId: review.productId,
+      variantId: review.variantId,
+      digest: createHash("sha256").update(body, "utf8").digest("hex"),
+    },
+  ]);
+  return blocked.has(reviewId);
 }
 
 function notDelivered(status: string, suppressReason?: string): ReviewError {
@@ -340,6 +384,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       let inDoubt = false;
       // Stays undefined when the mail service may have the email but did not say so.
       let result: SendEmailResult | undefined;
+      // The tenant's request policy sender wins; the deployment default fills the gaps.
+      let from = {
+        name: "Store Support",
+        email:
+          deps.defaultSupportEmail ??
+          `support@${deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN}`,
+      };
       const reply = await withTenantTransaction(pool, tenantId, async (db) => {
         lifecycleGeneration = await lockActiveTenantGeneration(db, tenantId);
         const review = await lockLiveReview(db, tenantId, reviewId, expectedSource);
@@ -392,6 +443,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
             inDoubt = saved.emailStatus === "unconfirmed";
           }
           return kept;
+        }
+        if (emailing) {
+          const { senderName, senderDomain } = (await readPolicy(db, tenantId)).config;
+          from = {
+            name: senderName ?? from.name,
+            email: senderDomain ? `support@${senderDomain}` : from.email,
+          };
         }
 
         const { rows } = await db.query<ReplyRecord>(
@@ -505,8 +563,8 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
             tenantKey: tenantId,
             stream: "support",
             toEmail: input.recipientEmail,
-            fromName: "Store Support",
-            fromEmail: "support@reviews.archwayai.com",
+            fromName: from.name,
+            fromEmail: from.email,
             subject: "A reply to your review",
             html: `<p>${escapeReplyHtml(body)}</p>`,
             text: body,
@@ -569,7 +627,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
             throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
           }
           const review = await lockLiveReview(db, tenantId, reviewId, expectedSource);
-          await showOnSite(db, tenantId, reviewId, reply.id, review.productId, now);
+          await setShownOnSite(db, tenantId, reviewId, reply.id, review.productId, now, true);
           return { ...reply, shownOnSite: true };
         });
       } catch (error) {
@@ -613,15 +671,47 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
         if (awaitingConfirmation) {
           throw new ReviewError("command_conflict", { reason: "reply_email_unconfirmed" });
         }
-        // Only an emailed reply: one imported as private stays private.
-        if (!reply.emailed) {
-          throw new ReviewError("command_conflict", { reason: "reply_not_emailed" });
-        }
+        // A site-only reply that a person hid looks the same as one kept private, so a person may
+        // show either. An imported one takes a lead.
+        const imported = !reply.emailed && reply.authorId === "import";
         if (reply.shownOnSite) return reply;
+        if (imported) {
+          if (!isLead(actor)) throw new ReviewError("actor_not_allowed");
+          if (await importedEmailOnly(db, tenantId, reviewId, review, reply.body)) {
+            throw new ReviewError("command_conflict", { reason: "reply_email_only" });
+          }
+        }
         // Showing publishes the text, so flagged text takes a lead, as posting it does.
         checkReplyBody(reply.body, actor, true);
-        await showOnSite(db, tenantId, reviewId, replyId, review.productId, now);
+        await setShownOnSite(db, tenantId, reviewId, replyId, review.productId, now, true);
         return { ...reply, shownOnSite: true };
+      });
+    },
+
+    async hideReply(tenantId, replyId, actor, options) {
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      if (!isUuid(tenantId) || !isUuid(replyId)) throw new ReviewError("not_found");
+      const now = clock.now();
+
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        const { reviewId, review } = await lockReplyReview(
+          db,
+          tenantId,
+          replyId,
+          options?.reviewId,
+        );
+        const { rows } = await db.query<ReplyRecord>(
+          `select id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
+             author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"
+           from reply where tenant_id = $1 and id = $2 for update`,
+          [tenantId, replyId],
+        );
+        const reply = rows[0];
+        if (!reply) throw new ReviewError("not_found");
+        if (!reply.shownOnSite) return reply;
+        await setShownOnSite(db, tenantId, reviewId, replyId, review.productId, now, false);
+        return { ...reply, shownOnSite: false };
       });
     },
 

@@ -9,6 +9,9 @@ import { reviewsAppPool } from "../support/db.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
+const skipDbMutation =
+  Boolean(process.env.TEST_DATABASE_URL) && process.env.REVIEWS_ALLOW_DISPOSABLE_TEST_DB !== "1";
+
 function importService(pool: pg.Pool, clock: Clock) {
   const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
   const core = createReviewCore({ pool, clock, keyring });
@@ -21,7 +24,7 @@ function importService(pool: pg.Pool, clock: Clock) {
   });
 }
 
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyzed"] as const)(
+it.skipIf(skipDbMutation).each(["fresh", "alternating", "analyzed"] as const)(
   "bounds parent visits for the %s import fixture",
   async (mode) => {
     const w = await createWorld();
@@ -104,7 +107,8 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyz
          from outbox where tenant_id=$1 and cause='publish'`,
         [id],
       );
-      expect(jobs.rows).toEqual([{ reviews: count, jobs: count * 4 }]);
+      // A new store is in migration mode, so the import queues no sync_rating job.
+      expect(jobs.rows).toEqual([{ reviews: count, jobs: count * 3 }]);
       for (const pool of pools) {
         const db = await pool.connect();
         try {
@@ -127,9 +131,11 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyz
       }
       // The first slice can scan its own 500 parents. Later slices should take
       // at most a handful of parent visits per job, regardless of tenant size.
+      // A new store is in migration mode: three jobs per review, no sync_rating.
+      const jobsPerSlice = 500 * 3;
       for (const n of visits.slice(1)) {
-        expect(n).toBeGreaterThanOrEqual(2000);
-        expect(n).toBeLessThan(20 * 2000);
+        expect(n).toBeGreaterThanOrEqual(jobsPerSlice);
+        expect(n).toBeLessThan(20 * jobsPerSlice);
       }
     } finally {
       for (const pool of pools) await pool.end();
@@ -139,7 +145,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyz
   90000,
 );
 
-it.skipIf(!!process.env.TEST_DATABASE_URL)(
+it.skipIf(skipDbMutation)(
   "honors an operator's plan setting and restores pooled sessions on rollback",
   async () => {
     const w = await createWorld();

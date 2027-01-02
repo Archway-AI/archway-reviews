@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import type { Clock } from "../domain/deadline.ts";
 import type { AttributionService } from "../service/attribution.ts";
 import type { CanonicalImportService } from "../service/canonical-import.ts";
@@ -10,6 +13,11 @@ import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { HelpfulnessService } from "../service/helpfulness.ts";
+import {
+  createManualReviewRequester,
+  type HistoricalOrderBackfill,
+  type ManualReviewRequester,
+} from "../service/historical-order-backfill.ts";
 import type { ImportPictures } from "../service/import-pictures.ts";
 import type { IntegrationDeliveryService } from "../service/integration-delivery.ts";
 import type { ImportService } from "../service/importers.ts";
@@ -19,6 +27,7 @@ import type { ProductGroupService } from "../service/product-groups.ts";
 import { createPublicReads } from "../service/public-reads.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
+import type { RemoderationService } from "../service/remoderation.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
@@ -32,6 +41,7 @@ import type { VideoProcessingService } from "../service/video-processing.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
+import { ADMIN_REMODERATION_ROUTE, createAdminRemoderationHandler } from "./admin-remoderation.ts";
 import { createCanonicalImportHandler } from "./canonical-import.ts";
 import {
   createAdminExperimentsHandler,
@@ -57,6 +67,13 @@ import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
+import {
+  matchStorefrontRoute,
+  storefrontHandler,
+  withPathname,
+  type StorefrontHandler,
+  type StorefrontMatch,
+} from "./public-routes.ts";
 import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
@@ -108,8 +125,16 @@ export interface ReviewsAppRouterDeps {
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
+  /** `POST /v1/admin/requests/manual`. Default: `createManualReviewRequester` on `pool` and `keyring`. */
+  readonly manualRequests?: ManualReviewRequester;
+  /** Keys the default manual requester's synthetic order IDs. Without one it refuses each request. */
+  readonly keyring?: Keyring;
+  /** Enables `POST /v1/admin/orders/backfill`. It needs the host session only the server has. */
+  readonly orderBackfill?: HistoricalOrderBackfill;
   /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `/v1/admin/remoderation` overlap conflict review and resolution. */
+  readonly remoderation?: RemoderationService;
   /** Enables `/v1/admin/imports/pictures`. */
   readonly importPictures?: ImportPictures;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
@@ -196,7 +221,7 @@ export interface ReviewsAppRouterDeps {
   /** Enables `GET /v1/customer-account/orders/:orderId/reviews` (Shopify Customer Accounts UI Extension). */
   readonly customerAccount?: Omit<
     CustomerAccountReviewsHandlerDeps,
-    "pool" | "clock" | "incentives"
+    "pool" | "clock" | "incentives" | "getEntitlements"
   >;
   readonly getMediaBlob?: GetMediaBlob;
   readonly getMediaBlobStream?: GetMediaBlobStream;
@@ -210,6 +235,119 @@ export interface ReviewsAppRouterDeps {
   readonly readyCacheTtlMs?: number;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
   readonly protectedResourceMetadata?: () => unknown;
+  /** Serves the `GET /docs` API explorer. Default: on unless `NODE_ENV` is `production`. */
+  readonly enableApiDocs?: boolean;
+}
+
+/** Written by `node scripts/generate-openapi.ts`. An image without it answers 404. */
+const OPENAPI_SPEC_URL = new URL("../../schemas/openapi.v1.json", import.meta.url);
+
+const API_DOCS_STYLE = `body{font:15px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:60rem;padding:0 1rem;color:#1d1d1f}
+h2{margin-top:2rem;border-bottom:1px solid #ddd}details{margin:.25rem 0}summary{cursor:pointer}
+code{font:13px ui-monospace,monospace}.m{display:inline-block;width:4.5rem;font-weight:600;text-transform:uppercase}
+dl{margin:.5rem 0 1rem 5rem}dt{font-weight:600}dd{margin:0 0 .25rem 1rem}`;
+
+const API_DOCS_SCRIPT = `(async () => {
+  const root = document.getElementById("ops");
+  const el = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  let spec;
+  try {
+    const response = await fetch("/v1/openapi.json", { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    spec = await response.json();
+  } catch (error) {
+    root.replaceChildren(el("p", "Could not load /v1/openapi.json: " + error.message));
+    return;
+  }
+  document.getElementById("title").textContent = spec.info.title + " " + spec.info.version;
+  const deref = (item) =>
+    item && item.$ref ? item.$ref.split("/").slice(1).reduce((at, key) => at[key], spec) : item;
+  const groups = new Map();
+  for (const [path, item] of Object.entries(spec.paths)) {
+    for (const method of ["get", "put", "post", "patch", "delete"]) {
+      const op = item[method];
+      if (!op) continue;
+      const tag = (op.tags || ["Other"])[0];
+      if (!groups.has(tag)) groups.set(tag, []);
+      groups.get(tag).push({ method, path, op, params: [...(item.parameters || []), ...(op.parameters || [])] });
+    }
+  }
+  const sections = [];
+  for (const tag of [...groups.keys()].sort()) {
+    const section = el("section");
+    section.append(el("h2", tag));
+    for (const { method, path, op, params } of groups.get(tag)) {
+      const details = el("details");
+      const summary = el("summary");
+      summary.append(el("span", method, "m"), el("code", path), " " + (op.summary || ""));
+      const facts = el("dl");
+      const fact = (term, value) => facts.append(el("dt", term), el("dd", value));
+      if (op.description) fact("Description", op.description);
+      const security = op.security || spec.security || [];
+      fact("Auth", security.map((s) => Object.keys(s).join(" + ") || "none").join(" or ") || "none");
+      for (const param of params.map(deref)) {
+        fact("Param " + param.name, param.in + (param.required ? ", required" : "") + (param.description ? ": " + param.description : ""));
+      }
+      const body = deref(op.requestBody);
+      if (body) fact("Body", Object.keys(body.content || {}).join(", ") + (body.required ? ", required" : ""));
+      fact("Responses", Object.keys(op.responses || {}).join(", "));
+      details.append(summary, facts);
+      section.append(details);
+    }
+    sections.push(section);
+  }
+  root.replaceChildren(...sections);
+})();`;
+
+const sha256Source = (source: string) =>
+  `'sha256-${createHash("sha256").update(source).digest("base64")}'`;
+
+const API_DOCS_CSP = [
+  "default-src 'none'",
+  `script-src ${sha256Source(API_DOCS_SCRIPT)}`,
+  `style-src ${sha256Source(API_DOCS_STYLE)}`,
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const API_DOCS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Archway Reviews API</title>
+<style>${API_DOCS_STYLE}</style>
+</head>
+<body>
+<h1 id="title">Archway Reviews API</h1>
+<p>Operations from <a href="/v1/openapi.json">/v1/openapi.json</a>, grouped by tag.</p>
+<noscript><p>This explorer needs JavaScript. Read the spec at <a href="/v1/openapi.json">/v1/openapi.json</a>.</p></noscript>
+<main id="ops"></main>
+<script>${API_DOCS_SCRIPT}</script>
+</body>
+</html>
+`;
+
+function apiDocsResponse(): Response {
+  return new Response(API_DOCS_HTML, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": API_DOCS_CSP,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+    },
+  });
 }
 
 export function isAdminSurface(method: string, pathname: string): boolean {
@@ -299,6 +437,15 @@ export function createReviewsAppHandler(
     () => deps.clock.now().getTime(),
   );
   const readLimited = limitPublicRead ? { limitPublicRead } : {};
+  const enableApiDocs = deps.enableApiDocs ?? process.env.NODE_ENV !== "production";
+  let openApiSpec: Promise<string | null> | undefined;
+  const loadOpenApiSpec = () =>
+    (openApiSpec ??= readFile(OPENAPI_SPEC_URL, "utf8")
+      .then((text) => {
+        JSON.parse(text);
+        return text;
+      })
+      .catch(() => null));
   const publicEndpointGates = new Map(
     PUBLIC_ENDPOINT_FAMILIES.map((family) => [
       family,
@@ -415,19 +562,41 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     listMcpTools: () => deps.mcp.listTools(),
   });
+  let defaultManualRequests: ManualReviewRequester | undefined;
   const adminModeration = createAdminModerationHandler({
     pool: deps.pool,
+    ...(deps.keyring ? { keyring: deps.keyring } : {}),
     clock: deps.clock,
     core: deps.core,
     requests: deps.requests,
     authenticate: authenticateAdmin,
+    // Built on first use, so a requester that cannot be built fails that request, not the app.
+    manualRequests: deps.manualRequests ?? {
+      request: (...args) =>
+        (defaultManualRequests ??= createManualReviewRequester({
+          pool: deps.pool,
+          clock: deps.clock,
+          requests: deps.requests,
+          ...(deps.keyring ? { keyring: deps.keyring } : {}),
+        })).request(...args),
+    },
+    ...(deps.orderBackfill ? { orderBackfill: deps.orderBackfill } : {}),
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
     ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.getMediaBlobStream ? { getMediaBlobStream: deps.getMediaBlobStream } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
     ...(deps.analytics ? { analytics: deps.analytics } : {}),
   });
+  const adminRemoderation = deps.remoderation
+    ? createAdminRemoderationHandler({
+        remoderation: deps.remoderation,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const canonicalImport = deps.canonicalImporter
     ? createCanonicalImportHandler({
         canonicalImporter: deps.canonicalImporter,
@@ -526,6 +695,7 @@ export function createReviewsAppHandler(
     sender: deps.requests.sender,
     authenticate: authenticateAdmin,
     ...entitled,
+    ...(deps.incentives ? { canOfferProgram: deps.incentives.canOfferProgram } : {}),
     ...rateLimited,
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.checkTestSendAdapter ? { checkSenderAdapter: deps.checkTestSendAdapter } : {}),
@@ -576,6 +746,7 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         clock: deps.clock,
         ...(deps.incentives ? { incentives: deps.incentives } : {}),
+        ...entitled,
       })
     : null;
   const checkReadyRaw =
@@ -620,7 +791,38 @@ export function createReviewsAppHandler(
     clock: deps.clock,
   });
 
+  /**
+   * Each storefront handler, and the spelling of the path it parses. Both spellings of every
+   * route reach the same handler with the same request, so they cannot diverge.
+   */
+  const storefrontHandlers: Record<
+    StorefrontHandler,
+    { readonly handle: ((request: Request) => Promise<Response>) | null; readonly alias: boolean }
+  > = {
+    read: { handle: publicRead, alias: false },
+    collection: { handle: collection, alias: false },
+    helpfulness: { handle: publicHelpfulness, alias: false },
+    qa: { handle: publicQaAndAi, alias: false },
+    "custom-questions": { handle: customQuestions, alias: true },
+    "product-groups": { handle: productGroups, alias: true },
+    "store-reviews": { handle: storeReviews, alias: false },
+    telemetry: { handle: publicTelemetry, alias: false },
+  };
+
+  function dispatchStorefront(request: Request, route: StorefrontMatch): Promise<Response> {
+    const owner = storefrontHandler(route, request.method);
+    const target = owner ? storefrontHandlers[owner] : null;
+    // A method or feature the route lacks answers the storefront 404.
+    if (!target?.handle) return publicRead(request);
+    const path = target.alias ? route.aliasPath : route.canonicalPath;
+    return target.handle(
+      new URL(request.url).pathname === path ? request : withPathname(request, path),
+    );
+  }
+
   async function dispatch(request: Request, path: string): Promise<Response> {
+    const storefront = matchStorefrontRoute(path);
+    if (storefront) return dispatchStorefront(request, storefront);
     if (request.method === "GET" && (path === "/healthz" || path === "/api/health")) {
       return new Response(JSON.stringify({ ok: true, service: "archway-reviews" }), {
         status: 200,
@@ -632,6 +834,26 @@ export function createReviewsAppHandler(
       return ready
         ? jsonResponse(200, { ok: true, db: "ok" })
         : jsonResponse(503, { ok: false, db: "unavailable" });
+    }
+    if (
+      request.method === "GET" &&
+      (path === "/v1/openapi.json" || (path === "/docs" && enableApiDocs))
+    ) {
+      const limited = await limitPublicRead?.(request);
+      if (limited) return limited;
+      if (path === "/docs") return apiDocsResponse();
+      const spec = await loadOpenApiSpec();
+      return spec === null
+        ? jsonResponse(404, { error: "openapi_unavailable" })
+        : new Response(spec, {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "public, max-age=300",
+              "access-control-allow-origin": "*",
+              "x-content-type-options": "nosniff",
+            },
+          });
     }
     if (
       request.method === "GET" &&
@@ -704,9 +926,6 @@ export function createReviewsAppHandler(
       customQuestions &&
       (path === "/v1/admin/custom-questions" ||
         path.startsWith("/v1/admin/custom-questions/") ||
-        /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:custom-questions|attribute-summary)$/.test(
-          path,
-        ) ||
         /^\/v1\/collect\/[^/]+\/reviews\/[^/]+\/attributes$/.test(path))
     ) {
       return customQuestions(request);
@@ -717,6 +936,9 @@ export function createReviewsAppHandler(
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);
     }
+    if (adminRemoderation && ADMIN_REMODERATION_ROUTE.test(path)) {
+      return adminRemoderation(request);
+    }
     if (
       path === "/v1/admin/integrity" ||
       path.startsWith("/v1/admin/moderation/") ||
@@ -724,30 +946,26 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
+      path.startsWith("/v1/admin/setup/") ||
       path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
+      path === "/v1/admin/requests/manual" ||
+      path === "/v1/admin/orders/backfill" ||
       path === "/v1/admin/reply-templates" ||
       path === "/v1/admin/review-views" ||
       path === "/v1/admin/imports/preview" ||
       path === "/v1/admin/imports/opt-outs" ||
       path === "/v1/admin/imports" ||
-      path === "/v1/admin/imports/pictures"
+      path === "/v1/admin/imports/pictures" ||
+      path === "/v1/admin/privacy/data-requests" ||
+      path === "/v1/admin/sms/credentials" ||
+      path.startsWith("/v1/admin/privacy/data-requests/")
     ) {
       return adminModeration(request);
     }
     if (
-      publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
-        path,
-      )
-    ) {
-      return publicQaAndAi(request);
-    }
-    if (
       productGroups &&
-      (path === "/v1/admin/product-groups" ||
-        path.startsWith("/v1/admin/product-groups/") ||
-        /^\/v1\/public\/[^/]+\/products\/[^/]+\/group-(?:rollup|reviews)$/.test(path))
+      (path === "/v1/admin/product-groups" || path.startsWith("/v1/admin/product-groups/"))
     ) {
       return productGroups(request);
     }
@@ -764,21 +982,13 @@ export function createReviewsAppHandler(
       return deps.shopifyShellBridge(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
-    if (publicHelpfulness && /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)$/.test(path)) {
-      return publicHelpfulness(request);
-    }
-    if (publicTelemetry && /^\/v1\/(?!admin\/)[^/]+\/telemetry$/.test(path)) {
-      return publicTelemetry(request);
-    }
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||
-      (request.method === "POST" &&
-        /^\/v1\/(?!admin\/)[^/]+\/reviews(?:\/[^/]+\/media)?$/.test(path))
+      path.startsWith("/v1/verify-review/")
     ) {
       return collection(request);
     }
-    if (/^\/v1\/[^/]+\/store-reviews$/.test(path)) return storeReviews(request);
     if (PUBLIC_QR_ROUTE.test(path)) return publicQr(request);
     return publicRead(request);
   }

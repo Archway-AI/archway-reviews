@@ -6,7 +6,8 @@
 import { LIGHTBOX_CSS } from "./styles.ts";
 import { ArchwayElement, define } from "./base.ts";
 import { authorName, disclosureBadges } from "./card.ts";
-import { activeIn, h, safeUrl, wrapTab } from "./dom.ts";
+import { activeIn, h, lockScroll, safeUrl, wrapTab } from "./dom.ts";
+import { t } from "./i18n.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
 export const LIGHTBOX_TAG = "archway-media-lightbox";
@@ -67,6 +68,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const theme = themeOf(this.#opener);
     if (theme) this.setAttribute("theme", theme);
     else this.removeAttribute("theme");
+    if (!this.isOpen) lockScroll(true);
     this.#items = items;
     this.#showVerified = !!options.showVerified;
     this.#index = Math.min(items.length - 1, Math.max(0, index));
@@ -84,6 +86,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     if (!this.isOpen) return;
     this.#items = [];
     this.#view = null;
+    lockScroll(false);
     this.ownerDocument.removeEventListener("keydown", this.#onKey);
     this.mount();
     this.#opener?.focus();
@@ -91,18 +94,24 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     this.emit("lightbox-close", null);
   }
 
+  /** Steps without wrapping, like the buttons: Previous is disabled on the first item, Next on the last. */
   go(step: number): void {
     const view = this.#view;
-    if (!view || this.#items.length < 2) return;
-    this.#index = (this.#index + step + this.#items.length) % this.#items.length;
+    const index = this.#index + step;
+    if (!view || index < 0 || index >= this.#items.length) return;
+    this.#index = index;
     this.#show();
-    // The new item can replace a focused disclosure, link or video. Keep surviving controls focused.
+    // The new item can replace a focused disclosure, link or video, and the end of the list
+    // disables a button. Keep focus on a control that survives.
     const active = activeIn(this.root);
-    if (!active || active.hasAttribute("disabled")) view.next?.focus();
+    if (!active || active.hasAttribute("disabled"))
+      (view.next?.hasAttribute("disabled") ? view.prev : view.next)?.focus();
   }
 
   disconnectedCallback(): void {
     this.ownerDocument.removeEventListener("keydown", this.#onKey);
+    if (this.isOpen) lockScroll(false);
+    this.#items = [];
   }
 
   #handleKey(event: KeyboardEvent): void {
@@ -133,10 +142,17 @@ export class ArchwayMediaLightbox extends ArchwayElement {
             alt: label,
             part: "lightbox-media",
           })
-        : h("p", { class: "ar-empty" }, "This photo is not available.");
+        : h("p", { class: "ar-empty" }, t("photo_unavailable", "This photo is not available."));
     }
-    const hls = safeUrl(media.playbackUrl, "media");
-    const mp4 = safeUrl(media.url, "media");
+    // Chrome, Edge and Firefox on desktop have no native HLS, so a progressive file must be offered
+    // whenever one exists. Only `mp4Url` is known to be MP4: a `url` that is not an `.m3u8`
+    // playlist is the original upload (MP4, WebM or QuickTime), so its <source> names no type and
+    // the browser sniffs it. A wrong `video/mp4` makes Safari refuse a WebM it could have skipped.
+    const url = safeUrl(media.url, "media");
+    const m3u8 = /\.m3u8($|[?#])/i;
+    const mp4 = safeUrl(media.mp4Url, "media");
+    const file = mp4 || (url && !m3u8.test(url) ? url : null);
+    const hls = safeUrl(media.playbackUrl, "media") || (url && m3u8.test(url) ? url : null);
     const video = h("video", {
       controls: true,
       playsinline: true,
@@ -146,9 +162,24 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       "aria-label": label,
     });
     const type = "application/vnd.apple.mpegurl";
-    if (hls && (!mp4 || video.canPlayType(type))) video.append(h("source", { src: hls, type }));
-    if (mp4 && mp4 !== hls) video.append(h("source", { src: mp4, type: "video/mp4" }));
-    return video;
+    const native = video.canPlayType(type);
+    if (hls && (native || !file)) video.append(h("source", { src: hls, type }));
+    if (file) video.append(h("source", { src: file, type: mp4 ? "video/mp4" : null }));
+    // Only a playlist, and this browser cannot play one: say so and offer it as a link.
+    return hls && !file && !native
+      ? h(
+          "div",
+          { class: "ar-lb-c" },
+          video,
+          h(
+            "p",
+            { class: "ar-muted" },
+            t("video_unsupported", "This browser cannot play this video here."),
+            " ",
+            h("a", { href: hls, target: "_blank", rel: "noopener" }, t("open_video", "Open video")),
+          ),
+        )
+      : video;
   }
 
   /** Builds the dialog once per open. `show` then fills the parts that change per item. */
@@ -166,8 +197,8 @@ export class ArchwayMediaLightbox extends ArchwayElement {
       );
     const media = h("div", { class: "ar-lb-c" });
     const info = h("div", { class: "ar-lb-c" });
-    const prev = many ? nav("ar-lb-prev", "Previous", -1) : null;
-    const next = many ? nav("ar-lb-next", "Next", 1) : null;
+    const prev = many ? nav("ar-lb-prev", t("previous", "Previous"), -1) : null;
+    const next = many ? nav("ar-lb-next", t("next", "Next"), 1) : null;
     // One live region for the whole open dialog, so a changed count is announced.
     const count = h("span", { dir: "auto", class: "ar-muted ar-lb-count", "aria-live": "polite" });
     this.#view = { media, info, count, prev, next };
@@ -187,7 +218,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
             class: "ar-lb-panel",
             role: "dialog",
             "aria-modal": "true",
-            "aria-label": "Review media",
+            "aria-label": t("lightbox_label", "Review media"),
           },
           info,
           count,
@@ -204,7 +235,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
                 class: "ar-btn ar-btn-primary ar-lb-close",
                 onClick: () => this.close(),
               },
-              "Close",
+              t("close", "Close"),
             ),
           ),
         ),
@@ -219,8 +250,16 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const { review } = item;
     const productUrl = safeUrl(review.productUrl, "link");
     view.prev?.toggleAttribute("disabled", this.#index === 0);
-    const label = `${item.media.kind === "image" ? "Photo" : "Video"} from ${authorName(review)}`;
-    view.count.textContent = `${label} · ${this.#index + 1} of ${this.#items.length}`;
+    view.next?.toggleAttribute("disabled", this.#index === this.#items.length - 1);
+    const label = (
+      item.media.kind === "image"
+        ? t("photo_from", "Photo from {name}")
+        : t("video_from", "Video from {name}")
+    ).replace("{name}", () => authorName(review));
+    const position = t("carousel_position", "{index} of {total}")
+      .replace("{index}", `${this.#index + 1}`)
+      .replace("{total}", `${this.#items.length}`);
+    view.count.textContent = `${label} · ${position}`;
     view.media.replaceChildren(this.#stage(item, label + "'s review"));
     const title = review.productTitle;
     view.info.replaceChildren(

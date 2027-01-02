@@ -181,7 +181,7 @@ it("does not infer recurrence from unrelated mentions, short windows or truncate
 });
 
 it.each([
-  ["en", "Runs narrow.", "The width is perfect."],
+  ["en", "Runs narrow.", "True to size. The width is perfect."],
   ["es", "La horma es estrecha.", "El ancho es normal."],
 ] as const)(
   "withholds the %s trend when either period lacks distinct width evidence",

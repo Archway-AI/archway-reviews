@@ -7,7 +7,7 @@ import { FOLLOW_UP_LIMIT, type TeamRow } from "../domain/bulk-follow-up.ts";
 import type { RatingSnapshot } from "../domain/migration-reconciliation.ts";
 import type { ExtraReviewFilters, ReplyFilter } from "../domain/review-views.ts";
 import type { DecisionAction } from "../domain/decision.ts";
-import type { DecidedState } from "../domain/publication.ts";
+import type { DecidedState, HeldBackAs } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
@@ -57,6 +57,7 @@ export interface DecidedReviewListItem {
   readonly productName: string | null;
   readonly authorDisplayName: string | null;
   readonly state: DecidedState;
+  readonly heldBackAs?: HeldBackAs | null;
   readonly verifiedBuyer: boolean;
   readonly affiliation: "none" | "employee" | "affiliated";
   readonly incentiveDisclosed: boolean;
@@ -310,19 +311,42 @@ export async function decidedReviewExport(
   tenantId: string,
   filter: DecidedReviewFilter,
 ): Promise<ReviewExportRow[] | null> {
-  const params: unknown[] = [tenantId];
-  const filters = filterSql(filter, params);
-  const { rows } = await db.query<ReviewExportRow>(
-    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
-      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
-     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}
-     order by r.submitted_at desc,r.id desc limit ${REVIEW_EXPORT_LIMIT + 1}`,
-    params,
-  );
+  const rows = await decidedReviewExportPage(db, tenantId, filter, null, REVIEW_EXPORT_LIMIT + 1);
   return rows.length > REVIEW_EXPORT_LIMIT ||
     Buffer.byteLength(JSON.stringify(rows)) > MAX_DECIDED_RESPONSE_BYTES
     ? null
     : rows;
+}
+
+/**
+ * Up to `limit` export rows in the export's order (newest first), after review `after`, the last
+ * row of the previous page. Pages continue by key, so no row repeats or goes missing when
+ * reviews arrive between pages.
+ */
+export async function decidedReviewExportPage(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+  after: string | null,
+  limit: number,
+): Promise<ReviewExportRow[]> {
+  const params: unknown[] = [tenantId];
+  const filters = filterSql(filter, params);
+  if (after !== null) params.push(after);
+  const keyset =
+    after === null
+      ? ""
+      : ` and (r.submitted_at, r.id) < (select a.submitted_at, a.id from review a
+            where a.tenant_id = $1 and a.id = $${params.length}::uuid)`;
+  params.push(limit);
+  const { rows } = await db.query<ReviewExportRow>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", r.state,
+      v.n as "revisionN", v.rating, r.submitted_at as "submittedAt"
+     ${DECIDED_FROM_EFFECTIVE_REVISION}${filters.sql}${keyset}
+     order by r.submitted_at desc,r.id desc limit $${params.length}::int`,
+    params,
+  );
+  return rows;
 }
 
 /** Read just identities and team flags. No reviewer or private note content enters a bulk plan. */
@@ -381,7 +405,7 @@ export async function decidedReviewPage(
     : `(select r.id ${matched} ${pageOrder}) page`;
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
-       r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
+       r.author_display_name as "authorDisplayName", r.state, r.held_back_as as "heldBackAs", r.source::text as source,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        case when f.review_id is not null then jsonb_build_object('tags',f.tags,'assigned',f.owner_id is not null,'escalated',f.escalated) end as "followUp",
        r.affiliation::text as affiliation,
@@ -442,9 +466,11 @@ export async function decidedReviewPage(
         replyOnSite,
         replyAt,
         unconfirmedEmail,
+        heldBackAs,
         ...row
       }) => ({
         ...row,
+        ...(heldBackAs ? { heldBackAs } : {}),
         ...(unconfirmedEmail ? { unconfirmedEmail } : {}),
         productName: names.get(row.productId ?? "") ?? null,
         decision: {

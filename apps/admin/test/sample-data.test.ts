@@ -1025,6 +1025,15 @@ describe("sample data: feeds, syndication, groups, imports, experiments", () => 
     expect(pending).toBeDefined();
     expect((await client.acceptIncomingShare(pending?.id ?? "")).status).toBe("accepted");
     expect(await client.revokeIncomingShare(pending?.id ?? "")).toEqual({ revoked: true });
+
+    expect(await client.deleteGroup(created.groupKey)).toEqual({
+      deleted: true,
+      productIds: ["sku-ceramic-mug-12oz"],
+    });
+    expect((await client.listProductGroups()).map((group) => group.groupKey)).not.toContain(
+      created.groupKey,
+    );
+    await expect(client.deleteGroup(created.groupKey)).rejects.toMatchObject({ status: 404 });
   });
 
   it("returns an import report with detail rows", async () => {
@@ -1116,6 +1125,7 @@ describe("sample data: every client method", () => {
       }),
     exportReviewRows: (c) => c.exportReviewRows(),
     exportReviewRatings: (c) => c.exportReviewRatings({ buyer: "verified" }),
+    exportReviewsCsv: (c) => c.exportReviewsCsv(),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
     listProducts: (c) => c.listProducts(),
@@ -1136,6 +1146,7 @@ describe("sample data: every client method", () => {
         members: [{ productId: "sku-walnut-tray", role: "member" }],
       }),
     removeProductGroupMember: (c) => c.removeProductGroupMember("brew-set", "sku-ceramic-mug-12oz"),
+    deleteGroup: (c) => c.deleteGroup("brew-set"),
     createProductGroupShare: (c) =>
       c.createProductGroupShare("brew-set", { targetTenantId: "t", targetProductId: "p" }),
     revokeProductGroupShare: async (c) => {
@@ -1308,6 +1319,8 @@ describe("sample data: every client method", () => {
     testIntegration: (c) => c.testIntegration("klaviyo"),
     listIntegrationDeliveries: (c) => c.listIntegrationDeliveries({ kind: "klaviyo", limit: 2 }),
     listFlowActionRuns: (c) => c.listFlowActionRuns({ limit: 2 }),
+    listFlowDeliveries: (c) => c.listFlowDeliveries({ limit: 2 }),
+    replayFlowDelivery: (c) => c.replayFlowDelivery("fd-3"),
     getBillingSubscription: (c) => c.getBillingSubscription(),
     createBillingSubscription: (c) =>
       c.createBillingSubscription({
@@ -1320,6 +1333,8 @@ describe("sample data: every client method", () => {
     getRequestHealth: (c) => c.getRequestHealth(),
     previewRequestEmail: (c) => c.previewRequestEmail({ step: "reminder" }),
     sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "owner@fieldworkgoods.example.com" }),
+    sendManualReviewRequest: (c) =>
+      c.sendManualReviewRequest({ to: "owner@fieldworkgoods.example.com", productId: "p-1" }),
     getStoreQrCode: (c) => c.getStoreQrCode(),
     getProductQrCode: (c) => c.getProductQrCode("sku-ceramic-mug-12oz"),
     listExperiments: (c) => c.listExperiments(),
@@ -1350,6 +1365,22 @@ describe("sample data: every client method", () => {
         planHash: plan.planHash,
       });
     },
+    listDataRequestExports: (c) => c.listDataRequestExports({ limit: 1 }),
+    getDataRequestExport: async (c) =>
+      c.getDataRequestExport((await c.listDataRequestExports()).exports[0]!.id),
+    runOrderBackfill: (c) => c.runOrderBackfill({ mode: "schedule_requests", lookbackDays: 30 }),
+    reconnectHost: (c) => c.reconnectHost(),
+    activateCutover: (c) =>
+      c.activateCutover({ confirmIncumbentDisabled: true, enableMetafieldSync: true }),
+    listRemoderation: (c) => c.listRemoderation({ limit: 10 }),
+    resolveRemoderation: (c) => c.resolveRemoderation("remod-sample-1", "keep_existing"),
+    bulkResolveRemoderation: (c) => c.bulkResolveRemoderation(["remod-sample-2"], "hold_offline"),
+    saveSmsCredentials: (c) =>
+      c.saveSmsCredentials({
+        provider: "twilio",
+        accountSid: `AC${"0".repeat(32)}`,
+        senderNumbers: ["+15555550100"],
+      }),
   };
 
   it("covers every method the client exposes", () => {

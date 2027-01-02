@@ -13,6 +13,10 @@
   the element reads an empty attribute as true.
   In the Theme Editor (request.design_mode) the block always renders, with a labelled note when the
   product has no reviews. `block.shopify_attributes` sits on the outer <archway-reviews> host.
+  `id="archway-reviews"` sits on the host too, so `#archway-reviews` links (QR codes, the floating tab,
+  "see reviews" anchors) still land once the element replaces the server-rendered section.
+  The Product JSON-LD carries `@id` (the `product_schema_id` setting, else the shop URL + product URL +
+  `#product`, as OS 2.0 themes write it), so search engines merge it into the theme's Product node.
   Progressive enhancement: the server-rendered section and its JSON-LD sit inside <archway-reviews>. Until
   the app embed loads archway-reviews.js, the shopper sees this HTML. After it loads, the element replaces
   it with the interactive widget and keeps the JSON-LD. The element reads the public key and API origin
@@ -67,20 +71,29 @@
 {%- assign attr_media_strip = 'true' -%}{%- unless block.settings.show_media_strip != false -%}{%- assign attr_media_strip = 'false' -%}{%- endunless -%}
 {%- assign attr_write_review = 'true' -%}{%- unless block.settings.show_write_review != false -%}{%- assign attr_write_review = 'false' -%}{%- endunless -%}
 {%- assign attr_group = 'true' -%}{%- unless block.settings.show_group != false -%}{%- assign attr_group = 'false' -%}{%- endunless -%}
+{%- comment -%}Video uploads are opt-in, so an unsaved setting is "false".{%- endcomment -%}
+{%- assign attr_allow_video = 'false' -%}{%- if block.settings.allow_video == true -%}{%- assign attr_allow_video = 'true' -%}{%- endif -%}
 
 {%- if render_block -%}
   {%- assign default_heading = 'reviews.heading' | t -%}
-  {%- assign heading = block.settings.heading | default: default_heading -%}
+  {%- assign raw_heading = block.settings.heading | default: '' | strip -%}
+  {%- if raw_heading == 'Customer reviews' or raw_heading == 'Reviews' or raw_heading == 'Verified reviews' or raw_heading == 'Product reviews' or raw_heading == 'What customers say' or raw_heading == 'Reviews & Q&A' -%}
+    {%- assign heading = raw_heading -%}
+  {%- else -%}
+    {%- assign heading = default_heading -%}
+  {%- endif -%}
   {%- assign design_note = 'design_mode.reviews' | t -%}
   {%- comment -%}The section speaks the storefront locale. Arabic and Hebrew lay out right-to-left.{%- endcomment -%}
   {%- assign ui_primary = request.locale.iso_code | split: "-" | first | downcase -%}
   {%- capture ui_attrs -%}lang="{{ request.locale.iso_code | escape }}"{% if ui_primary == 'ar' or ui_primary == 'he' %} dir="rtl"{% endif -%}{%- endcapture -%}
 
   <archway-reviews
+    id="archway-reviews"
     product-id="{{ product.id | escape }}"
     store-name="{{ shop.name | escape }}"
     product-name="{{ product.title | escape }}"
     product-url="{{ product.url | escape }}"
+    heading="{{ heading | escape }}"
     theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
     star-style="{{ block.settings.star_style | default: 'star' | escape }}"
     locale="{{ request.locale.iso_code | escape }}"
@@ -91,6 +104,7 @@
     show-media-strip="{{ attr_media_strip | escape }}"
     show-write-review="{{ attr_write_review | escape }}"
     show-group="{{ attr_group | escape }}"
+    allow-video="{{ attr_allow_video | escape }}"
     page-size="{{ block.settings.page_size | default: 10 | escape }}"
     {{ block.shopify_attributes }}
   >
@@ -103,7 +117,6 @@
   {% endif %}
   <section
     class="archway-reviews-section"
-    id="archway-reviews"
     data-product-id="{{ product.id | escape }}"
     data-layout="{{ layout | escape }}"
     data-star-style="{{ star_style | escape }}"
@@ -207,7 +220,7 @@
       <p class="archway-reviews-empty">{{ 'reviews.empty' | t }}</p>
     {% endif %}
 
-    {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
+    {% assign media_fields = 'url,playbackUrl,mp4Url,posterUrl' | split: ',' %}
     <div class="archway-review-list">
     {% for rev in payload.reviews %}
       {%- assign rating_int = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
@@ -303,14 +316,9 @@
       </section>
     {% endif %}
 
-    {% if theme.floatingTabEnabled %}
-      {% assign tab_side = 'right' %}
-      {% if theme.floatingTabPosition == 'left' %}{% assign tab_side = 'left' %}{% endif %}
-      <a class="archway-reviews-tab" data-position="{{ tab_side | escape }}" href="#archway-reviews">Reviews</a>
-    {% endif %}
   </section>
 
-  {%- render 'archway-review-jsonld', payload: payload, review_count: review_count, summary_average: summary_average, show_product_jsonld: show_product_jsonld, published_questions: published_questions, show_qa: block.settings.show_qa, product: product -%}
+  {%- render 'archway-review-jsonld', payload: payload, review_count: review_count, summary_average: summary_average, show_product_jsonld: show_product_jsonld, published_questions: published_questions, show_qa: block.settings.show_qa, product: product, product_schema_id: block.settings.product_schema_id -%}
   </archway-reviews>
 {%- endif -%}
 
@@ -320,10 +328,20 @@
   "target": "section",
   "settings": [
     {
-      "type": "text",
+      "type": "select",
       "id": "heading",
       "label": "t:settings.heading.label",
-      "info": "t:settings.heading.info"
+      "info": "t:settings.heading.info",
+      "default": "",
+      "options": [
+        { "value": "", "label": "t:settings.heading.options__1.label" },
+        { "value": "Customer reviews", "label": "t:settings.heading.options__2.label" },
+        { "value": "Reviews", "label": "t:settings.heading.options__3.label" },
+        { "value": "Verified reviews", "label": "t:settings.heading.options__4.label" },
+        { "value": "Product reviews", "label": "t:settings.heading.options__5.label" },
+        { "value": "What customers say", "label": "t:settings.heading.options__6.label" },
+        { "value": "Reviews & Q&A", "label": "t:settings.heading.options__7.label" }
+      ]
     },
     {
       "type": "color",
@@ -382,6 +400,13 @@
     },
     {
       "type": "checkbox",
+      "id": "allow_video",
+      "label": "t:settings.allow_video.label",
+      "info": "t:settings.allow_video.info",
+      "default": false
+    },
+    {
+      "type": "checkbox",
       "id": "hide_when_empty",
       "label": "t:settings.hide_when_empty.label",
       "info": "t:settings.hide_when_empty.info",
@@ -417,6 +442,12 @@
         { "value": "circle", "label": "t:settings.star_style.options__3.label" }
       ],
       "default": "star"
+    },
+    {
+      "type": "text",
+      "id": "product_schema_id",
+      "label": "t:settings.product_schema_id.label",
+      "info": "t:settings.product_schema_id.info"
     }
   ]
 }

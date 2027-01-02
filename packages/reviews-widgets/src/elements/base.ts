@@ -1,25 +1,20 @@
-// Shared base for every Archway storefront element: an open shadow root, the theme tokens, the
-// API client and idempotent registration.
+// Shared base for every Archway storefront element: an open shadow root, the theme tokens and
+// idempotent registration. Elements that call the API extend `ArchwayApiElement` (api-element.ts),
+// so the media lightbox in the forms chunk does not carry the API client.
 //
-// Configuration, first match wins:
-//   1. `public-key` and `api-origin` attributes on the element;
-//   2. `<script type="application/json" id="archway-reviews-config">{"publicKey","apiOrigin"}</script>`
-//      (written by the Shopify `reviews-core` app embed);
-//   3. `window.ArchwayReviewsConfig = { publicKey, apiOrigin }`, set before the script loads;
-//   4. `ArchwayElement.defaults` (set by tests, the showcase, or headless storefronts).
+// Look, first match wins: the element's own `theme` / `star-style` attributes, then the page
+// config's `theme` / `starStyle`, then the merchant's Studio theme from the API, then the defaults.
 
-import { BASE_CSS } from "./styles.ts";
-import { createApi, type ApiConfig, type ReviewsApi } from "./api.ts";
-import { append, languageTag, type Child } from "./dom.ts";
-import type { StarShape } from "./types.ts";
+import { BASE_CSS, DARK_TOKENS } from "./styles.ts";
+import type { ApiConfig } from "./api.ts";
+import { append, langDir, languageTag, type Child } from "./dom.ts";
+import type { StarShape, StudioTheme } from "./types.ts";
 
 declare global {
   interface Window {
     ArchwayReviewsConfig?: { publicKey?: string; apiOrigin?: string };
   }
 }
-
-export const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
 
 export { BASE_CSS } from "./styles.ts";
 
@@ -41,8 +36,26 @@ export function intAttr(
 }
 
 export function starShape(el: Element): StarShape {
-  const value = el.getAttribute("star-style");
+  const value =
+    el.getAttribute("star-style") ||
+    text(readPageConfig(el.ownerDocument).starStyle) ||
+    (el as Partial<ArchwayElement>).studioStar;
   return value === "heart" || value === "circle" ? value : "star";
+}
+
+/**
+ * The Studio theme as shadow CSS. `:host` rules lose to page CSS on the host, so the merchant's
+ * custom CSS and the embed's settings still win; an explicit `theme` attribute keeps its scheme.
+ */
+function studioCss({ vars, darkVars, colorScheme }: StudioTheme): string {
+  const dark = `:host(:not([theme=light]):not([theme=dark])){${DARK_TOKENS};${darkVars}}`;
+  return `:host{${vars}}${
+    colorScheme === "dark"
+      ? `:host(:not([theme])){${DARK_TOKENS}}`
+      : colorScheme === "auto"
+        ? `@media (prefers-color-scheme:dark){${dark}}`
+        : ""
+  }`;
 }
 
 /** The page JSON config as an untyped record; `{}` when it is missing or not valid JSON. */
@@ -60,7 +73,11 @@ export function readPageConfig(doc: Document): Record<string, unknown> {
 export const text = (value: unknown): string | undefined =>
   typeof value === "string" && value ? value : undefined;
 
-export abstract class ArchwayElement extends HTMLElement {
+/** Server renders have no DOM: a plain class stands in so importing this module never throws. */
+const BaseElement: typeof HTMLElement =
+  typeof HTMLElement === "function" ? HTMLElement : (class {} as unknown as typeof HTMLElement);
+
+export abstract class ArchwayElement extends BaseElement {
   /** Page-wide fallback config for headless storefronts, tests and the showcase. */
   static defaults: Partial<ApiConfig> = {};
 
@@ -73,47 +90,41 @@ export abstract class ArchwayElement extends HTMLElement {
   }
 
   protected readonly root: ShadowRoot;
-  #apiCache: { key: string; api: ReviewsApi } | null = null;
+  #studio = "";
+  /** The Studio star style, used when neither the element nor the page sets one. */
+  studioStar?: StarShape | undefined;
 
   constructor() {
     super();
     this.root = this.shadowRoot ?? this.attachShadow({ mode: "open" });
   }
 
-  /** The API client, or null when no public key is configured (the element then keeps its SSR). */
-  get api(): ReviewsApi | null {
-    const page = readPageConfig(this.ownerDocument);
-    const preset = window.ArchwayReviewsConfig;
-    const defaults = ArchwayElement.defaults;
-    const publicKey =
-      this.getAttribute("public-key") ||
-      text(page.publicKey) ||
-      text(preset?.publicKey) ||
-      defaults.publicKey;
-    const apiOrigin =
-      this.getAttribute("api-origin") ||
-      text(page.apiOrigin) ||
-      text(preset?.apiOrigin) ||
-      defaults.apiOrigin ||
-      CANONICAL_API_ORIGIN;
-    if (!publicKey) return null;
-    const key = `${apiOrigin}\n${publicKey}`;
-    if (this.#apiCache?.key !== key) {
-      const fetchImpl = defaults.fetchImpl;
-      this.#apiCache = {
-        key,
-        api: createApi({ apiOrigin, publicKey, ...(fetchImpl ? { fetchImpl } : {}) }),
-      };
-    }
-    return this.#apiCache.api;
-  }
-
-  /** Replaces the shadow content, keeping the stylesheet first. */
+  /**
+   * Replaces the shadow content, keeping the stylesheet first. Also applies the page config's
+   * `theme` and the widget locale's `lang` and `dir`, unless the element sets its own.
+   */
   protected mount(...children: Child[]): void {
     const style = document.createElement("style");
-    style.textContent = BASE_CSS + this.css;
+    style.textContent = BASE_CSS + this.css + this.#studio;
     this.root.replaceChildren(style);
     append(this.root, children);
+    const { theme } = readPageConfig(this.ownerDocument);
+    if (!this.hasAttribute("theme") && (theme === "dark" || theme === "auto"))
+      this.setAttribute("theme", theme);
+    const locale = this.widgetLocale;
+    if (locale && !this.hasAttribute("dir")) {
+      const { lang, dir } = langDir(locale);
+      this.lang ||= lang;
+      this.dir = dir;
+    }
+  }
+
+  /** Applies the Studio theme from an API response as defaults (see `studioCss`). */
+  protected studio(theme: StudioTheme | null | undefined): void {
+    this.#studio = theme ? studioCss(theme) : "";
+    this.studioStar = theme?.starStyle;
+    const style = this.root.querySelector("style");
+    if (style) style.textContent = BASE_CSS + this.css + this.#studio;
   }
 
   /**
@@ -133,5 +144,6 @@ export abstract class ArchwayElement extends HTMLElement {
 
 /** Idempotent: a second bundle on the page, or a re-run, never throws. */
 export function define(name: string, ctor: CustomElementConstructor): void {
-  if (!customElements.get(name)) customElements.define(name, ctor);
+  if (typeof customElements !== "undefined" && !customElements.get(name))
+    customElements.define(name, ctor);
 }

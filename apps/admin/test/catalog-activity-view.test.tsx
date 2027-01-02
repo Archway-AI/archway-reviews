@@ -45,9 +45,17 @@ const session: StudioSession = {
   operator: { name: "Sam Rivera", initials: "SR" },
   publicKey: null,
   publicApiUrl: "https://reviews.fieldworkgoods.example.com",
+  widgetApiUrl: null,
+  playgroundUrl: null,
   oidc: null,
-  checkoutAllowedOrigins: ["https://api.reviews.archwayai.com"],
-  customerAccountAllowedOrigins: ["https://api.reviews.archwayai.com"],
+  checkoutAllowedOrigins: ["https://reviews.your-store.com"],
+  customerAccountAllowedOrigins: ["https://reviews.your-store.com"],
+  authMode: "none",
+  signedIn: false,
+  billingEnabled: true,
+  brandName: "Archway Reviews",
+  supportUrl: null,
+  archwayIntegrationsEnabled: true,
 };
 
 function runtime(route: "catalog" | "activity", tab: string | null = null): StudioRuntime {

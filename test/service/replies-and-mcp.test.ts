@@ -9,6 +9,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
+import { APP_VERSION } from "../../src/domain/app-version.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -25,7 +26,15 @@ import {
   keepAcceptedSends,
 } from "../../src/service/sender-stores.ts";
 import { reviewsAppPool } from "../support/db.ts";
-import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
+import {
+  agent,
+  createWorld,
+  enableMetafieldSync,
+  lead,
+  moderator,
+  reviewInput,
+  type World,
+} from "../support/world.ts";
 
 const emailedReply = (recipientEmail: string) => ({
   body: "We sent a replacement.",
@@ -618,6 +627,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
 
   it("[7.7] editing a public reply enqueues public-change outbox jobs", async () => {
     const { tenantId, reviewId, replies } = await replyWorld("reply-edit-outbox.example.com");
+    await enableMetafieldSync(w.pool, tenantId, w.clock.now());
     const reply = await replies.postReply(
       tenantId,
       reviewId,
@@ -698,7 +708,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       result: {
         protocolVersion: "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "archway-reviews", version: "0.1.0" },
+        serverInfo: { name: "archway-reviews", version: APP_VERSION },
       },
     });
 
@@ -1787,22 +1797,25 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       });
     });
 
-    it("shows only an emailed reply, so a private imported one stays private", async () => {
+    it("restores a hidden site-only reply", async () => {
       const { tenantId, reviewId, replies } = await replyWorld(
-        "reply-show-emailed-only.example.com",
+        "reply-restore-site-only.example.com",
       );
-      const kept = await replies.postReply(
+      const posted = await replies.postReply(
         tenantId,
         reviewId,
-        { body: "For our records.", shownOnSite: false, emailed: false },
+        { body: "Thanks for the feedback.", shownOnSite: true, emailed: false },
         moderator,
       );
-      await expect(replies.showReply(tenantId, kept.id, moderator)).rejects.toMatchObject({
-        code: "command_conflict",
-        detail: { reason: "reply_not_emailed" },
+      expect(posted.shownOnSite).toBe(true);
+      await expect(replies.hideReply(tenantId, posted.id, moderator)).resolves.toMatchObject({
+        shownOnSite: false,
+      });
+      await expect(replies.showReply(tenantId, posted.id, moderator)).resolves.toMatchObject({
+        shownOnSite: true,
       });
       await expect(replies.listReplies(tenantId, reviewId)).resolves.toMatchObject([
-        { id: kept.id, shownOnSite: false },
+        { id: posted.id, shownOnSite: true, emailed: false },
       ]);
     });
 

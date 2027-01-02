@@ -3,6 +3,7 @@ import { isSafeKey } from "./safe-key.ts";
 
 export const REVIEW_SOURCES = [
   "request_email",
+  "request_sms",
   "onsite",
   "api",
   "sampling",

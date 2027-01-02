@@ -267,6 +267,7 @@ it.each(["saved", "lost", "stale"])(
       revision: 1,
       signal: "narrow" as const,
       quote: "Runs narrow.",
+      domain: "footwear" as const,
     }));
     vi.spyOn(client, "getFitEvidence").mockResolvedValue({
       ...evidence,

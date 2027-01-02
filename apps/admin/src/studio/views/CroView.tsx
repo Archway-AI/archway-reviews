@@ -37,8 +37,7 @@ import {
   RouteTabs,
   SectionCard,
 } from "../ui.tsx";
-import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
-import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
+import { PLACEHOLDER_API_ORIGIN, checkExtensionApiUrl, extensionApiBase } from "../session.ts";
 import { useProfileExport } from "./profile-edit.tsx";
 import { BlockFields } from "./cro/BlockEditor.tsx";
 import { type CroDraftAction, croDraftReducer, sameConfig, sortConfig } from "./cro/draft.ts";
@@ -79,20 +78,24 @@ export { describeBlock } from "./cro/model.ts";
 
 /**
  * The checkout extension only calls URLs its own validator accepts: HTTPS, no userinfo, query or
- * fragment, and an origin compiled into its build (`allowedOrigins`, else the canonical API
- * origin). The guide shows a URL only when that same validator accepts it, fallback included.
+ * fragment, and an origin its build pins (`allowedOrigins`), or any public HTTPS address when it
+ * pins none. The guide shows a URL only when that same validator accepts it, fallback included.
  */
 export function CheckoutEditorGuide(props: {
   readonly publicApiUrl: string | null;
   readonly allowedOrigins?: readonly string[];
 }) {
-  const allowed = props.allowedOrigins ?? [CHECKOUT_CANONICAL_API_ORIGIN];
+  const allowed = props.allowedOrigins ?? [];
   const api = extensionApiBase(props.publicApiUrl, allowed);
-  const checked = props.publicApiUrl
-    ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
-    : null;
+  const checked = props.publicApiUrl ? checkExtensionApiUrl(props.publicApiUrl, allowed) : null;
   const originMismatch =
     checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
+  const allowedList =
+    allowed.length > 0 ? (
+      <>
+        Allowed: <span className="font-mono">{allowed.join(", ")}</span>.{" "}
+      </>
+    ) : null;
   return (
     <SectionCard
       title="Shopify Plus checkout editor setup"
@@ -113,26 +116,33 @@ export function CheckoutEditorGuide(props: {
           data-checkout-origin-warning=""
           className="min-w-0 rounded-ds-md border border-ds-warning bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
         >
-          <p className="font-medium text-ds-foreground">API URL not accepted by checkout block</p>
+          <p className="font-medium text-ds-foreground">
+            {props.publicApiUrl
+              ? "API URL not accepted by checkout block"
+              : "Public API address not set"}
+          </p>
           <p className="mt-0.5 text-xs text-ds-muted">
             {props.publicApiUrl ? (
               <>
                 {checked && !checked.ok && !originMismatch ? `${checked.reason} ` : ""}
-                Allowed: <span className="font-mono">{allowed.join(", ")}</span>. Current URL (
-                <span className="font-mono">{props.publicApiUrl}</span>) is blocked
+                {allowedList}Current URL (<span className="font-mono">{props.publicApiUrl}</span>)
+                is blocked
                 {api.value ? "; use the URL above instead." : "."}{" "}
               </>
             ) : (
               <>
-                Allowed: <span className="font-mono">{allowed.join(", ")}</span>. No valid HTTPS API
-                origin is configured for this block.{" "}
+                {allowedList}Set <span className="font-mono">REVIEWS_PUBLIC_API_URL</span> to this
+                deployment&apos;s public HTTPS API address, for example{" "}
+                <span className="font-mono">{PLACEHOLDER_API_ORIGIN}</span>.{" "}
               </>
             )}
           </p>
-          <p className="mt-2 text-[13px] leading-[18px] text-ds-muted">
-            Add a custom origin to <span className="font-mono">allowedOrigins</span> in the
-            extension build to use it.
-          </p>
+          {allowed.length > 0 ? (
+            <p className="mt-2 text-[13px] leading-[18px] text-ds-muted">
+              Add a custom origin to <span className="font-mono">allowedOrigins</span> in the
+              extension build to use it.
+            </p>
+          ) : null}
         </div>
       ) : null}
     </SectionCard>
@@ -583,12 +593,11 @@ export function ExperimentSwitcher(props: {
             </Badge>
           ),
         },
-        // Lift counts sessions, not unique shoppers. Only a recorded winner is known here.
-        { id: "shoppers", label: "Shoppers", phone: "value", cell: () => "—" },
+        // The experiment config carries no exposure count. Sessions and orders live in the lift report.
         {
           id: "best",
           label: "Best so far",
-          phone: "extra",
+          phone: "value",
           cell: (row) => (row.winnerVariantKey ? variantName(row.winnerVariantKey) : "—"),
         },
       ]}

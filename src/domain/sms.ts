@@ -122,9 +122,11 @@ export function quietHoursDecision(now: Date, hours: QuietHours): QuietHoursDeci
   return { allowed: false, resumeAt: new Date(at) };
 }
 
+type Zones = readonly [string, ...string[]];
+
 /**
  * The zones a NANP (+1) number may be in: the US zones from New York to Honolulu. The number
- * alone does not say which, so a send must be allowed in all of them. Other countries give [].
+ * alone does not say which, so a send must be allowed in all of them.
  */
 const NANP_ZONES = [
   "America/New_York",
@@ -136,8 +138,73 @@ const NANP_ZONES = [
   "Pacific/Honolulu",
 ] as const;
 
-export function recipientTimeZones(phone: E164Phone): readonly string[] {
-  return phone.startsWith("+1") ? NANP_ZONES : [];
+/**
+ * +1 area codes outside the US mainland zones. Each is one place in one zone, so quiet hours hold
+ * there and the mainland zones do not shrink the window.
+ */
+const NANP_AREA_ZONES: Readonly<Record<string, string>> = {
+  "787": "America/Puerto_Rico",
+  "939": "America/Puerto_Rico",
+  "340": "America/St_Thomas",
+  "671": "Pacific/Guam",
+  "670": "Pacific/Saipan",
+  "684": "Pacific/Pago_Pago",
+  "902": "America/Halifax",
+  "782": "America/Halifax",
+  "506": "America/Moncton",
+  "428": "America/Moncton",
+  "709": "America/St_Johns",
+  "879": "America/St_Johns",
+};
+
+/**
+ * E.164 country code to the zones its numbers may be in. A country that spans zones lists its
+ * eastern and western ends, which bound every zone between them.
+ */
+const COUNTRY_ZONES: Readonly<Record<string, Zones>> = {
+  "27": ["Africa/Johannesburg"],
+  "31": ["Europe/Amsterdam"],
+  "32": ["Europe/Brussels"],
+  "33": ["Europe/Paris"],
+  "34": ["Europe/Madrid", "Atlantic/Canary"],
+  "39": ["Europe/Rome"],
+  "41": ["Europe/Zurich"],
+  "43": ["Europe/Vienna"],
+  "44": ["Europe/London"],
+  "45": ["Europe/Copenhagen"],
+  "46": ["Europe/Stockholm"],
+  "47": ["Europe/Oslo"],
+  "48": ["Europe/Warsaw"],
+  "49": ["Europe/Berlin"],
+  "52": ["America/Cancun", "America/Tijuana"],
+  "55": ["America/Noronha", "America/Rio_Branco"],
+  "61": ["Australia/Sydney", "Australia/Perth"],
+  "64": ["Pacific/Auckland"],
+  "65": ["Asia/Singapore"],
+  "81": ["Asia/Tokyo"],
+  "82": ["Asia/Seoul"],
+  "91": ["Asia/Kolkata"],
+  "351": ["Europe/Lisbon", "Atlantic/Azores"],
+  "353": ["Europe/Dublin"],
+  "852": ["Asia/Hong_Kong"],
+  "971": ["Asia/Dubai"],
+};
+
+/**
+ * Every zone quiet hours must hold in for this phone. A NANP number keeps the store zone beside
+ * the US zones, unless its area code is a territory or Atlantic Canada, which has its own zone. A known country code gives its own zones only, by longest prefix. An unknown one
+ * gives the store zone.
+ */
+export function recipientTimeZones(phone: E164Phone, storeTimeZone: string): Zones {
+  if (phone.startsWith("+1")) {
+    const zone = NANP_AREA_ZONES[phone.slice(2, 5)];
+    return zone ? [zone] : [storeTimeZone, ...NANP_ZONES];
+  }
+  for (let length = 3; length >= 1; length--) {
+    const zones = COUNTRY_ZONES[phone.slice(1, 1 + length)];
+    if (zones) return zones;
+  }
+  return [storeTimeZone];
 }
 
 /** `resumeAt: null`: no instant in the next two days is allowed in every zone. */

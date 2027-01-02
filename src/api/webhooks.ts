@@ -16,6 +16,7 @@ import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out
 import type { RequestService } from "../service/requests.ts";
 import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../service/sms-inbound.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
+import type { TenantSmsCredential } from "../store/sms.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 
 interface TwilioSmsWebhookDeps {
@@ -23,8 +24,13 @@ interface TwilioSmsWebhookDeps {
   /** The signed URL is APP_BASE_URL + path + query, never the Host header. */
   readonly appBaseUrl: string;
   readonly senderHmacSecret: string;
-  /** Without it every request gets 403. */
+  /** The shared account's token. Without it, and without a tenant account, every request gets 403. */
   readonly authToken?: string;
+  /**
+   * The `?t=` tenant's own Twilio account. An event whose `AccountSid` or merchant number is that
+   * account's is verified with its token and must come from one of its numbers.
+   */
+  readonly resolveTenantCredential?: (tenantId: string) => Promise<TenantSmsCredential | undefined>;
   /**
    * Canonical tenant UUID to its numbers on the shared Twilio account. An event whose merchant
    * number is not bound to the `?t=` tenant gets 403, so one tenant's number cannot write another
@@ -303,7 +309,9 @@ async function receiveTwilioSmsRequest(
   clock: Clock,
 ): Promise<Response> {
   const signature = request.headers.get("x-twilio-signature");
-  if (!deps.authToken || !signature) return respond(403, { error: "invalid_signature" });
+  if ((!deps.authToken && !deps.resolveTenantCredential) || !signature) {
+    return respond(403, { error: "invalid_signature" });
+  }
   if (Number(request.headers.get("content-length")) > TWILIO_MAX_BODY_BYTES) {
     return respond(413, { error: "payload_too_large" });
   }
@@ -328,19 +336,27 @@ async function receiveTwilioSmsRequest(
   }
   const url = new URL(request.url);
   const signedUrl = `${trimTrailingSlashes(deps.appBaseUrl)}${url.pathname}${url.search}`;
-  if (!verifyTwilioSignature({ authToken: deps.authToken, url: signedUrl, params, signature })) {
-    return respond(403, { error: "invalid_signature" });
-  }
   const publicKey = url.searchParams.get("t");
   const tenant = publicKey ? await findActiveTenantByPublicKey(deps.pool, publicKey) : undefined;
-  if (!tenant) return respond(404, { error: "not_found" });
   const event = parseTwilioSmsEvent(params);
-  if (!(
-    event.merchantNumber &&
-    deps.senderBindings?.get(canonicalUuid(tenant.id))?.has(event.merchantNumber)
-  )) {
-    return respond(403, { error: "sender_not_bound" });
+  const tenantAccount = tenant && (await deps.resolveTenantCredential?.(tenant.id));
+  const own =
+    tenantAccount &&
+    (params.AccountSid === tenantAccount.accountSid ||
+      (event.merchantNumber !== null && tenantAccount.senderNumbers.includes(event.merchantNumber)))
+      ? tenantAccount
+      : undefined;
+  const authToken = own ? own.authToken : deps.authToken;
+  if (!authToken || !verifyTwilioSignature({ authToken, url: signedUrl, params, signature })) {
+    return respond(403, { error: "invalid_signature" });
   }
+  if (!tenant) return respond(404, { error: "not_found" });
+  const bound =
+    event.merchantNumber !== null &&
+    (own
+      ? own.senderNumbers.includes(event.merchantNumber)
+      : deps.senderBindings?.get(canonicalUuid(tenant.id))?.has(event.merchantNumber));
+  if (!bound) return respond(403, { error: "sender_not_bound" });
   const applied = await applyTwilioSmsEvent(deps.pool, {
     tenantId: tenant.id,
     senderHmacSecret: deps.senderHmacSecret,

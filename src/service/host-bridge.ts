@@ -14,18 +14,33 @@ import {
   type TopicHandler,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
+import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type pg from "pg";
 import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { emailHmac, emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
+import { normalizePhoneE164, phoneHmac, type E164Phone } from "../domain/sms.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import {
+  claimPendingEventsForOrder,
+  countExhaustedPendingOrderEvents,
+  listOpenPendingOrderIds,
+  markPendingEventReconciled,
+  recordPendingEventAttempt,
+  recordPendingHostOrderEvent,
+  type PendingOrderAction,
+  type PendingOrderTopic,
+} from "../store/pending-order-events.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import { executeCustomerRedaction } from "./customer-redaction.ts";
+import { fetchShopifyOrderForLedger, type LedgerOrderLookup } from "./historical-order-backfill.ts";
 import type { AttributionService } from "./attribution.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
@@ -136,12 +151,348 @@ export interface HostWebhookBridgeDeps {
   readonly replays: ReplayLedger;
   readonly onShopLifecycle?: (event: ShopLifecycleEvent) => Promise<void>;
   readonly onLifecycleRefused?: (refused: ShopLifecycleRefused) => Promise<void>;
-  readonly onDataRequest?: (payload: {
+  /**
+   * Receives every compiled `customers/data_request` export, to store or send it. Its failure fails
+   * the delivery, so the host sends it again.
+   */
+  readonly onDataRequest?: (
+    dataExport: CustomerDataExport,
+    /** The payload email's current-key HMAC, for the export store to delete the export by. */
+    owner: { readonly emailHmac: string | null },
+  ) => Promise<void>;
+  /** Matches the payload email against stored email HMACs. Without it only customer ids match. */
+  readonly keyring?: Keyring;
+  /** Matches the customer's mail and SMS opt-outs, which are keyed by sender hashes. */
+  readonly senderHmacSecret?: string;
+  /** One JSON audit line per data request, with counts only. Defaults to `console.info`. */
+  readonly log?: (line: string) => void;
+}
+
+/** One review the customer wrote, with its latest revision and the merchant's replies. */
+export interface ExportedReview {
+  readonly id: string;
+  readonly productId: string | null;
+  readonly orderId: string | null;
+  readonly state: string;
+  readonly authorDisplayName: string | null;
+  readonly title: string | null;
+  readonly body: string | null;
+  readonly rating: number | null;
+  readonly submittedAt: Date;
+  readonly publishedAt: Date | null;
+  readonly replies: readonly { readonly body: string; readonly postedAt: string }[];
+}
+
+export interface ExportedQuestion {
+  readonly id: string;
+  readonly productId: string;
+  readonly authorDisplayName: string | null;
+  readonly body: string;
+  readonly state: string;
+  readonly submittedAt: Date;
+  readonly answers: readonly {
+    readonly authorKind: string;
+    readonly body: string;
+    readonly createdAt: string;
+  }[];
+}
+
+export interface ExportedAnswer {
+  readonly id: string;
+  readonly questionId: string;
+  readonly productId: string;
+  readonly body: string;
+  readonly state: string;
+  readonly createdAt: Date;
+}
+
+export interface ExportedSamplingRecipient {
+  readonly id: string;
+  readonly campaignName: string;
+  readonly productId: string;
+  readonly status: string;
+  readonly orderReference: string | null;
+  readonly enrolledAt: Date;
+  readonly shippedAt: Date | null;
+  readonly invitedAt: Date | null;
+  readonly submittedAt: Date | null;
+  readonly optedOutAt: Date | null;
+  readonly reviewId: string | null;
+}
+
+export interface ExportedReviewRequest {
+  readonly orderId: string;
+  readonly step: string;
+  readonly state: string;
+  readonly exitReason: string | null;
+  readonly scheduledAt: Date | null;
+  readonly sentAt: Date | null;
+  readonly submittedAt: Date | null;
+}
+
+export interface ExportedOptOut {
+  readonly channel: "email" | "sms";
+  readonly reason: string;
+  readonly at: Date;
+}
+
+/** An order the app stored to ask for a review. Contact details stay sealed and are left out. */
+export interface ExportedOrder {
+  readonly orderId: string;
+  readonly authorDisplayName: string | null;
+  readonly hasMarketingConsent: boolean;
+  readonly hasSmsConsent: boolean;
+  readonly items: unknown;
+  readonly createdAt: Date;
+  readonly fulfilledAt: Date | null;
+  readonly deliveredAt: Date | null;
+  readonly cancelledAt: Date | null;
+}
+
+export interface ExportedMedia {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly kind: string;
+  readonly status: string;
+  readonly width: number | null;
+  readonly height: number | null;
+}
+
+export interface ExportedIncentive {
+  readonly reviewId: string;
+  readonly rewardType: string;
+  readonly rewardValue: number;
+  readonly currencyCode: string | null;
+  readonly couponCode: string | null;
+  readonly state: string;
+  readonly issuedAt: Date;
+  readonly expiresAt: Date;
+  readonly revokedAt: Date | null;
+}
+
+/** Everything the app holds about one customer, for a `customers/data_request`. */
+export interface CustomerDataExport {
+  readonly tenantId: string;
+  readonly customerId: string;
+  readonly dataRequestId?: string;
+  readonly reviews: readonly ExportedReview[];
+  readonly media: readonly ExportedMedia[];
+  readonly incentives: readonly ExportedIncentive[];
+  readonly questions: readonly ExportedQuestion[];
+  readonly answers: readonly ExportedAnswer[];
+  readonly sampling: readonly ExportedSamplingRecipient[];
+  readonly orders: readonly ExportedOrder[];
+  readonly reviewRequests: readonly ExportedReviewRequest[];
+  readonly optOuts: readonly ExportedOptOut[];
+}
+
+function decryptOrderPii(
+  keyring: Keyring,
+  tenantId: string,
+  keyId: string | null,
+  ciphertext: string | null,
+): string | null {
+  if (!keyId || !ciphertext) return null;
+  try {
+    return decryptTenantText(keyring, tenantId, "order_pii", keyId, ciphertext);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compiles a customer's data inside one tenant transaction. A customer is matched by id, by the
+ * orders the host names, and by email: keyring HMACs of the payload email plus every HMAC already
+ * stored on the customer's own reviews and orders. Mail and SMS opt-outs are keyed by sender
+ * hashes, so they are matched through the payload email and the addresses sealed on the orders.
+ */
+export async function compileCustomerDataExport(
+  deps: {
+    readonly pool: pg.Pool;
+    readonly keyring?: Keyring | undefined;
+    readonly senderHmacSecret?: string | undefined;
+  },
+  input: {
     readonly tenantId: string;
     readonly customerId: string;
-    readonly dataRequestId?: string;
-    readonly reviews: readonly unknown[];
-  }) => Promise<void>;
+    readonly dataRequestId?: string | undefined;
+    readonly ordersRequested: readonly string[];
+    readonly email: string | null;
+  },
+): Promise<CustomerDataExport> {
+  const { tenantId, customerId, email } = input;
+  const { keyring, senderHmacSecret } = deps;
+  const payloadHmacs =
+    email && keyring
+      ? emailHmacsForAllKeys(keyring, tenantId, email).map((entry) => entry.hmac)
+      : [];
+  return withTenantTransaction(deps.pool, tenantId, async (db) => {
+    const owned = await db.query<{
+      orderId: string;
+      emailHmacs: string[];
+      emailEnc: string | null;
+      emailEncKeyId: string | null;
+      phoneEnc: string | null;
+      phoneEncKeyId: string | null;
+    }>(
+      `select order_id as "orderId",
+              array_remove(retained_email_hmacs || email_hmac, null) as "emailHmacs",
+              recipient_email_enc as "emailEnc", recipient_email_enc_key_id as "emailEncKeyId",
+              recipient_phone_enc as "phoneEnc", recipient_phone_enc_key_id as "phoneEncKeyId"
+       from review_request_order
+       where tenant_id = $1
+         and (customer_id = $2 or order_id = any($3) or email_hmac = any($4)
+              or retained_email_hmacs && $4::text[])`,
+      [tenantId, customerId, input.ordersRequested, payloadHmacs],
+    );
+    const ownReviewHmacs = await db.query<{ hmac: string }>(
+      `select distinct author_email_hmac as hmac from review
+       where tenant_id = $1 and author_customer_id = $2 and author_email_hmac is not null`,
+      [tenantId, customerId],
+    );
+    const orderIds = [
+      ...new Set([...input.ordersRequested, ...owned.rows.map((row) => row.orderId)]),
+    ];
+    const hmacs = [
+      ...new Set([
+        ...payloadHmacs,
+        ...owned.rows.flatMap((row) => row.emailHmacs),
+        ...ownReviewHmacs.rows.map((row) => row.hmac),
+      ]),
+    ];
+    const emails = new Set(email ? [email.trim().toLowerCase()] : []);
+    const phones = new Set<E164Phone>();
+    if (keyring && senderHmacSecret) {
+      for (const row of owned.rows) {
+        const sealedEmail = decryptOrderPii(keyring, tenantId, row.emailEncKeyId, row.emailEnc);
+        if (sealedEmail) emails.add(sealedEmail.trim().toLowerCase());
+        const sealedPhone = decryptOrderPii(keyring, tenantId, row.phoneEncKeyId, row.phoneEnc);
+        const phone = sealedPhone ? normalizePhoneE164(sealedPhone) : null;
+        if (phone) phones.add(phone);
+      }
+    }
+    const senderEmailHashes = senderHmacSecret
+      ? [...emails].map((addr) => deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, addr))
+      : [];
+    const phoneHashes = senderHmacSecret
+      ? [...phones].map((phone) => phoneHmac(senderHmacSecret, tenantId, phone))
+      : [];
+
+    const reviews = await db.query<ExportedReview>(
+      `select r.id, r.product_id as "productId", r.order_id as "orderId", r.state::text as state,
+              r.author_display_name as "authorDisplayName", v.title, v.body, v.rating,
+              r.submitted_at as "submittedAt", r.published_at as "publishedAt",
+              coalesce((select jsonb_agg(jsonb_build_object('body', p.body, 'postedAt', p.posted_at)
+                                         order by p.posted_at, p.id)
+                        from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id),
+                       '[]') as replies
+       from review r
+       left join review_revision v
+         on v.tenant_id = r.tenant_id and v.review_id = r.id and v.n = r.current_revision
+       where r.tenant_id = $1
+         and (r.author_customer_id = $2 or r.author_email_hmac = any($3) or r.order_id = any($4))
+       order by r.submitted_at, r.id`,
+      [tenantId, customerId, hmacs, orderIds],
+    );
+    const orders = await db.query<ExportedOrder>(
+      `select order_id as "orderId", author_display_name as "authorDisplayName",
+              has_marketing_consent as "hasMarketingConsent", has_sms_consent as "hasSmsConsent",
+              items, created_at as "createdAt", fulfilled_at as "fulfilledAt",
+              delivered_at as "deliveredAt", cancelled_at as "cancelledAt"
+       from review_request_order
+       where tenant_id = $1 and order_id = any($2)
+       order by created_at, order_id`,
+      [tenantId, orderIds],
+    );
+    const reviewIds = reviews.rows.map((row) => row.id);
+    const media = await db.query<ExportedMedia>(
+      `select id, review_id as "reviewId", kind::text as kind, status::text as status, width, height
+       from review_media
+       where tenant_id = $1 and review_id = any($2::uuid[])
+       order by review_id, id`,
+      [tenantId, reviewIds],
+    );
+    const incentives = await db.query<ExportedIncentive>(
+      `select review_id as "reviewId", reward_type as "rewardType", reward_value as "rewardValue",
+              currency_code as "currencyCode", coupon_code as "couponCode", state,
+              issued_at as "issuedAt", expires_at as "expiresAt", revoked_at as "revokedAt"
+       from incentive_issuance
+       where tenant_id = $1 and review_id = any($2::uuid[])
+       order by issued_at, id`,
+      [tenantId, reviewIds],
+    );
+    const questions = await db.query<ExportedQuestion>(
+      `select q.id, q.product_id as "productId", q.author_display_name as "authorDisplayName",
+              q.body, q.state, q.submitted_at as "submittedAt",
+              coalesce((select jsonb_agg(jsonb_build_object('authorKind', a.author_kind,
+                                         'body', a.body, 'createdAt', a.created_at)
+                                         order by a.created_at, a.id)
+                        from product_answer a
+                        where a.tenant_id = q.tenant_id and a.question_id = q.id
+                          and a.state <> 'erased'),
+                       '[]') as answers
+       from product_question q
+       where q.tenant_id = $1 and q.author_email_hmac = any($2)
+       order by q.submitted_at, q.id`,
+      [tenantId, hmacs],
+    );
+    const answers = await db.query<ExportedAnswer>(
+      `select a.id, a.question_id as "questionId", q.product_id as "productId", a.body, a.state,
+              a.created_at as "createdAt"
+       from product_answer a
+       join product_question q on q.tenant_id = a.tenant_id and q.id = a.question_id
+       where a.tenant_id = $1 and a.author_kind = 'verified_buyer' and a.author_id = $2
+       order by a.created_at, a.id`,
+      [tenantId, customerId],
+    );
+    const sampling = await db.query<ExportedSamplingRecipient>(
+      `select s.id, c.name as "campaignName", s.product_id as "productId", s.status,
+              s.order_reference as "orderReference", s.enrolled_at as "enrolledAt",
+              s.shipped_at as "shippedAt", s.invited_at as "invitedAt",
+              s.submitted_at as "submittedAt", s.opted_out_at as "optedOutAt",
+              s.review_id as "reviewId"
+       from sampling_recipient s
+       join sampling_campaign c on c.tenant_id = s.tenant_id and c.id = s.campaign_id
+       where s.tenant_id = $1 and (s.email_hmac = any($2) or s.retained_email_hmacs && $2::text[])
+       order by s.enrolled_at, s.id`,
+      [tenantId, hmacs],
+    );
+    const reviewRequests = await db.query<ExportedReviewRequest>(
+      `select order_id as "orderId", step::text as step, state::text as state,
+              exit_reason::text as "exitReason", scheduled_at as "scheduledAt",
+              sent_at as "sentAt", submitted_at as "submittedAt"
+       from request
+       where tenant_id = $1 and (email_hmac = any($2) or order_id = any($3))
+       order by scheduled_at nulls last, id`,
+      [tenantId, hmacs, orderIds],
+    );
+    const optOuts = await db.query<ExportedOptOut>(
+      `select 'email' as channel, reason::text as reason, at from suppression
+       where tenant_id = $1 and (customer_id = $2 or email_hmac = any($3))
+       union all
+       select 'email', reason, suppressed_at from mail_suppression_v2
+       where tenant_id = $1 and email_hmac = any($3 || $4::text[])
+       union all
+       select 'sms', reason, suppressed_at from sms_suppression
+       where tenant_id = $1 and phone_hmac = any($5)
+       order by at`,
+      [tenantId, customerId, hmacs, senderEmailHashes, phoneHashes],
+    );
+    return {
+      tenantId,
+      customerId,
+      ...(input.dataRequestId ? { dataRequestId: input.dataRequestId } : {}),
+      reviews: reviews.rows,
+      media: media.rows,
+      incentives: incentives.rows,
+      questions: questions.rows,
+      answers: answers.rows,
+      sampling: sampling.rows,
+      orders: orders.rows,
+      reviewRequests: reviewRequests.rows,
+      optOuts: optOuts.rows,
+    };
+  });
 }
 
 /**
@@ -243,6 +594,163 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
   return res.value;
 }
 
+export interface PendingOrderEventReconcilerDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly requests: Pick<
+    RequestService,
+    | "recordOrderCreated"
+    | "handleOrderFulfilled"
+    | "handleOrderCancelled"
+    | "handleFulfillmentDelivered"
+  >;
+  readonly attribution?: Pick<AttributionService, "removeOrders">;
+  /** Reads an order the host never delivered `orders/create` for. Without it they stay buffered. */
+  readonly resolveShopSession?: ResolveShopSession;
+  readonly apiVersion?: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface ReconcileSummary {
+  readonly ordersRecovered: number;
+  readonly eventsReplayed: number;
+  /** Events out of retries: only their order's `orders/create` can still replay them. */
+  readonly eventsExhausted: number;
+}
+
+const ORDERS_RECONCILED_PER_TICK = 25;
+
+/**
+ * Applies order webhooks that arrived before their order. `replay` runs once the order is
+ * recorded, oldest event first, so a cancellation that came first still stops the request.
+ * `reconcilePendingOrderEvents` is the worker's pass: it reads each still-missing order from the
+ * Shopify Admin API, records it, and replays. Each step is idempotent, so a crash only repeats it.
+ */
+export function createPendingOrderEventReconciler(deps: PendingOrderEventReconcilerDeps) {
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const tx = <T>(tenantId: string, fn: (db: Db) => Promise<T>) =>
+    withTenantTransaction(deps.pool, tenantId, fn);
+
+  async function apply(tenantId: string, orderId: string, action: PendingOrderAction) {
+    switch (action.kind) {
+      case "fulfilled":
+        return deps.requests.handleOrderFulfilled(tenantId, orderId);
+      case "cancelled":
+        await deps.requests.handleOrderCancelled(tenantId, orderId, { rememberIfMissing: false });
+        return removeReviewAttribution(deps.attribution, tenantId, orderId);
+      case "delivered":
+        return deps.requests.handleFulfillmentDelivered(
+          tenantId,
+          orderId,
+          new Map(action.quantities),
+        );
+    }
+  }
+
+  async function replay(tenantId: string, orderId: string): Promise<number> {
+    const events = await tx(tenantId, (db) =>
+      claimPendingEventsForOrder(db, tenantId, orderId, deps.clock.now()),
+    );
+    let replayed = 0;
+    for (const event of events) {
+      try {
+        await apply(tenantId, orderId, event.action);
+      } catch (error) {
+        const code = error instanceof Error ? error.name : "error";
+        await tx(tenantId, (db) => recordPendingEventAttempt(db, tenantId, orderId, code));
+        throw error;
+      }
+      await tx(tenantId, (db) =>
+        markPendingEventReconciled(db, tenantId, event.id, deps.clock.now()),
+      );
+      replayed++;
+    }
+    return replayed;
+  }
+
+  async function orderRecorded(tenantId: string, orderId: string): Promise<boolean> {
+    const { rowCount } = await tx(tenantId, (db) =>
+      db.query(`select 1 from review_request_order where tenant_id = $1 and order_id = $2`, [
+        tenantId,
+        orderId,
+      ]),
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  async function reconcilePendingOrderEvents(tenantId: string): Promise<ReconcileSummary> {
+    const orderIds = await tx(tenantId, (db) =>
+      listOpenPendingOrderIds(db, tenantId, deps.clock.now(), ORDERS_RECONCILED_PER_TICK),
+    );
+    let ordersRecovered = 0;
+    let eventsReplayed = 0;
+    const failed = (orderId: string, code: string) =>
+      tx(tenantId, (db) => recordPendingEventAttempt(db, tenantId, orderId, code));
+    for (const orderId of orderIds) {
+      if (!(await orderRecorded(tenantId, orderId))) {
+        const session = await deps.resolveShopSession?.(tenantId).catch(() => null);
+        if (!session) {
+          await failed(orderId, "order_session_unavailable");
+          continue;
+        }
+        let found: LedgerOrderLookup;
+        try {
+          found = await fetchShopifyOrderForLedger(
+            { session, apiVersion, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) },
+            orderId,
+          );
+        } catch {
+          await failed(orderId, "order_lookup_failed");
+          continue;
+        }
+        if (found.kind === "missing") {
+          await failed(orderId, "order_not_found");
+          continue;
+        }
+        if (found.kind === "cancelled" || found.kind === "not_evidence") {
+          // Shopify verified the cancellation, so it is remembered before the events it answers
+          // are closed: a stale `orders/create` later records the order already cancelled.
+          if (found.kind === "cancelled") {
+            try {
+              await deps.requests.handleOrderCancelled(tenantId, orderId, {
+                rememberIfMissing: true,
+                cancelledAt: found.cancelledAt,
+              });
+            } catch {
+              await failed(orderId, "order_cancel_not_recorded");
+              continue;
+            }
+          }
+          const events = await tx(tenantId, (db) =>
+            claimPendingEventsForOrder(db, tenantId, orderId, deps.clock.now()),
+          );
+          for (const event of events)
+            await tx(tenantId, (db) =>
+              markPendingEventReconciled(db, tenantId, event.id, deps.clock.now()),
+            );
+          continue;
+        }
+        if ((await deps.requests.recordOrderCreated(tenantId, found.input)) === null) {
+          await failed(orderId, "order_not_recorded");
+          continue;
+        }
+        ordersRecovered++;
+      }
+      try {
+        eventsReplayed += await replay(tenantId, orderId);
+      } catch {
+        // Counted on the events; the next pass tries again.
+      }
+    }
+    const eventsExhausted = await tx(tenantId, (db) =>
+      countExhaustedPendingOrderEvents(db, tenantId, deps.clock.now()),
+    );
+    return { ordersRecovered, eventsReplayed, eventsExhausted };
+  }
+
+  return { replay, reconcilePendingOrderEvents };
+}
+
 /**
  * Dual-host webhook bridge powered by `@archwayai/host-kit`.
  * Handles Shopify and Archway Commerce webhooks identically:
@@ -255,14 +763,20 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  * - `customers_marketing_consent/update` (an SMS consent withdrawal clears SMS consent and phones)
  * - `customers/redact` (revokes links, erases customer + order-email reviews, scrubs order PII,
  *   writes tombstone suppressions)
- * - `customers/data_request` (compiles reviews export)
- * - `app/uninstalled` (persists the uninstall and cancels queued requests, only when the host
- *   answers `not_live` for the held token) & `shop/redact` (never for a `live` shop). An `unknown`
- *   host answer for a tenant not yet recorded as uninstalled is answered 503, so the host retries.
+ * - `customers/data_request` (compiles the customer's reviews, Q&A, sampling, requests and
+ *   opt-outs, hands the export to `onDataRequest` and logs an audit line with counts)
+ * - `app/uninstalled` (persists the uninstall, cancels queued requests and deletes the held
+ *   token, only when the host answers `not_live` for it) & `shop/redact` (never for a `live`
+ *   shop). An `unknown` host answer for a tenant not yet recorded as uninstalled is answered 503,
+ *   so the host retries.
  *   Both then delegate to the host lifecycle handler.
  */
-export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
+export function createHostWebhookBridge(
+  deps: HostWebhookBridgeDeps,
+): WebhookReceiver &
+  Pick<ReturnType<typeof createPendingOrderEventReconciler>, "reconcilePendingOrderEvents"> {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
+  const pending = createPendingOrderEventReconciler(deps);
   function hostCustomerId(id: string): string {
     return hostKind === "commerce" && isUuid(id) ? canonicalUuid(id) : id;
   }
@@ -270,6 +784,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   const deliveryScope = new AsyncLocalStorage<DeliveryScope>();
   const fetchImpl: typeof fetch = deps.fetchImpl ?? ((input, init) => fetch(input, init));
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const log = deps.log ?? ((line: string) => console.info(line));
 
   async function redactShopTenant(tenantId: string, tenant: TenantKey): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
@@ -391,9 +906,59 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       if (!shipment) return;
       const tenantId = resolveReviewsTenantId(event.claimed.tenant);
       const { orderId, quantities } = shipment;
-      if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+      if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) {
+        await bufferUnrecorded(event, tenantId, orderId, topic, {
+          kind: "delivered",
+          quantities: [...quantities],
+        });
+        return;
+      }
       await deps.requests.handleFulfillmentDelivered(tenantId, orderId, quantities);
     };
+  }
+
+  /**
+   * Whether the host confirms a not-yet-recorded order is this tenant's: `unknown` when it cannot
+   * be asked now (no session, an outage). Only a confirmed `false` lets an event be dropped.
+   */
+  async function newOrderOwnership(
+    event: { readonly claimed: { readonly proof: string } },
+    tenantId: string,
+    orderId: string,
+  ): Promise<boolean | "unknown"> {
+    try {
+      return await orderBelongsToTenant(event, tenantId, orderId, "new");
+    } catch {
+      return "unknown";
+    }
+  }
+
+  /**
+   * A Shopify order event for an order not recorded yet: Shopify does not order its deliveries.
+   * Unless Shopify confirms the order is another shop's, the event waits in
+   * `pending_host_order_event` until `orders/create` or the worker's reconcile pass records it.
+   * Commerce signs its deliveries in order, so its events are dropped as before.
+   */
+  async function bufferUnrecorded(
+    event: Parameters<TopicHandler>[0],
+    tenantId: string,
+    orderId: string,
+    topic: PendingOrderTopic,
+    action: PendingOrderAction,
+    ownership?: boolean | "unknown",
+  ): Promise<void> {
+    if (hostKind !== "shopify") return;
+    if ((ownership ?? (await newOrderOwnership(event, tenantId, orderId))) === false) return;
+    await withTenantTransaction(deps.pool, tenantId, (db) =>
+      recordPendingHostOrderEvent(db, {
+        tenantId,
+        orderId,
+        topic,
+        eventKey: event.eventId ?? event.webhookId,
+        action,
+        receivedAt: event.receivedAt,
+      }),
+    );
   }
 
   const receiver = createWebhookReceiver({
@@ -430,21 +995,33 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           ordersToRedact: req.ordersToRedact,
         });
       } else {
-        const rows = await withTenantTransaction(deps.pool, tenantId, async (db) => {
-          const res = await db.query(
-            `select id, product_id as "productId", state, submitted_at as "submittedAt"
-             from review
-             where tenant_id = $1 and author_customer_id = $2`,
-            [tenantId, customerId],
-          );
-          return res.rows;
-        });
-        await deps.onDataRequest?.({
+        const email = deliveryScope.getStore()?.payloadEmail;
+        const dataExport = await compileCustomerDataExport(deps, {
           tenantId,
           customerId,
-          ...(req.dataRequestId ? { dataRequestId: req.dataRequestId } : {}),
-          reviews: rows,
+          dataRequestId: req.dataRequestId,
+          ordersRequested: req.ordersRequested,
+          email: email ?? null,
         });
+        await deps.onDataRequest?.(dataExport, {
+          emailHmac: email && deps.keyring ? emailHmac(deps.keyring, tenantId, email).hmac : null,
+        });
+        log(
+          JSON.stringify({
+            event: "customers_data_request.compiled",
+            tenantId,
+            dataRequestId: req.dataRequestId ?? null,
+            delivered: deps.onDataRequest !== undefined,
+            counts: {
+              reviews: dataExport.reviews.length,
+              questions: dataExport.questions.length,
+              answers: dataExport.answers.length,
+              sampling: dataExport.sampling.length,
+              reviewRequests: dataExport.reviewRequests.length,
+              optOuts: dataExport.optOuts.length,
+            },
+          }),
+        );
       }
     },
     onShopLifecycle: async (event) => {
@@ -454,7 +1031,15 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         throw new RetryableWebhookError("host_status_unknown");
       }
       if (event.topic === "app/uninstalled") {
-        if (hostStatus === "not_live") await deps.requests.handleAppUninstalled(tenantId);
+        if (hostStatus === "not_live") {
+          await deps.requests.handleAppUninstalled(tenantId);
+          // The host refused this token, so a reinstall must never reuse it. A later grant stays.
+          if (event.tokenHeld)
+            await deps.custody.delete?.(
+              { tenant: custodyKey, app: "reviews" },
+              { grantId: event.grantId },
+            );
+        }
       } else if (hostStatus !== "live") {
         await redactShopTenant(tenantId, custodyKey);
       }
@@ -473,7 +1058,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || !isOrderPayload(body)) return;
         const orderInput = extractOrderCreatedInput(body, hostCustomerId);
         if (!(await orderBelongsToTenant(event, tenantId, orderInput.orderId))) return;
-        await deps.requests.recordOrderCreated(tenantId, orderInput);
+        const recorded = await deps.requests.recordOrderCreated(tenantId, orderInput);
+        if (recorded !== null) await pending.replay(tenantId, orderInput.orderId);
         if (orderInput.cancelled) {
           await removeReviewAttribution(deps.attribution, tenantId, orderInput.orderId);
           return;
@@ -492,7 +1078,28 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const fulfillment = extractOrderFulfillment(body, hostCustomerId);
         if (!fulfillment) return;
         const { orderId, cancelled, fulfilled, snapshot } = fulfillment;
-        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) {
+          if (hostKind !== "shopify" || (!cancelled && !fulfilled)) return;
+          // A full order snapshot Shopify confirms is this shop's records the order here.
+          const owned =
+            snapshot && !cancelled ? await newOrderOwnership(event, tenantId, orderId) : undefined;
+          if (!snapshot || owned !== true) {
+            await bufferUnrecorded(
+              event,
+              tenantId,
+              orderId,
+              "orders/fulfilled",
+              { kind: cancelled ? "cancelled" : "fulfilled" },
+              owned,
+            );
+            return;
+          }
+          const version = await deps.requests.recordOrderCreated(tenantId, snapshot);
+          if (version === null) return;
+          await pending.replay(tenantId, orderId);
+          await deps.requests.handleOrderFulfilled(tenantId, orderId);
+          return;
+        }
         if (cancelled) {
           await deps.requests.handleOrderCancelled(tenantId, orderId, {
             rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
@@ -511,7 +1118,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const body = parseJsonObject(event.rawBody);
         if (!body || !isCancelledOrderPayload(body)) return;
         const orderId = String(body.id);
-        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) {
+          await bufferUnrecorded(event, tenantId, orderId, "orders/cancelled", {
+            kind: "cancelled",
+          });
+          return;
+        }
         await deps.requests.handleOrderCancelled(tenantId, orderId, {
           rememberIfMissing: hostKind === "commerce" && canRememberCancellation(body),
         });
@@ -660,6 +1272,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   });
 
   return {
+    reconcilePendingOrderEvents: pending.reconcilePendingOrderEvents,
     async receive(input) {
       const rawText =
         typeof input.rawBody === "string"

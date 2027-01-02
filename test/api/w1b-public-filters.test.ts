@@ -308,7 +308,15 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
       expect(names(body.reviews), query).toEqual(expected);
     }
     expect((await get(`/v1/${a.publicKey}/reviews?scope=everything`)).status).toBe(400);
-    expect((await get(`/v1/${a.publicKey}/reviews?q=warm`)).status).toBe(400);
+    // A feed search is bounded by a statement timeout; a malformed one is still a 400.
+    expect(names(((await (await feed("?q=warm")).json()) as { reviews: Item[] }).reviews)).toEqual([
+      "r4",
+      "r1",
+    ]);
+    expect(
+      names(((await (await feed("?q=warm&scope=store")).json()) as { reviews: Item[] }).reviews),
+    ).toEqual([]);
+    expect((await get(`/v1/${a.publicKey}/reviews?q=a`)).status).toBe(400);
   });
 
   it("gives every feed page the summary of its whole scope and the product page's config", async () => {
@@ -453,7 +461,13 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
       );
     expect((await postFrom("10.1.0.1")).status).toBe(200);
     expect((await postFrom("10.1.0.1")).status).toBe(200);
-    expect((await postFrom("10.1.0.1")).status).toBe(429);
+    const refused = await postFrom("10.1.0.1");
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("cache-control")).toBe("no-store");
+    // The exact window names how long until the oldest counted call leaves it.
+    expect(Number(refused.headers.get("retry-after"))).toBeGreaterThanOrEqual(59);
+    expect(Number(refused.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    expect(await refused.json()).toEqual({ error: "rate_limited" });
     expect((await postFrom("10.1.0.2")).status).toBe(200);
   });
 });

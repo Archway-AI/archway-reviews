@@ -1,7 +1,7 @@
 import { ProductPicker } from "../reviews/ProductPicker.tsx";
 import { PageActions } from "@archwayai/ui/frame";
 import { TriangleAlert } from "lucide-react";
-import { Disclosure, Checkbox } from "@archwayai/ui";
+import { Disclosure, Checkbox, RadioGroup } from "@archwayai/ui";
 import { catalogName, useCatalogProducts } from "./products.ts";
 import { ConfirmAction } from "../ConfirmAction.tsx";
 import { SidePanel, DataTable } from "@archwayai/ui";
@@ -20,6 +20,12 @@ import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../../../../../src/domain/incen
 import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../../../client.ts";
 import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
 import { Empty, Field, ResourceView, SectionCard, inputClass, useStoreTime } from "../../ui.tsx";
+import {
+  DisclosurePreview,
+  MATERIAL_CONNECTION_NOTE,
+  SAMPLING_DISCLOSURE_PRESETS,
+  type SamplingDisclosurePreset,
+} from "../disclosure-presets.tsx";
 
 export const SAMPLING_RESOURCE_KEYS = {
   campaigns: "listSamplingCampaigns",
@@ -48,6 +54,8 @@ const DISCLOSURE_PROBLEM_COPY: Readonly<Record<string, string>> = {
   not_neutral:
     "The disclosure must not ask for, or promise anything for, a positive or filtered review.",
   missing_free_product: "The disclosure must say the reviewer received the product free.",
+  unapproved_disclosure_template:
+    "Choose one of the vetted FTC 16 CFR 465.5 free-product disclosure presets.",
 };
 
 /** The merchant-facing sentence for a disclosure lint result, or null when the text is fine. */
@@ -84,7 +92,10 @@ function CreateCampaignForm(props: {
   const catalog = useCatalogProducts();
   const [products, setProducts] = useState("");
   const [delay, setDelay] = useState("7");
-  const [disclosure, setDisclosure] = useState(FREE_PRODUCT_DISCLOSURE_TEXT);
+  const [preset, setPreset] = useState<SamplingDisclosurePreset>("standard");
+  const disclosure =
+    SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === preset)?.text ??
+    FREE_PRODUCT_DISCLOSURE_TEXT;
   const create = useAction(client.createSamplingCampaign.bind(client), {
     success: "Sampling campaign created",
     onSuccess: () => {
@@ -207,21 +218,22 @@ function CreateCampaignForm(props: {
             />
           )}
         </Field>
-        <Field
-          label="Shown beside every review"
-          error={disclosureError}
-          hint="Say the product was free. No rating is required and reviews are never filtered by rating."
-        >
-          {(id) => (
-            <textarea
-              id={id}
-              rows={3}
-              className={inputClass}
-              value={disclosure}
-              onChange={(e) => setDisclosure(e.target.value)}
-            />
-          )}
-        </Field>
+        <RadioGroup
+          name="sampling-disclosure"
+          legend="Free-product disclosure"
+          options={SAMPLING_DISCLOSURE_PRESETS.map(({ id, label }) => ({ value: id, label }))}
+          value={preset}
+          onValueChange={(value) => {
+            const match = SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === value)?.id;
+            if (match) setPreset(match);
+          }}
+        />
+        <DisclosurePreview title="Invitation email and sample form" text={disclosure} />
+        <DisclosurePreview
+          title="Badge on every review from this campaign"
+          text={FREE_PRODUCT_DISCLOSURE_TEXT}
+        />
+        <p className="text-xs text-ds-muted">{MATERIAL_CONNECTION_NOTE}</p>
         <InlineError error={create.error} />
       </form>
     </SidePanel>

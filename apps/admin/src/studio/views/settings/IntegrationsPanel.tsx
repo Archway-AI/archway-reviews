@@ -10,6 +10,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ReviewsAdminApiError } from "../../../client.ts";
 import type {
   AdminFlowActionRun,
+  AdminFlowDelivery,
+  AdminFlowDeliveryStatus,
   AdminIntegrationConnector,
   AdminIntegrationDelivery,
   AdminIntegrationTestResult,
@@ -27,14 +29,24 @@ import {
   LOW_RATING_MAX,
   LOYALTY_PROVIDERS,
   MAX_INTEGRATION_CREDENTIAL_LENGTH,
+  NATIVE_API_LOYALTY_PROVIDERS,
   validateIntegrationSettings,
+  type ArchwayHelpdeskSettings,
   type FlowActionHandle,
   type HelpdeskKind,
   type IntegrationAction,
   type IntegrationDeliveryStatus,
   type IntegrationKind,
 } from "../../../integrations.ts";
-import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
+import {
+  describeError,
+  useAction,
+  useLeadOnly,
+  useLinkHandler,
+  useResource,
+  useStudio,
+} from "../../runtime.tsx";
+import { studioItemHref } from "../../routes.ts";
 import {
   Field,
   inputClass,
@@ -45,6 +57,7 @@ import {
   useStoreTime,
 } from "../../ui.tsx";
 
+import { LeadOnlyNotice } from "../LeadOnlyNotice.tsx";
 import { WEBHOOK_TOPICS, TOPIC_LABELS } from "../webhook-topics.ts";
 export { WEBHOOK_TOPICS };
 /** Source: extensions/flow-triggers/shopify.extension.toml. None carries a rating or sentiment. */
@@ -392,7 +405,7 @@ function WebhooksCard() {
   );
 }
 
-/** Source: the Flow action handles in extensions/flow-actions. Every action keeps the consent and FTC checks of its own service. */
+/** Source: the Flow action handles in extensions/flow-action-*. Every action keeps the consent and FTC checks of its own service. */
 export const FLOW_ACTIONS: Readonly<
   Record<FlowActionHandle, { readonly name: string; readonly description: string }>
 > = {
@@ -412,13 +425,34 @@ export const FLOW_ACTIONS: Readonly<
   },
 };
 
+function loyaltyErrorMessage(reason: unknown): string | null {
+  switch (reason) {
+    case "endpoint_missing":
+      return "Enter an https:// delivery address for a signed webhook or use native API credentials.";
+    case "native_credential_invalid":
+      return "Check the native API credentials for your loyalty provider.";
+    case "credential_invalid":
+      return "Replace the invalid credential and try again.";
+    default:
+      return null;
+  }
+}
+
+function loyaltySaveError(error: unknown): string | null {
+  if (!(error instanceof ReviewsAdminApiError)) return null;
+  const { detail } = error;
+  return loyaltyErrorMessage(
+    detail && typeof detail === "object" && "reason" in detail ? detail.reason : error.code,
+  );
+}
+
 function ServiceDetail({ reason, raw = false }: { reason: string; raw?: boolean }) {
   const words = reason.replaceAll("_", " ");
   return (
     <>
       {reason === "review_not_published"
         ? "The review has not been published."
-        : words.charAt(0).toUpperCase() + words.slice(1)}
+        : (loyaltyErrorMessage(reason) ?? words.charAt(0).toUpperCase() + words.slice(1))}
       {raw ? (
         <TechnicalDetails label="Service details">
           <Mono>{reason}</Mono>
@@ -554,6 +588,159 @@ function FlowRunsCard() {
   );
 }
 
+const FLOW_DELIVERY_BADGE = {
+  delivered: { label: "Delivered", tone: "ok" },
+  pending: { label: "Pending", tone: "neutral" },
+  failed: { label: "Failed", tone: "err" },
+  skipped_missing_fields: { label: "Skipped: missing fields", tone: "warn" },
+  dead_letter: { label: "Dead letter", tone: "err" },
+} as const satisfies Readonly<
+  Record<AdminFlowDeliveryStatus, { readonly label: string; readonly tone: string }>
+>;
+
+/** A delivery Shopify never took can be sent again. The others are done, waiting or unsendable. */
+const FLOW_DELIVERY_REPLAYABLE: ReadonlySet<AdminFlowDeliveryStatus> = new Set([
+  "failed",
+  "dead_letter",
+]);
+
+function ReplayDeliveryButton(props: {
+  readonly delivery: AdminFlowDelivery;
+  readonly onReplayed: () => void;
+}) {
+  const { client } = useStudio();
+  const { locked } = useLeadOnly();
+  const replay = useAction(() => client.replayFlowDelivery(props.delivery.id), {
+    success: "Delivery queued to send again",
+    onSuccess: props.onReplayed,
+  });
+  return (
+    <Button
+      size="sm"
+      variant="secondary"
+      disabled={locked || replay.disabled}
+      aria-label={`Replay ${props.delivery.trigger} delivery`}
+      data-flow-delivery-replay={props.delivery.id}
+      onClick={() => void replay.run()}
+    >
+      {replay.pending ? "Replaying…" : "Replay"}
+    </Button>
+  );
+}
+
+export function FlowDeliveryLog(props: {
+  readonly deliveries: readonly AdminFlowDelivery[];
+  readonly onReplayed: () => void;
+}) {
+  const formatTime = useStoreTime(true);
+  const { locked } = useLeadOnly();
+  if (props.deliveries.length === 0)
+    return (
+      <p className="text-sm text-ds-muted">
+        No deliveries yet. Triggers appear here after Archway sends them to Shopify Flow.
+      </p>
+    );
+  const replayable = props.deliveries.some((d) => FLOW_DELIVERY_REPLAYABLE.has(d.status));
+  return (
+    <div className="min-w-0 space-y-3">
+      {replayable && locked ? (
+        <LeadOnlyNotice>
+          Store lead permission is required to replay a delivery. Ask a store lead, or sign in as
+          the store owner.
+        </LeadOnlyNotice>
+      ) : null}
+      <div className="min-w-0 overflow-x-auto">
+        <table className={logTableClass}>
+          <thead>
+            <tr className="text-xs text-ds-muted">
+              <th scope="col" className="py-1 pr-3 font-medium">
+                Trigger
+              </th>
+              <th scope="col" className="py-1 pr-3 font-medium">
+                Status
+              </th>
+              <th scope="col" className="py-1 pr-3 font-medium">
+                Attempts
+              </th>
+              <th scope="col" className="py-1 pr-3 font-medium">
+                Last error
+              </th>
+              <th scope="col" className="py-1 pr-3 font-medium">
+                Sent
+              </th>
+              <th scope="col" className="py-1 font-medium">
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody className="tabular-nums">
+            {props.deliveries.map((delivery) => {
+              const badge = FLOW_DELIVERY_BADGE[delivery.status];
+              return (
+                <tr
+                  key={delivery.id}
+                  data-flow-delivery={delivery.id}
+                  className="border-t border-ds-line align-top"
+                >
+                  <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+                    <Mono>{delivery.trigger}</Mono>
+                  </td>
+                  <td className="py-1.5 pr-3 whitespace-nowrap">
+                    <Badge
+                      className="whitespace-nowrap"
+                      tone={badge.tone}
+                      data-flow-delivery-status={delivery.status}
+                    >
+                      {badge.label}
+                    </Badge>
+                  </td>
+                  <td className="py-1.5 pr-3">
+                    <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                      Attempts{" "}
+                    </span>
+                    {delivery.attempts}
+                  </td>
+                  <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+                    {delivery.lastError ?? "—"}
+                  </td>
+                  <td className="py-1.5 pr-3">
+                    <span aria-hidden="true" className="text-ds-muted sm:hidden">
+                      Sent{" "}
+                    </span>
+                    {formatTime(delivery.deliveredAt ?? delivery.createdAt)}
+                  </td>
+                  <td className="py-1.5">
+                    {FLOW_DELIVERY_REPLAYABLE.has(delivery.status) ? (
+                      <ReplayDeliveryButton delivery={delivery} onReplayed={props.onReplayed} />
+                    ) : null}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function FlowDeliveriesCard() {
+  const { client } = useStudio();
+  const deliveries = useResource('listFlowDeliveries:{"limit":25}', () =>
+    client.listFlowDeliveries({ limit: 25 }),
+  );
+  return (
+    <SectionCard
+      title="Flow trigger deliveries"
+      description="The latest 25 triggers Archway sent to Shopify Flow. A store lead can send a failed one again."
+    >
+      <ResourceView resource={deliveries} label="Flow trigger deliveries">
+        {(list) => <FlowDeliveryLog deliveries={list} onReplayed={deliveries.reload} />}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ecosystem connectors: Klaviyo, helpdesk routing and the loyalty points hook
 // ---------------------------------------------------------------------------------------------
@@ -603,6 +790,17 @@ const CONNECTOR_NAMES: Readonly<Record<IntegrationKind, string>> = {
   loyalty: "Loyalty points",
 };
 
+/**
+ * Targets that only exist inside Archway's own suite. With `archwayIntegrationsEnabled` off they are
+ * not offered. A target someone already set up stays, so its delivery can still be turned off.
+ */
+const ARCHWAY_ONLY_HELPDESK: HelpdeskKind = "archway_helpdesk";
+const ARCHWAY_ONLY_LOYALTY = "archway_loyalty";
+
+function useArchwayIntegrations(): boolean {
+  return useStudio().session.archwayIntegrationsEnabled;
+}
+
 /** Blank is fine: it keeps the saved credential. The server holds the final say. */
 export function credentialError(raw: string): string | null {
   if (raw === "") return null;
@@ -620,7 +818,11 @@ function useConnectorActions(kind: IntegrationKind) {
   const [credential, setCredential] = useState("");
   const save = useAction(
     (input: AdminSaveIntegrationInput) => client.saveIntegration(kind, input),
-    { success: `${name} saved`, onSuccess: () => setCredential("") },
+    {
+      success: `${name} saved`,
+      onSuccess: () => setCredential(""),
+      errorShownInline: (error) => kind === "loyalty" && loyaltySaveError(error) !== null,
+    },
   );
   const test = useAction(() => client.testIntegration(kind), {
     invalidate: false,
@@ -671,6 +873,7 @@ function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }
 
 function CredentialField(props: {
   readonly kind: IntegrationKind;
+  readonly nativeApi?: boolean;
   readonly saved: boolean;
   readonly value: string;
   readonly error: string | null;
@@ -683,7 +886,9 @@ function CredentialField(props: {
           props.kind === "gorgias"
             ? "Key"
             : props.kind === "loyalty"
-              ? "Signing key"
+              ? props.nativeApi
+                ? "Native API credential"
+                : "Signing key"
               : props.kind === "klaviyo"
                 ? "Private API key"
                 : props.kind === "zendesk"
@@ -926,6 +1131,23 @@ const HELPDESK_PICK: Readonly<Record<HelpdeskKind, readonly (keyof HelpdeskValue
   zendesk: ["triggerOn", "subdomain", "apiUserEmail"],
 };
 
+/** Routing set through the API or config that the form has no field for, kept on save. */
+function savedRouting(
+  connector: AdminIntegrationConnector | undefined,
+): Pick<ArchwayHelpdeskSettings, "triggers" | "lowRatingMax"> {
+  if (
+    connector?.kind !== "archway_helpdesk" &&
+    connector?.kind !== "gorgias" &&
+    connector?.kind !== "zendesk"
+  )
+    return {};
+  const { triggers, lowRatingMax } = connector.settings;
+  return {
+    ...(triggers === undefined ? {} : { triggers }),
+    ...(lowRatingMax === undefined ? {} : { lowRatingMax }),
+  };
+}
+
 function HelpdeskForm(props: {
   readonly kind: HelpdeskKind;
   readonly connector: AdminIntegrationConnector | undefined;
@@ -939,7 +1161,11 @@ function HelpdeskForm(props: {
   const set = (key: keyof HelpdeskValues, value: string) =>
     setValues((current) => ({ ...current, [key]: value }));
   const secret = credential.trim();
-  const picked = Object.fromEntries(HELPDESK_PICK[kind].map((key) => [key, values[key]]));
+  const kept = savedRouting(connector);
+  const picked = {
+    ...kept,
+    ...Object.fromEntries(HELPDESK_PICK[kind].map((key) => [key, values[key]])),
+  };
   const checked = validateIntegrationSettings(kind, picked);
   const errors = touched && !checked.ok ? checked.errors : {};
   const secretError = touched ? credentialError(secret) : null;
@@ -1038,8 +1264,9 @@ function HelpdeskForm(props: {
       </Field>
       {values.triggerOn === "low_rating_published" ? (
         <p className="text-sm text-ds-muted">
-          Tickets are created only after a review is published with {LOW_RATING_MAX} stars or lower.
-          Publication never waits for the ticket. Tickets never hold, delay or change the review.
+          Tickets are created only after a review is published with{" "}
+          {kept.lowRatingMax ?? LOW_RATING_MAX} stars or lower. Publication never waits for the
+          ticket. Tickets never hold, delay or change the review.
         </p>
       ) : null}
       <div
@@ -1080,6 +1307,7 @@ function HelpdeskCard({
 }) {
   const picked = initial;
   const providerId = useId();
+  const archway = useArchwayIntegrations();
   return (
     <div className="flex min-h-full flex-col gap-3">
       <h2 className="sr-only">Helpdesk routing</h2>
@@ -1106,7 +1334,10 @@ function HelpdeskCard({
                     id={providerId}
                     value={kind}
                     onValueChange={(v) => changeProvider(v as HelpdeskKind)}
-                    options={HELPDESK_KINDS.map((value) => ({
+                    options={HELPDESK_KINDS.filter(
+                      (value) =>
+                        archway || value !== ARCHWAY_ONLY_HELPDESK || connectorOf(list, value),
+                    ).map((value) => ({
                       value,
                       label:
                         HELPDESK_PROVIDER_LABELS[value] +
@@ -1124,9 +1355,34 @@ function HelpdeskCard({
   );
 }
 
+// Browser-safe mirror of parseNativeCredential in src/service/loyalty-incentives.ts.
+const NATIVE_CREDENTIAL_PREFIX = "archway-native:v1:";
+const NATIVE_CREDENTIAL_EXAMPLES = {
+  smile: { apiKey: "YOUR_API_KEY" },
+  loyaltylion: { token: "YOUR_TOKEN", secret: "YOUR_SECRET" },
+};
+
+function validNativeCredential(secret: string, example: object): boolean {
+  if (!secret.startsWith(NATIVE_CREDENTIAL_PREFIX)) return false;
+  let fields: unknown;
+  try {
+    fields = JSON.parse(secret.slice(NATIVE_CREDENTIAL_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return false;
+  return (
+    Object.keys(example).every((key) => Object.hasOwn(fields, key)) &&
+    Object.values(fields).every(
+      (value) => typeof value === "string" && /^[\x21-\x7e]{1,512}$/.test(value),
+    )
+  );
+}
+
 function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | undefined }) {
   const { connector } = props;
   const actions = useConnectorActions("loyalty");
+  const archway = useArchwayIntegrations();
   const saved = connector?.kind === "loyalty" ? connector.settings : null;
   const [enabled, setEnabled] = useState(connector?.enabled ?? true);
   const [provider, setProvider] = useState<string>(saved?.provider ?? "loyaltylion");
@@ -1136,8 +1392,26 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
   const secret = credential.trim();
   const checked = validateIntegrationSettings("loyalty", { provider, endpointUrl });
   const errors = touched && !checked.ok ? checked.errors : {};
-  const secretError = touched ? credentialError(secret) : null;
-  const needsKey = connector?.credentialSet !== true && secret === "";
+  const nativeProvider = NATIVE_API_LOYALTY_PROVIDERS.find((value) => value === provider);
+  const example =
+    nativeProvider && !endpointUrl ? NATIVE_CREDENTIAL_EXAMPLES[nativeProvider] : null;
+  const savedNativeProvider = saved?.endpointUrl === null ? saved.provider : undefined;
+  const canReuse =
+    connector?.credentialSet === true && savedNativeProvider === (example ? provider : undefined);
+  const nativeFormat = NATIVE_CREDENTIAL_PREFIX + JSON.stringify(example);
+  const saveError = loyaltySaveError(actions.save.error);
+  function validateCredential(): string | null {
+    if (!secret && canReuse) return null;
+    if (example && !validNativeCredential(secret, example)) {
+      return `With Delivery address empty, enter native API credentials in the format ${nativeFormat} or add an https:// delivery address for a signed webhook.`;
+    }
+    if (!secret) return "Paste your loyalty webhook signing secret.";
+    if (!example && secret.startsWith(NATIVE_CREDENTIAL_PREFIX)) {
+      return "Use a signing key for a signed webhook. Native API credentials require an empty Delivery address.";
+    }
+    return credentialError(secret);
+  }
+  const secretError = touched ? validateCredential() : null;
   return (
     <form
       className="flex min-w-0 flex-1 flex-col gap-3"
@@ -1145,8 +1419,7 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
-        if (needsKey) return;
-        if (!checked.ok || credentialError(secret) !== null) return;
+        if (!checked.ok || validateCredential() !== null) return;
         void actions.save.run(saveInput(enabled, checked.settings, secret));
       }}
     >
@@ -1157,7 +1430,9 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
             id={id}
             value={provider}
             onValueChange={setProvider}
-            options={LOYALTY_PROVIDERS.map((value) => ({
+            options={LOYALTY_PROVIDERS.filter(
+              (value) => archway || value !== ARCHWAY_ONLY_LOYALTY || value === saved?.provider,
+            ).map((value) => ({
               value,
               label: LOYALTY_PROVIDER_LABELS[value],
             }))}
@@ -1166,7 +1441,11 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       </Field>
       <Field
         label="Delivery address"
-        hint="Point awards are sent here as signed HTTPS requests."
+        hint={
+          nativeProvider
+            ? `Signed webhook delivery requires an https:// address and a signing key. Leave this address empty to use the native ${LOYALTY_PROVIDER_LABELS[nativeProvider]} API.`
+            : "Signed webhook delivery requires an https:// address and a signing key."
+        }
         error={errors.endpointUrl ?? null}
       >
         {(id) => (
@@ -1183,16 +1462,24 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
         )}
       </Field>
       <SectionCard title="For developers">
+        {example ? (
+          <p className="text-sm text-ds-muted [overflow-wrap:anywhere]">
+            Replace the placeholders with your provider credentials. <Mono>{nativeFormat}</Mono>
+          </p>
+        ) : null}
         <CredentialField
           kind="loyalty"
-          saved={connector?.credentialSet === true}
+          nativeApi={example !== null}
+          saved={canReuse}
           value={credential}
-          error={
-            secretError ??
-            (touched && needsKey ? "Paste your loyalty webhook signing secret." : null)
-          }
+          error={secretError}
           onChange={setCredential}
         />
+        {saveError ? (
+          <p role="alert" className="text-sm text-ds-danger">
+            {saveError}
+          </p>
+        ) : null}
       </SectionCard>
       <p className="text-[13px] leading-[18px] text-ds-muted">
         Choose Loyalty points under Requests, then Thank-you codes, to offer points.
@@ -1270,8 +1557,23 @@ export function IntegrationDeliveryLog(props: {
   readonly deliveries: readonly AdminIntegrationDelivery[];
 }) {
   const formatTime = useStoreTime(true);
-  const { session } = useStudio();
-  const base = (session.basePath ?? "").replace(/\/+$/, "");
+  const { session, navigate } = useStudio();
+  const onLinkClick = useLinkHandler(navigate);
+  const basePath = (session.basePath ?? "").replace(/\/+$/, "");
+  const search = globalThis.location?.search ?? "";
+  /** One link to a review or question. A plain click navigates in the page. */
+  const itemLink = (kind: "review" | "question", id: string, label: string) => (
+    <a
+      className="underline"
+      href={studioItemHref({ kind, id }, { basePath, search })}
+      onClick={onLinkClick("reviews", {
+        tab: kind === "review" ? "published" : "qa",
+        target: kind === "review" ? { kind, id, query: "" } : { kind, id },
+      })}
+    >
+      {label}
+    </a>
+  );
   if (props.deliveries.length === 0)
     return (
       <p className="text-sm text-ds-muted">
@@ -1287,7 +1589,7 @@ export function IntegrationDeliveryLog(props: {
               <th scope="col" className="py-1 pr-3 font-medium" key={label}>
                 {label}
               </th>
-            ))}{" "}
+            ))}
           </tr>
         </thead>
         <tbody className="tabular-nums">
@@ -1306,23 +1608,13 @@ export function IntegrationDeliveryLog(props: {
                   {delivery.reviewId ? (
                     <>
                       {" · "}
-                      <a
-                        className="underline"
-                        href={`${base}/reviews?tab=published&review=${encodeURIComponent(delivery.reviewId)}`}
-                      >
-                        Open review
-                      </a>
+                      {itemLink("review", delivery.reviewId, "Open review")}
                     </>
                   ) : null}
                   {delivery.questionId ? (
                     <>
                       {" · "}
-                      <a
-                        className="underline"
-                        href={`${base}/reviews?tab=qa&question=${encodeURIComponent(delivery.questionId)}`}
-                      >
-                        Open question
-                      </a>
+                      {itemLink("question", delivery.questionId, "Open question")}
                     </>
                   ) : null}
                 </span>
@@ -1382,6 +1674,7 @@ function IntegrationDeliveriesCard({
 }) {
   const filterId = useId();
   const statusId = useId();
+  const archway = useArchwayIntegrations();
 
   const [limit, setLimit] = useState(DELIVERY_PAGE_SIZE);
   return (
@@ -1403,7 +1696,9 @@ function IntegrationDeliveriesCard({
               }}
               options={[
                 { value: "all", label: "All providers" },
-                ...INTEGRATION_KINDS.map((value) => ({ value, label: CONNECTOR_NAMES[value] })),
+                ...INTEGRATION_KINDS.filter(
+                  (value) => archway || value !== ARCHWAY_ONLY_HELPDESK || value === kind,
+                ).map((value) => ({ value, label: CONNECTOR_NAMES[value] })),
               ]}
             />
           </div>
@@ -1538,6 +1833,7 @@ function McpCard() {
 
 export function IntegrationsPanel() {
   const connectors = useConnectors();
+  const archway = useArchwayIntegrations();
   const leave = useLeaveDraft();
   const [tab, setTab] = useState("apps");
   const [status, setStatus] = useState<DeliveryFilter>("all");
@@ -1622,9 +1918,14 @@ export function IntegrationsPanel() {
           {(list) => (
             <DataTable
               label="Apps"
-              rows={
+              rows={(
                 ["klaviyo", "gorgias", "zendesk", "archway_helpdesk", "loyalty", "flow"] as const
-              }
+              ).filter(
+                (kind) =>
+                  archway ||
+                  kind !== ARCHWAY_ONLY_HELPDESK ||
+                  connectorOf(list, ARCHWAY_ONLY_HELPDESK),
+              )}
               rowId={(kind) => kind}
               {...(picked ? { currentId: picked } : {})}
               columns={[
@@ -1741,6 +2042,7 @@ export function IntegrationsPanel() {
       <div hidden={tab !== "flow"} className="min-w-0 space-y-4">
         <FlowCard />
         <FlowRunsCard />
+        <FlowDeliveriesCard />
         <SectionCard title="For developers">
           <p className="text-sm">A duplicate run returns the prior result.</p>
         </SectionCard>

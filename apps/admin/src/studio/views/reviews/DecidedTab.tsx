@@ -13,6 +13,7 @@ import {
   type AdminDecidedReviewPage,
   type AdminDecidedState,
   ReviewsAdminApiError,
+  type ReviewsAdminClient,
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
 import {
@@ -39,6 +40,9 @@ import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
+/** Mirrors DECIDED_REVIEW_LIMITS.maxSearchChars and maxLimit. */
+const DECIDED_MAX_SEARCH_CHARS = 120;
+const DECIDED_MAX_LIMIT = 100;
 
 import {
   isReplyScope,
@@ -221,6 +225,34 @@ const fromReview = (item: DecidedItem, review: StillDecided): DecidedItem => ({
   unconfirmedEmail: review.unconfirmedEmail,
 });
 
+/** The longest start of `text` a decided-list search takes, cut between characters. */
+function searchPrefix(text: string): string {
+  let prefix = "";
+  for (const char of text.trim()) {
+    if (prefix.length + char.length > DECIDED_MAX_SEARCH_CHARS) break;
+    prefix += char;
+  }
+  return prefix.trim();
+}
+
+/**
+ * A linked review that is not on the first page. Its detail proves it is still decided; a
+ * search on its own words then finds its list row, which carries the buyer and product facts
+ * the detail lacks. Null when it is not decided or the row cannot be found.
+ */
+async function findLinkedReview(
+  client: ReviewsAdminClient,
+  reviewId: string,
+): Promise<DecidedItem | null> {
+  const review = await client.getDecidedReview(reviewId);
+  if (!sameId(review.id, reviewId) || !isStillDecided(review)) return null;
+  const search = searchPrefix(review.revision.body) || searchPrefix(review.revision.title ?? "");
+  if (search === "") return null;
+  const page = await client.listDecidedReviews({ search, limit: DECIDED_MAX_LIMIT });
+  const row = page.items.find((item) => sameId(item.id, reviewId));
+  return row ? fromReview(row, review) : null;
+}
+
 /** Store-wide numbers above the feed. Each shows "-" until its source loads. */
 function ReviewsSummary(props: {
   readonly matching: number | null;
@@ -389,6 +421,8 @@ function StoreDecidedTab({
   const listPage = resource.status === "ready" ? resource.data : null;
   const [missing, setMissing] = useState(false);
   const pendingOpen = useRef<string | null>(null);
+  const linkTarget = useRef(target);
+  linkTarget.current = target;
   useEffect(() => {
     setMissing(false);
     if (!target) return;
@@ -414,8 +448,21 @@ function StoreDecidedTab({
       return;
     const item = listPage.items.find((row) => sameId(row.id, target.id));
     pendingOpen.current = null;
-    setMissing(!item);
-    if (item) open(item);
+    if (item) {
+      open(item);
+      return;
+    }
+    const linked = target;
+    findLinkedReview(client, linked.id).then(
+      (found) => {
+        if (linkTarget.current !== linked) return;
+        if (found) open(found);
+        else setMissing(true);
+      },
+      () => {
+        if (linkTarget.current === linked) setMissing(true);
+      },
+    );
   }, [listPage, target, filters.search]);
   useEffect(() => {
     if (searchDraft === filters.search) return;

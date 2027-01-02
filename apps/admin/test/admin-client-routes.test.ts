@@ -136,6 +136,240 @@ it.each(["stalled", "rejected"])(
   2000,
 );
 
+function csvHarness(status: number, text: string, contentType = "text/csv") {
+  const calls: { url: string; method: string; accept: string | undefined }[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "GET",
+      accept: (init?.headers as Record<string, string> | undefined)?.accept,
+    });
+    return new Response(text, { status, headers: { "content-type": contentType } });
+  };
+  return { calls, client: createReviewsAdminClient({ baseUrl: BASE, fetchImpl }) };
+}
+
+const exportParams = (url: string) =>
+  [...new URL(url).searchParams].filter(([key]) => key !== "export");
+
+describe("exportReviewsCsv", () => {
+  const CSV = 'review_id,rating,body\r\nr1,5,"Great, really"\r\n';
+  it("asks for text/csv with the JSON export's filters and returns the text untouched", async () => {
+    const { calls, client } = csvHarness(200, CSV);
+    await expect(
+      client.exportReviewsCsv({ state: "published", rating: 5, productId: "p/1", search: "mug" }),
+    ).resolves.toBe(CSV);
+    expect(calls).toEqual([
+      {
+        method: "GET",
+        url: `${BASE}/v1/admin/reviews?export=csv&state=published&productId=p%2F1&rating=5&search=mug`,
+        accept: "text/csv",
+      },
+    ]);
+  });
+
+  it("sends the same filters as the JSON export, after export=csv", async () => {
+    const filters = { state: "rejected", from: "2026-01-01", buyer: "verified" } as const;
+    const csv = csvHarness(200, CSV);
+    await csv.client.exportReviewsCsv(filters);
+    const json = harness(200, []);
+    await json.client.exportReviewRows(filters);
+    expect(exportParams(csv.calls[0]!.url)).toEqual(exportParams(json.calls[0]!.url));
+    expect(new URL(csv.calls[0]!.url).searchParams.get("export")).toBe("csv");
+  });
+
+  it("maps a failed export to the API error, including the nested code", async () => {
+    const error = await csvHarness(
+      403,
+      JSON.stringify({ error: "actor_not_allowed" }),
+      "application/json",
+    )
+      .client.exportReviewsCsv()
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ReviewsAdminApiError);
+    expect(error).toMatchObject({ status: 403, code: "actor_not_allowed" });
+  });
+
+  it("rejects an empty success and returns a file past 16 MiB whole", async () => {
+    await expect(csvHarness(200, "").client.exportReviewsCsv()).rejects.toMatchObject({
+      status: 200,
+      code: "invalid_response",
+    });
+    const large = CSV + "r2,4,ok\r\n".repeat(Math.ceil((17 * 1024 * 1024) / 9));
+    const huge = createReviewsAdminClient({
+      baseUrl: BASE,
+      fetchImpl: async () => new Response(large, { headers: { "content-type": "text/csv" } }),
+    });
+    await expect(huge.exportReviewsCsv()).resolves.toBe(large);
+  });
+
+  it("sends the same auth headers as the JSON calls", async () => {
+    let seen: Record<string, string> = {};
+    const client = createReviewsAdminClient({
+      baseUrl: BASE,
+      getHeaders: () => ({ authorization: "Bearer test-token" }),
+      fetchImpl: async (_input, init) => {
+        seen = init?.headers as Record<string, string>;
+        return new Response(CSV);
+      },
+    });
+    await client.exportReviewsCsv();
+    expect(seen).toMatchObject({ authorization: "Bearer test-token", accept: "text/csv" });
+  });
+});
+
+describe("GDPR data request exports", () => {
+  const summary = {
+    id: "9b1f6f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+    tenantId: "t1",
+    shopifyDataRequestId: "9100200",
+    reviewCount: 3,
+    questionCount: 1,
+    samplingCount: 0,
+    createdAt: "2026-12-30T10:00:00.000Z",
+    expiresAt: "2027-01-29T10:00:00.000Z",
+  };
+
+  it("lists a page with its cursor and sends limit and cursor", async () => {
+    const { calls, client } = harness(200, { exports: [summary], nextCursor: "c2" });
+    const page = await client.listDataRequestExports({ limit: 20, cursor: "c1" });
+    expect(calls[0]).toMatchObject({
+      method: "GET",
+      url: `${BASE}/v1/admin/privacy/data-requests?limit=20&cursor=c1`,
+    });
+    expect(page.nextCursor).toBe("c2");
+    expect(page.exports).toEqual([
+      {
+        id: summary.id,
+        shopifyDataRequestId: "9100200",
+        reviewCount: 3,
+        questionCount: 1,
+        samplingCount: 0,
+        createdAt: new Date(summary.createdAt),
+        expiresAt: new Date(summary.expiresAt),
+      },
+    ]);
+  });
+
+  it("reads an API that does not page as a single last page", async () => {
+    const { calls, client } = harness(200, { exports: [summary] });
+    const page = await client.listDataRequestExports();
+    expect(calls[0]?.url).toBe(`${BASE}/v1/admin/privacy/data-requests`);
+    expect(page).toMatchObject({ nextCursor: null });
+    expect(page.exports).toHaveLength(1);
+    await expect(
+      harness(200, { exports: [{ ...summary, reviewCount: -1 }] }).client.listDataRequestExports(),
+    ).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("returns one export's JSON text exactly as the API sent it", async () => {
+    const payload = '{"customer":{"email":"b@example.com"},"createdAt":"2026-12-30T10:00:00Z"}';
+    const { calls, client } = csvHarness(200, payload, "application/json");
+    await expect(client.getDataRequestExport("a/b")).resolves.toBe(payload);
+    expect(calls[0]).toEqual({
+      method: "GET",
+      url: `${BASE}/v1/admin/privacy/data-requests/a%2Fb`,
+      accept: "application/json",
+    });
+    await expect(
+      csvHarness(200, "not json", "application/json").client.getDataRequestExport("x"),
+    ).rejects.toMatchObject({ code: "invalid_response" });
+    await expect(
+      csvHarness(
+        403,
+        '{"error":"actor_not_allowed"}',
+        "application/json",
+      ).client.getDataRequestExport("x"),
+    ).rejects.toMatchObject({ status: 403, code: "actor_not_allowed" });
+  });
+});
+
+describe("runOrderBackfill", () => {
+  const result = { ordersScanned: 250, ordersStored: 240, requestsScheduled: 0, nextCursor: "n" };
+
+  it("sends lookbackDays only for schedule_requests, and the cursor when continuing", async () => {
+    const { calls, client } = harness(200, result);
+    await client.runOrderBackfill({ mode: "evidence_only", lookbackDays: 30 });
+    await client.runOrderBackfill({ mode: "schedule_requests", lookbackDays: 30, cursor: "n" });
+    expect(calls).toEqual([
+      { method: "POST", url: `${BASE}/v1/admin/orders/backfill`, body: { mode: "evidence_only" } },
+      {
+        method: "POST",
+        url: `${BASE}/v1/admin/orders/backfill`,
+        body: { mode: "schedule_requests", lookbackDays: 30, cursor: "n" },
+      },
+    ]);
+  });
+
+  it("accepts windowTruncated and a finished window", async () => {
+    await expect(
+      harness(200, { ...result, nextCursor: null, windowTruncated: true }).client.runOrderBackfill({
+        mode: "evidence_only",
+      }),
+    ).resolves.toEqual({ ...result, nextCursor: null, windowTruncated: true });
+    await expect(
+      harness(200, { ...result, ordersStored: "many" }).client.runOrderBackfill({
+        mode: "evidence_only",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_response" });
+  });
+});
+
+describe("saveSmsCredentials", () => {
+  it("puts the Twilio account and sender numbers", async () => {
+    const input = {
+      provider: "twilio",
+      accountSid: `AC${"1".repeat(32)}`,
+      authToken: null,
+      senderNumbers: ["+15555550100"],
+    } as const;
+    const { calls, client } = harness(200, { provider: "twilio", configured: true });
+    await expect(client.saveSmsCredentials(input)).resolves.toEqual({
+      provider: "twilio",
+      configured: true,
+    });
+    expect(calls[0]).toEqual({
+      method: "PUT",
+      url: `${BASE}/v1/admin/sms/credentials`,
+      body: input,
+    });
+    await expect(harness(204, null).client.saveSmsCredentials(input)).resolves.toBeNull();
+  });
+});
+
+describe("sendManualReviewRequest", () => {
+  const input = { to: "buyer@example.com", productId: "p-1" };
+
+  it("sends only the fields given", async () => {
+    const { calls, client } = harness(200, { requestId: "req-1", status: "queued", queued: true });
+    await client.sendManualReviewRequest(input);
+    expect(calls[0]!.body).toEqual(input);
+  });
+
+  it.each([
+    ["no request id", { status: "queued", queued: true }],
+    ["a blank status", { requestId: "req-1", status: "", queued: true }],
+    ["a non-boolean queued", { requestId: "req-1", status: "queued", queued: "yes" }],
+  ])("rejects a response with %s", async (_name, body) => {
+    expect(await failure((c) => c.sendManualReviewRequest(input), 200, body)).toMatchObject(
+      invalid,
+    );
+  });
+
+  it("returns a refusal the API reports as a normal answer", async () => {
+    const refusal = { requestId: "req-2", status: "suppressed", queued: false };
+    await expect(harness(200, refusal).client.sendManualReviewRequest(input)).resolves.toEqual(
+      refusal,
+    );
+  });
+
+  it("maps API errors to ReviewsAdminApiError", async () => {
+    expect(
+      await failure((c) => c.sendManualReviewRequest(input), 400, { error: "invalid_command" }),
+    ).toMatchObject({ status: 400, code: "invalid_command" });
+  });
+});
+
 async function failure(
   run: (c: ReviewsAdminClient) => Promise<unknown>,
   status: number,
@@ -751,6 +985,13 @@ const rows: readonly Row[] = [
     respond: { removed: true },
   },
   {
+    name: "deleteGroup",
+    run: (c) => c.deleteGroup(ID),
+    method: "DELETE",
+    path: `/v1/admin/product-groups/${ID_SEG}`,
+    respond: { deleted: true, productIds: ["p1"] },
+  },
+  {
     name: "createProductGroupShare",
     run: (c) => c.createProductGroupShare(ID, { targetTenantId: "tt", targetProductId: "tp" }),
     method: "POST",
@@ -1026,6 +1267,29 @@ const rows: readonly Row[] = [
       idempotency_key: "idem-1",
     },
     respond: APPLY_RECEIPT(true),
+  },
+  {
+    name: "applyConfigV1 (confirmed removals)",
+    run: (c) =>
+      c.applyConfigV1({
+        config: { schema: "d" },
+        dryRun: false,
+        prune: true,
+        authorizeDestructive: true,
+      }),
+    method: "POST",
+    path: "/v1/config/apply",
+    body: { config: { schema: "d" }, dry_run: false, prune: true, authorize_destructive: true },
+    respond: APPLY_RECEIPT(true),
+  },
+  {
+    name: "sendManualReviewRequest",
+    run: (c) =>
+      c.sendManualReviewRequest({ to: "buyer@example.com", productId: "p-1", orderId: "1001" }),
+    method: "POST",
+    path: "/v1/admin/requests/manual",
+    body: { to: "buyer@example.com", productId: "p-1", orderId: "1001" },
+    respond: { requestId: "req-1", status: "queued", queued: true },
   },
   {
     name: "applyConfigV1 (config only)",
@@ -1528,6 +1792,7 @@ const EVERY_JSON_CALL = {
   listWebhookDeliveries: (c) => c.listWebhookDeliveries(),
   addProductGroupMember: (c) => c.addProductGroupMember("g", { members: [] }),
   removeProductGroupMember: (c) => c.removeProductGroupMember("g", "p"),
+  deleteGroup: (c) => c.deleteGroup("g"),
   createProductGroupShare: (c) =>
     c.createProductGroupShare("g", { targetTenantId: "t", targetProductId: "p" }),
   revokeProductGroupShare: (c) => c.revokeProductGroupShare("g", "s"),
@@ -1616,6 +1881,8 @@ const EVERY_JSON_CALL = {
   testIntegration: (c) => c.testIntegration("klaviyo"),
   listIntegrationDeliveries: (c) => c.listIntegrationDeliveries(),
   listFlowActionRuns: (c) => c.listFlowActionRuns(),
+  listFlowDeliveries: (c) => c.listFlowDeliveries(),
+  replayFlowDelivery: (c) => c.replayFlowDelivery("fd-1"),
   getBillingSubscription: (c) => c.getBillingSubscription(),
   createBillingSubscription: (c) =>
     c.createBillingSubscription({
@@ -1627,6 +1894,7 @@ const EVERY_JSON_CALL = {
   getRequestHealth: (c) => c.getRequestHealth(),
   previewRequestEmail: (c) => c.previewRequestEmail({}),
   sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "a@b.test" }),
+  sendManualReviewRequest: (c) => c.sendManualReviewRequest({ to: "a@b.test", productId: "p-1" }),
   getStoreQrCode: (c) => c.getStoreQrCode(),
   getProductQrCode: (c) => c.getProductQrCode("p"),
   listExperiments: (c) => c.listExperiments(),
@@ -1648,8 +1916,24 @@ const EVERY_JSON_CALL = {
   exportProfile: (c) => c.exportProfile(),
   planProfile: (c) => c.planProfile({}),
   applyProfile: (c) => c.applyProfile({ profile: {}, expectedVersion: 1, planHash: "h" }),
+  listDataRequestExports: (c) => c.listDataRequestExports(),
+  runOrderBackfill: (c) => c.runOrderBackfill({ mode: "evidence_only" }),
+  reconnectHost: (c) => c.reconnectHost(),
+  activateCutover: (c) => c.activateCutover({ confirmIncumbentDisabled: true }),
+  listRemoderation: (c) => c.listRemoderation(),
+  resolveRemoderation: (c) => c.resolveRemoderation("rm-1", "keep_existing"),
+  bulkResolveRemoderation: (c) => c.bulkResolveRemoderation(["rm-1"], "hold_offline"),
 } satisfies Record<
-  Exclude<keyof ReviewsAdminClient, "getModerationMediaPreviewUrl" | "fetchModerationMediaPreview">,
+  Exclude<
+    keyof ReviewsAdminClient,
+    | "getModerationMediaPreviewUrl"
+    | "fetchModerationMediaPreview"
+    | "exportReviewsCsv"
+    // A data request export is any JSON object, `{}` included, saved as the API sent it.
+    | "getDataRequestExport"
+    // The SMS credentials route answers with the stored settings or an empty 204.
+    | "saveSmsCredentials"
+  >,
   (c: ReviewsAdminClient) => Promise<unknown>
 >;
 const JSON_CALLS = Object.entries(EVERY_JSON_CALL);
@@ -1787,6 +2071,17 @@ describe("admin client errors", () => {
       code: "plan_upgrade_required",
       detail: { need: "scale" },
     });
+  });
+
+  it("reads a destructive apply the API refuses as code DESTRUCTIVE_NOT_AUTHORIZED", async () => {
+    const { calls, client } = harness(403, {
+      error: { code: "DESTRUCTIVE_NOT_AUTHORIZED", message: "confirm removals" },
+    });
+    const error = await client
+      .applyConfigV1({ config: {}, dryRun: false, prune: true })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 403, code: "DESTRUCTIVE_NOT_AUTHORIZED" });
+    expect(calls[0]!.body).not.toHaveProperty("authorize_destructive");
   });
 
   it("reads the nested config v1 error shape", async () => {

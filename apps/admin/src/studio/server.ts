@@ -24,8 +24,20 @@ import {
   ADMIN_READY_PATH,
 } from "./build-contract.ts";
 import { extractOidcDisplayName, readJwtDisplayClaims } from "./jwt-claims.ts";
+import {
+  clearSessionCookie,
+  hasValidSession,
+  issueSessionCookie,
+  type LocalAuthConfig,
+  localAdminHeaders,
+  MAX_LOCAL_LOGIN_BYTES,
+  readLocalAuthEnv,
+  revokeSessions,
+  verifyAdminPassword,
+} from "./local-auth.ts";
 import { LEGACY_ROUTE_ALIASES, STUDIO_ROUTES } from "./routes.ts";
 import {
+  browserReachableUrl,
   CONNECTED_STORE_NAME,
   DEFAULT_OIDC_SCOPES,
   DEFAULT_OPERATOR_NAME,
@@ -33,6 +45,7 @@ import {
   isShopifyHostParam,
   isShopifyShopDomain,
   isTimeZone,
+  loopbackUrl,
   parseBasePath,
   parseOidcConfig,
   parseOriginList,
@@ -41,11 +54,16 @@ import {
   parseStudioSession,
   SAMPLE_STORE,
   safeHttpsUrl,
+  type StudioAuthMode,
   type StudioOidcConfig,
   type StudioSession,
 } from "./session.ts";
 
 export type StudioEnv = Readonly<Record<string, string | undefined>>;
+
+const SAMPLE_PUBLIC_API_URL = "https://reviews.fieldworkgoods.example.com";
+/** Where `pnpm demo:playground` serves (`examples/playground/serve.mjs`). */
+const LOCAL_PLAYGROUND_URL = "http://localhost:4430/";
 
 export interface ReviewsStudioHandlerOptions {
   readonly env?: StudioEnv;
@@ -66,7 +84,19 @@ const UPSTREAM_TIMEOUT_MS = 15_000;
  */
 const REPLY_TIMEOUT_MS = 100_000;
 const REPLY_PATH = /^\/v1\/admin\/reviews\/[^/]+\/replies\/?$/;
+/** Imports, the experiment rollup, order backfill, reconnect, cutover and bulk re-moderation each run long. */
+const LONG_UPSTREAM_TIMEOUT_MS = 90_000;
+const LONG_UPSTREAM_PATH =
+  /^\/v1\/admin\/(?:qa\/)?imports(?:\/|$)|^\/v1\/admin\/(?:experiments\/rollup|orders\/backfill|setup\/reconnect|setup\/activate-cutover|remoderation\/bulk-resolve)$/;
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** One buyer's GDPR data request export carries all their reviews, answers and sampling records. */
+export const MAX_DATA_REQUEST_EXPORT_BYTES = 16 * 1024 * 1024;
+const DATA_REQUEST_EXPORT_PATH = /^\/v1\/admin\/privacy\/data-requests\/[^/]+$/;
+const REVIEWS_PATH = "/v1/admin/reviews";
+const CSV_EXPORT_FILENAME = "reviews-export.csv";
+/** Sign-in checks that the API accepts Studio's admin signature with this read. */
+const LOCAL_LOGIN_PROBE_PATH = "/v1/admin/setup";
+const LOCAL_LOGIN_PROBE_TIMEOUT_MS = 5_000;
 /** 200 pending reviews at the maximum body length in 3-byte UTF-8 plus metadata stays under this. */
 export const MAX_MODERATION_QUEUE_BYTES = 8 * 1024 * 1024;
 const MODERATION_QUEUE_PATH = "/v1/admin/moderation/queue";
@@ -84,6 +114,8 @@ const TOKEN_EXCHANGE_TIMEOUT_MS = 5_000;
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 const MAX_TOKEN_REQUEST_BYTES = 16 * 1024;
 const AUTH_CALLBACK_PATH = "/auth/callback";
+const LOCAL_LOGIN_PATH = "/api/auth/local/login";
+const LOCAL_LOGOUT_PATH = "/api/auth/local/logout";
 const PKCE_VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 const AUTH_CODE = /^[\x21-\x7e]{1,2048}$/;
 /** Mirrors MAX_VIDEO_BYTES in src/domain/media-upload.ts (a test asserts equality). */
@@ -106,6 +138,7 @@ const IMPORT_PATHS = new Set([
   "/v1/admin/imports/preview",
   "/v1/admin/imports",
   "/v1/admin/imports/pictures",
+  "/v1/admin/imports/opt-outs",
 ]);
 const FORWARDED_REQUEST_HEADERS = [
   "authorization",
@@ -151,6 +184,10 @@ const SECURITY_HEADERS = {
   vary: "Authorization",
 } as const;
 
+/** A rounded teal square, so browsers that ask for /favicon.ico get an icon and log no 404. */
+const FAVICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0f766e"/><rect x="9" y="9" width="14" height="14" rx="4" fill="#ffffff"/></svg>';
+
 const SPA_PATHS = new Set([
   ...Object.values(STUDIO_ROUTES).map((route) => route.path),
   ...Object.keys(LEGACY_ROUTE_ALIASES).map((alias) => `/${alias}`),
@@ -176,6 +213,8 @@ const COMPRESSIBLE_EXTS = new Set([".js", ".css", ".svg", ".json", ".map"]);
 const MAX_RATE_BUCKETS = 16_384;
 const RATE_WINDOW_MS = 60_000;
 const SHUTDOWN_DRAIN_MS = 20_000;
+/** The socket peer of each request the Node server accepted. */
+const REQUEST_REMOTE_ADDR = new WeakMap<Request, string>();
 
 interface RateWindow {
   windowStart: number;
@@ -260,8 +299,16 @@ function upstreamBase(env: StudioEnv): URL | null {
   const raw = env.REVIEWS_API_URL;
   if (!raw) return null;
   const url = URL.parse(raw);
-  const local = url?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
-  if (!url || (url.protocol !== "https:" && !local) || url.username || url.password || url.search)
+  const allowHttp =
+    url?.protocol === "http:" &&
+    (["localhost", "127.0.0.1"].includes(url.hostname) || flag(env, "STUDIO_ALLOW_HTTP_API"));
+  if (
+    !url ||
+    (url.protocol !== "https:" && !allowHttp) ||
+    url.username ||
+    url.password ||
+    url.search
+  )
     return null;
   return url;
 }
@@ -279,13 +326,27 @@ interface OidcServerConfig extends StudioOidcConfig {
   readonly tokenEndpoint: URL;
 }
 
-/** Console OIDC settings, or null when unset or malformed. A token endpoint must share the issuer's origin. */
+/** The local admin sign-in settings, when they are complete and Studio talks to a live API. */
+function localAuthFor(env: StudioEnv): LocalAuthConfig | null {
+  const local = readLocalAuthEnv(env);
+  return local.kind === "on" && upstreamBase(env) ? local.config : null;
+}
+
+/**
+ * OIDC settings, or null when unset, malformed, or when the local admin sign-in is configured,
+ * which wins. A token endpoint must share the issuer's origin. `STUDIO_OIDC_STANDARD=true` asks a
+ * standard provider for `openid profile` when no scopes are set.
+ */
 export function oidcServerConfig(env: StudioEnv): OidcServerConfig | null {
+  if (readLocalAuthEnv(env).kind === "on") return null;
   const config = parseOidcConfig({
     issuer: env.CONSOLE_OIDC_ISSUER,
     clientId: env.CONSOLE_OIDC_CLIENT_ID,
     audience: env.CONSOLE_OIDC_AUDIENCE,
-    scopes: env.CONSOLE_OIDC_SCOPES ?? DEFAULT_OIDC_SCOPES,
+    scopes:
+      env.STUDIO_OIDC_SCOPES ??
+      env.CONSOLE_OIDC_SCOPES ??
+      (flag(env, "STUDIO_OIDC_STANDARD") ? "openid profile" : DEFAULT_OIDC_SCOPES),
     authorizeEndpoint: env.CONSOLE_OIDC_AUTHORIZE_ENDPOINT,
     resource: env.CONSOLE_OIDC_RESOURCE,
   });
@@ -316,8 +377,24 @@ function frameModeFor(url: URL, env: StudioEnv): FrameMode {
   return { kind: "standalone" };
 }
 
-/** Builds the non-secret session for this request. Server credentials never enter it. */
-export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): StudioSession {
+/**
+ * A self-hosted API's own origin, for an extension list the deployment leaves unset. Archway's
+ * canonical origin stays the default otherwise.
+ */
+function allowedOrigins(raw: string | undefined, publicApiOrigin: string | null) {
+  return !raw?.trim() && publicApiOrigin ? [publicApiOrigin] : parseOriginList(raw);
+}
+
+/**
+ * Builds the non-secret session for this request. Server credentials never enter it. `signedIn`
+ * says whether the request carried a valid local admin session cookie.
+ */
+export function buildStudioSession(
+  url: URL,
+  env: StudioEnv,
+  basePath = "",
+  signedIn = false,
+): StudioSession {
   const frame = frameModeFor(url, env);
   const live = upstreamBase(env) !== null;
   const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : null;
@@ -331,6 +408,16 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
         ) ?? { name: frame.shop, domain: frame.shop, timezone })
       : { name: CONNECTED_STORE_NAME, domain: "", timezone };
   const oidc = live && frame.kind !== "shopify" ? oidcServerConfig(env) : null;
+  const authMode: StudioAuthMode =
+    frame.kind === "shopify" ? "none" : localAuthFor(env) ? "local" : oidc ? "console" : "none";
+  const publicApiUrl = safeHttpsUrl(env.REVIEWS_PUBLIC_API_URL);
+  const publicApiOrigin = publicApiUrl ? new URL(publicApiUrl).origin : null;
+  // Compose points REVIEWS_API_URL at the private `http://api:3000`, which no shopper can reach, so
+  // only a loopback REVIEWS_API_URL stands in for an unset or unreachable REVIEWS_PUBLIC_API_URL.
+  const widgetApiUrl =
+    browserReachableUrl(env.REVIEWS_PUBLIC_API_URL) ??
+    loopbackUrl(env.REVIEWS_API_URL) ??
+    (live ? null : SAMPLE_PUBLIC_API_URL);
   const operatorName = env.REVIEWS_OPERATOR_NAME?.trim() || DEFAULT_OPERATOR_NAME;
   return parseStudioSession({
     storeName: store.name,
@@ -347,9 +434,11 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
     basePath: parseBasePath(basePath),
     operator: { name: operatorName, initials: initialsOf(operatorName) },
     publicKey: env.REVIEWS_PUBLIC_KEY ?? (live ? null : "pk_sample_fieldwork"),
-    publicApiUrl:
-      safeHttpsUrl(env.REVIEWS_PUBLIC_API_URL) ??
-      (live ? null : "https://reviews.fieldworkgoods.example.com"),
+    publicApiUrl: publicApiUrl ?? (live ? null : SAMPLE_PUBLIC_API_URL),
+    widgetApiUrl,
+    playgroundUrl:
+      browserReachableUrl(env.STUDIO_PLAYGROUND_URL) ??
+      (widgetApiUrl && loopbackUrl(widgetApiUrl) ? LOCAL_PLAYGROUND_URL : null),
     oidc: oidc
       ? {
           issuer: oidc.issuer,
@@ -360,8 +449,17 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
           ...(oidc.resource ? { resource: oidc.resource } : {}),
         }
       : null,
-    checkoutAllowedOrigins: parseOriginList(env.REVIEWS_CHECKOUT_ALLOWED_ORIGINS),
-    customerAccountAllowedOrigins: parseOriginList(env.STUDIO_CUSTOMER_ACCOUNT_API_ALLOWED_ORIGINS),
+    checkoutAllowedOrigins: allowedOrigins(env.REVIEWS_CHECKOUT_ALLOWED_ORIGINS, publicApiOrigin),
+    customerAccountAllowedOrigins: allowedOrigins(
+      env.STUDIO_CUSTOMER_ACCOUNT_API_ALLOWED_ORIGINS,
+      publicApiOrigin,
+    ),
+    authMode,
+    signedIn: authMode === "local" && signedIn,
+    billingEnabled: env.STUDIO_BILLING_ENABLED !== "false" && env.BILLING_MODE !== "disabled",
+    brandName: env.STUDIO_BRAND_NAME,
+    supportUrl: env.STUDIO_SUPPORT_URL,
+    archwayIntegrationsEnabled: flag(env, "STUDIO_ENABLE_ARCHWAY_INTEGRATIONS"),
   });
 }
 
@@ -415,7 +513,7 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
   const head = [
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    "<title>Archway Reviews</title>",
+    `<title>${escapeHtml(session.brandName)}</title>`,
     `<script>${themePrePaintScript}</script>`,
     `<script>${sidebarPrePaintScript}</script>`,
     ...(session.shopifyEmbedded && session.shopifyApiKey
@@ -563,11 +661,16 @@ function allowedUpstreamPath(path: string): boolean {
 }
 
 function sameOrigin(request: Request): boolean {
+  const own = new URL(request.url).origin;
   const site = request.headers.get("sec-fetch-site");
   if (site && site !== "same-origin") return false;
   const origin = request.headers.get("origin");
-  if (!origin) return site === "same-origin";
-  return URL.parse(origin)?.origin === new URL(request.url).origin;
+  if (origin) return URL.parse(origin)?.origin === own;
+  if (site) return true;
+  // A page served over plain http (a LAN address, not a secure context) gets neither header on a
+  // same-origin GET. Its same-origin Referer stands in, for reads only: a write always has Origin.
+  const read = request.method === "GET" || request.method === "HEAD";
+  return read && URL.parse(request.headers.get("referer") ?? "")?.origin === own;
 }
 
 function createByteCappedStream(
@@ -596,6 +699,7 @@ async function proxy(
   search: string,
   env: StudioEnv,
   fetchImpl: typeof fetch,
+  localAuth: LocalAuthConfig | null,
 ): Promise<Response> {
   const base = upstreamBase(env);
   if (!base) return json(503, { error: "api_not_configured" });
@@ -603,10 +707,20 @@ async function proxy(
   if (!PROXY_METHODS.has(request.method) && !patchAllowed)
     return json(405, { error: "method_not_allowed" });
   if (!allowedUpstreamPath(upstreamPath)) return json(404, { error: "not_found" });
-  const bearer = /^Bearer\s+\S+$/i.test(request.headers.get("authorization") ?? "");
-  // Only the caller's own Bearer is forwarded. No server credential is ever attached.
+  const authorization = request.headers.get("authorization");
+  const bearer = /^Bearer\s+\S+$/i.test(authorization ?? "");
   if (request.method !== "GET" && !bearer && !sameOrigin(request))
     return json(403, { error: "cross_origin_refused" });
+  // The caller's own Bearer is forwarded as is. The one server credential is the local admin
+  // signature, and only for a same-origin request (GET included: a Lax cookie also rides on a
+  // cross-site link) that carries a valid session cookie and no Authorization of its own.
+  const signer =
+    localAuth &&
+    authorization === null &&
+    sameOrigin(request) &&
+    hasValidSession(localAuth, request.headers.get("cookie"), Date.now())
+      ? localAuth
+      : null;
   const headers = new Headers();
   for (const name of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(name);
@@ -614,7 +728,10 @@ async function proxy(
   }
   if (flag(env, "STUDIO_TRUST_PROXY")) {
     const xff = request.headers.get("x-forwarded-for")?.trim();
-    if (xff && xff.length <= 256) headers.set("x-forwarded-for", xff);
+    const remote = REQUEST_REMOTE_ADDR.get(request);
+    if (xff) {
+      if (xff.length <= 256) headers.set("x-forwarded-for", xff);
+    } else if (remote) headers.set("x-forwarded-for", remote);
   }
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (request.method !== "GET") {
@@ -626,32 +743,71 @@ async function proxy(
     if (!read) return json(413, { error: "payload_too_large" }, { connection: "close" });
     body = read.byteLength ? read : undefined;
   }
+  const route = upstreamPath.length > 1 ? upstreamPath.replace(/\/+$/, "") : upstreamPath;
+  const csvExport =
+    request.method === "GET" &&
+    route === REVIEWS_PATH &&
+    new URLSearchParams(search).get("export") === "csv";
   const timeoutMs =
-    request.method === "POST" && REPLY_PATH.test(upstreamPath)
+    request.method === "POST" && REPLY_PATH.test(route)
       ? REPLY_TIMEOUT_MS
-      : UPSTREAM_TIMEOUT_MS;
+      : csvExport ||
+          LONG_UPSTREAM_PATH.test(route) ||
+          (request.method === "GET" && MODERATION_MEDIA_PATH.test(route))
+        ? LONG_UPSTREAM_TIMEOUT_MS
+        : UPSTREAM_TIMEOUT_MS;
   const target = new URL(base.pathname.replace(/\/+$/, "") + upstreamPath + search, base.origin);
+  if (signer) {
+    const signed = localAdminHeaders(signer, {
+      method: request.method,
+      pathnameAndQuery: target.pathname + target.search,
+      body: body ?? new Uint8Array(),
+      nowMs: Date.now(),
+    });
+    for (const [name, value] of Object.entries(signed)) headers.set(name, value);
+  }
+  // A CSV export streams for as long as the browser reads it, so its timeout stops at the headers.
+  const headersTimeout = new AbortController();
+  const timer = setTimeout(() => headersTimeout.abort(new Error("upstream_timeout")), timeoutMs);
   let upstream: Response;
   try {
     upstream = await fetchImpl(target, {
       method: request.method,
       headers,
       redirect: "error",
-      signal: AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]),
+      signal: AbortSignal.any([
+        request.signal,
+        csvExport ? headersTimeout.signal : AbortSignal.timeout(timeoutMs),
+      ]),
       ...(body ? { body } : {}),
     });
   } catch {
     return json(502, { error: "upstream_unavailable" });
+  } finally {
+    clearTimeout(timer);
   }
-  const route = upstreamPath.length > 1 ? upstreamPath.replace(/\/+$/, "") : upstreamPath;
+  const contentType = upstream.headers.get("content-type") ?? "application/json";
+  if (csvExport && upstream.ok && /^text\/csv\b/i.test(contentType)) {
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: {
+        ...SECURITY_HEADERS,
+        "content-type": contentType,
+        "content-disposition": `attachment; filename="${CSV_EXPORT_FILENAME}"`,
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+      },
+    });
+  }
   const mediaPreview = request.method === "GET" && upstream.ok && MODERATION_MEDIA_PATH.test(route);
   const limit = mediaPreview
     ? MAX_MEDIA_PREVIEW_BYTES
-    : request.method === "GET" && route === MODERATION_QUEUE_PATH
-      ? MAX_MODERATION_QUEUE_BYTES
-      : CONFIG_RESPONSE_PATHS.has(route)
-        ? MAX_CONFIG_RESPONSE_BYTES
-        : MAX_UPSTREAM_RESPONSE_BYTES;
+    : request.method === "GET" && DATA_REQUEST_EXPORT_PATH.test(route)
+      ? MAX_DATA_REQUEST_EXPORT_BYTES
+      : request.method === "GET" && route === MODERATION_QUEUE_PATH
+        ? MAX_MODERATION_QUEUE_BYTES
+        : CONFIG_RESPONSE_PATHS.has(route)
+          ? MAX_CONFIG_RESPONSE_BYTES
+          : MAX_UPSTREAM_RESPONSE_BYTES;
   const declaredLen = upstream.headers.get("content-length");
   if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > limit)) {
     void upstream.body?.cancel().catch(() => undefined);
@@ -676,7 +832,6 @@ async function proxy(
       },
     );
   }
-  const contentType = upstream.headers.get("content-type") ?? "application/json";
   if (contentType.toLowerCase().startsWith("text/html")) {
     void upstream.body?.cancel().catch(() => undefined);
     return json(502, { error: "upstream_unexpected_content_type" });
@@ -707,8 +862,9 @@ function tokenRequestFields(raw: unknown): {
 }
 
 /**
- * Exchanges a PKCE authorization code with Archway Console for the browser. The Studio server holds
- * no client secret: this only keeps the token call same-origin under the page's CSP.
+ * Exchanges a PKCE authorization code with the OIDC provider for the browser, keeping the token call
+ * same-origin under the page's CSP. A confidential client adds `STUDIO_OIDC_CLIENT_SECRET`, which
+ * never leaves this call.
  */
 async function exchangeAuthCode(
   request: Request,
@@ -735,6 +891,7 @@ async function exchangeAuthCode(
     safeHttpsUrl(env.STUDIO_PUBLIC_ORIGIN)?.replace(/\/+$/, "") ?? new URL(request.url).origin;
   if (fields.redirectUri !== `${expectedOrigin}${basePath}${AUTH_CALLBACK_PATH}`)
     return json(400, { error: "redirect_uri_mismatch" });
+  const clientSecret = env.STUDIO_OIDC_CLIENT_SECRET;
   let upstream: Response;
   try {
     upstream = await fetchImpl(oidc.tokenEndpoint, {
@@ -749,6 +906,7 @@ async function exchangeAuthCode(
         redirect_uri: fields.redirectUri,
         client_id: oidc.clientId,
         code_verifier: fields.codeVerifier,
+        ...(clientSecret ? { client_secret: clientSecret } : {}),
         ...(oidc.resource ? { resource: oidc.resource } : {}),
       }).toString(),
       redirect: "error",
@@ -793,7 +951,95 @@ async function exchangeAuthCode(
   });
 }
 
-const REQUEST_REMOTE_ADDR = new WeakMap<Request, string>();
+/** Secure whenever the browser reaches Studio over https, including through a TLS-terminating proxy. */
+function cookieScope(request: Request, env: StudioEnv, basePath: string) {
+  const secure =
+    new URL(request.url).protocol === "https:" || safeHttpsUrl(env.STUDIO_PUBLIC_ORIGIN) !== null;
+  return { secure, path: basePath || "/" };
+}
+
+/**
+ * True when the API refuses Studio's admin signature, which means `ADMIN_HMAC_SECRET` (or the store
+ * ID) differs between the two. An API that is down or slow is not a refusal: sign-in goes ahead.
+ */
+async function apiRefusesSignature(
+  env: StudioEnv,
+  localAuth: LocalAuthConfig,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const base = upstreamBase(env);
+  if (!base) return false;
+  const target = new URL(base.pathname.replace(/\/+$/, "") + LOCAL_LOGIN_PROBE_PATH, base.origin);
+  const headers = localAdminHeaders(localAuth, {
+    method: "GET",
+    pathnameAndQuery: target.pathname + target.search,
+    body: new Uint8Array(),
+    nowMs: Date.now(),
+  });
+  try {
+    const response = await fetchImpl(target, {
+      method: "GET",
+      headers: { accept: "application/json", ...headers },
+      redirect: "error",
+      signal: AbortSignal.timeout(LOCAL_LOGIN_PROBE_TIMEOUT_MS),
+    });
+    void response.body?.cancel().catch(() => undefined);
+    return response.status === 401;
+  } catch {
+    return false;
+  }
+}
+
+async function localLogin(
+  request: Request,
+  env: StudioEnv,
+  localAuth: LocalAuthConfig,
+  basePath: string,
+  fetchImpl: typeof fetch,
+): Promise<Response> {
+  if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
+  if (!sameOrigin(request)) return json(403, { error: "cross_origin_refused" });
+  if (!/^application\/json\b/i.test(request.headers.get("content-type") ?? ""))
+    return json(415, { error: "unsupported_media_type" });
+  const raw = await readCapped(request.body, MAX_LOCAL_LOGIN_BYTES);
+  if (!raw) return json(413, { error: "payload_too_large" });
+  let password: unknown;
+  try {
+    password = (JSON.parse(new TextDecoder().decode(raw)) as { password?: unknown } | null)
+      ?.password;
+  } catch {
+    password = undefined;
+  }
+  if (typeof password !== "string") return json(400, { error: "invalid_login_request" });
+  if (!(await verifyAdminPassword(localAuth, password)))
+    return json(401, { error: "invalid_password" });
+  // A cookie the API will not honour would bounce the browser straight back to sign-in.
+  if (await apiRefusesSignature(env, localAuth, fetchImpl))
+    return json(502, { error: "api_secret_mismatch" });
+  return json(
+    200,
+    { signedIn: true },
+    {
+      "set-cookie": issueSessionCookie(localAuth, cookieScope(request, env, basePath), Date.now()),
+    },
+  );
+}
+
+function localLogout(
+  request: Request,
+  env: StudioEnv,
+  localAuth: LocalAuthConfig,
+  basePath: string,
+): Response {
+  if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
+  if (!sameOrigin(request)) return json(403, { error: "cross_origin_refused" });
+  revokeSessions(localAuth);
+  return json(
+    200,
+    { signedIn: false },
+    { "set-cookie": clearSessionCookie(cookieScope(request, env, basePath)) },
+  );
+}
 
 export function createReviewsStudioHandler(
   options: ReviewsStudioHandlerOptions = {},
@@ -802,6 +1048,9 @@ export function createReviewsStudioHandler(
   const clientDir = options.clientDir ?? DEFAULT_CLIENT_DIR;
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const trustProxy = flag(env, "STUDIO_TRUST_PROXY");
+  const localAuth = localAuthFor(env);
+  const signedIn = (request: Request) =>
+    localAuth !== null && hasValidSession(localAuth, request.headers.get("cookie"), Date.now());
   const checkRate = createStudioRateLimiter();
   const assetCache = new Map<string, CachedAsset>();
   let assets: Promise<ClientAssets | null> | null = null;
@@ -842,7 +1091,17 @@ export function createReviewsStudioHandler(
       const rl = checkRate("session", clientKey(request), 600);
       if (!rl.allowed)
         return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
-      return json(200, buildStudioSession(url, env, basePath), { vary: varyHeader });
+      return json(200, buildStudioSession(url, env, basePath, signedIn(request)), {
+        vary: varyHeader,
+      });
+    }
+    if (pathname === LOCAL_LOGIN_PATH || pathname === LOCAL_LOGOUT_PATH) {
+      if (!localAuth) return json(404, { error: "not_found" });
+      if (pathname === LOCAL_LOGOUT_PATH) return localLogout(request, env, localAuth, basePath);
+      const rl = checkRate("local-login", clientKey(request), 10);
+      if (!rl.allowed)
+        return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
+      return localLogin(request, env, localAuth, basePath, fetchImpl);
     }
     if (pathname === "/api/auth/token") {
       const rl = checkRate("auth-token", clientKey(request), 20);
@@ -854,7 +1113,7 @@ export function createReviewsStudioHandler(
       const rl = checkRate("api", clientKey(request), 600);
       if (!rl.allowed)
         return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
-      return proxy(request, pathname.slice("/api".length), url.search, env, fetchImpl);
+      return proxy(request, pathname.slice("/api".length), url.search, env, fetchImpl, localAuth);
     }
     if (pathname === "/api/console/frame") {
       if (request.method !== "GET") return json(405, { error: "method_not_allowed" });
@@ -883,6 +1142,18 @@ export function createReviewsStudioHandler(
       return serveAsset(clientDir, pathname, request, assetCache);
     }
 
+    if (pathname === "/favicon.ico") {
+      if (request.method !== "GET" && request.method !== "HEAD")
+        return json(405, { error: "method_not_allowed" });
+      return new Response(request.method === "HEAD" ? null : FAVICON_SVG, {
+        headers: {
+          ...SECURITY_HEADERS,
+          "cache-control": "public, max-age=86400",
+          "content-type": "image/svg+xml",
+        },
+      });
+    }
+
     const route = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
     if (!SPA_PATHS.has(route)) return json(404, { error: "not_found" });
     if (request.method !== "GET" && request.method !== "HEAD")
@@ -893,10 +1164,12 @@ export function createReviewsStudioHandler(
     const built = await clientAssets();
     if (!built) return json(503, { error: "client_not_built" });
     const frame = frameModeFor(url, env);
-    const session = buildStudioSession(url, env, basePath);
+    const session = buildStudioSession(url, env, basePath, signedIn(request));
     return new Response(request.method === "HEAD" ? null : renderStudioHtml(session, built), {
       headers: {
         ...SECURITY_HEADERS,
+        // The page's own API reads carry its Referer, which `sameOrigin` needs over plain http.
+        "referrer-policy": "same-origin",
         vary: varyHeader,
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": contentSecurityPolicy(frame),
@@ -906,10 +1179,16 @@ export function createReviewsStudioHandler(
   };
 }
 
-function maxRequestBodyForRoute(pathname: string, headers: Headers): number {
+function maxRequestBodyForRoute(
+  pathname: string,
+  headers: Headers,
+  localAuth: LocalAuthConfig | null,
+): number {
   if (pathname === "/api/auth/token") return MAX_TOKEN_REQUEST_BYTES;
+  if (pathname === LOCAL_LOGIN_PATH) return localAuth ? MAX_LOCAL_LOGIN_BYTES : 0;
   if (pathname.startsWith("/api") && IMPORT_PATHS.has(pathname.slice("/api".length))) {
-    return /^Bearer\s+\S+$/i.test(headers.get("authorization") ?? "")
+    return /^Bearer\s+\S+$/i.test(headers.get("authorization") ?? "") ||
+      (localAuth !== null && hasValidSession(localAuth, headers.get("cookie"), Date.now()))
       ? MAX_IMPORT_BODY_BYTES
       : MAX_PROXY_BODY_BYTES;
   }
@@ -919,7 +1198,12 @@ function maxRequestBodyForRoute(pathname: string, headers: Headers): number {
   return 0;
 }
 
-function toRequest(req: IncomingMessage, origin: string, signal: AbortSignal): Request | Response {
+function toRequest(
+  req: IncomingMessage,
+  origin: string,
+  signal: AbortSignal,
+  localAuth: LocalAuthConfig | null,
+): Request | Response {
   const path = req.url ?? "/";
   if (unsafeRawPath(path)) return json(400, { error: "bad_path" });
   const headers = new Headers();
@@ -940,7 +1224,7 @@ function toRequest(req: IncomingMessage, origin: string, signal: AbortSignal): R
     return request;
   }
 
-  const limit = maxRequestBodyForRoute(parsed.pathname, headers);
+  const limit = maxRequestBodyForRoute(parsed.pathname, headers, localAuth);
   const declared = headers.get("content-length");
   if (declared !== null) {
     if (!/^\d+$/.test(declared)) return json(400, { error: "invalid_content_length" });
@@ -987,6 +1271,11 @@ export function startReviewsStudioServer(
 ) {
   const env = options.env ?? process.env;
   const handler = createReviewsStudioHandler(options);
+  const localAuth = localAuthFor(env);
+  const local = readLocalAuthEnv(env);
+  if (local.kind === "invalid") console.warn(`Local admin sign-in is off: ${local.problem}`);
+  else if (local.kind === "on" && !localAuth)
+    console.warn("Local admin sign-in is off: REVIEWS_API_URL is not a valid API address.");
   const server = createServer((req, res) => {
     const rawHost = req.headers.host?.trim();
     if (rawHost && !URL.parse(`http://${rawHost}`)) {
@@ -1008,7 +1297,7 @@ export function startReviewsStudioServer(
     res.once("close", onClose);
     const cleanup = () => res.off("close", onClose);
     res.once("finish", cleanup);
-    const reqOrRes = toRequest(req, `${proto}://${host}`, controller.signal);
+    const reqOrRes = toRequest(req, `${proto}://${host}`, controller.signal, localAuth);
     Promise.resolve(reqOrRes instanceof Response ? reqOrRes : handler(reqOrRes))
       .then((response) => writeResponse(res, response))
       .catch(() => {

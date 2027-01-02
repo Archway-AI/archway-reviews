@@ -4,22 +4,40 @@ import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+} from "../domain/email-template.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { couponEmail } from "../domain/incentive-program.ts";
+import {
+  capStoredRewardOnDisable,
+  couponEmail,
+  formatMinorUnitAmount,
+  isProgramOfferable,
+  maxRewardValue,
+  needsAmountReconciliation,
+  sameMonetaryTerms,
+  withRewardValue,
+  withinRewardCap,
+  type AmountUnitScale,
+} from "../domain/incentive-program.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
   invitationOffer,
+  matchesInvitationOffer,
   validateIncentiveProgramInput,
   type IncentiveIssuance,
   type IncentiveProgram,
   type IssuedCouponResult,
   type RewardType,
 } from "../domain/incentives.ts";
+import type { LoyaltySettings } from "../domain/ecosystem-integrations.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
+import { assembledSmsCopyIsRatingGated } from "../domain/sms-settings.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
@@ -35,7 +53,30 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
+import { loyaltyConnectorReadiness } from "./loyalty-incentives.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
+
+/**
+ * Refuses a coupon whose amounts were saved in hundredths for a currency with other than 2
+ * decimals: JPY 10000 meant ¥100.00 when it was saved and would issue as ¥10,000. It throws before
+ * any reservation or provider call. Saving the program again confirms the amount in minor units.
+ */
+function requireReconciledAmounts(
+  ...rows: readonly {
+    readonly amountUnitScale?: AmountUnitScale;
+    readonly currencyCode: string | null;
+  }[]
+): void {
+  for (const { amountUnitScale, currencyCode } of rows) {
+    if (needsAmountReconciliation(amountUnitScale, currencyCode)) {
+      throw new ReviewError("command_conflict", {
+        reason: "legacy_currency_amount_reconciliation_required",
+        currencyCode,
+      });
+    }
+  }
+}
 
 interface CouponInput {
   tenantId: string;
@@ -53,10 +94,93 @@ interface RevokeInput {
   externalDiscountId: string;
 }
 
+/** Why a coupon provider cannot create the coupon a program promises. */
+export type CouponIncompatibility = "coupon_provider_unavailable" | "discount_currency_mismatch";
+
+export type CouponCompatibility =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: CouponIncompatibility;
+      readonly shopCurrency?: string;
+    };
+
+const COMPATIBLE: CouponCompatibility = { ok: true };
+
+/**
+ * A coupon the provider refused before it sent any request that creates a discount. Nothing
+ * exists remotely, so the reservation's create attempt is settled at once.
+ */
+export class CouponPreDispatchError extends ReviewError {
+  constructor(
+    reason: CouponIncompatibility | "coupon_expired",
+    detail: Readonly<Record<string, unknown>> = {},
+  ) {
+    super(reason === "coupon_expired" ? "command_conflict" : "invalid_command", {
+      reason,
+      ...detail,
+    });
+    this.name = "CouponPreDispatchError";
+  }
+}
+
+/**
+ * A create that failed, for a reason that may pass, before it sent any request that creates a
+ * discount. Nothing exists remotely, so the attempt is settled, and `cause` is rethrown for the
+ * caller to retry.
+ */
+export class CouponNotDispatchedError extends Error {
+  constructor(cause: unknown) {
+    super("Coupon create failed before its discount request", { cause });
+    this.name = "CouponNotDispatchedError";
+  }
+}
+
+/** Runs the steps a create takes before its discount request. A refusal stays a refusal. */
+async function beforeDiscountRequest<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof CouponPreDispatchError) throw error;
+    throw new CouponNotDispatchedError(error);
+  }
+}
+
 export interface CouponProvider {
   readonly name: string;
+  /** False on a provider that never creates a coupon. Absent means it can. */
+  readonly available?: boolean;
   createSingleUseCoupon(input: CouponInput): Promise<{ externalDiscountId: string | null }>;
   revokeCoupon?(input: RevokeInput): Promise<void>;
+  /** Whether it can create this tenant's coupons of this reward type and currency. */
+  checkProgramCompatibility?(input: {
+    readonly tenantId: string;
+    readonly rewardType: RewardType;
+    readonly currencyCode: string | null;
+  }): Promise<CouponCompatibility>;
+}
+
+/** An amount off must be in the shop's currency: Shopify applies the amount in it. */
+function shopCurrencyCompatibility(
+  shopCurrency: unknown,
+  currencyCode: string | null,
+): CouponCompatibility {
+  if (currencyCode !== null && shopCurrency === currencyCode) return COMPATIBLE;
+  return {
+    ok: false,
+    reason: "discount_currency_mismatch",
+    ...(typeof shopCurrency === "string" ? { shopCurrency } : {}),
+  };
+}
+
+function requireShopCurrency(shopCurrency: unknown, currencyCode: string | null): void {
+  const compatibility = shopCurrencyCompatibility(shopCurrency, currencyCode);
+  if (!compatibility.ok) {
+    throw new CouponPreDispatchError(compatibility.reason, {
+      ...(compatibility.shopCurrency ? { shopCurrency: compatibility.shopCurrency } : {}),
+      currencyCode,
+    });
+  }
 }
 
 export function createMemoryCouponProvider() {
@@ -77,8 +201,7 @@ export function createMemoryCouponProvider() {
 }
 
 function requireUnexpiredCoupon(expiresAt: Date, clock: Clock) {
-  if (expiresAt <= clock.now())
-    throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+  if (expiresAt <= clock.now()) throw new CouponPreDispatchError("coupon_expired");
 }
 
 function validateShopDomain(domain: string): string {
@@ -136,16 +259,23 @@ export function createShopifyDiscountCouponProvider(deps: {
     return payload.codeDiscountNode.id;
   }
   const selection = "{ codeDiscountNode { id } userErrors { field message } }";
+  async function shopCurrency(): Promise<unknown> {
+    const { shop } = await request("query ShopCurrency { shop { currencyCode } }", {});
+    return isRecord(shop) ? shop.currencyCode : undefined;
+  }
   return {
     name: "shopify",
+    async checkProgramCompatibility({ rewardType, currencyCode }) {
+      if (rewardType !== "fixed_amount_off") return COMPATIBLE;
+      return shopCurrencyCompatibility(await shopCurrency(), currencyCode);
+    },
     async createSingleUseCoupon(input) {
-      if (input.rewardType === "fixed_amount_off") {
-        const { shop } = await request("query ShopCurrency { shop { currencyCode } }", {});
-        if (!input.currencyCode || !isRecord(shop) || shop.currencyCode !== input.currencyCode) {
-          throw new Error("Discount currency must match the shop currency");
+      await beforeDiscountRequest(async () => {
+        if (input.rewardType === "fixed_amount_off") {
+          requireShopCurrency(await shopCurrency(), input.currencyCode);
         }
-      }
-      requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+        requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+      });
       const base = {
         title: `Review thank-you ${input.code}`,
         code: input.code,
@@ -157,7 +287,12 @@ export function createShopifyDiscountCouponProvider(deps: {
         ...(input.minOrderCents
           ? {
               minimumRequirement: {
-                subtotal: { greaterThanOrEqualToSubtotal: (input.minOrderCents / 100).toFixed(2) },
+                subtotal: {
+                  greaterThanOrEqualToSubtotal: formatMinorUnitAmount(
+                    input.minOrderCents,
+                    input.currencyCode,
+                  ),
+                },
               },
             }
           : {}),
@@ -177,7 +312,7 @@ export function createShopifyDiscountCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: (input.rewardValue / 100).toFixed(2),
+                amount: formatMinorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };
@@ -204,8 +339,14 @@ export function createShopifyDiscountCouponProvider(deps: {
 export function createUnavailableCouponProvider(): CouponProvider {
   return {
     name: "unavailable",
+    available: false,
+    async checkProgramCompatibility({ rewardType }) {
+      return rewardType === "loyalty_points"
+        ? COMPATIBLE
+        : { ok: false, reason: "coupon_provider_unavailable" };
+    },
     async createSingleUseCoupon() {
-      throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
+      throw new CouponPreDispatchError("coupon_provider_unavailable");
     },
     async revokeCoupon() {
       throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
@@ -226,21 +367,27 @@ export function createSessionShopifyCouponProvider(deps: {
 
   async function requireSession(tenantId: string) {
     const session = await deps.resolveShopSession(tenantId);
-    if (!session) {
-      throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
-    }
+    if (!session) throw new CouponPreDispatchError("coupon_provider_unavailable");
     return session;
   }
 
+  async function shopCurrency(session: Awaited<ReturnType<typeof requireSession>>) {
+    const data = await postAdminGraphql<{ shop?: { currencyCode?: unknown } }>(
+      fetchImpl,
+      session,
+      apiVersion,
+      "query ShopCurrency { shop { currencyCode } }",
+      {},
+    );
+    return data.shop?.currencyCode;
+  }
+
   async function mutate(
-    tenantId: string,
+    session: Awaited<ReturnType<typeof requireSession>>,
     field: string,
     query: string,
     variables: Record<string, unknown>,
-    expiresAt?: Date,
   ): Promise<string> {
-    const session = await requireSession(tenantId);
-    if (expiresAt) requireUnexpiredCoupon(expiresAt, deps.clock ?? systemClock);
     const data = await postAdminGraphql<Record<string, unknown>>(
       fetchImpl,
       session,
@@ -264,20 +411,22 @@ export function createSessionShopifyCouponProvider(deps: {
 
   return {
     name: "shopify",
+    async checkProgramCompatibility({ tenantId, rewardType, currencyCode }) {
+      if (rewardType === "loyalty_points") return COMPATIBLE;
+      const session = await deps.resolveShopSession(tenantId);
+      if (!session) return { ok: false, reason: "coupon_provider_unavailable" };
+      if (rewardType !== "fixed_amount_off") return COMPATIBLE;
+      return shopCurrencyCompatibility(await shopCurrency(session), currencyCode);
+    },
     async createSingleUseCoupon(input) {
-      if (input.rewardType === "fixed_amount_off") {
-        const session = await requireSession(input.tenantId);
-        const data = await postAdminGraphql<{ shop?: { currencyCode?: string } }>(
-          fetchImpl,
-          session,
-          apiVersion,
-          "query ShopCurrency { shop { currencyCode } }",
-          {},
-        );
-        if (!input.currencyCode || data.shop?.currencyCode !== input.currencyCode) {
-          throw new Error("Discount currency must match the shop currency");
+      const session = await beforeDiscountRequest(async () => {
+        const resolved = await requireSession(input.tenantId);
+        if (input.rewardType === "fixed_amount_off") {
+          requireShopCurrency(await shopCurrency(resolved), input.currencyCode);
         }
-      }
+        requireUnexpiredCoupon(input.expiresAt, deps.clock ?? systemClock);
+        return resolved;
+      });
       const base = {
         title: `Review thank-you ${input.code}`,
         code: input.code,
@@ -289,20 +438,24 @@ export function createSessionShopifyCouponProvider(deps: {
         ...(input.minOrderCents
           ? {
               minimumRequirement: {
-                subtotal: { greaterThanOrEqualToSubtotal: (input.minOrderCents / 100).toFixed(2) },
+                subtotal: {
+                  greaterThanOrEqualToSubtotal: formatMinorUnitAmount(
+                    input.minOrderCents,
+                    input.currencyCode,
+                  ),
+                },
               },
             }
           : {}),
       };
       if (input.rewardType === "free_shipping") {
         const externalDiscountId = await mutate(
-          input.tenantId,
+          session,
           "discountCodeFreeShippingCreate",
           `mutation CreateShipping($input: DiscountCodeFreeShippingInput!) {
             discountCodeFreeShippingCreate(freeShippingCodeDiscount: $input) ${selection}
           }`,
           { input: { ...base, destination: { all: true } } },
-          input.expiresAt,
         );
         return { externalDiscountId };
       }
@@ -311,24 +464,23 @@ export function createSessionShopifyCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: (input.rewardValue / 100).toFixed(2),
+                amount: formatMinorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };
       const externalDiscountId = await mutate(
-        input.tenantId,
+        session,
         "discountCodeBasicCreate",
         `mutation CreateBasic($input: DiscountCodeBasicInput!) {
           discountCodeBasicCreate(basicCodeDiscount: $input) ${selection}
         }`,
         { input: { ...base, customerGets: { items: { all: true }, value } } },
-        input.expiresAt,
       );
       return { externalDiscountId };
     },
     async revokeCoupon({ tenantId, externalDiscountId }) {
       await mutate(
-        tenantId,
+        await requireSession(tenantId),
         "discountCodeDeactivate",
         `mutation Deactivate($id: ID!) { discountCodeDeactivate(id: $id) ${selection} }`,
         { id: externalDiscountId },
@@ -352,6 +504,15 @@ function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | 
   if (attemptsAfterFailure >= MAX_REVOCATION_ATTEMPTS) return null;
   const delaySec = Math.min(60 * 2 ** (attemptsAfterFailure - 1), 86_400);
   return new Date(now.getTime() + delaySec * 1000);
+}
+
+/** The loyalty connector that can award points: enabled, and able to send the award. */
+async function readyLoyaltyConnector(db: Db, keyring: Keyring | undefined, tenantId: string) {
+  const connector = await getConnector(db, tenantId, "loyalty");
+  if (!connector?.enabled) return null;
+  const settings = connector.settings as LoyaltySettings;
+  const readiness = await loyaltyConnectorReadiness(db, keyring, tenantId, settings);
+  return readiness.ready ? connector : null;
 }
 
 export function createIncentiveService(deps: {
@@ -405,10 +566,8 @@ export function createIncentiveService(deps: {
     review: { readonly state: string; readonly productId: string | null },
     program: IncentiveProgram,
   ): Promise<IssuedCouponResult> {
-    const connector = await getConnector(db, tenantId, "loyalty");
-    if (!connector?.enabled || !connector.hasCredential) {
-      return { issued: false, reason: "loyalty_connector_missing" };
-    }
+    const connector = await readyLoyaltyConnector(db, deps.keyring, tenantId);
+    if (!connector) return { issued: false, reason: "loyalty_connector_missing" };
     const now = clock.now();
     await store.reserveIssuance(db, tenantId, {
       reviewId,
@@ -483,6 +642,21 @@ export function createIncentiveService(deps: {
       return false;
     }
   }
+  /** Whether the provider can create the coupon `program` promises. Points need no provider. */
+  async function couponCompatibility(
+    tenantId: string,
+    program: Pick<IncentiveProgram, "rewardType" | "currencyCode">,
+  ): Promise<CouponCompatibility> {
+    if (program.rewardType === "loyalty_points") return COMPATIBLE;
+    if (provider.available === false) return { ok: false, reason: "coupon_provider_unavailable" };
+    return (
+      (await provider.checkProgramCompatibility?.({
+        tenantId,
+        rewardType: program.rewardType,
+        currencyCode: program.currencyCode,
+      })) ?? COMPATIBLE
+    );
+  }
   async function revokePending(row: store.RevocationReceipt) {
     if (!row.revocationPending || row.provider !== provider.name || !provider.revokeCoupon)
       return "skipped";
@@ -493,6 +667,28 @@ export function createIncentiveService(deps: {
     return confirmed ? "confirmed" : "skipped";
   }
   return {
+    /**
+     * Whether a buyer may be promised `program` now: it is offerable, and the coupon provider can
+     * create its coupon or, for points, the loyalty connector can award them. A check that cannot
+     * answer counts as refusing, so no invitation, form or page promises a reward that would not
+     * be given.
+     */
+    async canOfferProgram(tenantId: string, program: IncentiveProgram | null): Promise<boolean> {
+      if (!isProgramOfferable(program)) return false;
+      try {
+        if (program.rewardType === "loyalty_points") {
+          const connector = await withTenantTransaction(pool, tenantId, (db) =>
+            readyLoyaltyConnector(db, deps.keyring, tenantId),
+          );
+          return connector !== null;
+        }
+        return (await couponCompatibility(tenantId, program)).ok;
+      } catch {
+        return false;
+      }
+    },
+    /** Whether the coupon provider can create what `program` promises, as a save asks it. */
+    checkProgramCompatibility: couponCompatibility,
     async getProgram(tenantId: string): Promise<IncentiveProgram> {
       const program = await withTenantTransaction(pool, tenantId, (db) =>
         store.getProgram(db, tenantId),
@@ -515,11 +711,72 @@ export function createIncentiveService(deps: {
     },
     async upsertProgram(tenantId: string, rawInput: unknown, actor: Actor) {
       requireLead(actor);
-      const program = validateIncentiveProgramInput(rawInput);
+      const stored =
+        isRecord(rawInput) && rawInput.enabled === false
+          ? await withTenantTransaction(pool, tenantId, (db) => store.getRawProgram(db, tenantId))
+          : null;
+      // Turning off a program saved under an older, higher cap sends back its stored value.
+      const program = validateIncentiveProgramInput(capStoredRewardOnDisable(rawInput, stored));
+      // Turning off a legacy program with its stored amounts confirms nothing: they stay in
+      // hundredths, uncapped, until the merchant saves an amount in the currency's own unit.
+      const legacy =
+        stored &&
+        !program.enabled &&
+        needsAmountReconciliation(stored.amountUnitScale, stored.currencyCode) &&
+        sameMonetaryTerms(program, withinRewardCap(stored))
+          ? stored
+          : null;
+      const saving = legacy ? withRewardValue(program, legacy.rewardValue) : program;
+      // Asked before the transaction: the provider can need its own connection and the network.
+      if (program.enabled) {
+        const compatibility = await couponCompatibility(tenantId, program);
+        if (!compatibility.ok) {
+          throw new ReviewError("invalid_command", {
+            reason: compatibility.reason,
+            ...(compatibility.shopCurrency ? { shopCurrency: compatibility.shopCurrency } : {}),
+          });
+        }
+      }
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
-        const saved = await store.upsertProgram(db, tenantId, program, clock.now());
+        if (program.enabled) {
+          const activePolicy = (await activeRequestPolicy(db, tenantId))?.config;
+          const profilePolicy = (await activeProfileRevision(db, tenantId))?.profile.requestPolicy;
+          const policies = [profilePolicy, activePolicy].filter(
+            (p): p is NonNullable<typeof p> => p !== undefined,
+          );
+          if (policies.length === 0) policies.push(DEFAULT_REQUEST_POLICY);
+          for (const policy of policies) {
+            const emailTpl = policy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+            if (
+              assembledEmailCopyIsRatingGated(
+                emailTpl,
+                policy.senderName,
+                null,
+                program.disclosureText,
+                policy.postalAddress,
+              ) ||
+              (policy.sms?.messageTemplate !== undefined &&
+                assembledSmsCopyIsRatingGated(
+                  policy.sms.messageTemplate,
+                  policy.senderName,
+                  program.disclosureText,
+                ))
+            ) {
+              throw new ReviewError("invalid_command", {
+                reason: "rating_gated_incentive_forbidden",
+              });
+            }
+          }
+        }
+        const saved = await store.upsertProgram(
+          db,
+          tenantId,
+          saving,
+          clock.now(),
+          legacy ? { amountUnitScale: "legacy_hundredths" } : {},
+        );
         await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
         return saved;
       });
@@ -597,7 +854,7 @@ export function createIncentiveService(deps: {
           }
           // Even submission and photo jobs may run after the merchant enables
           // or changes a program. Only a manual award can omit the original terms.
-          if (trigger !== undefined && review.offerRef !== invitationOffer(program).ref) {
+          if (trigger !== undefined && !matchesInvitationOffer(review.offerRef, program)) {
             return { done: true, result: { issued: false, reason: "offer_changed" } };
           }
           // Optional uploads cannot revive a refused job or mail a manually issued code.
@@ -643,7 +900,7 @@ export function createIncentiveService(deps: {
           }
           if (
             review.awardBlocked ||
-            (review.offerRef !== null && review.offerRef !== invitationOffer(program).ref)
+            (review.offerRef !== null && !matchesInvitationOffer(review.offerRef, program))
           ) {
             return { done: true, result: { issued: false, reason: "offer_changed" } };
           }
@@ -660,6 +917,17 @@ export function createIncentiveService(deps: {
               throw new ReviewError("command_conflict", { reason: "reservation_changed" });
             if (existing.externalDiscountId !== null)
               throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+            requireReconciledAmounts(program, existing);
+            // A reservation saved under an older, higher cap (100% off, an amount off over
+            // 100000) waits for a person: issuing it breaks today's cap, and lowering it breaks
+            // the promise it was reserved with.
+            if (existing.rewardValue > maxRewardValue(existing.rewardType))
+              throw new ReviewError("command_conflict", {
+                reason: "legacy_reward_cap_reconciliation_required",
+              });
+            // A reservation written without its minimum, such as one made before 0078, has none.
+            if (existing.minOrderSnapshotted === false)
+              throw new ReviewError("command_conflict", { reason: "reservation_terms_incomplete" });
             return {
               done: false,
               reservation: {
@@ -668,7 +936,7 @@ export function createIncentiveService(deps: {
                 rewardType: existing.rewardType,
                 rewardValue: existing.rewardValue,
                 currencyCode: existing.currencyCode,
-                minOrderCents: program.minOrderCents,
+                minOrderCents: existing.minOrderCents ?? null,
                 startsAt: existing.issuedAt,
                 expiresAt: existing.expiresAt,
               },
@@ -685,6 +953,7 @@ export function createIncentiveService(deps: {
               result: await awardPoints(db, tenantId, reviewId, review, program),
             };
           }
+          requireReconciledAmounts(program);
           const startsAt = clock.now();
           const expiresAt = new Date(startsAt.getTime() + program.expiresInDays * 86_400_000);
           const code = generateCouponCode(program.codePrefix);
@@ -693,6 +962,8 @@ export function createIncentiveService(deps: {
             rewardType: program.rewardType,
             rewardValue: program.rewardValue,
             currencyCode: program.currencyCode,
+            amountUnitScale: program.amountUnitScale ?? "iso4217_minor",
+            minOrderCents: program.minOrderCents,
             couponCode: code,
             provider: provider.name,
             issuedAt: startsAt,
@@ -706,7 +977,7 @@ export function createIncentiveService(deps: {
               rewardType: reserved.rewardType,
               rewardValue: reserved.rewardValue,
               currencyCode: reserved.currencyCode,
-              minOrderCents: program.minOrderCents,
+              minOrderCents: reserved.minOrderCents ?? null,
               startsAt: reserved.issuedAt,
               expiresAt: reserved.expiresAt,
             },
@@ -748,12 +1019,12 @@ export function createIncentiveService(deps: {
           if (dispatch) {
             if (!dispatch.active) reason = "tenant_inactive";
             else if (!dispatch.orderActive) reason = "order_inactive";
-            else if (!dispatch.enabled) reason = "program_disabled";
+            else if (!isProgramOfferable(dispatch)) reason = "program_disabled";
             else if (!dispatch.passedChecks) reason = "checks_not_passed";
             else if (
               (trigger !== undefined && dispatch.offerRef === null) ||
               invitationOffer(dispatch).ref !== prep.reservation.programRef ||
-              (dispatch.offerRef !== null && dispatch.offerRef !== prep.reservation.programRef)
+              (dispatch.offerRef !== null && !matchesInvitationOffer(dispatch.offerRef, dispatch))
             )
               reason = "offer_changed";
           }
@@ -786,16 +1057,29 @@ export function createIncentiveService(deps: {
           throw new ReviewError("command_conflict", { reason: "coupon_expired" });
         }
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
-        const { externalDiscountId } = await provider.createSingleUseCoupon({
-          tenantId,
-          code: prep.reservation.couponCode,
-          rewardType: prep.reservation.rewardType,
-          rewardValue: prep.reservation.rewardValue,
-          currencyCode: prep.reservation.currencyCode,
-          minOrderCents: prep.reservation.minOrderCents,
-          startsAt: prep.reservation.startsAt,
-          expiresAt: prep.reservation.expiresAt,
-        });
+        let externalDiscountId: string | null;
+        try {
+          ({ externalDiscountId } = await provider.createSingleUseCoupon({
+            tenantId,
+            code: prep.reservation.couponCode,
+            rewardType: prep.reservation.rewardType,
+            rewardValue: prep.reservation.rewardValue,
+            currencyCode: prep.reservation.currencyCode,
+            minOrderCents: prep.reservation.minOrderCents,
+            startsAt: prep.reservation.startsAt,
+            expiresAt: prep.reservation.expiresAt,
+          }));
+        } catch (error) {
+          // Failed before any request that creates a discount: no coupon can exist remotely.
+          // Any other failure may follow a create the provider received, so it stays unresolved.
+          const notSent = error instanceof CouponNotDispatchedError;
+          if (notSent || error instanceof CouponPreDispatchError) {
+            await withTenantTransaction(pool, tenantId, (db) =>
+              store.settleCouponCreation(db, tenantId, reviewId, claim.id),
+            );
+          }
+          throw notSent ? error.cause : error;
+        }
 
         // Step 3: Finalize the issuance, stamp FTC disclosure, and enqueue propagation if published.
         let finalized;
@@ -942,6 +1226,8 @@ export interface IncentiveAutomationDeps {
   };
   /** True when the transactional provider reads Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
 }
 
 export interface IncentiveAutomation {
@@ -1068,6 +1354,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         rewardType: RewardType;
         rewardValue: number;
         currencyCode: string | null;
+        minOrderCents: number | null;
+        minOrderSnapshotted: boolean;
         expiresAt: Date;
         emailedAt: Date | null;
         offerRef: string | null;
@@ -1077,6 +1365,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       }>(
         `select i.id as "issuanceId", i.coupon_code as "couponCode", i.reward_type as "rewardType",
            i.reward_value as "rewardValue", i.currency_code as "currencyCode",
+           i.min_order_cents as "minOrderCents", i.min_order_snapshotted as "minOrderSnapshotted",
            i.expires_at as "expiresAt", i.emailed_at as "emailedAt",
            r.incentive ->> 'offerRef' as "offerRef", r.order_id as "orderId",
            r.author_customer_id as "authorCustomerId", r.author_email_hmac as "authorEmailHmac"
@@ -1108,9 +1397,9 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       }
       const program = await store.getProgram(db, tenantId);
       // A workflow may resume an issue step completed before the program changed.
-      if (trigger === "media_attached" && (!program?.enabled || !program.requireMedia))
+      if (trigger === "media_attached" && (!isProgramOfferable(program) || !program.requireMedia))
         return { reason: "media_not_required" } as const;
-      if (!program?.enabled || invitationOffer(program).ref !== issuance.offerRef) {
+      if (!isProgramOfferable(program) || !matchesInvitationOffer(issuance.offerRef, program)) {
         return { reason: "offer_changed" } as const;
       }
       const toEmail = decryptTenantText(
@@ -1142,11 +1431,13 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         (await activeRequestPolicy(db, tenantId))?.config ??
         (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
         DEFAULT_REQUEST_POLICY;
+      const { minOrderSnapshotted, ...issued } = issuance;
       return {
         issuance: {
-          ...issuance,
+          ...issued,
           couponCode: issuance.couponCode,
-          minOrderCents: program?.minOrderCents ?? null,
+          // The minimum reserved with the coupon. Only a reservation from before 0078 has none.
+          minOrderCents: minOrderSnapshotted ? issuance.minOrderCents : program.minOrderCents,
         },
         toEmail,
         policy,
@@ -1171,7 +1462,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       stream: "transactional",
       toEmail,
       fromName: storeName,
-      fromEmail: `reviews@${policy.senderDomain ?? "reviews.archwayai.com"}`,
+      fromEmail: `reviews@${policy.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN}`,
       subject: email.subject,
       html: email.html,
       text: email.text,

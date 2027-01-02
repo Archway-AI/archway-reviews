@@ -2,8 +2,15 @@ import { unavailableReviewLink } from "./unavailable-review-link.ts";
 import { createHash } from "node:crypto";
 import { requireLead } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../domain/incentive-disclosure.ts";
 import { isRecord } from "../domain/policy.ts";
-import { RECIPIENT_STATUSES, isCampaignAction, type RecipientStatus } from "../domain/sampling.ts";
+import {
+  RECIPIENT_STATUSES,
+  isCampaignAction,
+  safeSamplingProductLabel,
+  samplingDisclosureProblem,
+  type RecipientStatus,
+} from "../domain/sampling.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { SamplingService } from "../service/sampling.ts";
 import {
@@ -241,13 +248,14 @@ const FORM_STYLE = `
     legend{padding:0}
     .stars{display:flex;gap:4px}
     .stars input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
-    .stars label{cursor:pointer;font-size:32px;line-height:1.4;margin:0;padding:0 4px}
+    .stars label{cursor:pointer;font-size:32px;line-height:1.4;margin:0;padding:0 4px;color:#d1d5db}
+    .stars:has(input:checked) label{color:currentColor}
     .stars input:checked~input+label{color:#d1d5db}
     .stars input:focus-visible+label{outline:2px solid currentColor}
     .product{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere;border:1px solid #8884;border-radius:8px;padding:.5rem .75rem;margin-top:6px}.product span{background:#8882;padding:10px 14px;border-radius:6px}
     #receipt{text-align:center;margin:12vh auto;outline:none}
     [hidden]{display:none}
-    @media(prefers-color-scheme:dark){body{color-scheme:dark;background:#181818;color:#fafafa}.hint,.disclosure+p,#receipt p,#rating-word{color:#ccc}button{background:#fafafa;color:#181818}.stars input:checked~input+label{color:#777}}
+    @media(prefers-color-scheme:dark){body{color-scheme:dark;background:#181818;color:#fafafa}.hint,.disclosure+p,#receipt p,#rating-word{color:#ccc}button{background:#fafafa;color:#181818}.stars label,.stars input:checked~input+label{color:#777}.stars:has(input:checked) label{color:currentColor}}
   `;
 
 const FORM_SCRIPT = `
@@ -258,15 +266,23 @@ const FORM_SCRIPT = `
       e.preventDefault();
       var form = e.currentTarget;
       var status = document.getElementById("status");
+      var chosen = form.querySelector('input[name="rating"]:checked');
+      if (!chosen) {
+        status.textContent = "Please select a rating before submitting.";
+        return;
+      }
       var button = form.querySelector("button");
       if (button.disabled) return;
       button.disabled = true;
       status.textContent = "Submitting…";
+      var titleInput = form.elements.namedItem("title");
+      var bodyInput = form.elements.namedItem("body");
+      var authorInput = form.elements.namedItem("authorDisplayName");
       var payload = {
-        rating: Number(form.rating.value),
-        title: form.title.value.trim() || null,
-        body: form.body.value,
-        authorDisplayName: form.authorDisplayName.value.trim() || undefined
+        rating: Number(chosen.value),
+        title: (titleInput && titleInput.value ? titleInput.value.trim() : "") || null,
+        body: bodyInput && bodyInput.value ? bodyInput.value : "",
+        authorDisplayName: (authorInput && authorInput.value ? authorInput.value.trim() : "") || undefined
       };
       try {
         var res = await fetch(location.pathname, {
@@ -302,6 +318,11 @@ function renderForm(view: {
   readonly disclosureText: string;
   readonly campaignName: string;
 }): string {
+  const safeDisclosure =
+    samplingDisclosureProblem(view.disclosureText) === null
+      ? view.disclosureText
+      : FREE_PRODUCT_DISCLOSURE_TEXT;
+  const safeProduct = safeSamplingProductLabel(view.productId);
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -314,13 +335,13 @@ function renderForm(view: {
 <body>
   <form id="review-form">
     <h1>Write a review</h1>
-    <p class="disclosure">${escapeHtml(view.disclosureText)}</p>
+    <p class="disclosure">${escapeHtml(safeDisclosure)}</p>
     <p>Share what you honestly think. Any rating is welcome.</p>
     <strong>Your item</strong>
-    <p class="product"><span aria-hidden="true">${escapeHtml([...view.productId][0]?.toUpperCase() ?? "")}</span>${escapeHtml(view.productId)}</p>
+    <p class="product"><span aria-hidden="true">${escapeHtml([...safeProduct][0]?.toUpperCase() ?? "")}</span>${escapeHtml(safeProduct)}</p>
     <fieldset><legend>Your rating</legend><div class="stars">
-    ${["Poor", "Fair", "Okay", "Good", "Excellent"].map((word, i) => `<input type="radio" name="rating" id="rating-${i + 1}" value="${i + 1}" required${i === 4 ? " checked" : ""} aria-label="${i + 1} of 5, ${word}"><label for="rating-${i + 1}" title="${word}"><span aria-hidden="true">&#9733;</span></label>`).join("")}
-    </div><p class="hint" id="rating-word">Excellent</p></fieldset>
+    ${["Poor", "Fair", "Okay", "Good", "Excellent"].map((word, i) => `<input type="radio" name="rating" id="rating-${i + 1}" value="${i + 1}" required aria-label="${i + 1} of 5, ${word}"><label for="rating-${i + 1}" title="${word}"><span aria-hidden="true">&#9733;</span></label>`).join("")}
+    </div><p class="hint" id="rating-word">Select a rating</p></fieldset>
     <label for="title">Headline (optional)</label>
     <input id="title" name="title" maxlength="200" />
     <label for="body">Your review</label>
@@ -333,7 +354,7 @@ function renderForm(view: {
   </form>
   <section hidden id="receipt" tabindex="-1" role="status">
     <h1>Thank you for your review</h1>
-    <p>We received your review for <bdi>${escapeHtml(view.productId)}</bdi>.</p>
+    <p>We received your review for <bdi>${escapeHtml(safeProduct)}</bdi>.</p>
   </section>
   <script>${FORM_SCRIPT}</script>
 </body>

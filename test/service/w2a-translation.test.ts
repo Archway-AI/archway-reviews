@@ -609,6 +609,23 @@ describe("cached AI review translation", () => {
       expect(english?.body).toBe("This is the best mug and it keeps the tea warm.");
     });
 
+    it("applies the translation and the language filter on the all-reviews feed too", async () => {
+      const translated = (await (
+        await get(`/v1/${tenant.publicKey}/reviews?translateTo=en`)
+      ).json()) as { reviews: Record<string, unknown>[] };
+      expect(translated.reviews.find((r) => r.id === spanishId)).toMatchObject({
+        isTranslated: true,
+        translatedFrom: "es",
+        originalBody: SPANISH.body,
+      });
+      expect(translated.reviews.find((r) => r.id === englishId)).not.toHaveProperty("isTranslated");
+      const es = (await (await get(`/v1/${tenant.publicKey}/reviews?language=es`)).json()) as {
+        reviews: { id: string }[];
+      };
+      expect(es.reviews.map((r) => r.id)).toEqual([spanishId]);
+      expect((await get(`/v1/${tenant.publicKey}/reviews?language=xx1`)).status).toBe(400);
+    });
+
     it("applies the translation on the single review route too", async () => {
       const body = (await (
         await get(`/v1/${tenant.publicKey}/reviews/${spanishId}?translateTo=en`)

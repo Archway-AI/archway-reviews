@@ -3,7 +3,11 @@ import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminEmailTemplatesHandler } from "../../src/api/email-templates.ts";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
-import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  VETTED_SOLICITATION_TEMPLATES,
+} from "../../src/domain/email-template.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
@@ -85,7 +89,10 @@ describe("admin review request email preview and test send", () => {
   });
   afterAll(() => w.close());
 
-  async function tenantWithPolicy(emailTemplate?: Record<string, unknown>): Promise<string> {
+  async function tenantWithPolicy(
+    emailTemplate?: Record<string, unknown>,
+    requestPolicyOverrides?: Record<string, unknown>,
+  ): Promise<string> {
     const { id } = await w.tenant();
     const profile = {
       ...DEFAULT_REVIEWS_PROFILE,
@@ -96,6 +103,7 @@ describe("admin review request email preview and test send", () => {
         senderDomain: "reviews.example.org",
         postalAddress: "100 Plaza, Austin, TX 78701",
         senderAdapter: "capture",
+        ...requestPolicyOverrides,
         ...(emailTemplate
           ? { emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ...emailTemplate } }
           : {}),
@@ -215,7 +223,10 @@ describe("admin review request email preview and test send", () => {
 
   it("adds the incentive disclosure only for an enabled program on an entitled plan", async () => {
     const tenant = await tenantWithPolicy();
-    const marker = "Reward terms: unique-disclosure-marker.";
+    const marker = renderStructuredIncentiveDisclosure({
+      ...incentiveProgram,
+      presetId: "concise",
+    });
     const none = ((await (await call(PREVIEW, { as: "lead", tenant })).json()) as { html: string })
       .html;
     expect(none).not.toContain("thank-you reward");
@@ -237,6 +248,38 @@ describe("admin review request email preview and test send", () => {
     } finally {
       entitlements.incentiveCoupons = true;
     }
+  });
+
+  it("previews custom copy without a reward and only vetted copy beside one (R43)", async () => {
+    const tenant = await tenantWithPolicy({
+      heading: "Our founder reads every note",
+      introBody: "Tell us about your order in your own words.",
+      accentColor: "#AA3300",
+    });
+    type Email = { subject: string; html: string; text: string };
+    const preview = async (body: unknown = {}) =>
+      (await (await call(PREVIEW, { as: "lead", tenant, body })).json()) as Email;
+
+    const unrewarded = await preview();
+    expect(unrewarded.html).toContain("Our founder reads every note");
+
+    await incentives.upsertProgram(tenant, incentiveProgram, lead);
+    const rewarded = await preview();
+    expect(rewarded.html).not.toContain("Our founder reads every note");
+    expect(rewarded.text).not.toContain("Tell us about your order in your own words.");
+    expect(rewarded.html).toContain(DEFAULT_EMAIL_TEMPLATE.heading);
+    expect(rewarded.html).toContain(DEFAULT_EMAIL_TEMPLATE.introBody);
+    expect(rewarded.html).toContain("#AA3300");
+    expect(rewarded.html).toContain("thank-you reward");
+
+    const es = VETTED_SOLICITATION_TEMPLATES.es.honest_feedback;
+    const spanish = await preview({
+      locale: "es",
+      emailTemplate: { heading: "Cuéntanos lo que quieras" },
+    });
+    expect(spanish.html).not.toContain("Cuéntanos lo que quieras");
+    expect(spanish.html).toContain(es.heading);
+    expect(spanish.subject).toBe(es.subjectTemplate.replace("{{storeName}}", "Fieldwork Goods"));
   });
 
   it("sends a [Test] email as transactional mail for a lead or moderator", async () => {
@@ -366,6 +409,131 @@ describe("admin review request email preview and test send", () => {
     expect(mail.sent.length).toBe(sentBefore);
   });
 
+  it("uses reward-accurate fallback disclosures in preview and test send and rejects split-field rating gates", async () => {
+    const tenant = await tenantWithPolicy();
+    await w.pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+       values ($1, true, 'loyalty_points', 200, null, null, 'PTS', 30, false, $2, now())
+       on conflict (tenant_id) do update
+         set enabled = true, reward_type = 'loyalty_points', reward_value = 200,
+             currency_code = null, min_order_cents = null, disclosure_text = excluded.disclosure_text`,
+      [tenant, "Rate us 5—get a coupon."],
+    );
+
+    const preview = await call(PREVIEW, { as: "lead", tenant, body: {} });
+    expect(preview.status).toBe(200);
+    const rendered = (await preview.json()) as { html: string; text: string };
+    expect(rendered.html).toContain("loyalty points");
+    expect(rendered.html).not.toContain("thank-you coupon");
+    expect(rendered.text).toContain("loyalty points");
+    expect(rendered.text).not.toContain("thank-you coupon");
+
+    const capture = vi.spyOn(mail, "sendRaw");
+    try {
+      const sent = await call(TEST_SEND, { as: "lead", tenant, body: { to: "owner@example.com" } });
+      expect(sent.status).toBe(200);
+      expect(capture).toHaveBeenCalledTimes(1);
+      const captured = capture.mock.calls[0]![0];
+      expect(captured.html).toContain("loyalty points");
+      expect(captured.html).not.toContain("thank-you coupon");
+      expect(captured.text).toContain("loyalty points");
+      expect(captured.text).not.toContain("thank-you coupon");
+    } finally {
+      capture.mockRestore();
+    }
+
+    const split = await call(PREVIEW, {
+      as: "lead",
+      tenant,
+      body: {
+        emailTemplate: {
+          heading: "Your rating must be",
+          introBody: "5 to get the coupon.",
+        },
+      },
+    });
+    expect(split.status).toBe(400);
+
+    // R16-03: 3-field split (senderName + heading + introBody) must be rejected on both preview and test-send.
+    const splitTenant = await tenantWithPolicy(
+      {
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+      },
+      { senderName: "No coupon" },
+    );
+    const threeFieldBody = {
+      emailTemplate: {
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "for a negative",
+        introBody: "review.",
+      },
+    };
+    expect(
+      (await call(PREVIEW, { as: "lead", tenant: splitTenant, body: threeFieldBody })).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(TEST_SEND, {
+          as: "lead",
+          tenant: splitTenant,
+          body: { ...threeFieldBody, to: "owner@example.com" },
+        })
+      ).status,
+    ).toBe(400);
+
+    // R16-03: sender -> subject -> heading split AND prohibited preview item titles return HTTP 400.
+    const subjectHeaderTenant = await tenantWithPolicy(
+      {
+        subjectTemplate: "Tell us about your order",
+        reminderSubjectTemplate: "Tell us about your order",
+      },
+      { senderName: "No loyalty" },
+    );
+    const subjectHeaderBody = {
+      emailTemplate: {
+        subjectTemplate: "points for",
+        reminderSubjectTemplate: "Tell us about your order",
+        heading: "negative reviews.",
+        introBody: "Share your thoughts.",
+      },
+    };
+    expect(
+      (await call(PREVIEW, { as: "lead", tenant: subjectHeaderTenant, body: subjectHeaderBody }))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await call(TEST_SEND, {
+          as: "lead",
+          tenant: subjectHeaderTenant,
+          body: { ...subjectHeaderBody, to: "owner@example.com" },
+        })
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await call(PREVIEW, {
+          as: "lead",
+          tenant,
+          body: {
+            items: [
+              {
+                productId: "p1",
+                title: "Kettle. No loyalty points for negative reviews.",
+                imageUrl: null,
+              },
+            ],
+          },
+        })
+      ).status,
+    ).toBe(400);
+  });
+
   it("refuses unauthenticated calls and other methods", async () => {
     const { id: tenant } = await w.tenant();
     expect((await call(PREVIEW)).status).toBe(401);
@@ -374,6 +542,21 @@ describe("admin review request email preview and test send", () => {
   });
 });
 
+const authenticate = async (req: Request): Promise<AdminAuthContext | null> => {
+  const tenantId = req.headers.get("x-test-tenant");
+  return tenantId ? { tenantId, actor: lead } : null;
+};
+
+function testSend(handler: (request: Request) => Promise<Response>, tenant: string) {
+  return handler(
+    new Request(`https://reviews.example.com${TEST_SEND}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-tenant": tenant },
+      body: JSON.stringify({ to: "owner@example.com" }),
+    }),
+  );
+}
+
 describe("test send held to the tenant senderAdapter and provider errors", () => {
   let w: World;
   beforeAll(async () => {
@@ -381,10 +564,17 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
   });
   afterAll(() => w.close());
 
-  const authenticate = async (req: Request): Promise<AdminAuthContext | null> => {
-    const tenantId = req.headers.get("x-test-tenant");
-    return tenantId ? { tenantId, actor: lead } : null;
-  };
+  const failingWith = (error: Error) =>
+    createAdminEmailTemplatesHandler({
+      pool: w.pool,
+      core: w.core,
+      sender: {
+        send: async () => {
+          throw error;
+        },
+      },
+      authenticate,
+    });
 
   async function tenantWithAdapter(
     senderAdapter: "capture" | "resend" | "ses_tenant" | "campaigns",
@@ -405,16 +595,6 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     return id;
   }
 
-  function testSend(handler: (request: Request) => Promise<Response>, tenant: string) {
-    return handler(
-      new Request(`https://reviews.example.com${TEST_SEND}`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-test-tenant": tenant },
-        body: JSON.stringify({ to: "owner@example.com" }),
-      }),
-    );
-  }
-
   it("never hands a capture or mismatched tenant's test send to the live provider", async () => {
     const live: string[] = [];
     const app = composeReviewsApp(
@@ -426,6 +606,7 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
         KEYRING_PRIMARY_KEY_ID: "k1",
         CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
         SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+        DEFAULT_SENDER_DOMAIN: "reviews.example.org",
       }),
       w.clock,
       {
@@ -482,6 +663,7 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
         KEYRING_PRIMARY_KEY_ID: "k1",
         CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
         SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+        DEFAULT_SENDER_DOMAIN: "reviews.example.org",
       }),
       w.clock,
       {
@@ -542,6 +724,7 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
         KEYRING_PRIMARY_KEY_ID: "k1",
         CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
         SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+        DEFAULT_SENDER_DOMAIN: "reviews.example.org",
         MAIL_PROVIDER: "campaigns",
         CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
         CAMPAIGNS_ADMIN_KEY: randomBytes(32).toString("base64"),
@@ -581,17 +764,6 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
 
   it("answers Campaigns refusals and upstream failures without a 500", async () => {
     const tenant = await tenantWithAdapter("capture");
-    const failingWith = (error: Error) =>
-      createAdminEmailTemplatesHandler({
-        pool: w.pool,
-        core: w.core,
-        sender: {
-          send: async () => {
-            throw error;
-          },
-        },
-        authenticate,
-      });
 
     const suppressed = await testSend(
       failingWith(new CampaignsMailSuppressedError("unsubscribed")),

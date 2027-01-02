@@ -8,6 +8,7 @@ import {
   type WidgetReviewItem,
 } from "../../packages/reviews-widgets/src/index.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -18,7 +19,18 @@ import { createQueryCounter } from "../support/query-counter.ts";
 import { DAY, lead, TestClock } from "../support/world.ts";
 
 const origin = "https://reviews.example.org";
-const disclosure = "The same coupon is offered for every honest review regardless of rating.";
+const disclosure = renderStructuredIncentiveDisclosure({
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  requireMedia: false,
+  presetId: "standard",
+});
+const mediaDisclosure = renderStructuredIncentiveDisclosure({
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  requireMedia: true,
+  presetId: "media_required",
+});
 const program = {
   enabled: true,
   rewardType: "percentage_off",
@@ -58,6 +70,7 @@ async function setup(host: Host, counter: ReturnType<typeof createQueryCounter>)
       KEYRING_PRIMARY_KEY_ID: "k1",
       CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
       SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+      BILLING_MODE: "shopify",
     }),
     clock,
     { mailProvider, couponProvider },
@@ -468,7 +481,11 @@ for (const host of ["shopify", "commerce"] as const) {
           counter,
         );
         const change = (enabled: boolean) =>
-          incentives.upsertProgram(id, { ...program, enabled, requireMedia: true }, lead);
+          incentives.upsertProgram(
+            id,
+            { ...program, enabled, requireMedia: true, disclosureText: mediaDisclosure },
+            lead,
+          );
         const link = (index: number) =>
           origin + /\/v1\/collect\/[^"?]+/.exec(mailProvider.messages[index]!.html)![0];
         const submit = (url: string, product: number) =>
@@ -494,7 +511,7 @@ for (const host of ["shopify", "commerce"] as const) {
         const get = (product: string, accept = "application/json") =>
           handle(new Request(offered + "?productId=" + product, { headers: { accept } }));
         expect(await (await get("mug")).json()).toMatchObject({
-          incentiveDisclosure: disclosure,
+          incentiveDisclosure: mediaDisclosure,
           incentiveRequiresMedia: true,
         });
         if (scenario === "disabled") await change(false);
@@ -512,14 +529,14 @@ for (const host of ["shopify", "commerce"] as const) {
         });
         expect(JSON.stringify(selected)).not.toContain("offerRef");
         expect(await (await get("kettle")).json()).toMatchObject({
-          incentiveDisclosure: disclosure,
+          incentiveDisclosure: mediaDisclosure,
           incentiveRequiresMedia: true,
         });
         for (const item of ["mug", "kettle"]) {
           const page = await get(item, "text/html");
           expect(page.headers.get("cache-control")).toBe("no-store");
           const html = await page.text();
-          expect(html).toContain(disclosure);
+          expect(html).toContain(mediaDisclosure);
           expect(/<aside class="reward"[^>]* hidden>/.test(html)).toBe(item === "mug");
         }
         expect(await blocked.json()).toMatchObject({ incentiveStatus: "unavailable" });
@@ -570,7 +587,20 @@ for (const host of ["shopify", "commerce"] as const) {
           order,
         } = await setup(host, counter);
         const change = (enabled: boolean, rewardValue = 10) =>
-          incentives.upsertProgram(id, { ...program, enabled, rewardValue }, lead);
+          incentives.upsertProgram(
+            id,
+            {
+              ...program,
+              enabled,
+              rewardValue,
+              disclosureText: renderStructuredIncentiveDisclosure({
+                ...program,
+                rewardValue,
+                presetId: "standard",
+              }),
+            },
+            lead,
+          );
         const offered = scenario !== "unoffered";
         if (!offered) await change(false);
         await requests.recordOrderCreated(id, order);

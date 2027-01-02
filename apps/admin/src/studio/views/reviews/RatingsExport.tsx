@@ -7,6 +7,18 @@ import {
   type ReviewsAdminClient,
 } from "../../../client.ts";
 
+function saveFile(filename: string, body: string, type: string): void {
+  const url = URL.createObjectURL(new Blob([body], { type }));
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 export function RatingsExport({
   client,
   options,
@@ -17,17 +29,17 @@ export function RatingsExport({
   total: number;
 }) {
   const [busy, setBusy] = useState(false);
-  const [messages, setMessages] = useState({ ratings: "", rows: "" });
+  const [messages, setMessages] = useState({ ratings: "", rows: "", csv: "" });
   const epoch = useRef(0);
   const key = JSON.stringify(options);
   useEffect(() => {
     setBusy(false);
-    setMessages({ ratings: "", rows: "" });
+    setMessages({ ratings: "", rows: "", csv: "" });
     return () => {
       epoch.current++;
     };
   }, [client, key, total]);
-  const download = async (format: "ratings" | "rows") => {
+  const download = async (format: "ratings" | "rows" | "csv") => {
     if (busy) return;
     const token = ++epoch.current;
     setBusy(true);
@@ -37,6 +49,13 @@ export function RatingsExport({
       const { limit, offset, ...filters } = options;
       void limit;
       void offset;
+      if (format === "csv") {
+        const csv = await client.exportReviewsCsv(filters);
+        if (token !== epoch.current) return;
+        saveFile(`reviews-${options.state ?? "all-decisions"}.csv`, csv, "text/csv");
+        setMessage(`Exported a CSV for ${total.toLocaleString()} matching reviews.`);
+        return;
+      }
       const ratings = format === "ratings" ? await client.exportReviewRatings(filters) : null;
       const rows = ratings ?? (await client.exportReviewRows(filters));
       if (token !== epoch.current) return;
@@ -47,17 +66,11 @@ export function RatingsExport({
         setMessage("The number of matches changed. Refresh the list and try again.");
         return;
       }
-      const url = URL.createObjectURL(
-        new Blob([JSON.stringify(rows)], { type: "application/json" }),
+      saveFile(
+        `${ratings ? "ratings" : "review-index"}-${options.state ?? "all-decisions"}.json`,
+        JSON.stringify(rows),
+        "application/json",
       );
-      try {
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${ratings ? "ratings" : "review-index"}-${options.state ?? "all-decisions"}.json`;
-        link.click();
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }
       setMessage(
         `Exported ${ratings ? "star counts" : "review details"} for ${n.toLocaleString()} matching reviews.`,
       );
@@ -76,7 +89,7 @@ export function RatingsExport({
     }
   };
   return (
-    <div className="my-3 grid gap-3 text-[13px] leading-[18px] text-ds-muted sm:grid-cols-2">
+    <div className="my-3 grid gap-3 text-[13px] leading-[18px] text-ds-muted sm:grid-cols-2 lg:grid-cols-3">
       <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
         <h3 className="text-sm font-medium text-ds-foreground">Ratings</h3>
         <p>
@@ -114,6 +127,23 @@ export function RatingsExport({
             Export review index
           </Button>
           <p role="status">{messages.rows}</p>
+        </section>
+      )}
+      {typeof client.exportReviewsCsv === "function" && (
+        <section className="space-y-3 rounded-ds-md border border-ds-line p-4">
+          <h3 className="text-sm font-medium text-ds-foreground">Reviews CSV</h3>
+          <p>
+            One row per matching review, with the review text and author names, for a spreadsheet.
+          </p>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy || total === 0}
+            onClick={() => void download("csv")}
+          >
+            Export CSV
+          </Button>
+          <p role="status">{messages.csv}</p>
         </section>
       )}
     </div>

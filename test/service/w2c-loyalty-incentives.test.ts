@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { LoyaltySettings } from "../../src/domain/ecosystem-integrations.ts";
+import {
+  NATIVE_CREDENTIAL_PREFIX,
+  type LoyaltySettings,
+} from "../../src/domain/ecosystem-integrations.ts";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { createRequestService } from "../../src/service/requests.ts";
 import { invitationOffer, type RewardType } from "../../src/domain/incentives.ts";
@@ -34,6 +37,9 @@ const SETTINGS: LoyaltySettings = {
   provider: "smile",
   endpointUrl: "https://loyalty.example.com/hooks/archway",
 };
+const SMILE_NATIVE: LoyaltySettings = { provider: "smile", endpointUrl: null };
+const nativeSmile = (fields: Record<string, string>) =>
+  `${NATIVE_CREDENTIAL_PREFIX}${JSON.stringify(fields)}`;
 const BODY_TEXT = "Distinctive review text that must never leave in an award.";
 const TITLE_TEXT = "Distinctive title";
 
@@ -58,6 +64,8 @@ describe("W2-C loyalty points incentive", () => {
   async function setup(
     connector: "enabled" | "disabled" | "no_credential" | "none" = "enabled",
     host: "shopify" | "commerce" = "shopify",
+    loyaltyCredential = SECRET,
+    settings: LoyaltySettings = SETTINGS,
   ) {
     const { id: tenantId } = await w.core.createTenant({
       host,
@@ -68,6 +76,7 @@ describe("W2-C loyalty points incentive", () => {
     const incentives = createIncentiveService({
       pool: w.pool,
       clock: w.clock,
+      keyring,
       couponProvider: coupons,
       onCouponIssued: (event) => {
         notified.push(event);
@@ -82,13 +91,18 @@ describe("W2-C loyalty points incentive", () => {
           {
             kind: "loyalty",
             enabled: connector !== "disabled",
-            settings: SETTINGS,
+            settings,
             credential:
               connector === "no_credential"
                 ? { action: "keep" }
                 : {
                     action: "replace",
-                    sealed: encryptTenantText(keyring, tenantId, "integration_credential", SECRET),
+                    sealed: encryptTenantText(
+                      keyring,
+                      tenantId,
+                      "integration_credential",
+                      loyaltyCredential,
+                    ),
                     secretRef: null,
                   },
           },
@@ -346,6 +360,57 @@ describe("W2-C loyalty points incentive", () => {
     },
   );
 
+  // A connector saved before saves checked it can still sit in the database (R42-P1-02).
+  it.each([
+    ["a webhook secret with no endpoint", SMILE_NATIVE, "fixture"],
+    ["a native Smile envelope without an API key", SMILE_NATIVE, nativeSmile({ token: "t" })],
+    ["a malformed native envelope", SETTINGS, `${NATIVE_CREDENTIAL_PREFIX}not json`],
+  ] as const)(
+    "promises and awards no points from a connector holding %s",
+    async (_label, settings, credential) => {
+      const t = await setup("enabled", "shopify", credential, settings);
+      const program = await t.incentives.getProgram(t.tenantId);
+      expect(await t.incentives.canOfferProgram(t.tenantId, program)).toBe(false);
+      const reviewId = await t.review(5);
+      expect(await t.incentives.issueForReview(t.tenantId, reviewId)).toEqual({
+        issued: false,
+        reason: "loyalty_connector_missing",
+      });
+      expect(await t.issuanceRow(reviewId)).toBeUndefined();
+      expect(await t.deliveries(reviewId)).toEqual([]);
+      expect(t.notified).toEqual([]);
+    },
+  );
+
+  it("offers, awards and sends points through a native Smile connector with no webhook endpoint", async () => {
+    const t = await setup("enabled", "shopify", nativeSmile({ apiKey: "sk_live" }), SMILE_NATIVE);
+    const program = await t.incentives.getProgram(t.tenantId);
+    expect(await t.incentives.canOfferProgram(t.tenantId, program)).toBe(true);
+    const calls: PinnedHttpsRequest[] = [];
+    const service = createIntegrationDeliveryService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: "loyalty-capture-only",
+      handlers: { "loyalty.award": prepareLoyaltyAward },
+      resolveHostIps: async () => ["93.184.216.34"],
+      transportImpl: async (request) => {
+        calls.push(request);
+        return { status: 201 };
+      },
+    });
+    const reviewId = await t.review(2);
+    expect(await t.incentives.issueForReview(t.tenantId, reviewId)).toMatchObject({
+      issued: true,
+      issuance: { rewardType: "loyalty_points", rewardValue: 1500 },
+    });
+    w.clock.advance(5000);
+    expect(await service.dispatchDue(t.tenantId)).toMatchObject({ delivered: 1 });
+    expect(calls.map((call) => [call.url.href, call.headers.authorization])).toEqual([
+      ["https://api.smile.io/v1/points_transactions", "Bearer sk_live"],
+    ]);
+  });
+
   it("queues storefront propagation when the review is already published", async () => {
     const t = await setup();
     const reviewId = await t.review(2);
@@ -474,6 +539,41 @@ describe("W2-C loyalty points incentive", () => {
       expect(calls).toHaveLength(3);
     },
   );
+
+  it("sends a native Smile.io award over the pinned set and counts a 409 replay as delivered", async () => {
+    const apiKey = "smile-native-key-for-tests";
+    const t = await setup(
+      "enabled",
+      "shopify",
+      `${NATIVE_CREDENTIAL_PREFIX}${JSON.stringify({ apiKey })}`,
+    );
+    const calls: PinnedHttpsRequest[] = [];
+    const service = createIntegrationDeliveryService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      senderHmacSecret: "loyalty-capture-only",
+      handlers: { "loyalty.award": prepareLoyaltyAward },
+      resolveHostIps: async () => ["2606:4700::6810:84e5", "93.184.216.34"],
+      transportImpl: async (request) => {
+        calls.push(request);
+        return { status: 409 };
+      },
+    });
+    const id = await t.review(1);
+    const award = await t.incentives.issueForReview(t.tenantId, id);
+    if (!award.issued) throw new Error("not issued");
+    w.clock.advance(5000);
+    expect(await service.dispatchDue(t.tenantId)).toMatchObject({ delivered: 1 });
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.url.href).toBe("https://api.smile.io/v1/points_transactions");
+    expect(call.pinnedIps).toEqual(["2606:4700::6810:84e5", "93.184.216.34"]);
+    expect(call.headers.authorization).toBe(`Bearer ${apiKey}`);
+    expect(call.headers["idempotency-key"]).toMatch(/^arw_[0-9a-f]{40}$/);
+    expect(JSON.parse(call.body).points_transaction.points_change).toBe(award.issuance.rewardValue);
+    expect(call.body).not.toMatch(/rating|"title"|"body"/i);
+  });
 
   it.runIf(process.env.REVIEWS_LOYALTY_BENCH === "1")(
     "measures one signed award at a time on a warm connection",

@@ -1,5 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { deriveWorkspaceEmailHmac, type SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { allowsCapability, requireCapability, type TenantEntitlements } from "../domain/billing.ts";
 import {
   verifyCollectionLinkToken,
@@ -12,19 +14,29 @@ import {
   type PublicQuestion,
 } from "../domain/custom-questions.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import {
+  escapeHtml,
   resolveEmailTemplate,
   safeHttpsUrl,
   type EmailAccentColor,
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
+  isRatingGatedCopy,
+  normalizeIncentiveDisclosureForReward,
+  safeProductDisplayTitle,
+} from "../domain/incentive-disclosure.ts";
+import {
   invitationOffer,
+  isProgramOfferable,
+  matchesInvitationOffer,
+  type CanOfferProgram,
   type IncentiveProgram,
   type InvitationOffer,
 } from "../domain/incentives.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
-import type { Locale } from "../domain/locales.ts";
+import { isLocale, type Locale } from "../domain/locales.ts";
 import {
   MAX_IMAGES_PER_REVIEW,
   MAX_VIDEOS_PER_REVIEW,
@@ -34,6 +46,7 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { mintUploadToken, verifyUploadToken } from "../domain/upload-token.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
@@ -43,12 +56,15 @@ import {
 } from "../store/custom-questions.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import { getProgram } from "../store/incentives.ts";
+import { enqueue } from "../store/outbox.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   countMediaForReview,
   findReviewByOrderAndProduct,
   findReviewsByOrderAndProducts,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
+  isSuppressedInDb,
   markRequestEngagement,
   readAuthorizedOrderForToken,
   type OrderLineItemMeta,
@@ -59,20 +75,25 @@ import {
   discardMediaBlob,
   reserveMediaUploadIntent,
 } from "./media-storage.ts";
+import { MANUAL_ORDER_PREFIX } from "./historical-order-backfill.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import { storefrontRoot } from "../domain/qr-link.ts";
 import { reviewableOrder } from "./reviewable-order.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 
-function offeredProgram(
+async function offeredProgram(
   program: IncentiveProgram | null,
   entitlements: TenantEntitlements | undefined,
   promised: InvitationOffer | null | undefined,
+  canOfferProgram: CanOfferProgram | undefined,
 ) {
-  if (!program?.enabled || !allowsCapability(entitlements, "incentiveCoupons")) return null;
-  if (promised !== undefined && promised?.ref !== invitationOffer(program).ref) return null;
+  if (!isProgramOfferable(program) || !allowsCapability(entitlements, "incentiveCoupons"))
+    return null;
+  if (promised !== undefined && !matchesInvitationOffer(promised?.ref, program)) return null;
+  if (canOfferProgram && !(await canOfferProgram(program.tenantId, program))) return null;
   return program;
 }
 
@@ -100,6 +121,8 @@ export interface CollectionFormView {
   readonly logoUrl: string | null;
   /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
   readonly incentiveDisclosure: string | null;
+  /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
+  readonly incentiveRewardType?: string | null;
   /** Links without signed terms use this value only to match the displayed offer to the receipt. */
   readonly incentiveVersion?: string;
   /** The reward needs a photo or video. False whenever no reward is offered. */
@@ -155,8 +178,20 @@ export interface CollectionServiceDeps {
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   /** Resolves paid capabilities for the current offer and video uploads. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** Whether the coupon provider can create the offered coupon. */
+  readonly canOfferProgram?: CanOfferProgram;
   readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
+  /** With `publicBaseUrl`, on-site reviewers who give an email get a link that can verify them. */
+  readonly sender?: Pick<SenderPort, "send">;
+  /** Absolute origin that serves `GET /v1/verify-review/:token`. */
+  readonly publicBaseUrl?: string;
+  readonly defaultSenderDomain?: string;
+  /** Matches mail opt-outs keyed by the sender's email hash, as the send-time check does. */
+  readonly senderHmacSecret?: string;
 }
+
+/** `invalid` covers unknown, expired, erased and inactive-shop links alike. */
+export type OnsiteVerificationOutcome = "verified_buyer" | "email_confirmed" | "invalid";
 
 type CollectionMediaTarget = string | { readonly productId: string; readonly binding: string };
 
@@ -217,6 +252,11 @@ export interface CollectionService {
     readonly uploadToken: string;
   }>;
   /**
+   * Spends an emailed on-site verification link once. The review becomes a verified buyer's only
+   * when its confirmed email belongs to a fulfilled order of the reviewed product.
+   */
+  verifyOnsiteReview(token: string): Promise<OnsiteVerificationOutcome>;
+  /**
    * `preflightMediaUpload` for an on-site review: the upload token names this review and the
    * public key's active tenant, and the review is still pending or published.
    */
@@ -239,6 +279,78 @@ function receiptDigest(token: string, line: OrderLineItemMeta, variantId?: strin
   return createHash("sha256")
     .update(JSON.stringify([token, line.productId, line.lineItemId, variantId]))
     .digest();
+}
+
+const ONSITE_VERIFICATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ONSITE_VERIFICATION_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+
+function tokenHash(token: string): Buffer {
+  return createHash("sha256").update(token, "utf8").digest();
+}
+
+const ONSITE_VERIFICATIONS_PER_EMAIL_DAY = 3;
+const ONSITE_VERIFICATION_RATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+// Concurrent confirmations, and a signed-link review of the same order, serialize on these rows,
+// so the upgrade below sees the review that won.
+const LOCK_CANDIDATE_ORDERS = `
+  select 1
+    from review r
+    join review_request_order o on o.tenant_id = r.tenant_id
+   where r.tenant_id = $1 and r.id = $2
+     and (o.email_hmac = any($3::text[]) or o.retained_email_hmacs && $3::text[])
+     and o.items @> jsonb_build_array(jsonb_build_object('productId', r.product_id))
+   order by o.order_id
+     for no key update of o`;
+
+// The order must have shipped before the review was written, as for imported reviews. A
+// merchant's one-off request is not an order, and one order verifies one review per product.
+const UPGRADE_TO_VERIFIED_BUYER = `
+  with matched as (
+    select o.order_id
+      from review r
+      join review_request_order o on o.tenant_id = r.tenant_id
+     where r.tenant_id = $1 and r.id = $2
+       and (o.email_hmac = any($3::text[]) or o.retained_email_hmacs && $3::text[])
+       and o.order_id not like '${MANUAL_ORDER_PREFIX}%'
+       and not o.is_test_order and o.cancelled_at is null and o.revoked_at is null
+       and least(o.fulfilled_at, o.delivered_at) <= r.submitted_at
+       and o.items @> jsonb_build_array(jsonb_build_object('productId', r.product_id))
+       and not exists (
+         select 1 from review e
+          where e.tenant_id = o.tenant_id and e.order_id = o.order_id
+            and e.product_id = r.product_id and e.state <> 'erased'
+            and (e.app_verification_status = 'verified_buyer'
+                 or e.verification_method in ('signed_link', 'email_confirm')))
+     order by least(o.fulfilled_at, o.delivered_at), o.order_id
+     limit 1)
+  update review r
+     set app_verification_status = 'verified_buyer', verification_method = 'email_confirm',
+         verified_at = $4, order_id = m.order_id
+    from matched m
+   where r.tenant_id = $1 and r.id = $2
+     and r.state <> 'erased' and r.app_verification_status <> 'verified_buyer'
+     and r.author_email_hmac = any($3::text[])
+  returning r.product_id as "productId", r.state = 'published' as published`;
+
+interface IssuedVerification {
+  readonly id: string;
+  readonly token: string;
+  readonly storeName: string;
+  readonly senderDomain: string | null;
+}
+
+function verificationEmail(storeName: string, link: string) {
+  const subject = `Confirm your review for ${storeName}`;
+  const lead = `Thank you for reviewing a product from ${storeName}.`;
+  const ask =
+    "Confirm your email address. If it matches an order for this product, your review shows that you bought it.";
+  const note = "The link works for 7 days. If you did not write this review, ignore this email.";
+  return {
+    subject,
+    text: `${lead}\n\n${ask}\n\n${link}\n\n${note}\n`,
+    html: `<p>${escapeHtml(lead)}</p><p>${escapeHtml(ask)}</p><p><a href="${escapeHtml(link)}">Confirm my email</a></p><p>${escapeHtml(note)}</p>`,
+  };
 }
 
 function utcDay(d: Date): string {
@@ -391,6 +503,7 @@ async function assertMediaUploadAllowed(
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
   const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
+  const { sender, publicBaseUrl } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -438,6 +551,91 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       writeInTx: (db: Db, reviewId: string) =>
         writeCustomAnswers(db, tenantId, reviewId, input.productId, answers, variantId),
     };
+  }
+
+  /**
+   * Stores only the token's hash, in the review's own transaction. Issues nothing to a suppressed
+   * address, or to one that already got its daily share of links, so the form cannot flood an inbox.
+   */
+  async function issueOnsiteVerification(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+    email: string,
+  ): Promise<IssuedVerification | undefined> {
+    const hmacs = emailHmacsForAllKeys(keyring, tenantId, email);
+    const hexes = hmacs.map((h) => h.hmac);
+    const senderHash = deps.senderHmacSecret
+      ? deriveWorkspaceEmailHmac(deps.senderHmacSecret, tenantId, email)
+      : null;
+    if (await isSuppressedInDb(db, tenantId, hexes, null, senderHash)) return undefined;
+    const now = clock.now();
+    await db.query(
+      "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':onsite-verification:' || $2, 0))",
+      [tenantId, hexes[0]],
+    );
+    const { rows: recent } = await db.query<{ n: number }>(
+      `select count(*)::int as n from review_onsite_verification
+        where tenant_id = $1 and created_at > $2
+          and email_hmac = any($3::bytea[])`,
+      [
+        tenantId,
+        new Date(now.getTime() - ONSITE_VERIFICATION_RATE_WINDOW_MS),
+        hexes.map((h) => Buffer.from(h, "hex")),
+      ],
+    );
+    if ((recent[0]?.n ?? 0) >= ONSITE_VERIFICATIONS_PER_EMAIL_DAY) return undefined;
+    const id = randomUUID();
+    const token = randomBytes(32).toString("base64url");
+    await db.query(
+      `insert into review_onsite_verification(id, tenant_id, review_id, token_hash, email_hmac,
+         email_hmacs, expires_at, created_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        id,
+        tenantId,
+        reviewId,
+        tokenHash(token),
+        Buffer.from(hmacs[0]!.hmac, "hex"),
+        hexes,
+        new Date(now.getTime() + ONSITE_VERIFICATION_TTL_MS),
+        now,
+      ],
+    );
+    const policy =
+      (await activeRequestPolicy(db, tenantId))?.config ??
+      (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
+      DEFAULT_REQUEST_POLICY;
+    return {
+      id,
+      token,
+      storeName: policy.senderName ?? "our store",
+      senderDomain: policy.senderDomain,
+    };
+  }
+
+  async function sendOnsiteVerification(
+    tenantId: string,
+    toEmail: string,
+    issued: IssuedVerification,
+    language: string | undefined,
+  ): Promise<void> {
+    if (!sender || !publicBaseUrl) return;
+    const lang = language && isLocale(language) ? `?lang=${language}` : "";
+    const link = `${trimTrailingSlashes(publicBaseUrl)}/v1/verify-review/${issued.token}${lang}`;
+    const email = verificationEmail(issued.storeName, link);
+    const result = await sender.send({
+      idempotencyKey: `onsite-verification:${issued.id}`,
+      workspaceId: tenantId,
+      tenantKey: tenantId,
+      stream: "transactional",
+      toEmail,
+      fromName: issued.storeName,
+      fromEmail: `reviews@${issued.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN}`,
+      ...email,
+      metadata: { sourceApp: "reviews" },
+    });
+    if (!result.ok) console.error(`On-site review verification email not sent: ${result.status}`);
   }
 
   async function onsiteScope(
@@ -707,7 +905,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           else productsByQuestion.set(attributeKey, [productId]);
         }
       }
-      const incentive = offeredProgram(program, entitlements, claims.offer);
+      const incentive = await offeredProgram(
+        program,
+        entitlements,
+        claims.offer,
+        deps.canOfferProgram,
+      );
       const ref = incentive ? invitationOffer(incentive).ref : null;
       const items = order.items.map((item: OrderLineItemMeta) => {
         const existing = reviewed.get(item.productId);
@@ -715,11 +918,13 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const matches =
           !existing ||
           (!existing.awardBlocked &&
-            (existing.offerRef === null ? claims.offer === undefined : existing.offerRef === ref));
+            (existing.offerRef === null
+              ? claims.offer === undefined
+              : incentive !== null && matchesInvitationOffer(existing.offerRef, incentive)));
         return {
           lineItemId: item.lineItemId,
           productId: item.productId,
-          title: item.title,
+          title: safeProductDisplayTitle(item.title, "Your item"),
           imageUrl: safeHttpsUrl(item.imageUrl),
           alreadyReviewed: !!existing,
           ...(target && existing?.id === target.reviewId ? { mediaBinding: target.binding } : {}),
@@ -730,13 +935,26 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       });
       const reward = items.some((item) => item.incentiveEligible !== false) ? incentive : null;
       const template = resolveEmailTemplate(policy.emailTemplate);
+      const rawDisclosure = reward?.disclosureText?.trim() || null;
+      const safeDisclosure =
+        rawDisclosure && reward
+          ? normalizeIncentiveDisclosureForReward(rawDisclosure, {
+              rewardType: reward.rewardType,
+              rewardValue: reward.rewardValue,
+              currencyCode: reward.currencyCode,
+              minOrderCents: reward.minOrderCents,
+              requireMedia: reward.requireMedia,
+            })
+          : null;
+      const safeStoreName =
+        policy.senderName && !isRatingGatedCopy(policy.senderName) ? policy.senderName : null;
       const view = {
         orderId: order.orderId,
-        storeName: policy.senderName,
+        storeName: safeStoreName,
         accentColor: template.accentColor,
         logoUrl: template.logoUrl,
         ...(includeMediaBindings && shopUrl ? { shopUrl } : {}),
-        incentiveDisclosure: reward?.disclosureText ?? null,
+        incentiveDisclosure: safeDisclosure,
         ...(claims.offer === undefined && reward && ref ? { incentiveVersion: ref } : {}),
         incentiveRequiresMedia: reward?.requireMedia ?? false,
         allowVideo: allowsCapability(entitlements, "videoReviews"),
@@ -920,7 +1138,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         created = false;
       };
 
-      const offer = offeredProgram(context.program, entitlements, claims.offer);
+      const offer = await offeredProgram(
+        context.program,
+        entitlements,
+        claims.offer,
+        deps.canOfferProgram,
+      );
       if (context.existing) {
         await reviseExisting(context.existing.id, context.existing.variantId);
       } else {
@@ -958,13 +1181,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 ...(original ? { offerRef: original.ref } : {}),
                 ...(!offer ? { awardBlocked: true } : {}),
               },
-              source: "request_email",
+              source: claims.channel === "sms" ? "request_sms" : "request_email",
               collectionMethod: "post_fulfillment",
-              verification: {
-                status: "verified_buyer",
-                method: "signed_link",
-                verifiedAt: now,
-              },
+              // A merchant's manual request names no real purchase (FTC 16 CFR 465).
+              verification: context.order.orderId.startsWith(MANUAL_ORDER_PREFIX)
+                ? { status: "unverified", method: "signed_link" }
+                : { status: "verified_buyer", method: "signed_link", verifiedAt: now },
             },
             hooksFor(context.variantId),
           )
@@ -1002,6 +1224,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     async submitOnsite(publicKey, input) {
       const tenant = await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) throw new ReviewError("not_found");
+      const verifyEmail =
+        sender && publicBaseUrl && input.email && isSingleEmailAddress(input.email)
+          ? input.email
+          : undefined;
+      const answers = answerHooks(tenant.id, input).writeInTx;
+      let issued: IssuedVerification | undefined;
       const { reviewId, state } = await core.submitReview(
         tenant.id,
         {
@@ -1020,14 +1248,94 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           collectionMethod: "unsolicited",
           verification: { status: "unverified", method: "none" },
         },
-        answerHooks(tenant.id, input),
+        verifyEmail
+          ? {
+              async writeInTx(db, savedReviewId) {
+                await answers?.(db, savedReviewId);
+                issued = await issueOnsiteVerification(db, tenant.id, savedReviewId, verifyEmail);
+              },
+            }
+          : answers
+            ? { writeInTx: answers }
+            : {},
       );
+      if (verifyEmail && issued) {
+        await sendOnsiteVerification(tenant.id, verifyEmail, issued, input.language).catch(() =>
+          console.error("On-site review verification email failed"),
+        );
+      }
       const nowSec = Math.floor(clock.now().getTime() / 1000);
       return {
         reviewId,
         state,
         uploadToken: mintUploadToken(keyring, { tenantId: tenant.id, reviewId }, nowSec),
       };
+    },
+
+    async verifyOnsiteReview(token) {
+      if (!ONSITE_VERIFICATION_TOKEN.test(token)) return "invalid";
+      const hashed = tokenHash(token);
+      const { rows } = await pool.query<{ tenantId: string | null }>(
+        `select public.lookup_onsite_verification_tenant($1) as "tenantId"`,
+        [hashed],
+      );
+      const tenantId = rows[0]?.tenantId;
+      if (!tenantId) return "invalid";
+      return withTenantTransaction(
+        pool,
+        tenantId,
+        async (db): Promise<OnsiteVerificationOutcome> => {
+          if ((await lockTenantLifecycle(db, tenantId)) !== "active") return "invalid";
+          const now = clock.now();
+          const { rows: found } = await db.query<{
+            id: string;
+            reviewId: string;
+            expiresAt: Date;
+            verifiedAt: Date | null;
+            emailHmacs: string[];
+          }>(
+            `select v.id, v.review_id as "reviewId", v.expires_at as "expiresAt",
+                  v.verified_at as "verifiedAt",
+                  coalesce(v.email_hmacs, array[encode(v.email_hmac, 'hex')]) as "emailHmacs"
+             from review_onsite_verification v
+             join review r on r.tenant_id = v.tenant_id and r.id = v.review_id
+            where v.tenant_id = $1 and v.token_hash = $2 and r.state <> 'erased'
+              for update of v`,
+            [tenantId, hashed],
+          );
+          const link = found[0];
+          if (!link) return "invalid";
+          if (link.verifiedAt === null) {
+            if (link.expiresAt <= now) return "invalid";
+            await db.query(
+              "update review_onsite_verification set verified_at = $3 where tenant_id = $1 and id = $2",
+              [tenantId, link.id, now],
+            );
+            await db.query(LOCK_CANDIDATE_ORDERS, [tenantId, link.reviewId, link.emailHmacs]);
+            const { rows: upgraded } = await db.query<{ productId: string; published: boolean }>(
+              UPGRADE_TO_VERIFIED_BUYER,
+              [tenantId, link.reviewId, link.emailHmacs, now],
+            );
+            const upgrade = upgraded[0];
+            if (upgrade?.published) {
+              await enqueue(db, {
+                tenantId,
+                reviewId: link.reviewId,
+                productId: upgrade.productId,
+                cause: "publish_revision",
+                decisionId: null,
+                now,
+              });
+            }
+          }
+          const { rows: review } = await db.query<{ buyer: boolean }>(
+            `select app_verification_status = 'verified_buyer' as buyer
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, link.reviewId],
+          );
+          return review[0]?.buyer ? "verified_buyer" : "email_confirmed";
+        },
+      );
     },
   };
 }

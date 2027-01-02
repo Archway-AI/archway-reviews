@@ -73,7 +73,7 @@ export const REASON_INFO: Readonly<Record<RejectionReason, ReasonInfo>> = {
     number: 4,
     clause: "465.7(b)(3)",
     flagChecks: ["spam_links"],
-    allowSpan: false,
+    allowSpan: true,
     allowNote: false,
     bulk: true,
     feedEvent: "remove_as_spam",

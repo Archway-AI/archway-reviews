@@ -14,7 +14,7 @@ import type {
 import { PLAN_CATALOG, planCyclePriceUsd } from "../../../../../../src/domain/billing.ts";
 import { describeError, useAction, useResource, useStudio } from "../../runtime.tsx";
 import { safeHttpsUrl, type StudioSession } from "../../session.ts";
-import { Field, inputClass, ResourceView, useStoreTime } from "../../ui.tsx";
+import { Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
 
 type Tier = AdminBillingSubscription["planTier"];
 type Interval = AdminBillingSubscription["billingInterval"];
@@ -45,7 +45,6 @@ const CAPABILITIES = [
 
 /** Enterprise is a custom contract, so the API refuses self-service checkout for it. */
 export const SALES_ONLY_TIERS: readonly Tier[] = ["enterprise"];
-export const SALES_CONTACT_URL = "mailto:sales@archwayai.com";
 
 /**
  * Where Shopify sends the merchant after approving a charge. Inside Shopify admin the return must
@@ -228,14 +227,13 @@ export function BillingSummary(props: { readonly snapshot: AdminBillingSnapshot 
           </dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-[13px] leading-[18px] text-ds-muted">Orders this month</dt>
-          <dd>—</dd>
-          <dd className="text-[13px]! leading-[18px] text-ds-dim">
-            Plan limit{" "}
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Orders a month</dt>
+          <dd className="text-sm font-medium text-ds-foreground">
             {entitlements.monthlyOrderLimit === null
               ? "No limit"
               : entitlements.monthlyOrderLimit.toLocaleString("en-US")}
           </dd>
+          <dd className="text-xs! text-ds-muted">Included in your plan</dd>
         </div>
         <div className="min-w-0">
           <dt className="text-[13px] leading-[18px] text-ds-muted">
@@ -509,13 +507,17 @@ export function PlanForm(props: {
             <div data-billing-contact-sales="" className="min-w-0 space-y-2 text-sm">
               <p className="text-ds-muted">
                 Enterprise uses a custom contract and volume pricing, so it cannot be bought here.
+                {session.supportUrl ? "" : " Ask the team that runs your Studio about it."}
               </p>
-              <a
-                href={SALES_CONTACT_URL}
-                className="inline-flex items-center rounded-ds-sm bg-ds-foreground px-3 py-1.5 text-sm font-medium text-ds-card"
-              >
-                Contact sales
-              </a>
+              {session.supportUrl ? (
+                <a
+                  href={session.supportUrl}
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center rounded-ds-sm bg-ds-foreground px-3 py-1.5 text-sm font-medium text-ds-card"
+                >
+                  Contact sales
+                </a>
+              ) : null}
             </div>
           ) : (
             <Button
@@ -551,18 +553,73 @@ export function PlanForm(props: {
   );
 }
 
+/** Self-hosted installs have no plans or charges, so there is nothing to buy or to cap. */
+export function SelfHostedBilling() {
+  const { session } = useStudio();
+  return (
+    <SectionCard
+      title="Self-hosted mode — all features unlocked"
+      description={`${session.brandName} runs on your own server. There are no plans, limits or charges.`}
+      badge={<Badge tone="ok">Unlocked</Badge>}
+    >
+      <dl
+        data-billing-self-hosted=""
+        className="grid min-w-0 divide-ds-line rounded-ds-md border border-ds-line sm:grid-cols-2 sm:divide-x [&>div]:p-4"
+      >
+        <div className="min-w-0">
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Plan</dt>
+          <dd className="text-sm font-medium text-ds-foreground">Self-hosted</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-[13px] leading-[18px] text-ds-muted">Orders a month</dt>
+          <dd className="text-sm font-medium text-ds-foreground">Unlimited</dd>
+        </div>
+      </dl>
+      <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Included features">
+        {CAPABILITIES.map(([key, label]) => (
+          <Badge key={key} tone="ok">
+            {label}
+          </Badge>
+        ))}
+      </div>
+      {session.supportUrl ? (
+        <a
+          href={session.supportUrl}
+          rel="noopener noreferrer"
+          className="inline-flex text-sm text-ds-foreground underline"
+        >
+          Contact support
+        </a>
+      ) : null}
+    </SectionCard>
+  );
+}
+
+/**
+ * Self-hosted when Studio's own flags say so, or when the API runs with `BILLING_MODE=disabled`,
+ * so one setting on the API is enough.
+ */
 export function BillingPanel() {
+  const { session } = useStudio();
+  return session.billingEnabled ? <BillingPlans /> : <SelfHostedBilling />;
+}
+
+function BillingPlans() {
   const { client } = useStudio();
   const resource = useResource("getBillingSubscription", () => client.getBillingSubscription());
   return (
     <ResourceView resource={resource} label="billing">
-      {(snapshot) => (
-        <BillingOptions
-          key={snapshot.subscription.billingInterval}
-          snapshot={snapshot}
-          reload={resource.reload}
-        />
-      )}
+      {(snapshot) =>
+        snapshot.billingMode === "disabled" ? (
+          <SelfHostedBilling />
+        ) : (
+          <BillingOptions
+            key={snapshot.subscription.billingInterval}
+            snapshot={snapshot}
+            reload={resource.reload}
+          />
+        )
+      }
     </ResourceView>
   );
 }

@@ -11,6 +11,7 @@ import {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
@@ -310,10 +311,13 @@ describe("R4 group C: review requests and invitation dispatch on an ended shop",
                 codePrefix: "THANKS",
                 expiresInDays: 30,
                 requireMedia: false,
-                disclosureText:
-                  changed && change === "disclosure"
-                    ? "The same reward for every honest review."
-                    : "A coupon for any honest review regardless of rating.",
+                disclosureText: renderStructuredIncentiveDisclosure({
+                  rewardType: "percentage_off",
+                  rewardValue: 10,
+                  currencyCode: null,
+                  requireMedia: false,
+                  presetId: changed && change === "disclosure" ? "concise" : "standard",
+                }),
               },
               changed && change === "same terms" ? w.clock.now() : updatedAt,
             ),

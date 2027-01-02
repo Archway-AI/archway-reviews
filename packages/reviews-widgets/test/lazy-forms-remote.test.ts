@@ -178,6 +178,40 @@ describe("forms chunk loader", () => {
   });
 });
 
+const item = (url: string) => ({
+  media: {
+    id: "m1",
+    kind: "image" as const,
+    url,
+    playbackUrl: null,
+    mp4Url: null,
+    posterUrl: null,
+    width: 1,
+    height: 1,
+  },
+  review: {} as never,
+});
+
+describe("lightbox fallback", () => {
+  it("opens the photo in a new tab when the chunk cannot load", async () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    const { showLightbox } = await loaderWith(scriptAt(STOREFRONT));
+    showLightbox([item("https://cdn.example/a.jpg"), item("https://cdn.example/b.jpg")], 1);
+    appended[0]?.dispatchEvent(new Event("error"));
+    await vi.waitFor(() => expect(opened).toHaveBeenCalled());
+    expect(opened).toHaveBeenCalledWith("https://cdn.example/b.jpg", "_blank", "noopener");
+  });
+
+  it("opens nothing for a URL that is not https or same-origin", async () => {
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    const { showLightbox } = await loaderWith(scriptAt(STOREFRONT));
+    showLightbox([item("javascript:alert(1)")], 0);
+    appended[0]?.dispatchEvent(new Event("error"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(opened).not.toHaveBeenCalled();
+  });
+});
+
 describe("forms chunk entry", () => {
   it("replaces a window.ArchwayReviewsForms clobbered by an element", async () => {
     const clobber = document.createElement("div");

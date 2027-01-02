@@ -1,0 +1,21 @@
+# Caddy is the only public hop. Use TRUST_PROXY_HOPS=1 on the API and
+# STUDIO_TRUST_PROXY=true on Studio. Replace incoming forwarding headers.
+(forwarded) {
+	header_up X-Forwarded-Proto {scheme}
+	header_up X-Forwarded-For {remote_host}
+	header_up -X-Forwarded-Prefix
+}
+
+{$REVIEWS_DOMAIN} {
+	@api path /v1/* /mcp/manifest /healthz /readyz /.well-known/*
+	handle @api {
+		reverse_proxy api:3000 {
+			import forwarded
+		}
+	}
+	handle {
+		reverse_proxy studio:4420 {
+			import forwarded
+		}
+	}
+}

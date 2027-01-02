@@ -100,8 +100,8 @@ describe("erasure finalization while metafield sync is off", () => {
   }
   const SCRUBBED = [{ scrubbed: true, title: null, body: null, rating: null, media: 0 }];
 
-  it("drains the other removal jobs, finalizes at once, and syncs the post-erasure rating once sync is back on", async () => {
-    const t = await w.tenant();
+  it("queues no sync_rating job while sync is off, finalizes after the other removal jobs drain, and syncs the post-erasure rating once sync is turned on", async () => {
+    const t = await w.liveTenant();
     const { sync, host, widgets, purged, revalidated } = syncService();
     const kept = await publishedWithMedia(t.id, 5);
     const direct = await publishedWithMedia(t.id, 1);
@@ -125,10 +125,8 @@ describe("erasure finalization while metafield sync is off", () => {
     expect(widgets).toContain(PRODUCT);
     expect(purged).toEqual(expect.arrayContaining([`review:${direct}`, `review:${swept}`]));
     expect(revalidated.length).toBeGreaterThan(0);
-    expect(await openJobs(t.id)).toEqual([
-      { kind: "sync_rating", reviewId: direct },
-      { kind: "sync_rating", reviewId: swept },
-    ]);
+    // Migration mode queued no sync_rating job, so nothing is left to block finalization.
+    expect(await openJobs(t.id)).toEqual([]);
 
     await w.core.finalizeErasure(t.id, direct);
     expect(await w.core.finalizePendingErasures(t.id)).toEqual([swept]);
@@ -138,9 +136,17 @@ describe("erasure finalization while metafield sync is off", () => {
       { scrubbed: false, title: "Title 1", body: "Mug story 1", rating: 5, media: 1 },
     ]);
     expect(host).toHaveLength(1);
-    expect((await openJobs(t.id)).map((job) => job.kind)).toEqual(["sync_rating", "sync_rating"]);
 
-    await setSyncEnabled(t.id, true);
+    // Turning sync on through a profile apply queues the product that still has a published review.
+    const profile = (await w.core.exportProfile(t.id)).profile;
+    const proposal = { ...profile, widgets: { ...profile.widgets, metafieldSyncEnabled: true } };
+    const applied = await w.core.applyProfile(
+      t.id,
+      proposal,
+      await w.core.planProfile(t.id, proposal),
+      lead,
+    );
+    expect(applied.ratingSyncQueued).toBe(1);
     await sync.drainOutbox(t.id);
     expect(host).toHaveLength(2);
     expect(host[1]).toMatchObject({ productId: PRODUCT, ratingCount: 1 });
@@ -149,8 +155,7 @@ describe("erasure finalization while metafield sync is off", () => {
   });
 
   it("holds finalization for an open sync_rating job while sync is on, until a drain writes it", async () => {
-    const t = await w.tenant();
-    await setSyncEnabled(t.id, true);
+    const t = await w.liveTenant();
     const { sync, host, state } = syncService();
     const id = await publishedWithMedia(t.id, 4);
     await sync.drainOutbox(t.id);
@@ -174,14 +179,15 @@ describe("erasure finalization while metafield sync is off", () => {
   });
 
   it("reads the latest sync setting with the open jobs, so enabling sync blocks on a deferred sync_rating job", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { sync } = syncService();
     const direct = await publishedWithMedia(t.id, 4);
     const swept = await publishedWithMedia(t.id, 2);
     await sync.drainOutbox(t.id);
-    await setSyncEnabled(t.id, false);
+    // The erase jobs are queued while sync is on, then sync is switched off: the drainer holds them.
     await w.core.eraseReview(t.id, direct);
     await w.core.eraseReview(t.id, swept);
+    await setSyncEnabled(t.id, false);
     await sync.drainOutbox(t.id);
     expect((await openJobs(t.id)).map((job) => job.kind)).toEqual(["sync_rating", "sync_rating"]);
 
@@ -199,12 +205,12 @@ describe("erasure finalization while metafield sync is off", () => {
   });
 
   it("counts blocking jobs and the sync setting in one statement", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { sync } = syncService();
     const id = await publishedWithMedia(t.id, 3);
     await sync.drainOutbox(t.id);
-    await setSyncEnabled(t.id, false);
     await w.core.eraseReview(t.id, id);
+    await setSyncEnabled(t.id, false);
     await sync.drainOutbox(t.id);
 
     const statements: string[] = [];
@@ -241,12 +247,12 @@ describe("erasure finalization while metafield sync is off", () => {
   });
 
   it("closes a deferred sync_rating job when the uninstalled shop is redacted", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { sync, host } = syncService();
     const id = await publishedWithMedia(t.id, 2);
     await sync.drainOutbox(t.id);
-    await setSyncEnabled(t.id, false);
     await w.core.eraseReview(t.id, id);
+    await setSyncEnabled(t.id, false);
     await sync.drainOutbox(t.id);
     expect(await openJobs(t.id)).toEqual([{ kind: "sync_rating", reviewId: id }]);
 

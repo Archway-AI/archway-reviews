@@ -63,12 +63,49 @@ const COUPON_REFUSALS = {
   tenant_inactive: "The shop was uninstalled while the coupon was made, so it was withdrawn.",
 } as const;
 
-type DecisionKind = "unpublish" | "change_reason" | "revert";
+type DecisionKind = "unpublish" | "change_reason" | "revert" | "release_hold";
 
 const ELIGIBLE_STATES: Readonly<Record<DecisionKind, readonly DecidedItem["state"][]>> = {
   unpublish: ["published"],
   change_reason: ["rejected", "unpublished"],
   revert: ["rejected", "unpublished"],
+  release_hold: ["unpublished"],
+};
+
+/**
+ * An import kept this review offline for its source status. Its decision is the import's publish,
+ * so Revert would undo that. Publishing releases the hold instead, as its own audited decision.
+ */
+const heldAtSource = (item: DecidedItem): boolean =>
+  item.heldBackAs != null && ELIGIBLE_STATES.release_hold.includes(item.state);
+
+/** Decisions confirmed in a plain dialog, with no reason or evidence. */
+type ConfirmKind = Extract<DecisionKind, "revert" | "release_hold">;
+
+const CONFIRM_COPY: Readonly<
+  Record<
+    ConfirmKind,
+    {
+      readonly title: string;
+      readonly description: string;
+      readonly confirm: string;
+      readonly pending: string;
+    }
+  >
+> = {
+  revert: {
+    title: "Revert this decision?",
+    description: "This records another decision. The review may return to Waiting.",
+    confirm: "Yes, revert",
+    pending: "Reverting…",
+  },
+  release_hold: {
+    title: "Release the source hold?",
+    description:
+      "The import kept this review offline because of its status in the source app. Releasing publishes it on your storefront and records who released it. The import's decision stays in the history.",
+    confirm: "Release and publish",
+    pending: "Releasing…",
+  },
 };
 
 /** The review as the operator saw it when they opened a decision. A later refresh never changes it. */
@@ -310,14 +347,21 @@ export function DrawerBody(props: {
     void decide.run(
       kind === "revert"
         ? { action: "revert", decisionId: target.decisionId }
-        : kind === "unpublish"
-          ? { action: "unpublish", revision: target.revisionN, ...evidence }
-          : { action: "change_reason", decisionId: target.decisionId, ...evidence },
+        : kind === "release_hold"
+          ? { action: "publish", revision: target.revisionN }
+          : kind === "unpublish"
+            ? { action: "unpublish", revision: target.revisionN, ...evidence }
+            : { action: "change_reason", decisionId: target.decisionId, ...evidence },
       session,
       kind,
     );
   };
-  const nested = decision?.kind === "revert" ? null : (decision?.kind ?? null);
+  const nested =
+    decision?.kind === "unpublish" || decision?.kind === "change_reason" ? decision.kind : null;
+  const confirming =
+    decision?.kind === "revert" || decision?.kind === "release_hold" ? decision.kind : null;
+  const confirmCopy = CONFIRM_COPY[confirming ?? "revert"];
+  const sourceHold = heldAtSource(item);
   const program = useResource("getIncentiveProgram", () => client.getIncentiveProgram());
   const issue = useAction(() => client.issueIncentive(item.id), {
     errorShownInline: () => true,
@@ -520,7 +564,16 @@ export function DrawerBody(props: {
                     Change reason
                   </Button>
                 ) : null}
-                {ELIGIBLE_STATES.revert.includes(item.state) ? (
+                {sourceHold ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={drawerHold !== null}
+                    onClick={() => openDecision("release_hold")}
+                  >
+                    Release source hold
+                  </Button>
+                ) : ELIGIBLE_STATES.revert.includes(item.state) ? (
                   <Button
                     size="sm"
                     variant="ghost"
@@ -611,17 +664,15 @@ export function DrawerBody(props: {
       {props.footer ? createPortal(hide, props.footer) : hide}
       {hold && decision === null ? <HoldNotice hold={hold} /> : null}{" "}
       <Dialog
-        open={decision?.kind === "revert"}
+        open={confirming !== null}
         onOpenChange={(open) => {
           if (!open) closeDecision();
         }}
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Revert this decision?</DialogTitle>
-            <DialogDescription>
-              This records another decision. The review may return to Waiting.
-            </DialogDescription>
+            <DialogTitle>{confirmCopy.title}</DialogTitle>
+            <DialogDescription>{confirmCopy.description}</DialogDescription>
           </DialogHeader>
           {hold ? <HoldNotice hold={hold} /> : null}
           <DialogFooter>
@@ -635,7 +686,7 @@ export function DrawerBody(props: {
               disabled={decide.blocked || pending || hold !== null}
               onClick={() => submit()}
             >
-              {pending ? "Reverting…" : "Yes, revert"}
+              {pending ? confirmCopy.pending : confirmCopy.confirm}
             </Button>
           </DialogFooter>
         </DialogContent>

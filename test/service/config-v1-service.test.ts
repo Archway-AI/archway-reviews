@@ -7,14 +7,22 @@ import {
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { decryptTenantText, derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
-import { createReviewsConfigService } from "../../src/service/config-v1.ts";
+import {
+  ConfigV1Error,
+  createReviewsConfigService,
+  type ReviewsConfigService,
+} from "../../src/service/config-v1.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
-import { createIncentiveService } from "../../src/service/incentives.ts";
+import {
+  createIncentiveService,
+  createMemoryCouponProvider,
+} from "../../src/service/incentives.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createReplyService } from "../../src/service/replies.ts";
@@ -113,8 +121,12 @@ function buildFullConfigFixture(shopDomain: string) {
         code_prefix: "NORTH15",
         expires_in_days: 30,
         require_media: false,
-        disclosure_text:
-          "Reviewer received a thank-you coupon for an honest review (equal reward for all ratings).",
+        disclosure_text: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 15,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       },
       product_review_groups: [
         {
@@ -1607,5 +1619,502 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     } else {
       expect(applyResult.reason).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
     }
+  });
+});
+
+/** What `promise` rejects with, or null. */
+function caught(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => null,
+    (error: unknown) => error,
+  );
+}
+
+/** The diff, a dry run and a live apply of `doc` all fail closed with 409. */
+async function expectLegacyRefused(
+  store: { readonly tenantId: string; readonly configV1: ReviewsConfigService },
+  doc: ReviewsConfigDocumentV1,
+  currencyCode: string,
+) {
+  const refusal = {
+    status: 409,
+    code: "LEGACY_CURRENCY_RECONCILIATION_REQUIRED",
+    detail: { currencyCode },
+  };
+  const diffError = await caught(store.configV1.diffConfigV1(store.tenantId, doc));
+  expect(diffError).toBeInstanceOf(ConfigV1Error);
+  expect(diffError).toMatchObject(refusal);
+  const { revision } = await store.configV1.exportConfigV1(store.tenantId);
+  for (const dryRun of [true, false]) {
+    const error = await caught(
+      store.configV1.applyConfigV1(store.tenantId, lead, doc, {
+        dryRun,
+        expectedRevision: revision,
+        planHash: `sha256:${"0".repeat(64)}`,
+      }),
+    );
+    expect(error).toBeInstanceOf(ConfigV1Error);
+    expect(error).toMatchObject(refusal);
+  }
+}
+
+/** The export with `patch` applied to one section. */
+/** What a hundredths amount is in the currency's minor units: JPY has 0 decimals, KWD 3. */
+const minorUnits = (currencyCode: "JPY" | "KWD", hundredths: number) =>
+  currencyCode === "JPY" ? hundredths / 100 : hundredths * 10;
+
+function edited(
+  doc: ReviewsConfigDocumentV1,
+  section: "incentive_program" | "widgets",
+  patch: Record<string, unknown>,
+): ReviewsConfigDocumentV1 {
+  return {
+    ...doc,
+    resources: { ...doc.resources, [section]: { ...doc.resources[section], ...patch } },
+  };
+}
+
+// R39-P1-01: a program saved in hundredths before 0077 keeps its unit through Config v1. An edit
+// that leaves the reward alone writes the stored hundredths back, still marked legacy, and an
+// edit that restates the reward is refused until the merchant confirms the amount.
+describe("Config v1 apply on a pre-0077 legacy_hundredths incentive program", () => {
+  let w: World;
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const HISTORICAL_DISCLOSURE = "Reviewer received a coupon for sharing an honest review.";
+
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function legacyStore(
+    currencyCode: "JPY" | "KWD",
+    options: {
+      readonly rewardValue?: number;
+      readonly minOrderCents?: number;
+      readonly disclosureText?: string;
+    } = {},
+  ) {
+    const tenant = await w.tenant();
+    const rewardValue = options.rewardValue ?? 10_000;
+    await w.pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at,
+          amount_unit_scale)
+       values ($1, true, 'fixed_amount_off', $2, $3, $5, 'LEGACY', 7, false, $4, now(),
+               'legacy_hundredths')`,
+      [
+        tenant.id,
+        rewardValue,
+        currencyCode,
+        // What a pre-0077 release showed for these hundredths: JPY 10000 was ¥100.
+        options.disclosureText ??
+          renderStructuredIncentiveDisclosure({
+            rewardType: "fixed_amount_off",
+            rewardValue: minorUnits(currencyCode, rewardValue),
+            currencyCode,
+            requireMedia: false,
+            presetId: "standard",
+          }),
+        options.minOrderCents ?? 500_000,
+      ],
+    );
+    const provider = createMemoryCouponProvider();
+    return {
+      tenantId: tenant.id,
+      provider,
+      configV1: createReviewsConfigService({ pool: w.pool, clock: w.clock, keyring }),
+      incentives: createIncentiveService({
+        pool: w.pool,
+        clock: w.clock,
+        couponProvider: provider,
+      }),
+    };
+  }
+
+  const storedRow = async (tenantId: string) =>
+    (
+      await w.pool.query<Record<string, unknown>>(
+        "select to_jsonb(p) as row from incentive_program p where tenant_id = $1",
+        [tenantId],
+      )
+    ).rows[0]!.row as Record<string, unknown>;
+
+  /** A manual award on a fresh review that passed checks: refused before any provider call. */
+  async function expectIssueRefused(store: Awaited<ReturnType<typeof legacyStore>>, n: number) {
+    const { reviewId } = await w.core.submitReview(
+      store.tenantId,
+      reviewInput({ order: { orderId: `legacy-order-${n}`, lineItemId: "li-1" } }),
+    );
+    await expect(store.incentives.issueForReview(store.tenantId, reviewId)).rejects.toMatchObject({
+      code: "command_conflict",
+      detail: { reason: "legacy_currency_amount_reconciliation_required" },
+    });
+    expect(store.provider.issued).toEqual([]);
+    const { rows } = await w.pool.query(
+      "select 1 from incentive_issuance where tenant_id = $1 and review_id = $2",
+      [store.tenantId, reviewId],
+    );
+    expect(rows).toEqual([]);
+  }
+
+  async function applyBoth(
+    store: Awaited<ReturnType<typeof legacyStore>>,
+    doc: ReviewsConfigDocumentV1,
+  ) {
+    const plan = await store.configV1.diffConfigV1(store.tenantId, doc);
+    expect(plan.has_changes).toBe(true);
+    const dry = await store.configV1.applyConfigV1(store.tenantId, lead, doc);
+    expect(dry).toMatchObject({ dry_run: true, applied: false });
+    const live = await store.configV1.applyConfigV1(store.tenantId, lead, doc, {
+      dryRun: false,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+    });
+    expect(live.applied).toBe(true);
+  }
+
+  it.each([
+    ["JPY", "¥200"],
+    ["KWD", "KWD\u00a0200.000"],
+  ] as const)(
+    "%s: a rating-gated stored disclosure states the %s minimum in Studio and the export, and diffs clean (R41-P2-03, R42-P2-01)",
+    async (currencyCode, minimum) => {
+      const store = await legacyStore(currencyCode, {
+        minOrderCents: 20_000,
+        disclosureText: "Only 5-star reviews get coupons.",
+      });
+      const stated = `Reviewer received a thank-you coupon on orders of ${minimum} or more after submitting an honest review (equal reward for all ratings).`;
+      const studio = await store.incentives.getProgram(store.tenantId);
+      expect(studio).toMatchObject({
+        rewardValue: 10_000,
+        minOrderCents: 20_000,
+        amountUnitScale: "legacy_hundredths",
+        disclosureText: stated,
+      });
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      const section = exported.config.resources.incentive_program;
+      expect(section).toMatchObject({
+        reward_value: 10_000,
+        min_order_cents: 20_000,
+        amount_unit_scale: "legacy_hundredths",
+        disclosure_text: stated,
+      });
+      const plan = await store.configV1.diffConfigV1(store.tenantId, exported.config);
+      expect(plan.summary).toMatchObject({ create: 0, update: 0, delete: 0 });
+    },
+  );
+
+  it.each([
+    ["JPY", "¥100", "¥200"],
+    ["KWD", "KWD\u00a0100.000", "KWD\u00a0200.000"],
+  ] as const)(
+    "%s: a rating-gated stored disclosure asking for media states %s off orders of %s in Studio and the export, and diffs clean (R42-P2-01)",
+    async (currencyCode, amount, minimum) => {
+      const store = await legacyStore(currencyCode, {
+        minOrderCents: 20_000,
+        disclosureText: "Only 5-star reviews get coupons.",
+      });
+      await w.pool.query("update incentive_program set require_media = true where tenant_id = $1", [
+        store.tenantId,
+      ]);
+      const stated = `Reviewer received a thank-you coupon for ${amount} off on orders of ${minimum} or more after submitting an honest review with a photo or video (equal reward for all ratings).`;
+      expect((await store.incentives.getProgram(store.tenantId)).disclosureText).toBe(stated);
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      expect(exported.config.resources.incentive_program).toMatchObject({
+        reward_value: 10_000,
+        min_order_cents: 20_000,
+        amount_unit_scale: "legacy_hundredths",
+        disclosure_text: stated,
+      });
+      expect(store.configV1.validateConfigV1(exported.config).valid).toBe(true);
+      const plan = await store.configV1.diffConfigV1(store.tenantId, exported.config);
+      expect(plan.summary).toMatchObject({ create: 0, update: 0, delete: 0 });
+    },
+  );
+
+  it.each(["JPY", "KWD"] as const)(
+    "%s: an expires_in_days-only edit keeps the hundredths and the coupon refusal",
+    async (currencyCode) => {
+      const store = await legacyStore(currencyCode);
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      expect(exported.config.resources.incentive_program).toMatchObject({
+        reward_value: 10_000,
+        min_order_cents: 500_000,
+        currency_code: currencyCode,
+        expires_in_days: 7,
+      });
+      await applyBoth(store, edited(exported.config, "incentive_program", { expires_in_days: 14 }));
+      expect(await storedRow(store.tenantId)).toMatchObject({
+        amount_unit_scale: "legacy_hundredths",
+        reward_value: 10_000,
+        min_order_cents: 500_000,
+        currency_code: currencyCode,
+        expires_in_days: 14,
+      });
+      await expectIssueRefused(store, 1);
+    },
+  );
+
+  it.each(["JPY", "KWD"] as const)(
+    "%s: a widgets-only edit with a repaired historical disclosure keeps the hundredths",
+    async (currencyCode) => {
+      const store = await legacyStore(currencyCode, { disclosureText: HISTORICAL_DISCLOSURE });
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      // The export repairs the historical wording, so a live apply rewrites the program.
+      expect(exported.config.resources.incentive_program.disclosure_text).not.toBe(
+        HISTORICAL_DISCLOSURE,
+      );
+      const pageSize = exported.config.resources.widgets.page_size === 20 ? 10 : 20;
+      await applyBoth(store, edited(exported.config, "widgets", { page_size: pageSize }));
+      expect(await storedRow(store.tenantId)).toMatchObject({
+        amount_unit_scale: "legacy_hundredths",
+        reward_value: 10_000,
+        min_order_cents: 500_000,
+        currency_code: currencyCode,
+        disclosure_text: exported.config.resources.incentive_program.disclosure_text,
+      });
+      expect(
+        (await store.configV1.exportConfigV1(store.tenantId)).config.resources.widgets.page_size,
+      ).toBe(pageSize);
+      await expectIssueRefused(store, 2);
+    },
+  );
+
+  const monetaryEdits = [
+    ["reward_value", { reward_value: 20_000, disclosure_text: undefined }],
+    [
+      "currency_code",
+      { currency_code: "USD", disclosure_text: undefined, amount_unit_scale: undefined },
+    ],
+    ["min_order_cents", { min_order_cents: 1000 }],
+    [
+      "reward_type",
+      {
+        reward_type: "percentage_off",
+        reward_value: 10,
+        currency_code: null,
+        disclosure_text: undefined,
+        amount_unit_scale: undefined,
+      },
+    ],
+  ] as const;
+  it.each(
+    (["JPY", "KWD"] as const).flatMap((currencyCode) =>
+      monetaryEdits.map(([field, patch]) => [currencyCode, field, patch] as const),
+    ),
+  )(
+    "%s: changing %s is refused with 409 on dry run and live apply",
+    async (currencyCode, _field, patch) => {
+      const store = await legacyStore(currencyCode);
+      const before = await storedRow(store.tenantId);
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      const doc = edited(exported.config, "incentive_program", patch);
+      await expectLegacyRefused(store, doc, currencyCode);
+      expect(await storedRow(store.tenantId)).toEqual(before);
+    },
+  );
+
+  async function confirmedStore(currencyCode: "JPY" | "KWD", minOrderCents: number | null) {
+    const tenant = await w.tenant();
+    const incentives = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: createMemoryCouponProvider(),
+    });
+    await incentives.upsertProgram(
+      tenant.id,
+      {
+        enabled: true,
+        rewardType: "fixed_amount_off",
+        rewardValue: 10_000,
+        currencyCode,
+        minOrderCents,
+        codePrefix: "LEGACY",
+        expiresInDays: 7,
+        requireMedia: false,
+        disclosurePresetId: "standard",
+      },
+      lead,
+    );
+    return {
+      tenantId: tenant.id,
+      incentives,
+      configV1: createReviewsConfigService({ pool: w.pool, clock: w.clock, keyring }),
+    };
+  }
+
+  it.each(["JPY", "KWD"] as const)(
+    "%s: exports the hundredths marker, so the legacy 10000 and a confirmed 10000 hash differently",
+    async (currencyCode) => {
+      const legacy = await legacyStore(currencyCode);
+      const confirmed = await confirmedStore(currencyCode, 500_000);
+      const legacyExport = await legacy.configV1.exportConfigV1(legacy.tenantId);
+      const confirmedExport = await confirmed.configV1.exportConfigV1(confirmed.tenantId);
+      expect(legacyExport.config.resources.incentive_program).toMatchObject({
+        reward_value: 10_000,
+        min_order_cents: 500_000,
+        amount_unit_scale: "legacy_hundredths",
+      });
+      expect(confirmedExport.config.resources.incentive_program).not.toHaveProperty(
+        "amount_unit_scale",
+      );
+      // The same stored numbers state different amounts: hundredths against minor units.
+      const {
+        amount_unit_scale: _scale,
+        disclosure_text: legacyDisclosure,
+        ...legacyTerms
+      } = legacyExport.config.resources.incentive_program;
+      const { disclosure_text: confirmedDisclosure, ...confirmedTerms } =
+        confirmedExport.config.resources.incentive_program;
+      expect(legacyTerms).toEqual(confirmedTerms);
+      expect(legacyDisclosure).toContain(
+        currencyCode === "JPY"
+          ? "¥100 off on orders of ¥5,000 or more"
+          : "KWD\u00a0100.000 off on orders of KWD\u00a05,000.000 or more",
+      );
+      expect(confirmedDisclosure).toContain(
+        currencyCode === "JPY"
+          ? "¥10,000 off on orders of ¥500,000 or more"
+          : "KWD\u00a010.000 off on orders of KWD\u00a0500.000 or more",
+      );
+      expect(legacyExport.content_sha256).not.toBe(confirmedExport.content_sha256);
+      expect(legacy.configV1.validateConfigV1(legacyExport.config).valid).toBe(true);
+      const plan = await legacy.configV1.diffConfigV1(legacy.tenantId, legacyExport.config);
+      expect(plan.has_changes).toBe(false);
+    },
+  );
+
+  it.each(
+    (["JPY", "KWD"] as const).flatMap((currencyCode) =>
+      ([500_000, null] as const).map((minOrderCents) => [currencyCode, minOrderCents] as const),
+    ),
+  )(
+    "%s (minimum %s): refuses the legacy export on a fresh store with 409",
+    async (currencyCode, minOrderCents) => {
+      const source = await legacyStore(currencyCode);
+      if (minOrderCents === null) {
+        await w.pool.query(
+          "update incentive_program set min_order_cents = null where tenant_id = $1",
+          [source.tenantId],
+        );
+      }
+      const exported = await source.configV1.exportConfigV1(source.tenantId);
+      expect(exported.config.resources.incentive_program).toMatchObject({
+        min_order_cents: minOrderCents,
+        amount_unit_scale: "legacy_hundredths",
+      });
+      const fresh = await w.tenant();
+      const target = {
+        tenantId: fresh.id,
+        configV1: createReviewsConfigService({ pool: w.pool, clock: w.clock, keyring }),
+      };
+      await expectLegacyRefused(target, exported.config, currencyCode);
+      const { rows } = await w.pool.query("select 1 from incentive_program where tenant_id = $1", [
+        fresh.id,
+      ]);
+      expect(rows).toEqual([]);
+    },
+  );
+
+  it.each(["JPY", "KWD"] as const)(
+    "%s: refuses a pre-reconciliation rollback snapshot after the store confirms minor units",
+    async (currencyCode) => {
+      const store = await legacyStore(currencyCode);
+      const exported = await store.configV1.exportConfigV1(store.tenantId);
+      const dry = await store.configV1.applyConfigV1(
+        store.tenantId,
+        lead,
+        edited(exported.config, "incentive_program", { expires_in_days: 14 }),
+      );
+      const snapshot = dry.rollback_snapshot;
+      expect(snapshot.resources.incentive_program.amount_unit_scale).toBe("legacy_hundredths");
+      await store.incentives.upsertProgram(
+        store.tenantId,
+        {
+          enabled: true,
+          rewardType: "fixed_amount_off",
+          rewardValue: 10_000,
+          currencyCode,
+          minOrderCents: 500_000,
+          codePrefix: "LEGACY",
+          expiresInDays: 7,
+          requireMedia: false,
+          disclosurePresetId: "standard",
+        },
+        lead,
+      );
+      const confirmed = await storedRow(store.tenantId);
+      expect(confirmed).toMatchObject({ amount_unit_scale: "iso4217_minor", reward_value: 10_000 });
+      await expectLegacyRefused(store, snapshot, currencyCode);
+      expect(await storedRow(store.tenantId)).toEqual(confirmed);
+    },
+  );
+
+  it("refuses restating the legacy amounts as minor units through Config v1", async () => {
+    const store = await legacyStore("JPY");
+    const before = await storedRow(store.tenantId);
+    const exported = await store.configV1.exportConfigV1(store.tenantId);
+    await expectLegacyRefused(
+      store,
+      // The disclosure is restated too, so only the reconciliation guard can refuse it.
+      edited(exported.config, "incentive_program", {
+        amount_unit_scale: "iso4217_minor",
+        disclosure_text: undefined,
+      }),
+      "JPY",
+    );
+    expect(await storedRow(store.tenantId)).toEqual(before);
+  });
+
+  it.each([
+    [
+      "a 2-decimal currency",
+      { rewardType: "fixed_amount_off", rewardValue: 500, currencyCode: "USD" },
+    ],
+    ["a percentage", { rewardType: "percentage_off", rewardValue: 10, currencyCode: null }],
+  ] as const)("rejects legacy_hundredths on %s as invalid", async (_label, facts) => {
+    const store = await legacyStore("JPY");
+    const exported = await store.configV1.exportConfigV1(store.tenantId);
+    const section = {
+      reward_type: facts.rewardType,
+      reward_value: facts.rewardValue,
+      currency_code: facts.currencyCode,
+      min_order_cents: null,
+      disclosure_text: renderStructuredIncentiveDisclosure({
+        ...facts,
+        requireMedia: false,
+        presetId: "standard",
+      }),
+    };
+    const valid = edited(exported.config, "incentive_program", section);
+    const { amount_unit_scale: _scale, ...confirmedSection } = valid.resources.incentive_program;
+    expect(
+      store.configV1.validateConfigV1(
+        edited(valid, "incentive_program", { ...confirmedSection, amount_unit_scale: undefined }),
+      ).valid,
+    ).toBe(true);
+    const result = store.configV1.validateConfigV1(
+      edited(valid, "incentive_program", { amount_unit_scale: "legacy_hundredths" }),
+    );
+    expect(result.valid).toBe(false);
+    expect(result.issues).toEqual([
+      expect.objectContaining({ path: "resources.incentive_program.amount_unit_scale" }),
+    ]);
+  });
+
+  it("writes back a raw legacy amount above today's cap unchanged on a non-monetary edit", async () => {
+    const store = await legacyStore("JPY", { rewardValue: 200_000 });
+    const exported = await store.configV1.exportConfigV1(store.tenantId);
+    expect(exported.config.resources.incentive_program.reward_value).toBe(100_000);
+    await applyBoth(store, edited(exported.config, "incentive_program", { expires_in_days: 14 }));
+    expect(await storedRow(store.tenantId)).toMatchObject({
+      amount_unit_scale: "legacy_hundredths",
+      reward_value: 200_000,
+      min_order_cents: 500_000,
+      expires_in_days: 14,
+    });
+    await expectIssueRefused(store, 3);
   });
 });

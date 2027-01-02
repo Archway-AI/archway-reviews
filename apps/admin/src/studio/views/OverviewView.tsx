@@ -7,6 +7,7 @@ import type { StudioRouteId } from "../routes.ts";
 import { setupProgress } from "../setup.ts";
 import { Empty, Page, PageHeader, ResourceView, useStoreTime } from "../ui.tsx";
 import { AttributionCard } from "./AttributionCard.tsx";
+import { FEW_REVIEWS, QuickLinksCard } from "./QuickLinksCard.tsx";
 import { changeText, stars } from "./analytics/words.ts";
 import { analyticsKey, REQUESTS_HELD_BACK } from "./analytics/words.ts";
 import { DecidedList } from "./reviews/DecidedList.tsx";
@@ -268,14 +269,15 @@ export function OverviewView() {
       <ResourceView resource={setup} label="your overview">
         {(status) => {
           const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+          const remaining = progress.total - progress.completed;
+          const fewReviews = status.counts.publishedReviews < FEW_REVIEWS;
           return (
             <>
               <OverviewNumbers status={status} />
-              <AttentionCard
-                status={status}
-                onOpen={navigate}
-                remaining={progress.total - progress.completed}
-              />
+              <AttentionCard status={status} onOpen={navigate} remaining={remaining} />
+              {fewReviews || remaining > 0 ? (
+                <QuickLinksCard status={status} showImport={fewReviews} />
+              ) : null}
               <LatestReviews onOpen={navigate} />
               <AttributionCard />
             </>

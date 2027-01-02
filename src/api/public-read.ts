@@ -12,13 +12,16 @@ import {
 } from "../service/public-reads.ts";
 import {
   clientIpFromRequest,
-  publicWriteIpLimiter,
+  createWindowLimiter,
+  rateLimitedResponse,
+  type DetailedRateLimiter,
   type RequestRateGate,
   type SharedRateLimit,
 } from "./rate-limit.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { storeCacheTag } from "../store/outbox.ts";
 import { readJsonBody } from "./admin-moderation.ts";
+import { canonicalStorefrontPath } from "./public-routes.ts";
 import { localeFromTag, normalizeLanguageTag } from "../domain/locales.ts";
 import type { PublicReadLanguageOptions } from "../service/public-reads.ts";
 
@@ -131,6 +134,48 @@ const SAFE_PUBLIC_MEDIA_MIMES = new Set([
   "video/quicktime",
 ]);
 
+interface ByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * One `Range: bytes=` range over `size` bytes, as inclusive offsets. Undefined means serve the
+ * whole body: no header, a malformed one, or several ranges (RFC 9110 lets a server ignore those).
+ */
+function byteRange(header: string | null, size: number): ByteRange | "unsatisfiable" | undefined {
+  const match = header === null ? null : /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (match[1] === "" && match[2] === "")) return undefined;
+  if (match[1] === "") {
+    const suffix = Number(match[2]);
+    if (suffix === 0 || size === 0) return "unsatisfiable";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(match[1]);
+  const end = match[2] === "" ? Infinity : Number(match[2]);
+  if (end < start) return undefined;
+  return start >= size ? "unsatisfiable" : { start, end: Math.min(end, size - 1) };
+}
+
+/** The bytes `start..end` of `stream`. The source is cancelled once `end` has passed. */
+function sliceStream(
+  stream: ReadableStream<Uint8Array>,
+  { start, end }: ByteRange,
+): ReadableStream<Uint8Array> {
+  let offset = 0;
+  return stream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const from = Math.max(start - offset, 0);
+        const to = Math.min(end + 1 - offset, chunk.byteLength);
+        offset += chunk.byteLength;
+        if (from < to) controller.enqueue(chunk.subarray(from, to));
+        if (offset > end) controller.terminate();
+      },
+    }),
+  );
+}
+
 export function createPublicReadHandler(deps: {
   pool: pg.Pool;
   reads?: PublicReads;
@@ -155,27 +200,34 @@ export function createPublicReadHandler(deps: {
   const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
   const reads = deps.reads ?? createPublicReads(deps.pool, { videoProcessorConfigured });
   const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
-  const { clock } = deps;
-  const allowRatingsBatch = publicWriteIpLimiter(
-    "public-ratings-batch-ip",
-    deps.ratingsBatchRateLimitPerMinute ?? 120,
-    deps.sharedRateLimit,
-    clock ? () => clock.now().getTime() : undefined,
-  );
+  const { clock, sharedRateLimit } = deps;
+  const ratingsBatchLimit = deps.ratingsBatchRateLimitPerMinute ?? 120;
+  // An exact window per client IP, as before, now with the wait a refusal names.
+  const limitRatingsBatch: DetailedRateLimiter | undefined =
+    ratingsBatchLimit <= 0
+      ? undefined
+      : sharedRateLimit
+        ? (ip) => sharedRateLimit("public-ratings-batch-ip", ip, ratingsBatchLimit, "exact")
+        : createWindowLimiter(
+            "exact",
+            ratingsBatchLimit,
+            clock ? () => clock.now().getTime() : undefined,
+          );
 
   return async (request) => {
     const url = new URL(request.url);
-    const parts = url.pathname.split("/").filter((part) => part !== "");
+    const parts = canonicalStorefrontPath(url.pathname)
+      .split("/")
+      .filter((part) => part !== "");
     if (parts[0] !== "v1") return notFound();
     const route = routeOf(request.method, parts);
     if (route === null) return notFound();
     const limited = await deps.limitPublicRead?.(request);
     if (limited) return limited;
-    if (route === "ratings-batch" && allowRatingsBatch) {
+    if (route === "ratings-batch" && limitRatingsBatch) {
       try {
-        if (!(await allowRatingsBatch(clientIpFromRequest(request)))) {
-          return uncached(429, { error: "rate_limited" });
-        }
+        const result = await limitRatingsBatch(clientIpFromRequest(request));
+        if (!result.allowed) return rateLimitedResponse(result.retryAfterSec);
       } catch {
         return uncached(503, { error: "service_unavailable" }, { "retry-after": "1" });
       }
@@ -196,40 +248,33 @@ export function createPublicReadHandler(deps: {
       }
       const item = await reads.publishedMediaBlobRef(tenantId, mediaId);
       if (!item || (videoProcessorConfigured && item.kind === "video")) return notFound();
-      if (deps.getMediaBlobStream) {
-        const streamed = await deps.getMediaBlobStream(item.storageKey);
-        if (!streamed) return notFound();
-        const mimeType =
-          (item.mimeType && SAFE_PUBLIC_MEDIA_MIMES.has(item.mimeType) ? item.mimeType : null) ??
-          (SAFE_PUBLIC_MEDIA_MIMES.has(streamed.mimeType) ? streamed.mimeType : null) ??
-          (item.kind === "video" ? "video/mp4" : "image/jpeg");
-        return new Response(streamed.stream, {
-          status: 200,
-          headers: {
-            "content-type": mimeType,
-            "content-disposition": "inline",
-            "cache-control": `public, max-age=${mediaCacheMaxAgeSec}, s-maxage=3600`,
-            "surrogate-key": `media:${item.id} review:${item.reviewId}`,
-            "cache-tag": `media:${item.id},review:${item.reviewId}`,
-            "content-security-policy": "default-src 'none'; sandbox",
-            "cross-origin-resource-policy": "cross-origin",
-            "x-content-type-options": "nosniff",
-            ...(streamed.contentLength !== undefined
-              ? { "content-length": String(streamed.contentLength) }
-              : {}),
-          },
-        });
-      }
-      const blob = await deps.getMediaBlob!(item.storageKey);
-      if (!blob) return notFound();
+      const stored = deps.getMediaBlobStream
+        ? await deps.getMediaBlobStream(item.storageKey)
+        : await deps.getMediaBlob!(item.storageKey);
+      if (!stored) return notFound();
       const mimeType =
         (item.mimeType && SAFE_PUBLIC_MEDIA_MIMES.has(item.mimeType) ? item.mimeType : null) ??
-        (SAFE_PUBLIC_MEDIA_MIMES.has(blob.mimeType) ? blob.mimeType : null) ??
+        (SAFE_PUBLIC_MEDIA_MIMES.has(stored.mimeType) ? stored.mimeType : null) ??
         (item.kind === "video" ? "video/mp4" : "image/jpeg");
+      const size = "bytes" in stored ? stored.bytes.byteLength : stored.contentLength;
+      const range = size === undefined ? undefined : byteRange(request.headers.get("range"), size);
+      const rangeHeaders = size === undefined ? {} : { "accept-ranges": "bytes" };
+      if (range === "unsatisfiable") {
+        if ("stream" in stored) await stored.stream.cancel();
+        return new Response(null, {
+          status: 416,
+          headers: { ...rangeHeaders, "content-range": `bytes */${size}` },
+        });
+      }
+      const { start, end } = range ?? { start: 0, end: (size ?? 0) - 1 };
       return new Response(
-        Buffer.from(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength),
+        "bytes" in stored
+          ? Buffer.from(stored.bytes.buffer, stored.bytes.byteOffset + start, end - start + 1)
+          : range
+            ? sliceStream(stored.stream, range)
+            : stored.stream,
         {
-          status: 200,
+          status: range ? 206 : 200,
           headers: {
             "content-type": mimeType,
             "content-disposition": "inline",
@@ -239,6 +284,9 @@ export function createPublicReadHandler(deps: {
             "content-security-policy": "default-src 'none'; sandbox",
             "cross-origin-resource-policy": "cross-origin",
             "x-content-type-options": "nosniff",
+            ...rangeHeaders,
+            ...(size !== undefined ? { "content-length": String(end - start + 1) } : {}),
+            ...(range ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
           },
         },
       );
@@ -294,8 +342,15 @@ export function createPublicReadHandler(deps: {
         mediaUrlFor,
       };
       if (route === "feed") {
-        const page = await reads.feed(tenantId, parseFeedScope(url.searchParams), options);
-        return json(page, feedSurrogateKeys(tenantId, page.reviews), FEED_CACHE_CONTROL);
+        const page = await reads.feed(tenantId, parseFeedScope(url.searchParams), {
+          ...options,
+          ...languageQuery,
+        });
+        return json(
+          page,
+          feedSurrogateKeys(tenantId, page.reviews),
+          page.translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : FEED_CACHE_CONTROL,
+        );
       }
       const productId = decode(parts[3]);
       if (productId === undefined || !isSafeKey(productId)) return notFound();

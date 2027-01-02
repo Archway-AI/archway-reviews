@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release-images.yml runs these same checks before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -91,6 +93,10 @@ jobs:
           node --test scripts/check-source-grep-tests.test.mjs
       - name: Check types and boundaries alongside lint and the admin build
         shell: bash
+        env:
+          # Optional repository variable: comma-separated private brand names Studio source must
+          # never contain. Unset (forks, local runs) skips the brand check.
+          FORBIDDEN_BRAND_PATTERNS: ${{ vars.FORBIDDEN_BRAND_PATTERNS }}
         run: |
           (pnpm typecheck && pnpm boundaries:check && pnpm db:contracts:check && pnpm verify:bare-metal) & types=$!
           (pnpm lint && pnpm build:admin && pnpm verify:admin-build) & admin=$!
@@ -109,6 +115,27 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.95.0
         run: cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml
+      - name: Check the committed widget bundles are up to date
+        run: pnpm build:widgets -- --check
+      - name: Check the committed OpenAPI 3.1 specification is up to date
+        run: pnpm openapi:check
+      - name: Keep theme app extension Liquid under Shopify's 100 KB limit
+        run: |
+          bytes="$(find extensions/theme-app-extension -name '*.liquid' -print0 | xargs -0 cat | wc -c)"
+          echo "Theme app extension Liquid: ${bytes} bytes (limit 100000)"
+          test "$bytes" -lt 100000
+      - name: Typecheck the Shopify UI extensions
+        run: |
+          set -euo pipefail
+          for ext in checkout-ui-extension customer-account-ui; do
+            echo "::group::tsc extensions/${ext}"
+            node node_modules/typescript/bin/tsc --noEmit -p "extensions/${ext}/tsconfig.json"
+            echo "::endgroup::"
+          done
+      - name: Run the setup script tests
+        env:
+          FORBIDDEN_BRAND_PATTERNS: ${{ vars.FORBIDDEN_BRAND_PATTERNS }}
+        run: node --test test/scripts/init-env.test.ts test/scripts/playground-and-samples.test.ts test/scripts/quickstart.test.ts test/scripts/dev-runner.test.ts test/scripts/shopify-init.test.ts
       - run: pnpm test:admin
 
   verify-test:
@@ -135,6 +162,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      REVIEWS_ALLOW_DISPOSABLE_TEST_DB: "1"
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -149,15 +177,236 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm test --shard=${{ matrix.shard }}/3
 
+  pg-compat:
+    name: Migrations and store tests on Postgres ${{ matrix.postgres }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # PostgreSQL 16 is the oldest supported server. verify-test covers 18.
+        postgres: ["16", "17"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        # Before 18 the image keeps its data in /var/lib/postgresql/data.
+        options: >-
+          --tmpfs /var/lib/postgresql/data
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PG_MAJOR: ${{ matrix.postgres }}
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Create the reviews_app role and an empty database
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          sql() { docker exec -i -e APP_PASSWORD "$PG_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
+          version="$(sql -c 'show server_version_num')"
+          echo "server_version_num=${version}"
+          test "${version:0:2}" = "$PG_MAJOR" || { echo "server is not PostgreSQL ${PG_MAJOR}" >&2; exit 1; }
+          sql -c 'create database reviews_ci'
+          # The runbook creates the role before the first migration. The password is random, passed
+          # through the environment and never printed.
+          APP_PASSWORD="$(openssl rand -hex 24)"
+          export APP_PASSWORD
+          sql -d reviews_ci <<'SQL'
+          \getenv app_password APP_PASSWORD
+          create role reviews_app login password :'app_password'
+            nosuperuser nocreatedb nocreaterole noinherit nobypassrls;
+          SQL
+      - name: Apply every migration to the empty database
+        env:
+          # As the owner, like docs/pilot-cutover-runbook.md.
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/reviews_ci
+        run: pnpm migrate
+      - name: Grant reviews_app, then check the migration ledger and row level security
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          sql() { docker exec -i "$PG_CONTAINER" psql -U postgres -d reviews_ci -v ON_ERROR_STOP=1 -qAt "$@"; }
+          sql < scripts/grant-app-role.sql
+          # The ledger holds exactly the files on disk, each with its SHA-256.
+          (cd migrations && find . -maxdepth 1 -name '*.sql' ! -name schema.sql -printf '%f\n' | LC_ALL=C sort | xargs sha256sum) > "$RUNNER_TEMP/files.sha256"
+          sql -c "select sha256 || '  ' || name from schema_migrations order by name collate \"C\"" > "$RUNNER_TEMP/ledger.sha256"
+          diff -u "$RUNNER_TEMP/files.sha256" "$RUNNER_TEMP/ledger.sha256"
+          echo "schema_migrations matches all $(wc -l < "$RUNNER_TEMP/files.sha256") migration files"
+          # Every table has ENABLE and FORCE row level security, except the owner's migration ledger
+          # and the root tenant registry (migrations/schema.sql has no RLS on public.tenant).
+          unforced="$(sql -c "
+            select n.nspname || '.' || c.relname
+            from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where c.relkind in ('r', 'p')
+              and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'
+              and not (c.relrowsecurity and c.relforcerowsecurity)
+            order by 1")"
+          expected="$(printf '%s\n' public.schema_migrations public.tenant)"
+          if [ "$unforced" != "$expected" ]; then
+            echo "Tables without ENABLE and FORCE row level security:" >&2
+            echo "$unforced" >&2
+            exit 1
+          fi
+          echo "$(sql -c "select count(*) from pg_class where relkind in ('r', 'p') and relforcerowsecurity") tables force row level security"
+      - name: Run the migration, grant and rating store tests
+        run: >-
+          pnpm vitest run
+          test/store/migrate-checksums.test.ts
+          test/store/w1-app-role-grants.test.ts
+          test/store/product-rating-summary.test.ts
+          test/store/populated-upgrade-0071-0073.test.ts
+
+  verify-compose:
+    name: Images and Docker Compose first boot
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      - name: Generate env files and validate compose.yaml
+        run: |
+          node scripts/init-env.mjs
+          docker compose config --quiet
+      - name: Build the API and Studio images
+        run: docker compose build
+      - name: Start the stack from an empty database
+        run: |
+          set -euo pipefail
+          timeout 600 docker compose up -d --build --wait --wait-timeout 300
+          timeout 300 sh -c 'until curl -fsS http://127.0.0.1:3000/readyz; do sleep 3; done'
+          timeout 120 sh -c 'until curl -fsS http://127.0.0.1:4420/api/ready; do sleep 3; done'
+      - name: Check the API can write review media to its volume
+        run: docker compose exec -T api sh -c 'f=/var/lib/archway-reviews/media/.write-check && touch "$f" && rm "$f"'
+      - name: Check the API image ships the SFTP client
+        # SFTP delivery runs /usr/bin/sftp (src/service/sftp-transport.ts). OpenSSH's sftp has no
+        # version flag, so check the binary and print the OpenSSH version.
+        run: docker compose exec -T api sh -c 'test -x /usr/bin/sftp && ssh -V'
+      - name: Check the API serves OpenAPI 3.1 and the dev explorer
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 30 http://127.0.0.1:3000/v1/openapi.json | node -e '
+            const doc = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (doc.openapi !== "3.1.0") throw new Error("unexpected openapi version: " + doc.openapi);
+          '
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/docs)"
+          test "$code" = 200 || { echo "GET /docs returned ${code}, want 200" >&2; exit 1; }
+      - name: Validate the example agent-pack config with no warnings
+        run: |
+          set -euo pipefail
+          # The image has no agent-pack/, so copy the example in and validate it with the image's CLI.
+          docker compose cp agent-pack/reviews/config.example.json api:/tmp/config.example.json
+          docker compose exec -T api node src/cli/reviews-cli-main.ts config validate /tmp/config.example.json --json --compact > "$RUNNER_TEMP/config-validate.json" || true
+          node -e '
+            const out = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const problems = [...(out.issues ?? []), ...(out.warnings ?? [])];
+            if (out.valid !== true || !Array.isArray(out.warnings) || problems.length > 0) {
+              console.error(JSON.stringify({ valid: out.valid, error: out.error, issues: out.issues, warnings: out.warnings }, null, 2));
+              throw new Error("agent-pack/reviews/config.example.json must validate with zero issues and zero warnings");
+            }
+          ' "$RUNNER_TEMP/config-validate.json"
+      - name: Create the demo store with seeded reviews
+        run: |
+          set -euo pipefail
+          timeout 120 docker compose exec -T api node src/cli/reviews-cli-main.ts tenant create --host commerce --shop demo --seed-demo --json > "$RUNNER_TEMP/tenant.json"
+          # The public key and tenant id are identifiers, not secrets.
+          {
+            node -e '
+              const t = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+              if (!/^[0-9a-f-]{36}$/i.test(t.tenantId ?? "")) throw new Error("tenantId is not a UUID");
+              if (typeof t.publicKey !== "string" || !/^[A-Za-z0-9_-]+$/.test(t.publicKey)) throw new Error("publicKey is missing or malformed");
+              console.log("TENANT_ID=" + t.tenantId);
+              console.log("PUBLIC_KEY=" + t.publicKey);
+            ' "$RUNNER_TEMP/tenant.json"
+          } >> "$GITHUB_ENV"
+      - name: Fetch seeded reviews and check the photo is served
+        run: |
+          set -euo pipefail
+          base="http://127.0.0.1:3000/v1/${PUBLIC_KEY}"
+          curl -fsS --max-time 30 "${base}/products/nw-mug/reviews" > "$RUNNER_TEMP/reviews.json"
+          # Assert at least one review and one image, then print the image's media id.
+          media_id="$(node -e '
+            const body = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+            const reviews = body.reviews ?? [];
+            if (reviews.length < 1) throw new Error("no seeded reviews for nw-mug");
+            const image = reviews.flatMap((r) => r.media ?? []).find((m) => m.kind === "image");
+            if (!image || !/^[A-Za-z0-9_-]+$/.test(String(image.id))) throw new Error("no image media on nw-mug reviews");
+            console.log(image.id);
+          ' "$RUNNER_TEMP/reviews.json")"
+          echo "MEDIA_ID=${media_id}" >> "$GITHUB_ENV"
+          url="${base}/media/${media_id}"
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "$url")"
+          test "$code" = 200 || { echo "photo GET returned ${code}, want 200" >&2; exit 1; }
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-15' "$url")"
+          test "$code" = 206 || { echo "photo Range GET returned ${code}, want 206" >&2; exit 1; }
+      - name: Restart the API and check data survives
+        run: |
+          set -euo pipefail
+          docker compose restart api
+          timeout 300 sh -c 'until curl -fsS http://127.0.0.1:3000/readyz >/dev/null; do sleep 3; done'
+          timeout 120 sh -c 'until curl -fsS http://127.0.0.1:4420/api/ready >/dev/null; do sleep 3; done'
+          curl -fsS --max-time 30 http://127.0.0.1:4420/api/ready | node -e '
+            const body = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (body.ok !== true || body.mode !== "live") throw new Error("Studio is not live: ok=" + body.ok + " mode=" + body.mode);
+          '
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000/v1/${PUBLIC_KEY}/media/${MEDIA_ID}")"
+          test "$code" = 200 || { echo "photo GET after restart returned ${code}, want 200" >&2; exit 1; }
+      - name: Preview a vendor CSV migration on the host
+        run: |
+          set -euo pipefail
+          node src/cli/reviews-cli-main.ts migrate preview examples/sample-judgeme.csv --json | node -e '
+            const out = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (out.format !== "judgeme") throw new Error("unexpected format: " + out.format);
+            if (!(out.totalRows > 0)) throw new Error("totalRows is not positive: " + out.totalRows);
+          '
+      - name: Run the quickstart again to prove it is idempotent
+        run: |
+          set -euo pipefail
+          timeout 600 node scripts/quickstart.mjs
+          grep -qxF "STUDIO_DEFAULT_TENANT_ID=${TENANT_ID}" apps/admin/.env
+          timeout 120 sh -c 'until curl -fsS http://127.0.0.1:4420/api/ready >/dev/null; do sleep 3; done'
+      - name: Sign in to Studio in headless Chrome and open the demo store's reviews
+        # After the quickstart: it saves the demo store id in apps/admin/.env and restarts Studio,
+        # which is what turns password sign-in on.
+        run: node scripts/ci-studio-browser-smoke.mjs
+      - name: Show service logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes
+
   verify:
     name: verify
-    needs: [verify-static-and-admin, verify-test]
+    needs: [verify-static-and-admin, verify-test, pg-compat, verify-compose]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require static, admin, and core test lanes to pass
+      - name: Require static, admin, core test, Postgres compatibility and compose lanes to pass
         env:
           STATIC_RESULT: ${{ needs.verify-static-and-admin.result }}
           TEST_RESULT: ${{ needs.verify-test.result }}
-        run: test "$STATIC_RESULT" = success && test "$TEST_RESULT" = success
+          PG_COMPAT_RESULT: ${{ needs.pg-compat.result }}
+          COMPOSE_RESULT: ${{ needs.verify-compose.result }}
+        run: test "$STATIC_RESULT" = success && test "$TEST_RESULT" = success && test "$PG_COMPAT_RESULT" = success && test "$COMPOSE_RESULT" = success

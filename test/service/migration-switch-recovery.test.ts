@@ -15,6 +15,9 @@ import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, DAY, lead } from "../support/world.ts";
 
+const skipDbMutation =
+  Boolean(process.env.TEST_DATABASE_URL) && process.env.REVIEWS_ALLOW_DISPOSABLE_TEST_DB !== "1";
+
 // Unset TEST_DATABASE_URL and run with REVIEWS_SWITCH_REHEARSAL=1, --maxWorkers=1
 // and --silent=false for 100,001 identities per vendor and host and per-phase measurements.
 // This tests a local pause. Real prior-provider restoration remains unverified.
@@ -102,6 +105,7 @@ async function inspect(
   count: number,
   published: number,
   expectedSource: Vendor["expectedSource"],
+  ratingJobs = 0,
 ) {
   return withRepeatableReadTenantTransaction(pool, tenant, async (db) => {
     const { rows } = await db.query<{ baseline: Buffer; prefix: Buffer }>(
@@ -161,9 +165,11 @@ async function inspect(
         sms: 0,
         replies: 0,
         reply_commands: 0,
-        jobs: 4 * published,
-        open: 4 * published,
-        unique_jobs: 4 * published,
+        // Migration mode queues no sync_rating job: three jobs per published review.
+        // `ratingJobs` counts the per-product jobs a later sync switch-on queued.
+        jobs: 3 * published + ratingJobs,
+        open: 3 * published,
+        unique_jobs: 3 * published + ratingJobs,
       },
     ]);
     const { baseline: baselineHash, prefix } = rows[0]!;
@@ -173,8 +179,8 @@ async function inspect(
   });
 }
 
-// This fault alters a disposable fixture table. Never accept an existing database.
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
+// This fault alters a fixture table, so an external server requires explicit opt-in.
+it.skipIf(skipDbMutation).each(scenarios)(
   "recovers a $source overlap and pauses rating writes again on $host",
   async (scenario) => {
     const { host, source, expectedSource } = scenario;
@@ -239,7 +245,8 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
       const { id } = await core.createTenant({ host, shopKey: "switch.example.org" });
       const original = (await core.exportProfile(id)).profile;
       expect(original.requestPolicy).toMatchObject({ enabled: false, senderAdapter: "capture" });
-      expect(original.widgets.metafieldSyncEnabled).toBe(true);
+      // A new tenant starts in migration mode, so the first `apply(false)` changes nothing.
+      expect(original.widgets.metafieldSyncEnabled).toBe(false);
       const apply = async (enabled: boolean) => {
         const profile = {
           ...original,
@@ -263,8 +270,19 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
         publishedOnImport: before.published,
         queuedForModeration: baseline - before.published,
       });
-      const verify = async (count: number, expected: ReturnType<typeof reference>) => {
-        const hashes = await inspect(pool, id, count, expected.published, expectedSource);
+      const verify = async (
+        count: number,
+        expected: ReturnType<typeof reference>,
+        ratingJobs = 0,
+      ) => {
+        const hashes = await inspect(
+          pool,
+          id,
+          count,
+          expected.published,
+          expectedSource,
+          ratingJobs,
+        );
         expect(
           reconcileRatings(
             expected.products,
@@ -336,8 +354,8 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
         { groupKey: "switch", scope: "sku_family", title: "Switch" },
         after.products.map((p) => ({ productId: p.id })),
       );
-      const reconcile = async () => {
-        expect(await verify(size, after)).toEqual(committedIds);
+      const reconcile = async (ratingJobs = 0) => {
+        expect(await verify(size, after, ratingJobs)).toEqual(committedIds);
         expect((await groups.rollup(id, "1")).histogram).toEqual(after.group);
         expect(await svc.listImports(id)).toMatchObject([
           { source: expectedSource, batchId: done.batchId, status: "completed" },
@@ -421,7 +439,8 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
       await measure("check-paused", async () => {
         w.clock.advance(20 * DAY);
         expect(await core.sweepDeadlines(id)).toEqual([]);
-        await reconcile();
+        // Switching sync on queued one sync_rating job per reviewed product.
+        await reconcile(after.products.length);
       });
       if (large)
         console.info(

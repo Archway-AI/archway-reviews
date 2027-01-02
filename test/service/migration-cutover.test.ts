@@ -273,7 +273,6 @@ it.each(cases)(
         "purge_cdn",
         "revalidate_storefront",
         "rewrite_widget_metafield",
-        "sync_rating",
       ]);
       for (const job of jobs)
         expect(job).toMatchObject({ reviewId: target.review_id, productId: "42" });
@@ -315,7 +314,9 @@ it.each(cases)(
         });
       const exported = () => core.exportReviewRatings(id, { state: "published" });
       const original = (await core.exportProfile(id)).profile;
+      // A new tenant starts in migration mode, so `paused` equals the original profile.
       const paused = { ...original, widgets: { ...original.widgets, metafieldSyncEnabled: false } };
+      const live = { ...original, widgets: { ...original.widgets, metafieldSyncEnabled: true } };
       const apply = async (profile: typeof original) => {
         const plan = await core.planProfile(id, profile);
         await core.applyProfile(id, profile, plan, lead);
@@ -373,7 +374,8 @@ it.each(cases)(
       ]);
       await sync.drainOutbox(id);
       expect(writes).toHaveLength(0);
-      expect(await hasRatingJob()).toBe(true);
+      // A new tenant is in migration mode: no sync_rating job is queued at all.
+      expect(await hasRatingJob()).toBe(false);
 
       w.clock.advance(DAY);
       const delta = await receive(overlap);
@@ -418,7 +420,8 @@ it.each(cases)(
       );
       expect(reconcileRatings(after, await exported()).matched).toBe(true);
       expect((await groups.rollup(id, "43")).histogram).toEqual({ 1: 1, 2: 1, 3: 0, 4: 1, 5: 0 });
-      await apply(original);
+      // Turning sync on queues one job per reviewed product.
+      await apply(live);
       await sync.drainOutbox(id);
       expect(await hasRatingJob()).toBe(host === "commerce");
       if (host === "shopify") {
@@ -459,7 +462,8 @@ it.each(cases)(
       expect((await groups.rollup(id, "43")).histogram).toEqual({ 1: 1, 2: 2, 3: 0, 4: 1, 5: 0 });
       await sync.drainOutbox(id);
       expect(writes).toHaveLength(host === "shopify" ? 2 : 0);
-      expect(await hasRatingJob()).toBe(true);
+      // Paused again: the erase and the import queued nothing. Commerce keeps its earlier open jobs.
+      expect(await hasRatingJob()).toBe(host === "commerce");
       expect(await svc.listImports(id)).toHaveLength(3);
     } finally {
       await pool.end();

@@ -315,7 +315,7 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
     const baseProfile = parseProfile(
       JSON.parse(
         readFileSync(
-          new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
+          new URL("../../examples/northwind-goods.reviews-profile.json", import.meta.url),
           "utf8",
         ),
       ),

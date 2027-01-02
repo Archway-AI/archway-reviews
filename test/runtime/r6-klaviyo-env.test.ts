@@ -5,10 +5,14 @@
 // instead of opening a socket. Nothing leaves the machine.
 import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { INTEGRATION_CREDENTIAL_PURPOSE } from "../../src/domain/ecosystem-integrations.ts";
+import { encryptTenantText } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { upsertConnector } from "../../src/store/ecosystem-integrations.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const network = vi.hoisted(() => {
@@ -88,6 +92,7 @@ function klaviyoEnv(): NodeJS.ProcessEnv {
     KEYRING_PRIMARY_KEY_ID: "k1",
     CHECKOUT_SIGNING_SECRET: secret32(),
     SENDER_HMAC_SECRET: secret32(),
+    DEFAULT_SENDER_DOMAIN: "reviews.example.org",
     MAIL_PROVIDER: "klaviyo_event",
     KLAVIYO_API_KEY: FAKE_KLAVIYO_KEY,
   };
@@ -126,6 +131,27 @@ async function dueInvite(app: App, w: World, tenantId: string, email: string) {
   await app.sampling.markShipped(tenantId, campaign.id, [row!.id]);
   w.clock.advance(2 * DAY);
   return { campaignId: campaign.id, recipientId: row!.id };
+}
+
+/** The shop's own Klaviyo account, as Studio's integrations screen saves it. */
+async function connectKlaviyo(app: App, w: World, tenantId: string, apiKey: string) {
+  await withTenantTransaction(w.pool, tenantId, (db) =>
+    upsertConnector(
+      db,
+      tenantId,
+      {
+        kind: "klaviyo",
+        enabled: true,
+        settings: { syncProfileAttributes: false },
+        credential: {
+          action: "replace",
+          sealed: encryptTenantText(app.keyring, tenantId, INTEGRATION_CREDENTIAL_PURPOSE, apiKey),
+          secretRef: null,
+        },
+      },
+      w.clock.now(),
+    ),
+  );
 }
 
 async function roster(w: World, tenantId: string) {
@@ -202,7 +228,48 @@ describe("MAIL_PROVIDER=klaviyo_event through parseRuntimeConfig and composeRevi
     expect(await roster(w, tenantId)).toEqual([{ status: "shipped", error: null }]);
   });
 
+  it("sends a shop's event with its own Klaviyo key when it connected one", async () => {
+    const tenantId = await shopWithAdapter(app, w, "klaviyo_event");
+    await connectKlaviyo(app, w, tenantId, "pk_r6_shop_own_key");
+    await dueInvite(app, w, tenantId, "own@example.com");
+    network.sent.length = 0;
+
+    expect(await app.sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+    expect(network.sent.map((call) => call.headers.authorization)).toEqual([
+      "Klaviyo-API-Key pk_r6_shop_own_key",
+    ]);
+  });
+
   it("resolved no host but Klaviyo's", () => {
     expect(new Set(network.lookups)).toEqual(new Set(["a.klaviyo.com"]));
+  });
+});
+
+describe("MAIL_PROVIDER=klaviyo_event without a deployment-wide KLAVIYO_API_KEY", () => {
+  let w: World;
+  let app: App;
+  beforeAll(async () => {
+    w = await createWorld();
+    const { KLAVIYO_API_KEY: _fallback, ...env } = klaviyoEnv();
+    app = composeReviewsApp(w.pool, parseRuntimeConfig(env), w.clock);
+  });
+  afterAll(() => w.close());
+
+  it("sends only for shops with their own key and sends nothing for the others", async () => {
+    const connected = await shopWithAdapter(app, w, "klaviyo_event");
+    await connectKlaviyo(app, w, connected, "pk_r6_connected_key");
+    await dueInvite(app, w, connected, "connected@example.com");
+    const unconnected = await shopWithAdapter(app, w, "klaviyo_event");
+    await dueInvite(app, w, unconnected, "unconnected@example.com");
+    network.sent.length = 0;
+
+    expect(await app.sampling.dispatchDueInvites(connected)).toMatchObject({ invited: 1 });
+    expect(await app.sampling.dispatchDueInvites(unconnected)).toMatchObject({
+      invited: 0,
+      failed: 1,
+    });
+    expect(network.sent.map((call) => call.headers.authorization)).toEqual([
+      "Klaviyo-API-Key pk_r6_connected_key",
+    ]);
   });
 });

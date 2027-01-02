@@ -5,6 +5,8 @@ import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { fetchCustomerOrderReviewStatus } from "../../extensions/customer-account-ui/src/OrderReviewsBlock.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { validateReviewsConfigV1 } from "../../src/domain/config-v1.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -152,7 +154,12 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         codePrefix: "HONEST",
         expiresInDays: 30,
         requireMedia: true,
-        disclosureText: "Equal thank-you coupon for every 1-5 star review with media.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 15,
+          requireMedia: true,
+          presetId: "media_required",
+        }),
       };
       const programPath = "/v1/admin/incentives/program";
       const putProgram = (input: unknown) => {
@@ -568,7 +575,9 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
     const w = await createWorld();
     try {
       const flowPayloads: Array<{ handle: string; payload: Record<string, unknown> }> = [];
-      const flow = (await import("../../src/service/shopify-flow.ts")).createShopifyFlowDispatcher({
+      const { buildFlowTriggerPayload, createShopifyFlowSender } =
+        await import("../../src/service/shopify-flow.ts");
+      const flow = createShopifyFlowSender({
         resolveShopSession: async () => ({
           graphqlEndpoint: "https://flow.myshopify.com/admin/api/{version}/graphql.json",
           accessToken: "shpat_flow",
@@ -581,7 +590,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           return Response.json({ data: { flowTriggerReceive: { userErrors: [] } } });
         }) as typeof fetch,
       });
-      const sent = await flow.dispatch("00000000-0000-4000-8000-000000000001", {
+      const payload = buildFlowTriggerPayload({
         handle: "review-published",
         productId: "42",
         customerId: "99",
@@ -590,13 +599,18 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         incentiveDisclosed: false,
         hasMedia: true,
       });
-      expect(sent).toBe(true);
+      const sent = await flow.send(
+        "00000000-0000-4000-8000-000000000001",
+        "review-published",
+        payload ?? {},
+      );
+      expect(sent).toEqual({ ok: true });
       expect(flowPayloads).toEqual([
         {
           handle: "review-published",
           payload: {
-            product_id: "gid://shopify/Product/42",
-            customer_id: "gid://shopify/Customer/99",
+            product_id: 42,
+            customer_id: 99,
             "Review ID": "rev-1",
             "Verified buyer": true,
             "Incentive disclosed": false,
@@ -615,20 +629,40 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         host: "commerce",
         shopKey: "no-coupon.example",
       });
-      await noShopDeps.incentives.upsertProgram(
-        t.id,
-        {
-          enabled: true,
-          rewardType: "percentage_off",
-          rewardValue: 10,
-          currencyCode: null,
-          minOrderCents: null,
-          codePrefix: "LIVE",
-          expiresInDays: 14,
-          requireMedia: false,
-          disclosureText: "Equal thank-you coupon for honest reviews across all ratings.",
-        },
-        lead,
+      const disclosureText = renderStructuredIncentiveDisclosure({
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        requireMedia: false,
+        presetId: "standard",
+      });
+      // No coupon program can be turned on where no coupon can be made.
+      await expect(
+        noShopDeps.incentives.upsertProgram(
+          t.id,
+          {
+            enabled: true,
+            rewardType: "percentage_off",
+            rewardValue: 10,
+            currencyCode: null,
+            minOrderCents: null,
+            codePrefix: "LIVE",
+            expiresInDays: 14,
+            requireMedia: false,
+            disclosureText,
+          },
+          lead,
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "coupon_provider_unavailable" },
+      });
+      // A row enabled before this check still issues nothing, and leaves no create unresolved.
+      await w.pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+            code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'percentage_off', 10, null, null, 'LIVE', 14, false, $2, now())`,
+        [t.id, disclosureText],
       );
       const { reviewId } = await noShopDeps.core.submitReview(t.id, {
         subject: { kind: "product", productId: "p-1" },
@@ -638,8 +672,212 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         code: "invalid_command",
         detail: { reason: "coupon_provider_unavailable" },
       });
+      const { rows: reservations } = await w.pool.query(
+        `select state, unresolved_creates::int as unresolved from incentive_issuance
+         where tenant_id = $1 and review_id = $2`,
+        [t.id, reviewId],
+      );
+      expect(reservations).toEqual([{ state: "pending", unresolved: 0 }]);
     } finally {
       await w.close();
     }
   });
+  it("upgrades a legacy incentive row on export and always lets it be disabled (R37-05, R37-06)", async () => {
+    const w = await createWorld();
+    try {
+      const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock, {
+        confirmOrderOwnership: async () => true,
+        couponProvider: createMemoryCouponProvider(),
+      });
+      const app = createReviewsAppHandler(deps);
+      const tenant = await deps.core.createTenant({
+        host: "shopify",
+        shopKey: "w5-legacy.myshopify.com",
+      });
+      const legacy = "Reviewer received a coupon for sharing an honest review.";
+      const canonical = renderStructuredIncentiveDisclosure({
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        requireMedia: true,
+        presetId: "media_required",
+      });
+      await w.pool.query(
+        `insert into incentive_program
+           (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+            code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+         values ($1, true, 'percentage_off', 10, null, null, 'REV10', 30, true, $2, now())`,
+        [tenant.id, legacy],
+      );
+
+      const configV1 = deps.configV1!;
+      const exported = await configV1.exportConfigV1(tenant.id);
+      expect(exported.config.resources.incentive_program.disclosure_text).toBe(canonical);
+      expect(validateReviewsConfigV1(exported.config)).toMatchObject({ valid: true, issues: [] });
+      expect((await configV1.diffConfigV1(tenant.id, exported.config)).has_changes).toBe(false);
+
+      const path = "/v1/admin/incentives/program";
+      const body = JSON.stringify({
+        enabled: false,
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        currencyCode: null,
+        minOrderCents: null,
+        codePrefix: "REV10",
+        expiresInDays: 30,
+        requireMedia: true,
+        disclosureText: legacy,
+      });
+      const res = await app(
+        new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+          method: "PUT",
+          headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), body),
+          body,
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
+        enabled: false,
+        disclosureText: canonical,
+      });
+    } finally {
+      await w.close();
+    }
+  });
+  it.each([
+    ["100% off", "percentage_off", 100, null, 95],
+    ["an amount off of 100001", "fixed_amount_off", 100_001, "USD", 100_000],
+  ] as const)(
+    "exports, diffs and turns off %s saved under an older cap (R38 P2-04)",
+    async (_label, rewardType, rewardValue, currencyCode, capped) => {
+      const w = await createWorld();
+      try {
+        const couponProvider = createMemoryCouponProvider();
+        const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock, {
+          confirmOrderOwnership: async () => true,
+          couponProvider,
+        });
+        const app = createReviewsAppHandler(deps);
+        const configV1 = deps.configV1!;
+        const path = "/v1/admin/incentives/program";
+        const put = (tenantId: string, body: string) =>
+          app(
+            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+              method: "PUT",
+              headers: adminHeaders("PUT", path, tenantId, w.clock.now().getTime(), body),
+              body,
+            }),
+          );
+        for (const enabled of [true, false]) {
+          const tenant = await deps.core.createTenant({
+            host: "shopify",
+            shopKey: `w5-cap-${rewardType}-${enabled}.myshopify.com`,
+          });
+          const facts = { rewardType, rewardValue, currencyCode, requireMedia: false };
+          const stated = renderStructuredIncentiveDisclosure({ ...facts, presetId: "standard" });
+          // The database accepts these values. Today's caps (95%, 100000) refuse them on save.
+          await w.pool.query(
+            `insert into incentive_program
+               (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+                code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+             values ($1, $2, $3, $4, $5, null, 'LEGACY', 30, false, $6, now())`,
+            [tenant.id, enabled, rewardType, rewardValue, currencyCode, stated],
+          );
+
+          const exported = await configV1.exportConfigV1(tenant.id);
+          expect(exported.config.resources.incentive_program).toMatchObject({
+            enabled,
+            reward_value: capped,
+            disclosure_text: renderStructuredIncentiveDisclosure({
+              ...facts,
+              rewardValue: capped,
+              presetId: "standard",
+            }),
+          });
+          expect(validateReviewsConfigV1(exported.config)).toMatchObject({
+            valid: true,
+            issues: [],
+          });
+          expect((await configV1.diffConfigV1(tenant.id, exported.config)).has_changes).toBe(false);
+          // A new document still may not ask for the old value.
+          const section = {
+            ...exported.config.resources.incentive_program,
+            reward_value: rewardValue,
+          };
+          const asked = {
+            ...exported.config,
+            resources: { ...exported.config.resources, incentive_program: section },
+          };
+          expect(validateReviewsConfigV1(asked).valid).toBe(false);
+
+          // The admin API reads the same capped reward the export states (R39 P1-03).
+          const read = await app(
+            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+              headers: adminHeaders("GET", path, tenant.id, w.clock.now().getTime()),
+            }),
+          );
+          expect(read.status).toBe(200);
+          const stored = (await read.json()) as Awaited<
+            ReturnType<typeof deps.incentives.getProgram>
+          >;
+          expect(stored).toMatchObject({
+            enabled,
+            rewardValue: capped,
+            disclosureText: exported.config.resources.incentive_program.disclosure_text,
+          });
+          expect(stored.disclosureText).toContain(
+            rewardType === "percentage_off" ? "95% off" : "$1,000.00 off",
+          );
+
+          if (enabled) {
+            // The live provider gets the capped reward too, never the stored 100% or 100001.
+            const { reviewId } = await deps.core.submitReview(tenant.id, {
+              subject: { kind: "product", productId: "p-cap" },
+              content: { rating: 5, body: "Great build quality!" },
+            });
+            expect(await deps.incentives.issueForReview(tenant.id, reviewId)).toMatchObject({
+              issued: true,
+              issuance: { rewardValue: capped },
+            });
+            expect(couponProvider.issued.at(-1)).toMatchObject({
+              tenantId: tenant.id,
+              rewardType,
+              rewardValue: capped,
+              currencyCode,
+            });
+          }
+
+          const disabled = (value: number) =>
+            JSON.stringify({
+              enabled: false,
+              rewardType: stored.rewardType,
+              rewardValue: value,
+              currencyCode: stored.currencyCode,
+              minOrderCents: stored.minOrderCents,
+              codePrefix: stored.codePrefix,
+              expiresInDays: stored.expiresInDays,
+              requireMedia: stored.requireMedia,
+              disclosureText: stored.disclosureText,
+            });
+          // Turning it off works with the stored raw value or the capped one it reads as.
+          for (const value of [rewardValue, capped]) {
+            const res = await put(tenant.id, disabled(value));
+            expect(res.status, await res.clone().text()).toBe(200);
+            expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
+              enabled: false,
+              rewardValue: capped,
+            });
+          }
+          // Only turning it off is allowed: an enabled save of the old value is still refused.
+          const enable = JSON.stringify({
+            ...JSON.parse(disabled(capped)),
+            enabled: true,
+            rewardValue,
+          });
+          expect((await put(tenant.id, enable)).status).toBe(400);
+        }
+      } finally {
+        await w.close();
+      }
+    },
+  );
 });

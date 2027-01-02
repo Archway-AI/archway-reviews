@@ -266,6 +266,7 @@ export interface DecidedRow {
   readonly publishedRevision: number | null;
   readonly currentRevision: number;
   readonly productId: string | null;
+  readonly heldBackAs: HeldBackAs | null;
 }
 
 export async function revisionWithRating(
@@ -293,7 +294,7 @@ export async function reviewForDecidedView(
 ): Promise<DecidedRow | undefined> {
   const { rows } = await db.query<DecidedRow>(
     `select id, state, published_revision as "publishedRevision", current_revision as "currentRevision",
-       product_id as "productId" from review where tenant_id = $1 and id = $2 for share`,
+       product_id as "productId", held_back_as as "heldBackAs" from review where tenant_id = $1 and id = $2 for share`,
     [tenantId, reviewId],
   );
   return rows[0];

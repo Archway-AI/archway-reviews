@@ -151,6 +151,7 @@ import {
 } from "../../../../src/domain/sampling.ts";
 import type { ImportHistoryEntry, ImportReport } from "../../../../src/service/importers.ts";
 import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
+import { IMPORT_SOURCE } from "./views/importing/vendors.ts";
 import {
   ADMIN_IMPORT_FORMATS,
   type AdminAffiliation,
@@ -174,6 +175,7 @@ import {
   type AdminDecidedState,
   type AdminFeedChannelStatus,
   type AdminFlowActionRun,
+  type AdminFlowDelivery,
   type AdminGsrEligibility,
   type AdminSyndicationAnalytics,
   type AdminImportFormat,
@@ -209,6 +211,15 @@ import {
   type RequestEmailPreview,
   type RequestEmailPreviewInput,
   type RequestEmailTestSendInput,
+  type ManualReviewRequestInput,
+  type AdminDataRequestExportPage,
+  type AdminDataRequestExportSummary,
+  type OrderBackfillInput,
+  type OrderBackfillResult,
+  REMODERATION_RESOLUTIONS,
+  type RemoderationItem,
+  type RemoderationResolution,
+  type ManualReviewRequestResult,
   type RequestEmailTestSendResult,
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
@@ -409,6 +420,8 @@ interface State {
   profileVersion: number;
   syncedProducts: number;
   lastSyncedAt: Date | null;
+  /** Open overlap conflicts from an earlier import. Rating-blind: no star rating is kept here. */
+  remoderation: RemoderationItem[];
   program: AdminIncentiveProgram;
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
@@ -418,6 +431,7 @@ interface State {
   integrations: AdminIntegrationConnector[];
   integrationDeliveries: AdminIntegrationDelivery[];
   flowActionRuns: AdminFlowActionRun[];
+  flowDeliveries: AdminFlowDelivery[];
   samplingCampaigns: AdminSamplingCampaign[];
   samplingRecipients: AdminSamplingRecipient[];
   imports: ImportHistoryEntry[];
@@ -745,6 +759,7 @@ function emptyState(now: Date): State {
     profileVersion: 3,
     syncedProducts: 0,
     lastSyncedAt: null,
+    remoderation: sampleRemoderation(),
     program: {
       tenantId: SAMPLE_TENANT_ID,
       enabled: true,
@@ -755,7 +770,7 @@ function emptyState(now: Date): State {
       codePrefix: "FIELDWORK",
       expiresInDays: 30,
       requireMedia: false,
-      disclosureText: "Eligible reviews can earn a thank-you coupon, whatever the rating.",
+      disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
       updatedAt: new Date(now.getTime() - 20 * DAY_MS),
     },
     issuances: [],
@@ -765,6 +780,7 @@ function emptyState(now: Date): State {
     integrations: [],
     integrationDeliveries: [],
     flowActionRuns: [],
+    flowDeliveries: [],
     samplingCampaigns: [],
     samplingRecipients: [],
     imports: [],
@@ -844,8 +860,8 @@ function seedProfile(): ReviewsProfileV1 {
       experiments: [
         {
           experimentId: "exp-rating-banner",
-          name: "Live rating banner on the thank-you page",
-          slot: "thank_you_after_details",
+          name: "Live rating banner above the pay button",
+          slot: "before_pay_button",
           status: "concluded",
           winnerVariantKey: "rating_banner",
           variants: [
@@ -1436,6 +1452,30 @@ function seedCommerce(state: State, now: Date): void {
       createdAt: ago(50),
     },
   ];
+  const flowDelivery = (
+    id: string,
+    trigger: string,
+    status: AdminFlowDelivery["status"],
+    attempts: number,
+    hoursAgo: number,
+    lastError: string | null,
+  ): AdminFlowDelivery => ({
+    id,
+    trigger,
+    status,
+    attempts,
+    lastError,
+    reviewId: "rev-d-201",
+    createdAt: ago(hoursAgo),
+    deliveredAt: status === "delivered" ? ago(hoursAgo) : null,
+  });
+  state.flowDeliveries = [
+    flowDelivery("fd-1", "review-published", "delivered", 1, 2, null),
+    flowDelivery("fd-2", "review-created", "pending", 0, 3, null),
+    flowDelivery("fd-3", "review-published", "failed", 2, 6, "Shopify answered 502"),
+    flowDelivery("fd-4", "review-created", "skipped_missing_fields", 0, 9, "No customer email"),
+    flowDelivery("fd-5", "review-created", "dead_letter", 6, 30, "Flow trigger not enabled"),
+  ];
   state.targets = [
     {
       id: "tgt-1",
@@ -1707,7 +1747,12 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       storefrontBaseUrl: host.storefrontBaseUrl,
       deployment: host.deployment,
       connected: true,
+      installed: true,
+      authorized: true,
+      scopesGranted: host.kind === "shopify" ? SAMPLE_SHOPIFY_SCOPES : [],
+      tokenExchangeError: null,
     },
+    actorRole: "lead",
     metafieldSync: {
       enabled: widgets.metafieldSyncEnabled,
       syncedProducts: synced,
@@ -1747,6 +1792,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       runningExperiments: checkoutCro.experiments.filter((exp) => exp.status === "running").length,
       outboundWebhooks: state.webhooks.length,
       retailTargets: state.targets.length,
+      openRemoderationItems: state.remoderation.length,
     },
     shopifyExtensions: {
       appEmbed: "reviews-core",
@@ -2913,30 +2959,6 @@ function experimentLift(experimentId: string): CheckoutLiftReport {
   };
 }
 
-function importSource(format: AdminImportFormat): ImportHistoryEntry["source"] {
-  switch (format) {
-    case "powerreviews_csv":
-    case "powerreviews_xml":
-      return "import_powerreviews";
-    case "judgeme":
-      return "import_judgeme";
-    case "okendo":
-      return "import_okendo";
-    case "trustpilot":
-      return "import_trustpilot";
-    case "yotpo":
-      return "import_yotpo";
-    case "loox":
-      return "import_loox";
-    case "junip":
-      return "import_junip";
-    case "klaviyo":
-      return "import_klaviyo";
-    case "reviewsio":
-      return "import_reviewsio";
-  }
-}
-
 function runImport(input: {
   readonly format: AdminImportFormat;
   readonly payload: string;
@@ -2957,7 +2979,7 @@ function runImport(input: {
   const publishedOnImport = Math.floor(created / 2);
   return {
     batchId: `import-${randomHex(4)}`,
-    source: importSource(input.format),
+    source: IMPORT_SOURCE[input.format],
     counts: {
       total,
       created,
@@ -4791,6 +4813,70 @@ function captureTestRequestEmail(
   }
   const email = renderRequestEmail(state, input);
   return { sent: true, status: "sent", provider: "capture", subject: `[Test] ${email.subject}` };
+}
+
+/** Mirrors POST /v1/admin/requests/manual. Nothing is sent from the sample. */
+function queueManualRequest(
+  state: State,
+  input: ManualReviewRequestInput,
+): ManualReviewRequestResult {
+  if (typeof input.to !== "string" || !SAMPLE_EMAIL_ADDRESS.test(input.to.trim())) {
+    fail(400, "invalid_content", { issues: ["to must be one email address"] });
+  }
+  if (typeof input.productId !== "string" || !isSafeKey(input.productId)) {
+    fail(400, "invalid_command", { field: "productId" });
+  }
+  return { requestId: nextId(state, "req-manual"), status: "queued", queued: true };
+}
+
+const SAMPLE_CSV_COLUMNS = [
+  "review_id",
+  "product_id",
+  "product_name",
+  "state",
+  "rating",
+  "title",
+  "body",
+  "author",
+  "verified_buyer",
+  "submitted_at",
+] as const;
+
+/** Quotes a cell. A leading formula character is defused so a spreadsheet never runs buyer text. */
+function csvCell(value: string | number | boolean | null): string {
+  const text = value === null ? "" : String(value);
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+}
+
+/** The sample's stand-in for GET /v1/admin/reviews?export=csv. */
+function sampleReviewsCsv(
+  state: State,
+  options: Omit<AdminDecidedReviewListOptions, "offset" | "limit">,
+): string {
+  const lines: string[] = [SAMPLE_CSV_COLUMNS.join(",")];
+  for (let offset = 0; ; offset += 100) {
+    const page = listDecided(state, { ...options, offset, limit: 100 });
+    for (const review of page.items)
+      lines.push(
+        [
+          review.id,
+          review.productId,
+          review.productName ?? null,
+          review.state,
+          review.rating,
+          review.title,
+          review.body,
+          review.authorDisplayName,
+          review.verifiedBuyer,
+          review.submittedAt.toISOString(),
+        ]
+          .map(csvCell)
+          .join(","),
+      );
+    if (offset + page.items.length >= page.total) break;
+  }
+  return `${lines.join("\r\n")}\r\n`;
 }
 
 /** Mirrors GET /v1/admin/qr/store and /v1/admin/qr/products/:productId. */
@@ -6989,6 +7075,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       }
       return [...products].map(([id, stars]) => ({ scope: "product" as const, id, stars }));
     },
+    async exportReviewsCsv(options = {}) {
+      return sampleReviewsCsv(state, options);
+    },
+    async sendManualReviewRequest(input) {
+      return queueManualRequest(state, input);
+    },
     async listDecidedReviews(options = {}) {
       return listDecided(state, options);
     },
@@ -7102,6 +7194,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           updatedAt: ctx.now(),
         };
       return { removed };
+    },
+    async deleteGroup(groupKey) {
+      const { group } = requireGroup(state, groupKey);
+      state.groups.delete(group.id);
+      state.outgoingShares = state.outgoingShares.filter((share) => share.groupId !== group.id);
+      return { deleted: true, productIds: group.productIds };
     },
     async createProductGroupShare(groupKey, input) {
       return createShare(ctx, groupKey, input);
@@ -7297,6 +7395,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       });
       return {
         topic: "width",
+        domain: "footwear",
         language,
         current: period(end),
         previous: period(end - span),
@@ -7544,6 +7643,24 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           .slice(0, limit),
       );
     },
+    async listFlowDeliveries(options = {}) {
+      const limit = readLimit(options.limit, 50, 200);
+      return out(
+        state.flowDeliveries
+          .filter((delivery) => options.status === undefined || delivery.status === options.status)
+          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, limit),
+      );
+    },
+    async replayFlowDelivery(id) {
+      const index = state.flowDeliveries.findIndex((delivery) => delivery.id === id);
+      const delivery = state.flowDeliveries[index];
+      if (!delivery) fail(404, "not_found");
+      if (delivery.status !== "failed" && delivery.status !== "dead_letter")
+        fail(409, "command_conflict", { reason: "not_replayable" });
+      state.flowDeliveries[index] = { ...delivery, status: "pending", lastError: null };
+      return { ok: true, id, status: "pending" };
+    },
     async getBillingSubscription() {
       return out(state.billing);
     },
@@ -7628,7 +7745,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
             : normalizeYotpoRecord;
       for await (const { record, rowIndex } of streamCsvRecords([input.payload], {
         strictColumns: true,
-        source: importSource(input.format),
+        source: IMPORT_SOURCE[input.format],
       })) {
         const row = parse(record);
         const conflict = row && importRowConflict(row);
@@ -7654,7 +7771,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       const at = ctx.now();
       state.imports.unshift({
         batchId: report.batchId,
-        source: importSource(input.format),
+        source: IMPORT_SOURCE[input.format],
         status: "completed",
         counts: report.counts,
         part: input.part ?? null,
@@ -7687,6 +7804,193 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async applyProfile(input) {
       return applyProfile(ctx, input);
     },
+    async listDataRequestExports(options = {}) {
+      return sampleDataRequestExports(ctx, options);
+    },
+    async getDataRequestExport(exportId) {
+      const found = sampleDataRequests(ctx).find((item) => item.id === exportId);
+      if (!found) fail(404, "not_found");
+      return JSON.stringify({ dataRequestId: found.shopifyDataRequestId, reviews: [] });
+    },
+    async runOrderBackfill(input) {
+      return sampleOrderBackfill(input);
+    },
+    async reconnectHost() {
+      return { ok: true, setup: setupStatus(ctx) };
+    },
+    async activateCutover(input) {
+      if (input.confirmIncumbentDisabled !== true)
+        fail(400, "invalid_command", { field: "confirmIncumbentDisabled" });
+      const { profile } = ctx.state;
+      const metafieldSyncEnabled =
+        input.enableMetafieldSync !== false || profile.widgets.metafieldSyncEnabled;
+      const requestsEnabled = input.enableRequests === true || profile.requestPolicy.enabled;
+      const productsQueued =
+        metafieldSyncEnabled && !profile.widgets.metafieldSyncEnabled ? SAMPLE_PRODUCTS.length : 0;
+      commitProfile(ctx, {
+        ...profile,
+        widgets: { ...profile.widgets, metafieldSyncEnabled },
+        requestPolicy: { ...profile.requestPolicy, enabled: requestsEnabled },
+      });
+      return { ok: true, metafieldSyncEnabled, requestsEnabled, productsQueued };
+    },
+    async listRemoderation(page = {}) {
+      const limit = readLimit(page.limit, 50, 200);
+      const offset = Math.max(0, Math.trunc(page.offset ?? 0));
+      const open = ctx.state.remoderation;
+      return out({ items: open.slice(offset, offset + limit), totalOpen: open.length });
+    },
+    async resolveRemoderation(id, resolution) {
+      const item = takeRemoderation(ctx, [id], resolution)[0];
+      if (!item) fail(404, "not_found");
+      return {
+        ok: true,
+        id: item.id,
+        reviewId: item.reviewId,
+        resolution,
+        reviewState: remoderatedState(item, resolution),
+      };
+    },
+    async bulkResolveRemoderation(ids, resolution) {
+      return { ok: true, resolved: takeRemoderation(ctx, ids, resolution).length };
+    },
+    async saveSmsCredentials(input) {
+      if (input.provider !== "twilio" || !/^AC[0-9a-f]{32}$/i.test(input.accountSid))
+        fail(400, "invalid_command", { field: "accountSid" });
+      return {
+        provider: input.provider,
+        accountSid: input.accountSid,
+        senderNumbers: [...input.senderNumbers],
+      };
+    },
+  };
+}
+
+const DAY_MS_SAMPLE = 86_400_000;
+
+/** Two exports Shopify asked for this week; each expires 30 days after it was made. */
+function sampleDataRequests(ctx: Ctx): readonly AdminDataRequestExportSummary[] {
+  const now = ctx.now().getTime();
+  return [1, 4].map((daysAgo, index) => ({
+    id: `00000000-0000-4000-8000-00000000000${index + 1}`,
+    shopifyDataRequestId: `${9_100_200 + index}`,
+    reviewCount: index === 0 ? 3 : 1,
+    questionCount: index === 0 ? 1 : 0,
+    samplingCount: 0,
+    createdAt: new Date(now - daysAgo * DAY_MS_SAMPLE),
+    expiresAt: new Date(now + (30 - daysAgo) * DAY_MS_SAMPLE),
+  }));
+}
+
+function sampleDataRequestExports(
+  ctx: Ctx,
+  options: { readonly limit?: number; readonly cursor?: string },
+): AdminDataRequestExportPage {
+  const all = sampleDataRequests(ctx);
+  const start = options.cursor ? Number(options.cursor) : 0;
+  const end = start + (options.limit ?? 50);
+  return {
+    exports: all.slice(start, end),
+    nextCursor: end < all.length ? String(end) : null,
+  };
+}
+
+/** The first batch reads 250 orders and leaves one more batch; the continuation finishes. */
+const SAMPLE_SHOPIFY_SCOPES: readonly string[] = [
+  "read_products",
+  "read_orders",
+  "read_customers",
+  "write_products",
+];
+
+/** Two reviews a second vendor export disagrees with. Neither carries a star rating. */
+function sampleRemoderation(): RemoderationItem[] {
+  const at = new Date("2026-12-30T15:00:00.000Z");
+  return [
+    {
+      id: "remod-sample-1",
+      reviewId: "rev-import-kettle-7",
+      importBatchId: "batch-sample-overlap",
+      productId: KETTLE,
+      authorName: "Priya S.",
+      conflictKind: "status",
+      currentState: "published",
+      sourceStatusBefore: "published",
+      sourceStatusAfter: "unpublished",
+      currentTitle: "Boils fast",
+      currentBody: "Heats up quickly and pours without dribbling.",
+      incomingTitle: "Boils fast",
+      incomingBody: "Heats up quickly and pours without dribbling.",
+      incomingRatingChanged: false,
+      currentReplyBody: null,
+      incomingReplyBody: null,
+      incomingReplyPublic: null,
+      expectedReviewRevision: 3,
+      createdAt: at,
+    },
+    {
+      id: "remod-sample-2",
+      reviewId: "rev-import-mug-3",
+      importBatchId: "batch-sample-overlap",
+      productId: "sku-ceramic-mug-12oz",
+      authorName: null,
+      conflictKind: "multiple",
+      currentState: "published",
+      sourceStatusBefore: "published",
+      sourceStatusAfter: "published",
+      currentTitle: "Nice mug",
+      currentBody: "Holds heat well.",
+      incomingTitle: "Nice mug, chipped later",
+      incomingBody: "Holds heat well. The glaze chipped after a month.",
+      incomingRatingChanged: true,
+      currentReplyBody: null,
+      incomingReplyBody: "Sorry to hear that. We have sent a replacement.",
+      incomingReplyPublic: null,
+      expectedReviewRevision: 5,
+      incomingReplyPermission: "unspecified",
+      incomingDisclosureChanged: true,
+      currentIncentiveDisclosed: false,
+      incomingIncentiveDisclosed: true,
+      incomingIncentiveKind: "free_product",
+      currentAffiliation: "none",
+      incomingAffiliation: "none",
+      createdAt: new Date(at.getTime() + 60_000),
+    },
+  ];
+}
+
+function remoderatedState(item: RemoderationItem, resolution: RemoderationResolution): string {
+  if (resolution === "hold_offline") return "unpublished";
+  if (resolution === "keep_existing") return item.currentState;
+  // An export that adds or changes a disclosure goes back to a person before it can go live.
+  if (item.incomingDisclosureChanged === true) return "pending";
+  return item.sourceStatusAfter === "published" ? "published" : "unpublished";
+}
+
+/** Removes the open conflicts named by `ids` and returns them. Unknown ids are skipped. */
+function takeRemoderation(
+  ctx: Ctx,
+  ids: readonly string[],
+  resolution: RemoderationResolution,
+): RemoderationItem[] {
+  if (!REMODERATION_RESOLUTIONS.includes(resolution))
+    fail(400, "invalid_command", { field: "resolution" });
+  const wanted = new Set(ids);
+  const taken = ctx.state.remoderation.filter((item) => wanted.has(item.id));
+  ctx.state.remoderation = ctx.state.remoderation.filter((item) => !wanted.has(item.id));
+  return out(taken);
+}
+
+function sampleOrderBackfill(input: OrderBackfillInput): OrderBackfillResult {
+  if (input.mode !== "evidence_only" && input.mode !== "schedule_requests")
+    fail(400, "invalid_command", { field: "mode" });
+  const last = input.cursor !== undefined;
+  const ordersScanned = last ? 84 : 250;
+  return {
+    ordersScanned,
+    ordersStored: last ? 80 : 241,
+    requestsScheduled: input.mode === "schedule_requests" ? (last ? 12 : 37) : 0,
+    nextCursor: last ? null : "c2FtcGxlLWJhdGNoLTI",
   };
 }
 

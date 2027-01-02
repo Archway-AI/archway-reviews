@@ -18,7 +18,9 @@
 {%- comment -%}
   Progressive enhancement: the server-rendered stars sit inside <archway-star-badge>. It already has the
   rating and count, so it makes no network call; it only redraws them with the shopper's star style and
-  theme once archway-reviews.js loads. Without the script, the SSR stars stay as they are.
+  theme once archway-reviews.js loads. Without the script, the SSR stars stay as they are. A product whose
+  rating_count metafield says 0 gets rating="0" count="0" too, so it never joins a ratings-batch request.
+  Collection and search cards: snippets/archway-star-badge.liquid is the same badge as a snippet to copy.
 {%- endcomment -%}
 {%- assign badge_align = block.settings.alignment | default: 'left' -%}
 {%- assign badge_justify = 'flex-start' -%}
@@ -47,7 +49,7 @@
   </div>
   </archway-star-badge>
 {% elsif hide_empty == false %}
-  <archway-star-badge {{ badge_common }}>
+  <archway-star-badge {{ badge_common }}{% if request.design_mode != true and product.metafields.reviews.rating_count.value != nil %} rating="0" count="0"{% endif %}>
   <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ ui_attrs }}>
     {%- if request.design_mode -%}
       {%- assign design_note = 'design_mode.star_rating' | t -%}

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   mintCollectionLinkToken,
@@ -87,6 +88,25 @@ describe("Collection signed link & image upload sanitization", () => {
     expect(verifyCollectionLinkToken(otherKeyring, token, nowSec + 10)).toEqual({
       ok: false,
       error: "invalid_signature",
+    });
+  });
+
+  it("carries the SMS channel of a texted link and refuses a signed link with any other channel", () => {
+    const nowSec = 1_797_000_000;
+    const params = { tenantId: TENANT_ID, requestId: "req-1", orderId: "ord-1" };
+    const texted = mintCollectionLinkToken(keyring, { ...params, channel: "sms" }, nowSec);
+    expect(verifyCollectionLinkToken(keyring, texted, nowSec + 10)).toMatchObject({
+      ok: true,
+      channel: "sms",
+    });
+
+    const body = JSON.parse(Buffer.from(texted.split(".")[0]!, "base64url").toString("utf8"));
+    const forged = Buffer.from(JSON.stringify({ ...body, ch: "email" })).toString("base64url");
+    const key = keyring.tenantKey(TENANT_ID, "k2", "collection_link");
+    const signed = `${forged}.${createHmac("sha256", key).update(forged).digest("base64url")}`;
+    expect(verifyCollectionLinkToken(keyring, signed, nowSec + 10)).toEqual({
+      ok: false,
+      error: "invalid_claims",
     });
   });
 

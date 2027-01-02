@@ -9,9 +9,10 @@
 import { isSingleEmailAddress, normalizeEmail } from "./email-address.ts";
 import {
   FREE_PRODUCT_DISCLOSURE_TEXT,
-  disclosureProblem,
+  isRatingGatedCopy,
   type DisclosureProblem,
 } from "./incentive-disclosure.ts";
+import { isSafeKey } from "./safe-key.ts";
 
 export const CAMPAIGN_STATUSES = ["draft", "active", "completed", "cancelled"] as const;
 export type CampaignStatus = (typeof CAMPAIGN_STATUSES)[number];
@@ -85,7 +86,7 @@ export function campaignAcceptsSubmissions(status: CampaignStatus): boolean {
 export const MAX_RECIPIENTS_PER_BATCH = 500;
 export const MAX_CAMPAIGN_PRODUCTS = 50;
 export const MAX_CAMPAIGN_NAME_CHARS = 120;
-export const MAX_PRODUCT_ID_CHARS = 255;
+export const MAX_PRODUCT_ID_CHARS = 128;
 export const MAX_REFERENCE_CHARS = 128;
 export const DEFAULT_INVITE_DELAY_DAYS = 7;
 export const MAX_INVITE_DELAY_DAYS = 60;
@@ -99,41 +100,77 @@ export { FREE_PRODUCT_DISCLOSURE_TEXT };
 
 const CONTROL_CHARS = /\p{Cc}/u;
 
-export type SamplingDisclosureProblem = DisclosureProblem | "not_neutral" | "missing_free_product";
-
 /**
- * Lead-ins that say a rating does NOT matter, with the short phrase after one (at most five words).
- * The phrase ends at punctuation, at a word that starts a new clause or request ("please", "we",
- * "leave", ...), before a "five star" and before a sentiment word ("glowing", "great", ...), so
- * copy that follows it is still checked.
+ * The closed catalog of FTC 16 CFR 465.5 free-product disclosures a campaign may show. A campaign
+ * picks one by id; free text is accepted only when it is one of these texts, so no unvetted prose
+ * ever reaches a reviewer or a published review.
  */
-const NEUTRAL_LEAD_IN =
-  /\b(?:regardless\s+of|irrespective\s+of|no\s+matter|whatever|whichever|whether)\b(?:\s+(?!(?:please|but|so|then|and|we|i|to|in|for|if|only|unless|must|need|needs|have|has|leave|give|write|post|submit|positive|favou?rable|good|great|glowing|excellent|stellar|amazing|best|top|high|higher|better|(?:4|5|four|five)[- ]?stars?)\b)[\w'’-]+){0,5}/g;
+export const SAMPLING_DISCLOSURE_PRESETS = {
+  standard: FREE_PRODUCT_DISCLOSURE_TEXT,
+  complimentary_sample:
+    "Reviewer received a complimentary product sample in exchange for an honest review.",
+  free_product_honest_review:
+    "Reviewer received this product for free in exchange for an honest review.",
+  free_product_shipping_paid:
+    "Reviewer received a free product in exchange for an honest review (reviewer paid shipping only).",
+} as const satisfies Readonly<Record<string, string>>;
 
-/** Text that asks for, or ties anything to, a rating or its sentiment. A range such as "1-5 star" is fine. */
-const NOT_NEUTRAL: readonly RegExp[] = [
-  /(?<!\d\s*[-–—]\s*)\b(?:5|five)[- ]?stars?\b/,
-  /\b(?:positive|favou?rable|good|great|glowing|excellent|stellar|amazing|best|top|high|higher|better)\s+(?:\w+\s+)?(?:reviews?|ratings?|feedback|stars?|scores?)\b/,
-  /\b(?:if|only\s+if|only\s+when|as\s+long\s+as|so\s+long\s+as|provided(?:\s+that)?|unless|must|required\s+to|need\s+to|needs\s+to|have\s+to|has\s+to)\b[^.!?]*\b(?:rating|ratings|rate|rated|sentiment|positive|favou?rable|stars?|recommend|love)\b/,
-  /\b(?:rate|rating)\s+(?:us\s+|it\s+|this\s+)?(?:a\s+)?(?:4|5|four|five|high|highly)\b/,
-];
+export type SamplingDisclosurePresetId = keyof typeof SAMPLING_DISCLOSURE_PRESETS;
+export type SamplingDisclosureText =
+  (typeof SAMPLING_DISCLOSURE_PRESETS)[SamplingDisclosurePresetId];
 
-const FREE_PRODUCT_WORDS =
-  /\b(?:free|complimentary|gifted|gift|samples?|no[- ]cost|at\s+no\s+charge)\b/;
+export const SAMPLING_DISCLOSURE_PRESET_IDS = Object.keys(
+  SAMPLING_DISCLOSURE_PRESETS,
+) as readonly SamplingDisclosurePresetId[];
 
-/**
- * The first problem with a campaign disclosure, or null. On top of `disclosureProblem`, the text
- * may not ask for a favorable review or tie anything to a rating, and it must say the product
- * was free, so a reader of the review knows the material connection.
- */
-export function samplingDisclosureProblem(text: string): SamplingDisclosureProblem | null {
-  const base = disclosureProblem(text);
-  if (base) return base;
-  const flat = text.normalize("NFKC").toLowerCase().replace(NEUTRAL_LEAD_IN, " ");
-  if (NOT_NEUTRAL.some((pattern) => pattern.test(flat))) return "not_neutral";
-  if (!FREE_PRODUCT_WORDS.test(text.normalize("NFKC").toLowerCase())) return "missing_free_product";
-  return null;
+export function isSamplingDisclosurePresetId(value: unknown): value is SamplingDisclosurePresetId {
+  return typeof value === "string" && Object.hasOwn(SAMPLING_DISCLOSURE_PRESETS, value);
 }
+
+/** Trim, one space between words, no trailing period, case-folded: the key a preset is matched by. */
+function presetKey(text: string): string {
+  return text.trim().replace(/\s+/g, " ").replace(/\.$/, "").toLowerCase();
+}
+
+const PRESET_BY_KEY: ReadonlyMap<string, SamplingDisclosurePresetId> = new Map(
+  SAMPLING_DISCLOSURE_PRESET_IDS.map((id) => [presetKey(SAMPLING_DISCLOSURE_PRESETS[id]), id]),
+);
+
+/** The preset a disclosure text spells, or null for any other text. */
+export function samplingDisclosurePresetFor(text: string): SamplingDisclosurePresetId | null {
+  return PRESET_BY_KEY.get(presetKey(text)) ?? null;
+}
+
+export type SamplingDisclosureProblem =
+  DisclosureProblem | "missing_free_product" | "unapproved_disclosure_template";
+
+/**
+ * The first problem with a campaign disclosure, or null when it is a vetted preset. Length, then
+ * markup or control characters, come first, then copy that asks for or rewards a rating
+ * (`rating_gated`). Any other text that is not a preset is `missing_free_product` when it never
+ * names a free product, else `unapproved_disclosure_template`.
+ */
+export function validateSamplingDisclosureText(text: string): SamplingDisclosureProblem | null {
+  if (text.trim().length < 8 || text.length > 240) return "length";
+  if (CONTROL_CHARS.test(text) || /<\/?[a-z!]/i.test(text)) return "markup";
+  if (samplingDisclosurePresetFor(text) !== null) return null;
+  if (isRatingGatedCopy(text)) return "rating_gated";
+  return FREE_PRODUCT_RE.test(text) ? "unapproved_disclosure_template" : "missing_free_product";
+}
+
+/** Kept for callers that predate the preset catalog; the same rule as `validateSamplingDisclosureText`. */
+export const samplingDisclosureProblem = validateSamplingDisclosureText;
+
+/** The canonical preset text for a stored or submitted disclosure, else the standard disclosure. */
+export function normalizeSamplingDisclosure(
+  text: string | null | undefined,
+): SamplingDisclosureText {
+  const id = typeof text === "string" ? samplingDisclosurePresetFor(text) : null;
+  return SAMPLING_DISCLOSURE_PRESETS[id ?? "standard"];
+}
+
+/** Only picks the error code for text that is already refused; acceptance never reads these words. */
+const FREE_PRODUCT_RE = /\b(?:free|complimentary|gifted|no\s+cost|no\s+charge)\b/i;
 
 export interface CampaignInput {
   readonly name: string;
@@ -176,8 +213,36 @@ const CAMPAIGN_KEYS: ReadonlySet<string> = new Set([
   "name",
   "productIds",
   "disclosureText",
+  "disclosurePreset",
+  "shippingPaidByReviewer",
   "inviteDelayDays",
 ]);
+
+/**
+ * Sanitizes a campaign product identifier before displaying it to shoppers in sampling forms or
+ * receipts, ensuring historical or untrusted identifiers carrying prose or rating solicitation
+ * never appear to buyers.
+ */
+export function safeSamplingProductLabel(
+  productId: string | null | undefined,
+  fallback = "Your item",
+): string {
+  const clean = typeof productId === "string" ? productId.trim() : "";
+  if (!clean || !isSafeKey(clean)) return fallback;
+  if (isRatingGatedCopy(clean)) {
+    return fallback;
+  }
+  return clean;
+}
+
+/** Sanitizes a sampling campaign name before exposing it on public form payloads. */
+export function safeSamplingCampaignName(
+  name: string | null | undefined,
+  fallback = "Product sampling",
+): string {
+  const clean = typeof name === "string" ? name.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
+  return clean && !isRatingGatedCopy(clean) ? clean : fallback;
+}
 
 function checkName(value: unknown): SamplingValidation<string> {
   if (typeof value !== "string") return fail("name", "required");
@@ -185,6 +250,7 @@ function checkName(value: unknown): SamplingValidation<string> {
   if (name.length < 1 || name.length > MAX_CAMPAIGN_NAME_CHARS || CONTROL_CHARS.test(name)) {
     return fail("name", "length");
   }
+  if (isRatingGatedCopy(name)) return fail("name", "rating_gated");
   return { ok: true, value: name };
 }
 
@@ -197,7 +263,9 @@ function checkProductIds(value: unknown): SamplingValidation<readonly string[]> 
       typeof item !== "string" ||
       item.trim() === "" ||
       item.length > MAX_PRODUCT_ID_CHARS ||
-      CONTROL_CHARS.test(item)
+      CONTROL_CHARS.test(item) ||
+      !isSafeKey(item) ||
+      isRatingGatedCopy(item)
     ) {
       return fail("productIds", "invalid_product_id");
     }
@@ -207,11 +275,47 @@ function checkProductIds(value: unknown): SamplingValidation<readonly string[]> 
   return { ok: true, value: [...seen] };
 }
 
-function checkDisclosure(value: unknown): SamplingValidation<string> {
-  if (typeof value !== "string") return fail("disclosureText", "required");
-  const problem = samplingDisclosureProblem(value);
-  if (problem) return fail("disclosureText", problem);
-  return { ok: true, value: value.trim() };
+/**
+ * Resolves the three ways a request names the disclosure (`disclosurePreset`, `disclosureText`,
+ * `shippingPaidByReviewer`) to one vetted preset text, or undefined when the request names none.
+ * When more than one is sent they must agree, so a request never stores text it did not mean.
+ */
+function checkDisclosure(
+  raw: Record<string, unknown>,
+): SamplingValidation<SamplingDisclosureText | undefined> {
+  const { disclosurePreset, disclosureText, shippingPaidByReviewer } = raw;
+  let preset: SamplingDisclosurePresetId | undefined;
+  if (disclosurePreset !== undefined) {
+    if (!isSamplingDisclosurePresetId(disclosurePreset)) {
+      return fail("disclosurePreset", "unknown_preset");
+    }
+    preset = disclosurePreset;
+  }
+  if (disclosureText !== undefined) {
+    if (typeof disclosureText !== "string") return fail("disclosureText", "required");
+    const problem = validateSamplingDisclosureText(disclosureText);
+    if (problem) return fail("disclosureText", problem);
+    const spelled = samplingDisclosurePresetFor(disclosureText)!;
+    if (preset !== undefined && preset !== spelled) {
+      return fail("disclosureText", "conflicts_with_preset");
+    }
+    preset = spelled;
+  }
+  if (shippingPaidByReviewer !== undefined) {
+    if (typeof shippingPaidByReviewer !== "boolean") {
+      return fail("shippingPaidByReviewer", "not_a_boolean");
+    }
+    const shippingPreset = preset === "free_product_shipping_paid";
+    if (preset === undefined) {
+      preset = shippingPaidByReviewer ? "free_product_shipping_paid" : "standard";
+    } else if (shippingPreset !== shippingPaidByReviewer) {
+      return fail("shippingPaidByReviewer", "conflicts_with_preset");
+    }
+  }
+  return {
+    ok: true,
+    value: preset === undefined ? undefined : SAMPLING_DISCLOSURE_PRESETS[preset],
+  };
 }
 
 function checkDelay(value: unknown): SamplingValidation<number> {
@@ -231,8 +335,9 @@ function unknownKey(raw: Record<string, unknown>): string | null {
 }
 
 /**
- * A new campaign. Every key outside `name`, `productIds`, `disclosureText` and `inviteDelayDays`
- * is refused with `unknown_field`, so no rating gate can be stored.
+ * A new campaign. Every key outside `name`, `productIds`, `disclosureText`, `disclosurePreset`,
+ * `shippingPaidByReviewer` and `inviteDelayDays` is refused with `unknown_field`, so no rating gate
+ * can be stored. The stored disclosure is always a `SAMPLING_DISCLOSURE_PRESETS` text.
  */
 export function validateCampaignInput(raw: unknown): SamplingValidation<CampaignInput> {
   if (!isPlainRecord(raw)) return fail("campaign", "not_an_object");
@@ -242,10 +347,7 @@ export function validateCampaignInput(raw: unknown): SamplingValidation<Campaign
   if (!name.ok) return name;
   const productIds = checkProductIds(raw.productIds);
   if (!productIds.ok) return productIds;
-  const disclosure =
-    raw.disclosureText === undefined
-      ? ({ ok: true, value: FREE_PRODUCT_DISCLOSURE_TEXT } as const)
-      : checkDisclosure(raw.disclosureText);
+  const disclosure = checkDisclosure(raw);
   if (!disclosure.ok) return disclosure;
   const delay =
     raw.inviteDelayDays === undefined
@@ -257,7 +359,7 @@ export function validateCampaignInput(raw: unknown): SamplingValidation<Campaign
     value: {
       name: name.value,
       productIds: productIds.value,
-      disclosureText: disclosure.value,
+      disclosureText: disclosure.value ?? FREE_PRODUCT_DISCLOSURE_TEXT,
       inviteDelayDays: delay.value,
     },
   };
@@ -284,11 +386,9 @@ export function validateCampaignPatch(raw: unknown): SamplingValidation<Partial<
     if (!productIds.ok) return productIds;
     patch.productIds = productIds.value;
   }
-  if (raw.disclosureText !== undefined) {
-    const disclosure = checkDisclosure(raw.disclosureText);
-    if (!disclosure.ok) return disclosure;
-    patch.disclosureText = disclosure.value;
-  }
+  const disclosure = checkDisclosure(raw);
+  if (!disclosure.ok) return disclosure;
+  if (disclosure.value !== undefined) patch.disclosureText = disclosure.value;
   if (raw.inviteDelayDays !== undefined) {
     const delay = checkDelay(raw.inviteDelayDays);
     if (!delay.ok) return delay;
@@ -354,6 +454,9 @@ export function validateRecipientBatch(
       return fail("email", "invalid_email", "invalid_command", index);
     if (typeof item.productId !== "string" || !allowed.has(item.productId)) {
       return fail("productId", "not_in_campaign", "invalid_command", index);
+    }
+    if (!isSafeKey(item.productId) || isRatingGatedCopy(item.productId)) {
+      return fail("productId", "invalid_product_id", "invalid_command", index);
     }
     const orderReference = checkReference(item.orderReference);
     if (orderReference === undefined) {

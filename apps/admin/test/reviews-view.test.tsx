@@ -162,6 +162,20 @@ describe("evidence rules", () => {
     ).toBeNull();
   });
 
+  it("rejects spam or advertising with a flag or a quote from the review", () => {
+    expect(allowedEvidenceKinds("spam_or_advertising")).toEqual(["flag", "span"]);
+    const spam = evidenceContext(null, "Buy cheap watches at spam.example today.", []);
+    const quote = buildEvidence("span", { flagId: "", quote: "Buy cheap watches", note: "" });
+    expect(quote).toEqual({ kind: "span", quote: "Buy cheap watches" });
+    expect(evidenceIssue("spam_or_advertising", quote, spam)).toBeNull();
+    expect(
+      evidenceIssue("spam_or_advertising", { kind: "span", quote: "free crypto" }, spam),
+    ).toMatch(/word for word/);
+    expect(
+      evidenceIssue("spam_or_advertising", { kind: "note", text: "x".repeat(30) }, spam),
+    ).toMatch(/isn't accepted/);
+  });
+
   it("requires an open flag that matches the reason", () => {
     expect(evidenceIssue("personal_info", { kind: "flag", flagId: "" }, context)).toMatch(
       /Choose a screening flag/,
@@ -254,9 +268,17 @@ function runtime(tab: string): StudioRuntime {
     operator: { name: "Alex Doe", initials: "AD" },
     publicKey: null,
     publicApiUrl: null,
+    widgetApiUrl: null,
+    playgroundUrl: null,
     oidc: null,
-    checkoutAllowedOrigins: ["https://api.reviews.archwayai.com"],
-    customerAccountAllowedOrigins: ["https://api.reviews.archwayai.com"],
+    checkoutAllowedOrigins: ["https://reviews.your-store.com"],
+    customerAccountAllowedOrigins: ["https://reviews.your-store.com"],
+    authMode: "none",
+    signedIn: false,
+    billingEnabled: true,
+    brandName: "Archway Reviews",
+    supportUrl: null,
+    archwayIntegrationsEnabled: true,
   };
   const location: StudioLocation = { route: "reviews", tab, focus: false, embedded: false };
   return {

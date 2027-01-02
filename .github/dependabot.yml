@@ -1,0 +1,33 @@
+version: 2
+updates:
+  # pnpm workspace: the root, apps/admin and packages/reviews-widgets share pnpm-lock.yaml.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        update-types: [minor, patch]
+      production-dependencies:
+        dependency-type: production
+        update-types: [patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /apps/admin
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directories:
+      - /tools/reviews-ratings
+    schedule:
+      interval: monthly

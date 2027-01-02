@@ -244,3 +244,109 @@ describe("video provider adapters", () => {
     }
   });
 });
+
+describe("provider timeouts and MP4 renditions", () => {
+  const upload = {
+    tenantId: randomUUID(),
+    reviewId: randomUUID(),
+    mediaId: randomUUID(),
+    bytes: videoBytes,
+    mimeType: "video/mp4",
+  };
+  const accountId = "b".repeat(32);
+  const endpoint = "http://127.0.0.1:9013/client/v4";
+  const downloads = `${endpoint}/accounts/${accountId}/stream/stream-asset/downloads`;
+  const mp4 = "https://customer-abc.cloudflarestream.com/stream-asset/downloads/default.mp4";
+
+  it("gives the media upload 180 seconds and every control call 15", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const cloudflare = createCloudflareStreamAdapter(
+        { accountId, apiToken: "fake-cloudflare-token", endpoint },
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(Response.json({ success: true, result: { uid: "stream-asset" } })),
+      );
+      await cloudflare.submitUpload(upload);
+      expect(timeout.mock.calls).toEqual([[180_000]]);
+
+      timeout.mockClear();
+      const { adapter, fetchImpl } = muxFixture();
+      fetchImpl
+        .mockResolvedValueOnce(Response.json({ data: { id: uploadId, url: signedUploadUrl } }))
+        .mockResolvedValueOnce(new Response(null, { status: 201 }))
+        .mockResolvedValueOnce(uploadResponse("asset_created", assetId));
+      await adapter.submitUpload(muxUpload);
+      // Create the upload, send the bytes, then the 15 second polling budget around each poll.
+      expect(timeout.mock.calls).toEqual([[15_000], [180_000], [15_000], [15_000]]);
+      const created = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
+        new_asset_settings: Record<string, unknown>;
+      };
+      expect(created.new_asset_settings).toMatchObject({
+        playback_policies: ["public"],
+        static_renditions: [{ resolution: "highest" }],
+      });
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("creates the Cloudflare default MP4 download when none exists and reports it once ready", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ success: true, result: {} }))
+      .mockResolvedValueOnce(
+        Response.json({ success: true, result: { default: { status: "inprogress" } } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ success: true, result: { default: { status: "ready", url: mp4 } } }),
+      );
+    const adapter = createCloudflareStreamAdapter(
+      { accountId, apiToken: "fake-cloudflare-token", endpoint },
+      fetchImpl,
+    );
+    await expect(adapter.mp4Rendition?.("stream-asset")).resolves.toEqual({ status: "preparing" });
+    await expect(adapter.mp4Rendition?.("stream-asset")).resolves.toEqual({
+      status: "ready",
+      url: mp4,
+    });
+    expect(fetchImpl.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual(
+      [
+        [downloads, "GET"],
+        [downloads, "POST"],
+        [downloads, "GET"],
+      ],
+    );
+  });
+
+  it("requests a Mux static rendition for an asset that has none and builds its URL once ready", async () => {
+    const { adapter, fetchImpl } = muxFixture();
+    const asset = (files: unknown[]) =>
+      Response.json({
+        data: {
+          id: assetId,
+          playback_ids: [{ id: "pb_1", policy: "public" }],
+          static_renditions: { files },
+        },
+      });
+    fetchImpl
+      .mockResolvedValueOnce(asset([]))
+      .mockResolvedValueOnce(Response.json({ data: { id: "rendition", status: "preparing" } }))
+      .mockResolvedValueOnce(asset([{ name: "highest.mp4", ext: "mp4", status: "ready" }]));
+    await expect(adapter.mp4Rendition?.(assetId)).resolves.toEqual({ status: "preparing" });
+    await expect(adapter.mp4Rendition?.(assetId)).resolves.toEqual({
+      status: "ready",
+      url: "https://stream.mux.com/pb_1/highest.mp4",
+    });
+    expect(fetchImpl.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual(
+      [
+        [`${muxApi}/assets/${assetId}`, "GET"],
+        [`${muxApi}/assets/${assetId}/static-renditions`, "POST"],
+        [`${muxApi}/assets/${assetId}`, "GET"],
+      ],
+    );
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body))).toEqual({
+      resolution: "highest",
+    });
+  });
+});

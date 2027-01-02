@@ -19,7 +19,10 @@ import {
 } from "../../src/service/host-rating-adapters.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import type { RatingSyncServiceDeps } from "../../src/service/rating-sync.ts";
-import { buildFlowTriggerPayload } from "../../src/service/shopify-flow.ts";
+import {
+  buildFlowTriggerPayload,
+  createShopifyFlowSender,
+} from "../../src/service/shopify-flow.ts";
 
 const TENANT = "33333333-3333-4333-8333-333333333333";
 const SESSION = {
@@ -88,7 +91,7 @@ describe("host resource IDs", () => {
     }
   });
 
-  it("validates each Flow resource, including already prefixed GIDs", () => {
+  it("sends Flow reference fields as numeric legacy ids, from plain ids or GIDs", () => {
     const trigger = {
       handle: "review-submitted",
       productId: "gid://shopify/Product/123",
@@ -97,21 +100,63 @@ describe("host resource IDs", () => {
       verifiedBuyer: true,
       incentiveDisclosed: false,
     } as const;
-    expect(buildFlowTriggerPayload(trigger)).toMatchObject({
-      product_id: "gid://shopify/Product/123",
-      customer_id: "gid://shopify/Customer/42",
-    });
+    expect(buildFlowTriggerPayload(trigger)).toMatchObject({ product_id: 123, customer_id: 42 });
     expect(
       buildFlowTriggerPayload({ ...trigger, handle: "review-published", hasMedia: true }),
     ).toMatchObject({ "Has media": true });
+    expect(
+      buildFlowTriggerPayload({
+        handle: "checkout-experiment-converted",
+        orderId: "gid://shopify/Order/5001",
+        experimentKey: "e",
+        variantKey: "v",
+        orderSubtotalMinor: 1999,
+        currencyCode: "USD",
+      }),
+    ).toMatchObject({ order_id: 5001, "Order subtotal": 19.99 });
     for (const customerId of [
+      null,
       "gid://shopify/Product/123",
       "gid://shopify/Customer/",
       "42/1",
+      "99999999999999999",
       " ",
     ]) {
-      expect(() => buildFlowTriggerPayload({ ...trigger, customerId })).toThrow(HostAdapterError);
+      expect(buildFlowTriggerPayload({ ...trigger, customerId })).toBeNull();
     }
+  });
+
+  it("reports each Flow send failure with its code and whether a retry can help, and never throws", async () => {
+    const answers: Array<() => Response> = [
+      () => json({ data: { flowTriggerReceive: { userErrors: [{ message: "bad field" }] } } }),
+      () => json({}, 500),
+      () => json({}, 429),
+      () => json({}, 404),
+      () => {
+        throw new TypeError("fetch failed");
+      },
+      () => json({ data: { flowTriggerReceive: { userErrors: [] } } }),
+    ];
+    const { calls, fetchImpl } = recordingFetch(() => answers.shift()!());
+    const flow = createShopifyFlowSender({
+      resolveShopSession: async (tenantId) => (tenantId === "none" ? null : SESSION),
+      fetchImpl,
+    });
+    const payload = { product_id: 123, customer_id: 42 };
+
+    const results = [await flow.send("none", "review-published", payload)];
+    for (let i = 0; i < 6; i++) results.push(await flow.send(TENANT, "review-published", payload));
+    expect(results).toEqual([
+      { ok: false, code: "no_session", retryable: false },
+      { ok: false, code: "user_errors", retryable: false },
+      { ok: false, code: "http_error", retryable: true },
+      { ok: false, code: "throttled", retryable: true },
+      { ok: false, code: "http_error", retryable: false },
+      { ok: false, code: "network_error", retryable: true },
+      { ok: true },
+    ]);
+    expect(calls).toHaveLength(6);
+    expect(calls[0]?.body.variables).toEqual({ handle: "review-published", payload });
   });
 
   it("refuses malformed API versions before sending the request", async () => {
@@ -588,7 +633,7 @@ describe("createGraphqlCatalogResolver", () => {
     expect(calls).toHaveLength(1);
   });
 
-  it("drops an expired entry that finished fetching last before it evicts a live one", async () => {
+  it("never serves an entry that expired while it was fetching, and evicts the coldest at capacity", async () => {
     let clock = 0;
     const slowStarted = deferred();
     const slowGate = deferred();
@@ -620,13 +665,13 @@ describe("createGraphqlCatalogResolver", () => {
     clock = 61_000;
     await resolver.resolveProduct(TENANT, "900002");
     const fetched = calls.length;
-    await resolver.resolveProducts(TENANT, ["1", "2", "900002"]);
+    await resolver.resolveProducts(TENANT, ["2", "900002"]);
     expect(calls).toHaveLength(fetched);
     await resolver.resolveProduct(TENANT, "900001");
     expect(calls).toHaveLength(fetched + 1);
   });
 
-  it("drops an entry that expired during the fetch that fills the cache", async () => {
+  it("never serves an entry that expired during the fetch that fills the cache", async () => {
     let clock = 0;
     const slowStarted = deferred();
     const slowGate = deferred();
@@ -659,7 +704,7 @@ describe("createGraphqlCatalogResolver", () => {
     await resolver.resolveProduct(TENANT, "900002");
     expect(clock).toBe(61_000);
     const fetched = calls.length;
-    await resolver.resolveProducts(TENANT, ["1", "2", "900002"]);
+    await resolver.resolveProducts(TENANT, ["2", "900002"]);
     expect(calls).toHaveLength(fetched);
     await resolver.resolveProduct(TENANT, "900001");
     expect(calls).toHaveLength(fetched + 1);
@@ -695,6 +740,32 @@ describe("createGraphqlCatalogResolver", () => {
     expect(calls).toHaveLength(fetched + 2);
     await resolver.resolveProduct(TENANT, "3");
     expect(calls).toHaveLength(fetched + 3);
+  });
+
+  it("evicts only the coldest entry at capacity, without sweeping the others", async () => {
+    let clock = 0;
+    const { calls, fetchImpl } = recordingFetch((call) => {
+      const ids = call.body.variables?.ids as string[];
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+      cacheTtlMs: 60_000,
+      now: () => clock,
+    });
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    clock = 61_000;
+    await resolver.resolveProduct(TENANT, "900001");
+    const fetched = calls.length;
+
+    clock = 0;
+    await resolver.resolveProducts(TENANT, ["2", String(MAX_CATALOG_CACHE_ENTRIES)]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(TENANT, "1");
+    expect(calls).toHaveLength(fetched + 1);
   });
 });
 

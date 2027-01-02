@@ -27,6 +27,7 @@ const env = {
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
+  BILLING_MODE: "shopify",
   ADMIN_HMAC_SECRET: adminSecret,
 };
 
@@ -359,6 +360,21 @@ describe("public read limit across every public storefront read route", () => {
     expect((await get(readPaths[0] ?? "", "203.0.113.20")).status).toBe(200);
   });
 
+  it("counts the canonical and /v1/public spellings of a read against one budget", async () => {
+    const { get } = appWith("4");
+    const key = tenant.publicKey;
+    const ip = "203.0.113.25";
+    const pairs = [
+      [`/v1/${key}/products/prod-1/reviews`, `/v1/public/${key}/products/prod-1/reviews`],
+      [`/v1/${key}/products/prod-1/qa`, `/v1/public/${key}/products/prod-1/qa`],
+    ];
+    const first = [];
+    for (const pair of pairs) for (const path of pair) first.push((await get(path, ip)).status);
+    expect(first).toEqual([200, 200, 200, 200]);
+    for (const path of pairs.flat())
+      expect([path, (await get(path, ip)).status]).toEqual([path, 429]);
+  });
+
   it("refuses a public key spray from one IP before any database read", async () => {
     const { get } = appWith("5");
     for (let n = 0; n < 5; n++) {
@@ -478,27 +494,29 @@ describe("public read limit across every public storefront read route", () => {
     expect((await get(readPaths[0] ?? "", ip)).status).toBe(429);
   });
 
-  it.each(["/v1/admin/unknown/path", "/v1/checkout-blocks/unknown/path", "/v1/pk/products/p/qa"])(
-    "answers 404 for %s without spending read quota or looking the tenant up",
-    async (path) => {
-      const { get } = appWith("2");
-      const ip = "203.0.113.60";
-      expect((await get(readPaths[0] ?? "", ip)).status).toBe(200);
-      const query = vi.spyOn(w.pool, "query");
-      const connect = vi.spyOn(w.pool, "connect");
-      try {
-        for (let n = 0; n < 5; n++) expect((await get(path, ip)).status).toBe(404);
-        expect(query).not.toHaveBeenCalled();
-        expect(connect).not.toHaveBeenCalled();
-      } finally {
-        query.mockRestore();
-        connect.mockRestore();
-      }
-      expect((await get(readPaths[1] ?? "", ip)).status).toBe(200);
-      expect((await get(readPaths[0] ?? "", ip)).status).toBe(429);
-      expect((await get(path, ip)).status).toBe(404);
-    },
-  );
+  it.each([
+    "/v1/admin/unknown/path",
+    "/v1/checkout-blocks/unknown/path",
+    "/v1/pk/products/p/unknown",
+    "/v1/public/pk/products/p/unknown",
+  ])("answers 404 for %s without spending read quota or looking the tenant up", async (path) => {
+    const { get } = appWith("2");
+    const ip = "203.0.113.60";
+    expect((await get(readPaths[0] ?? "", ip)).status).toBe(200);
+    const query = vi.spyOn(w.pool, "query");
+    const connect = vi.spyOn(w.pool, "connect");
+    try {
+      for (let n = 0; n < 5; n++) expect((await get(path, ip)).status).toBe(404);
+      expect(query).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+      connect.mockRestore();
+    }
+    expect((await get(readPaths[1] ?? "", ip)).status).toBe(200);
+    expect((await get(readPaths[0] ?? "", ip)).status).toBe(429);
+    expect((await get(path, ip)).status).toBe(404);
+  });
 
   it("asks the gate only for the public read shapes, and before the tenant lookup", async () => {
     const gated: string[] = [];

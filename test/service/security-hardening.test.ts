@@ -23,6 +23,7 @@ import {
   parsePowerReviewsXml,
   type NormalizedImportRow,
 } from "../../src/domain/import-key.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { validateIncentiveProgramInput } from "../../src/domain/incentives.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { inspectAndSanitizeImage, inspectVideoUpload } from "../../src/domain/media-upload.ts";
@@ -40,7 +41,10 @@ import { createCollectionService } from "../../src/service/collection.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createImportService } from "../../src/service/importers.ts";
-import { createIncentiveService } from "../../src/service/incentives.ts";
+import {
+  createIncentiveService,
+  createShopifyDiscountCouponProvider,
+} from "../../src/service/incentives.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
@@ -673,7 +677,12 @@ describe("PR #16 security audit hardening suite", () => {
         codePrefix: "GDPR",
         expiresInDays: 14,
         requireMedia: false,
-        disclosureText: "Equal reward for every honest review regardless of star rating.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       },
       lead,
     );
@@ -1374,7 +1383,12 @@ describe("PR #16 security audit hardening suite", () => {
         codePrefix: "OKAY",
         expiresInDays: 14,
         requireMedia: false,
-        disclosureText: "Equal reward for all honest reviews.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          requireMedia: false,
+          presetId: "standard",
+        }),
         unexpectedField: true,
       }),
     ).toThrow();
@@ -1685,7 +1699,12 @@ describe("PR #16 security audit hardening suite", () => {
         codePrefix: "SAFE",
         expiresInDays: 14,
         requireMedia: false,
-        disclosureText: "Equal reward for every honest review regardless of rating.",
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          requireMedia: false,
+          presetId: "standard",
+        }),
       },
       lead,
     );
@@ -1935,4 +1954,57 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     ).toBeNull();
   });
+});
+
+describe("Shopify coupon amounts in the currency's minor units (R37-13)", () => {
+  it.each([
+    ["USD", 500, 2500, "5.00", "25.00"],
+    ["JPY", 1, 1000, "1", "1000"],
+    ["KRW", 500, 10000, "500", "10000"],
+    ["KWD", 1, 5000, "0.001", "5.000"],
+  ] as const)(
+    "sends a %s coupon of %i minor units as %s",
+    async (currencyCode, rewardValue, minOrderCents, amount, minimum) => {
+      const sent: Record<string, unknown>[] = [];
+      const provider = createShopifyDiscountCouponProvider({
+        shopDomain: "sample-cups.myshopify.com",
+        accessToken: "test-access-token",
+        fetchImpl: async (_url, init) => {
+          const { query, variables } = JSON.parse(String(init?.body)) as {
+            query: string;
+            variables: Record<string, unknown>;
+          };
+          if (query.includes("query ShopCurrency")) {
+            return Response.json({ data: { shop: { currencyCode } } });
+          }
+          sent.push(variables);
+          return Response.json({
+            data: {
+              discountCodeBasicCreate: {
+                userErrors: [],
+                codeDiscountNode: { id: "gid://shopify/DiscountCodeNode/1" },
+              },
+            },
+          });
+        },
+      });
+      await provider.createSingleUseCoupon({
+        tenantId: "tenant",
+        code: "THANKS-ABCDE234",
+        rewardType: "fixed_amount_off",
+        rewardValue,
+        currencyCode,
+        minOrderCents,
+        startsAt: new Date(Date.now() - 60_000),
+        expiresAt: new Date(Date.now() + 14 * 86_400_000),
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        input: {
+          minimumRequirement: { subtotal: { greaterThanOrEqualToSubtotal: minimum } },
+          customerGets: { value: { discountAmount: { amount } } },
+        },
+      });
+    },
+  );
 });

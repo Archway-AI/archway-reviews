@@ -23,6 +23,7 @@ import {
   CollectView,
   RATING_GATED_COPY,
   SAME_FORM_NOTICE,
+  validateEmailTemplate,
 } from "../src/studio/views/CollectView.tsx";
 import {
   byText,
@@ -325,6 +326,51 @@ describe("Email template tab", () => {
     click(button(root, "Use defaults"));
     expect(field(root, "Button").value).toBe(DEFAULT_EMAIL_TEMPLATE.ctaLabel);
     expect(button(root, "Review changes").disabled).toBe(false);
+  });
+
+  it("flags split-field and sender-name rating solicitation in the email editor", () => {
+    expect(
+      validateEmailTemplate({
+        ...DEFAULT_EMAIL_TEMPLATE,
+        heading: "Your rating must be",
+        introBody: "5 to get the coupon.",
+      }).introBody,
+    ).toBe(RATING_GATED_COPY);
+    expect(
+      validateEmailTemplate(
+        {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          subjectTemplate: "Tell us about your order",
+          reminderSubjectTemplate: "Tell us about your order",
+          heading: "5 for a coupon.",
+        },
+        "Rate us",
+      ).introBody,
+    ).toBe(RATING_GATED_COPY);
+    expect(
+      validateEmailTemplate(
+        {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          subjectTemplate: "Tell us about your order",
+          reminderSubjectTemplate: "Tell us about your order",
+          heading: "for a negative",
+          introBody: "review.",
+        },
+        "No coupon",
+      ).introBody,
+    ).toBe(RATING_GATED_COPY);
+    expect(
+      validateEmailTemplate(
+        {
+          ...DEFAULT_EMAIL_TEMPLATE,
+          subjectTemplate: "Tell us about your order",
+          reminderSubjectTemplate: "Tell us about your order",
+          heading: "not post",
+          introBody: "negative reviews.",
+        },
+        "Please do",
+      ).introBody,
+    ).toBe(RATING_GATED_COPY);
   });
 
   it("saves through plan and approval in sample mode", async () => {

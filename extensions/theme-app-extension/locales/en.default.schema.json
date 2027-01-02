@@ -20,15 +20,36 @@
     },
     "public_key": {
       "label": "Public key",
-      "info": "Find it in Archway under Settings, then Storefront. The widgets stay as plain HTML until you add it."
+      "info": "Optional. The app fills this in for you when it is installed. Enter a key only to use a different one (Settings, then Storefront)."
     },
     "api_origin": {
       "label": "API origin",
-      "info": "Leave the default unless Archway support tells you otherwise."
+      "info": "Optional. Leave blank to use the API the app was installed with. Self-hosting? Enter your own API origin, for example https://reviews.example.com."
     },
     "heading": {
       "label": "Heading",
-      "info": "Leave blank to use the default heading."
+      "info": "Choose an approved neutral heading, or keep the localized default.",
+      "options__1": {
+        "label": "Default (localized)"
+      },
+      "options__2": {
+        "label": "Customer reviews"
+      },
+      "options__3": {
+        "label": "Reviews"
+      },
+      "options__4": {
+        "label": "Verified reviews"
+      },
+      "options__5": {
+        "label": "Product reviews"
+      },
+      "options__6": {
+        "label": "What customers say"
+      },
+      "options__7": {
+        "label": "Reviews & Q&A"
+      }
     },
     "theme_mode": {
       "label": "Color mode",
@@ -103,7 +124,22 @@
       }
     },
     "floating_tab_label": {
-      "label": "Tab label"
+      "label": "Tab label",
+      "options__1": {
+        "label": "Default (localized)"
+      },
+      "options__2": {
+        "label": "Reviews"
+      },
+      "options__3": {
+        "label": "Customer reviews"
+      },
+      "options__4": {
+        "label": "Verified reviews"
+      },
+      "options__5": {
+        "label": "Product reviews"
+      }
     },
     "show_ai_summary": {
       "label": "Show AI review summary"
@@ -125,6 +161,10 @@
     },
     "show_group": {
       "label": "Show reviews from related products"
+    },
+    "allow_video": {
+      "label": "Allow video uploads in the review form",
+      "info": "Off by default. When on, shoppers can attach a video (MP4, MOV or WebM) to their review as well as photos."
     },
     "page_size": {
       "label": "Reviews per page"
@@ -183,6 +223,10 @@
       "options__2": {
         "label": "Masonry"
       }
+    },
+    "product_schema_id": {
+      "label": "Product structured data @id",
+      "info": "Optional. Leave blank to merge the review rating into your theme's Product structured data at the product URL plus #product. Enter another @id only if your theme uses a different one."
     }
   }
 }

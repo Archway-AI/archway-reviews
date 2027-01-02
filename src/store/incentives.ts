@@ -1,10 +1,21 @@
 import { createHmac } from "node:crypto";
+import {
+  isRatingGatedCopy,
+  normalizeIncentiveDisclosureForReward,
+} from "../domain/incentive-disclosure.ts";
+import {
+  needsAmountReconciliation,
+  presentationDisclosureFacts,
+  withinRewardCap,
+  type AmountUnitScale,
+} from "../domain/incentive-program.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import type {
-  IncentiveDisclosureKind,
-  IncentiveIssuance,
-  IncentiveProgram,
-  IncentiveProgramInput,
+import {
+  LEGACY_OFFER_DISCLOSURE,
+  type IncentiveDisclosureKind,
+  type IncentiveIssuance,
+  type IncentiveProgram,
+  type IncentiveProgramInput,
 } from "../domain/incentives.ts";
 import type { Db } from "./db.ts";
 import { enqueue } from "./outbox.ts";
@@ -13,16 +24,71 @@ const PROGRAM_COLUMNS = `
   tenant_id as "tenantId", enabled, reward_type as "rewardType", reward_value as "rewardValue",
   currency_code as "currencyCode", min_order_cents as "minOrderCents", code_prefix as "codePrefix",
   expires_in_days as "expiresInDays", require_media as "requireMedia",
-  disclosure_text as "disclosureText", updated_at as "updatedAt"`;
+  disclosure_text as "disclosureText", updated_at as "updatedAt",
+  amount_unit_scale as "amountUnitScale"`;
 
 const ISSUANCE_COLUMNS = `
   id, tenant_id as "tenantId", review_id as "reviewId", reward_type as "rewardType",
-  reward_value as "rewardValue", currency_code as "currencyCode", coupon_code as "couponCode",
+  reward_value as "rewardValue", currency_code as "currencyCode",
+  amount_unit_scale as "amountUnitScale", min_order_cents as "minOrderCents",
+  min_order_snapshotted as "minOrderSnapshotted", coupon_code as "couponCode",
   external_discount_id as "externalDiscountId", provider, state, issued_at as "issuedAt",
   expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
   revocation_pending as "revocationPending"`;
 
-export async function getProgram(
+/**
+ * The program a stored row offers: its disclosure normalized for its reward, and a reward saved
+ * under an older, higher cap (100% off, an amount off over 100000) read at today's cap. Every
+ * reader that advertises, exports or issues gets these terms, so they all state the same reward.
+ * A legacy_hundredths row that needs reconciliation keeps its raw amounts: it issues nothing, and
+ * capping hundredths as if they were minor units would change what the merchant must confirm. Its
+ * disclosure states those amounts in minor units. A rating-neutral disclosure replaced here stays
+ * on the program as `LEGACY_OFFER_DISCLOSURE`, so the links signed with it still match.
+ */
+function effectiveProgram<P extends IncentiveProgram>(row: P): P {
+  const disclosureText = normalizeIncentiveDisclosureForReward(
+    row.disclosureText,
+    presentationDisclosureFacts(row),
+  );
+  const repaired = disclosureText !== row.disclosureText;
+  const normalized = repaired ? { ...row, disclosureText } : row;
+  const program = needsAmountReconciliation(row.amountUnitScale, row.currencyCode)
+    ? normalized
+    : withinRewardCap(normalized);
+  // A repaired program is always a copy, so the stored row is never changed.
+  if (repaired && row.disclosureText.trim() !== "" && !isRatingGatedCopy(row.disclosureText)) {
+    Object.defineProperty(program, LEGACY_OFFER_DISCLOSURE, {
+      value: row.disclosureText,
+      enumerable: false,
+    });
+  }
+  return program;
+}
+
+export async function getProgramWithRepairStatus(
+  db: Db,
+  tenantId: string,
+  lock?: "share",
+): Promise<{
+  readonly program: IncentiveProgram;
+  readonly disclosureRepaired: boolean;
+  /**
+   * The row as stored. Its text lets a merchant fragment that combined with it be repaired too,
+   * and its amounts and scale let a save keep what is stored.
+   */
+  readonly stored: IncentiveProgram;
+} | null> {
+  const stored = await getRawProgram(db, tenantId, lock);
+  if (!stored) return null;
+  const program = effectiveProgram(stored);
+  return { program, disclosureRepaired: program.disclosureText !== stored.disclosureText, stored };
+}
+
+/**
+ * The row exactly as stored, with no normalization or cap. Only a save that must keep what is
+ * stored reads it: turning off a program saved under an older cap, and keeping a legacy amount.
+ */
+export async function getRawProgram(
   db: Db,
   tenantId: string,
   lock?: "share",
@@ -34,23 +100,35 @@ export async function getProgram(
   return rows[0] ?? null;
 }
 
+export async function getProgram(
+  db: Db,
+  tenantId: string,
+  lock?: "share",
+): Promise<IncentiveProgram | null> {
+  const found = await getProgramWithRepairStatus(db, tenantId, lock);
+  return found?.program ?? null;
+}
+
 export async function upsertProgram(
   db: Db,
   tenantId: string,
   input: IncentiveProgramInput,
   now: Date,
+  options: { readonly amountUnitScale?: AmountUnitScale } = {},
 ): Promise<IncentiveProgram> {
   const { rows } = await db.query<IncentiveProgram>(
     `insert into incentive_program
        (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
-        code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        code_prefix, expires_in_days, require_media, disclosure_text, updated_at,
+        amount_unit_scale)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
      on conflict (tenant_id) do update set
        enabled = excluded.enabled, reward_type = excluded.reward_type,
        reward_value = excluded.reward_value, currency_code = excluded.currency_code,
        min_order_cents = excluded.min_order_cents, code_prefix = excluded.code_prefix,
        expires_in_days = excluded.expires_in_days, require_media = excluded.require_media,
-       disclosure_text = excluded.disclosure_text, updated_at = excluded.updated_at
+       disclosure_text = excluded.disclosure_text, updated_at = excluded.updated_at,
+       amount_unit_scale = excluded.amount_unit_scale
      returning ${PROGRAM_COLUMNS}`,
     [
       tenantId,
@@ -64,6 +142,7 @@ export async function upsertProgram(
       input.requireMedia,
       input.disclosureText,
       now,
+      options.amountUnitScale ?? "iso4217_minor",
     ],
   );
   return rows[0]!;
@@ -184,7 +263,7 @@ export async function pendingCouponForDispatch(
        and r.incentive ->> 'kind' is distinct from 'free_product'`,
     [tenantId, reviewId, couponCode],
   );
-  return rows[0];
+  return rows[0] && effectiveProgram(rows[0]);
 }
 
 export async function getIssuance(
@@ -467,13 +546,15 @@ export async function reserveIssuance(
     | "revokedAt"
     | "erasedAt"
     | "revocationPending"
+    | "minOrderSnapshotted"
   >,
 ): Promise<IncentiveIssuance> {
   const { rows } = await db.query<IncentiveIssuance>(
     `insert into incentive_issuance
        (tenant_id, review_id, reward_type, reward_value, currency_code, coupon_code,
-        external_discount_id, provider, state, issued_at, expires_at, revocation_pending)
-     values ($1, $2, $3, $4, $5, $6, null, $7, 'pending', $8, $9, false)
+        external_discount_id, provider, state, issued_at, expires_at, revocation_pending,
+        amount_unit_scale, min_order_cents, min_order_snapshotted)
+     values ($1, $2, $3, $4, $5, $6, null, $7, 'pending', $8, $9, false, $10, $11, true)
      on conflict (tenant_id, review_id) do update set review_id = incentive_issuance.review_id
      returning ${ISSUANCE_COLUMNS}`,
     [
@@ -486,6 +567,8 @@ export async function reserveIssuance(
       input.provider,
       input.issuedAt,
       input.expiresAt,
+      input.amountUnitScale ?? "iso4217_minor",
+      input.minOrderCents ?? null,
     ],
   );
   if (!rows[0]) throw new Error("Failed to reserve incentive issuance");
@@ -566,8 +649,10 @@ export async function finalizeIssuance(
      where i.tenant_id = d.r_tenant_id and i.review_id = d.r_id and i.state = 'pending'
      returning i.id, i.tenant_id as "tenantId", i.review_id as "reviewId",
        i.reward_type as "rewardType", i.reward_value as "rewardValue",
-       i.currency_code as "currencyCode", i.coupon_code as "couponCode",
-       i.external_discount_id as "externalDiscountId", i.provider, i.state,
+       i.currency_code as "currencyCode", i.amount_unit_scale as "amountUnitScale",
+       i.min_order_cents as "minOrderCents", i.min_order_snapshotted as "minOrderSnapshotted",
+       i.coupon_code as "couponCode", i.external_discount_id as "externalDiscountId",
+       i.provider, i.state,
        i.issued_at as "issuedAt", i.expires_at as "expiresAt",
        i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
        i.revocation_pending as "revocationPending"`,

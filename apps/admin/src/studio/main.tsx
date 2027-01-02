@@ -6,6 +6,7 @@ import { createShopifyEmbeddedAdminClient } from "../shopify-embedded.ts";
 import {
   AUTH_CALLBACK_PATH,
   browserAuthEnv,
+  createLocalStudioAuth,
   createStudioAuth,
   readAuthErrorParam,
   storeIdParam,
@@ -67,9 +68,16 @@ async function createClient(
 const session = await loadSession();
 const basePath = session.basePath ?? "";
 const auth =
-  session.mode === "live" && !session.shopifyEmbedded
-    ? createStudioAuth(session.oidc, browserAuthEnv(), basePath)
-    : null;
+  session.mode !== "live" || session.shopifyEmbedded
+    ? null
+    : session.authMode === "local"
+      ? createLocalStudioAuth({
+          signedIn: session.signedIn,
+          origin: window.location.origin,
+          basePath,
+          fetchImpl: (input, init) => fetch(input, init),
+        })
+      : createStudioAuth(session.oidc, browserAuthEnv(), basePath);
 let signInFailed = false;
 let signInErrorMessage: string | null = null;
 const normalizedPathname = window.location.pathname.replace(/\/+$/, "") || "/";

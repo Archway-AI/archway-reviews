@@ -10,6 +10,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac, emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   SAMPLING_EMAIL_RETENTION_DAYS,
@@ -21,6 +22,9 @@ import {
   campaignTransition,
   canRecipientTransition,
   isCampaignAction,
+  normalizeSamplingDisclosure,
+  safeSamplingCampaignName,
+  safeSamplingProductLabel,
   validateCampaignInput,
   validateCampaignPatch,
   validateRecipientBatch,
@@ -31,10 +35,12 @@ import {
   type RecipientStatus,
   type SamplingValidation,
 } from "../domain/sampling.ts";
+import { isSafeKey } from "../domain/safe-key.ts";
 import { mintSamplingToken, verifySamplingToken } from "../domain/sampling-link.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import * as store from "../store/sampling.ts";
 import {
   bumpMatchingOpenRedactionJobsBatchInTx,
@@ -74,6 +80,8 @@ export interface SamplingServiceDeps {
   readonly sender: SamplingSenderPort;
   readonly appBaseUrl: string;
   readonly senderHmacSecret: string;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  readonly defaultSenderDomain?: string;
   readonly core: Pick<ReviewCore, "submitReview" | "submitRevision" | "exportProfile">;
   /** True when the provider starts a flow from Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
@@ -194,10 +202,12 @@ const escapeHtml = (text: string): string =>
   );
 
 export function sampleInvitationEmail(disclosure: string, url: string, postal: string) {
+  const safeDisclosure = normalizeSamplingDisclosure(disclosure);
+  const safePostal = postal && !isRatingGatedCopy(postal) ? postal : "";
   const neutral = "Share what you honestly think. Any rating is welcome.";
   return {
-    html: `<p>${escapeHtml(disclosure)}</p><p>${neutral}</p><p><a href="${escapeHtml(url)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
-    text: `${disclosure}\n\n${neutral}\n\nWrite your review\n${url}\n\n${postal}`,
+    html: `<p>${escapeHtml(safeDisclosure)}</p><p>${neutral}</p><p><a href="${escapeHtml(url)}">Write your review</a></p><p>${escapeHtml(safePostal)}</p>`,
+    text: `${safeDisclosure}\n\n${neutral}\n\nWrite your review\n${url}\n\n${safePostal}`,
   };
 }
 
@@ -233,6 +243,51 @@ function checkedPage(page: { limit?: number; offset?: number } | undefined, fall
 /** The key of the one review a recipient may own. The unique index on it makes a race converge. */
 const samplingOrderKey = (recipientId: string): string => `sampling:${recipientId}`;
 
+async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
+  const state = await lockTenantState(db, tenantId);
+  if (!state) throw new ReviewError("not_found");
+  if (state !== "active")
+    throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+}
+
+async function viewsFor(
+  db: Parameters<typeof store.readCampaignMetricInputs>[0],
+  tenantId: string,
+  campaigns: readonly store.CampaignRow[],
+): Promise<CampaignView[]> {
+  const inputs = await store.readCampaignMetricInputs(
+    db,
+    tenantId,
+    campaigns.map((c) => c.id),
+  );
+  return campaigns.map((campaign) => {
+    const m = inputs.get(campaign.id);
+    return {
+      ...campaign,
+      metrics: campaignMetrics(
+        m?.counts ?? { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+        m?.ratingSum ?? 0,
+        m?.ratingCount ?? 0,
+      ),
+    };
+  });
+}
+
+/** A link works only for an invited or submitted recipient of a running or finished campaign with a submittable product id. */
+function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
+  if (!context || context.productId !== productId) throw new ReviewError("not_found");
+  if (!isSafeKey(context.productId)) {
+    throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+  }
+  if (context.status !== "invited" && context.status !== "submitted") {
+    throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
+  }
+  if (!campaignAcceptsSubmissions(context.campaignStatus)) {
+    throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
+  }
+  return context;
+}
+
 export function createSamplingService(deps: SamplingServiceDeps): SamplingService {
   const {
     pool,
@@ -247,36 +302,6 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
   } = deps;
   const baseUrl = trimTrailingSlashes(deps.appBaseUrl);
 
-  async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
-    const state = await lockTenantState(db, tenantId);
-    if (!state) throw new ReviewError("not_found");
-    if (state !== "active")
-      throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
-  }
-
-  async function viewsFor(
-    db: Parameters<typeof store.readCampaignMetricInputs>[0],
-    tenantId: string,
-    campaigns: readonly store.CampaignRow[],
-  ): Promise<CampaignView[]> {
-    const inputs = await store.readCampaignMetricInputs(
-      db,
-      tenantId,
-      campaigns.map((c) => c.id),
-    );
-    return campaigns.map((campaign) => {
-      const m = inputs.get(campaign.id);
-      return {
-        ...campaign,
-        metrics: campaignMetrics(
-          m?.counts ?? { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
-          m?.ratingSum ?? 0,
-          m?.ratingCount ?? 0,
-        ),
-      };
-    });
-  }
-
   function verifyToken(token: string) {
     const res = verifySamplingToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
     if (!res.ok) {
@@ -288,18 +313,6 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       );
     }
     return res;
-  }
-
-  /** A link works only for an invited or submitted recipient of a running or finished campaign. */
-  function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
-    if (!context || context.productId !== productId) throw new ReviewError("not_found");
-    if (context.status !== "invited" && context.status !== "submitted") {
-      throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
-    }
-    if (!campaignAcceptsSubmissions(context.campaignStatus)) {
-      throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
-    }
-    return context;
   }
 
   async function sendInvite(
@@ -332,6 +345,18 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         claimed.claimToken,
       );
       if (!recipient) return "stale" as const;
+      if (!isSafeKey(recipient.productId)) {
+        await store.markInviteFailed(
+          db,
+          tenantId,
+          recipient.id,
+          "invalid_product_id",
+          null,
+          now,
+          claimed.claimToken,
+        );
+        return "failed" as const;
+      }
       let email: string;
       try {
         email = decryptTenantText(
@@ -427,8 +452,11 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       { workspaceId: tenantId, emailHmac: senderHash, nowSec },
       deriveWorkspaceHmacKey(senderHmacSecret, tenantId),
     );
-    const fromName = policy.senderName ?? "Store Reviews";
-    const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
+    const rawFromName = policy.senderName ?? "Store Reviews";
+    const fromName = isRatingGatedCopy(rawFromName) ? "Store Reviews" : rawFromName;
+    const safeDisclosure = normalizeSamplingDisclosure(recipient.disclosureText);
+    const fromDomain =
+      policy.senderDomain ?? deps.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN;
     const postal = policy.postalAddress ?? "";
     try {
       // When backed by `RequestSender`, wrap the underlying transport with `samplingDispatch` so
@@ -455,15 +483,15 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         fromName,
         fromEmail: `reviews@${fromDomain}`,
         subject: `Your honest review of the product from ${fromName}`,
-        ...sampleInvitationEmail(recipient.disclosureText, sampleUrl, postal),
+        ...sampleInvitationEmail(safeDisclosure, sampleUrl, postal),
         ...(contextHeaders
           ? {
               headers: archwayContextHeaders("sampling_invited", {
                 sample_url: sampleUrl,
                 campaign_id: recipient.campaignId,
                 recipient_id: recipient.id,
-                product_id: recipient.productId,
-                disclosure_text: recipient.disclosureText,
+                product_id: safeSamplingProductLabel(recipient.productId),
+                disclosure_text: safeDisclosure,
               }),
             }
           : {}),
@@ -799,9 +827,9 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
           claims.productId,
         );
         return {
-          productId: context.productId,
-          disclosureText: context.disclosureText,
-          campaignName: context.campaignName,
+          productId: safeSamplingProductLabel(context.productId),
+          disclosureText: normalizeSamplingDisclosure(context.disclosureText),
+          campaignName: safeSamplingCampaignName(context.campaignName),
         };
       });
     },

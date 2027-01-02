@@ -19,7 +19,22 @@ import {
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
+import {
+  CHECKOUT_BLOCK_SLOTS,
+  CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS,
+} from "../../src/domain/checkout-cro-spec.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+
+type SlotEnumSchema = {
+  blocks: { items: { properties: { slot: { enum: string[] } } } };
+  experiments: { items: { properties: { slot: { enum: string[] } } } };
+};
+
+function readPublishedSchema(file: string): Record<string, unknown> {
+  return JSON.parse(
+    readFileSync(join(import.meta.dirname, "..", "..", "schemas", file), "utf8"),
+  ) as Record<string, unknown>;
+}
 
 function fullFixtureInput() {
   return {
@@ -107,7 +122,7 @@ function fullFixtureInput() {
         expires_in_days: 30,
         require_media: false,
         disclosure_text:
-          "Reviewer received a thank-you coupon for submitting an honest review (equal reward for all ratings).",
+          "Reviewer received a thank-you coupon for 15% off after submitting an honest review (equal reward for all ratings).",
       },
       product_review_groups: [
         {
@@ -470,6 +485,32 @@ describe("archway.reviews.config.v1 pure domain engine", () => {
         .pattern,
     );
     expect(expVariantBlockId.pattern).toBe("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$");
+  });
+
+  it("publishes Checkout experiment slot enums that match runtime validation exactly", () => {
+    const configSchema = readPublishedSchema("reviews-config.v1.schema.json") as {
+      properties: { resources: { properties: { checkout_cro: { properties: SlotEnumSchema } } } };
+    };
+    const profileSchema = readPublishedSchema("reviews-profile.v1.schema.json") as {
+      properties: { checkoutCro: { properties: SlotEnumSchema } };
+    };
+    const checkoutSchemas = [
+      configSchema.properties.resources.properties.checkout_cro.properties,
+      profileSchema.properties.checkoutCro.properties,
+      getReviewsConfigJsonSchema().properties.resources.properties.checkout_cro.properties,
+    ];
+    for (const checkout of checkoutSchemas) {
+      expect(checkout.experiments.items.properties.slot.enum).toEqual([
+        ...CHECKOUT_EXPERIMENT_ELIGIBLE_SLOTS,
+      ]);
+      expect(checkout.experiments.items.properties.slot.enum).not.toContain(
+        "thank_you_after_details",
+      );
+      expect(checkout.experiments.items.properties.slot.enum).not.toContain(
+        "order_status_after_details",
+      );
+      expect(checkout.blocks.items.properties.slot.enum).toEqual([...CHECKOUT_BLOCK_SLOTS]);
+    }
   });
 
   it("enforces strict precondition parsers, URL/SSRF/secret/depth guards, FTC incentive rating gate, and merged webhook limit", () => {

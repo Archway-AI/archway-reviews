@@ -154,7 +154,7 @@ describe("P2 #16 embedded billing return URL", () => {
 });
 
 describe("P2 #22 enterprise billing", () => {
-  it("offers Contact sales instead of checkout", () => {
+  it("offers Contact sales at the configured support URL instead of checkout", () => {
     const html = render(
       <PlanForm
         current={
@@ -165,7 +165,9 @@ describe("P2 #22 enterprise billing", () => {
           } as never
         }
       />,
+      runtime(sampleStudioSession({ supportUrl: "https://help.example.com/sales" })),
     );
+    expect(html).toContain('href="https://help.example.com/sales"');
     expect(html).toContain("Contact sales");
     expect(html).not.toContain('type="submit"');
   });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_EMAIL_TEMPLATE,
+  VETTED_SOLICITATION_TEMPLATES,
   renderReviewRequestEmail,
   type ReviewRequestEmailInput,
 } from "../../src/domain/email-template.ts";
@@ -25,7 +26,8 @@ function input(overrides: Partial<ReviewRequestEmailInput> = {}): ReviewRequestE
 
 describe("review request email locale", () => {
   it("localizes the former default without rewriting a custom reminder", () => {
-    const order = input();
+    // Without a reward: beside one, custom copy is replaced by the vetted preset (R43).
+    const order = input({ incentiveDisclosure: null });
     const render = (reminderSubjectTemplate: string) =>
       renderReviewRequestEmail({
         ...order,
@@ -91,12 +93,29 @@ describe("review request email locale", () => {
       subjectTemplate: "Your {{storeName}} order: how did it go?",
       heading: "Tell us about your order",
     };
-    const mail = renderReviewRequestEmail(input({ locale: "de", template }));
+    const mail = renderReviewRequestEmail(
+      input({ locale: "de", template, incentiveDisclosure: null }),
+    );
     expect(mail.subject).toBe("Your Fieldwork Goods order: how did it go?");
     expect(mail.html).toContain("Tell us about your order");
     expect(mail.html).not.toContain(EMAIL_STRINGS.de.heading);
     // Copy the merchant left alone is still localized.
     expect(mail.html).toContain(EMAIL_STRINGS.de.cta);
+  });
+
+  it("sends the vetted preset in the email's language beside a reward (R43)", () => {
+    const template = {
+      ...DEFAULT_EMAIL_TEMPLATE,
+      subjectTemplate: "Your {{storeName}} order: how did it go?",
+      heading: "Tell us about your order",
+    };
+    const vetted = VETTED_SOLICITATION_TEMPLATES.de.honest_feedback;
+    const mail = renderReviewRequestEmail(input({ locale: "de", template }));
+    expect(mail.subject).toBe(vetted.subjectTemplate.replace("{{storeName}}", "Fieldwork Goods"));
+    expect(mail.html).not.toContain("Tell us about your order");
+    expect(mail.html).toContain(vetted.heading);
+    expect(mail.html).toContain(vetted.ctaLabel);
+    expect(mail.html).toContain(EMAIL_STRINGS.de.rewardTitle);
   });
 
   it("renders Arabic and Hebrew right to left, and every other locale left to right", () => {

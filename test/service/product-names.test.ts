@@ -12,6 +12,8 @@ import { createCanonicalImportService } from "../../src/service/canonical-import
 import { createImportService } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { saveProductNames } from "../../src/store/product-names.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { agent, createWorld, lead, type World } from "../support/world.ts";
 
@@ -50,6 +52,7 @@ const record = (given: Given): CanonicalReviewRecord => ({
 });
 
 const csv = (columns: string, ...rows: string[]) => [columns, ...rows].join("\n");
+const day = (d: number) => new Date(Date.UTC(2026, 9, d));
 
 describe("product names", () => {
   let w: World;
@@ -303,6 +306,55 @@ describe("product names", () => {
     expect(await products(id, "?search=oak")).toEqual([
       { productId: "shopify-95001", name: "Oak tray", reviewCount: 1 },
     ]);
+  });
+
+  async function productUrl(tenantId: string, productId: string) {
+    const { rows } = await w.pool.query<{ url: string | null }>(
+      "select product_url as url from product_name where tenant_id = $1 and product_id = $2",
+      [tenantId, productId],
+    );
+    return rows[0]?.url;
+  }
+
+  it("keeps the storefront URL with the name, unless a newer record names a different one", async () => {
+    const { id } = await w.tenant();
+    const save = (names: Parameters<typeof saveProductNames>[2]) =>
+      withTenantTransaction(w.pool, id, (db) => saveProductNames(db, id, names));
+
+    await save([{ productId: "97001", name: "Mug", namedAt: day(2), productUrl: "/products/mug" }]);
+    expect(await productUrl(id, "97001")).toBe("/products/mug");
+    await save([{ productId: "97001", name: "Mug", namedAt: day(1), productUrl: "/products/old" }]);
+    expect(await productUrl(id, "97001")).toBe("/products/mug");
+    await save([{ productId: "97001", name: "Blue mug", namedAt: day(3) }]);
+    expect(await productUrl(id, "97001")).toBe("/products/mug");
+    await save([{ productId: "97001", name: "Mug", namedAt: day(4), productUrl: "/products/new" }]);
+    expect(await productUrl(id, "97001")).toBe("/products/new");
+    await save([{ productId: "97002", name: "Tray", namedAt: day(1) }]);
+    expect(await productUrl(id, "97002")).toBeNull();
+  });
+
+  it("stores the catalog's storefront URL for an imported product", async () => {
+    const { id } = await w.tenant();
+    await createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      resolveProductId: () => null,
+      resolveProductRefs: async (_tenantId, refs) =>
+        refs.map(() => ({
+          productId: "98001",
+          productTitle: "Oak tray",
+          productUrl: "/products/oak-tray",
+        })),
+    }).importOkendoCsv(
+      id,
+      csv(
+        "reviewId,productId,name,body,rating,dateCreated,status",
+        "u-1,shopify-98001,Bea,Made-up row.,4,2026-09-05T12:00:00Z,published",
+      ),
+    );
+    expect(await productUrl(id, "98001")).toBe("/products/oak-tray");
   });
 
   it("lists no product of another store, also one that shares reviews with it", async () => {

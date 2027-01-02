@@ -925,3 +925,82 @@ it.each([true, false])("locks a confirmed reward (issued earlier = %s)", async (
   expect(drawer()?.textContent).toContain("This review already earned a code.");
   expect(issueIncentive).toHaveBeenCalledOnce();
 });
+
+const drawerButtons = () => [...drawer()!.querySelectorAll("button")].map((b) => b.textContent);
+
+/** Opens the drawer of a hidden sample review, changed by `over`. */
+async function drawerFor(over: Record<string, unknown>) {
+  const page = await sample.listDecidedReviews({ limit: 100 });
+  const base = page.items[0];
+  if (!base) throw new Error("sample needs a decided review");
+  const held = { ...base, state: "unpublished" as const, ...over };
+  const decideReview = vi.fn<ReviewsAdminClient["decideReview"]>(async () => ({}) as Decided);
+  const view = mount(<DecidedTab />, {
+    client: {
+      ...sample,
+      listDecidedReviews: async () => ({ ...page, items: [held], total: 1 }),
+      decideReview,
+    },
+  });
+  mounted.push(view);
+  await settle();
+  click(view.container.querySelector(`[data-decided-row="${held.id}"]`) as HTMLElement);
+  await settle();
+  return { held, decideReview };
+}
+
+describe("R6 P1-A a source-held review is released, never reverted", () => {
+  it("offers Release source hold instead of Revert and sends a publish", async () => {
+    const page = await sample.listDecidedReviews({ limit: 100 });
+    const { held, decideReview } = await drawerFor({
+      heldBackAs: "hidden",
+      decision: { ...page.items[0]!.decision, kind: "publish", actorRole: null },
+    });
+    expect(drawerButtons()).toContain("Release source hold");
+    expect(drawerButtons()).not.toContain("Revert");
+
+    click(byText(drawer() as HTMLElement, "button", "Release source hold"));
+    expect(nested()?.textContent).toContain("Release the source hold?");
+    click(byText(nested() as HTMLElement, "button", "Release and publish"));
+    expect(decideReview).toHaveBeenCalledOnce();
+    expect(decideReview).toHaveBeenCalledWith(held.id, {
+      decision: { action: "publish", revision: held.revisionN },
+      commandId: expect.any(String),
+    });
+    await settle();
+  });
+
+  it.each([null, undefined])(
+    "keeps Revert for an ordinary hidden review with heldBackAs %s",
+    async (heldBackAs) => {
+      const page = await sample.listDecidedReviews({ limit: 100 });
+      const { held, decideReview } = await drawerFor({
+        heldBackAs,
+        decision: { ...page.items[0]!.decision, kind: "unpublish" },
+      });
+      expect(drawerButtons()).toContain("Revert");
+      expect(drawerButtons()).not.toContain("Release source hold");
+      click(byText(drawer() as HTMLElement, "button", "Revert"));
+      click(byText(nested() as HTMLElement, "button", "Yes, revert"));
+      expect(decideReview).toHaveBeenCalledWith(held.id, {
+        decision: { action: "revert", decisionId: held.decision.id },
+        commandId: expect.any(String),
+      });
+      await settle();
+    },
+  );
+
+  it("shows the stale notice when the release meets a newer revision", async () => {
+    const page = await sample.listDecidedReviews({ limit: 100 });
+    const { decideReview } = await drawerFor({
+      heldBackAs: "archived",
+      decision: { ...page.items[0]!.decision, kind: "publish", actorRole: null },
+    });
+    decideReview.mockRejectedValueOnce(new ReviewsAdminApiError(409, "stale_revision", "stale"));
+    click(byText(drawer() as HTMLElement, "button", "Release source hold"));
+    click(byText(nested() as HTMLElement, "button", "Release and publish"));
+    await settle();
+    expect(nested()?.textContent).toContain("This review changed");
+    expect(nested()?.textContent).toContain("Open the latest review before you decide again.");
+  });
+});

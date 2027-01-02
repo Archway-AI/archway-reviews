@@ -15,8 +15,8 @@ import {
 } from "@archwayai/ui";
 import { BellRing, FileText, Send, Webhook, type LucideIcon } from "lucide-react";
 import { useState } from "react";
-import type { ImportHistoryEntry } from "../../../../../src/service/importers.ts";
 import type {
+  AdminImportHistoryEntry,
   AdminModerationAlert,
   AdminOutboundWebhookDelivery,
   AdminSyndicationDelivery,
@@ -24,8 +24,8 @@ import type {
 import { describeError, type ErrorCopy, useResource, useStudio } from "../runtime.tsx";
 import { Empty, Mono, Page, PageHeader, TechnicalDetails, useStoreTime } from "../ui.tsx";
 import { syndicationStatusBadge } from "./syndication-status.ts";
-import { describeImport } from "./importing/ImportResult.tsx";
-import { joinImportParts } from "./importing/parts.ts";
+import { describeImport, downloadReconciliation } from "./importing/ImportResult.tsx";
+import { joinImportParts, type JoinedImportEntry } from "./importing/parts.ts";
 import { moderationAlertsKey, useModerationAlerts } from "./reviews/QueueTab.tsx";
 
 export type ActivityKind = "alert" | "import" | "webhook" | "syndication";
@@ -44,7 +44,7 @@ export type ActivityEntry =
       readonly kind: "import";
       readonly id: string;
       readonly at: Date;
-      readonly batch: ImportHistoryEntry;
+      readonly batch: JoinedImportEntry;
     }
   | {
       readonly kind: "webhook";
@@ -96,7 +96,7 @@ export function buildActivityEntries(
   webhooks: readonly AdminOutboundWebhookDelivery[],
   syndication: readonly AdminSyndicationDelivery[],
   activeState: ActiveAlertsState = "loading",
-  imports: readonly ImportHistoryEntry[] = [],
+  imports: readonly AdminImportHistoryEntry[] = [],
 ): ActivityEntry[] {
   const entries: ActivityEntry[] = [
     ...alerts.map((alert): ActivityEntry => ({
@@ -146,7 +146,7 @@ interface EntryCopy {
   readonly detail?: string;
 }
 
-function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
+function describeImportEntry(batch: JoinedImportEntry): EntryCopy {
   const vendor = IMPORT_VENDORS[batch.source];
   const rowsIn = batch.part && batch.counts ? batch.part.offset + batch.part.rows : 0;
   const progress = batch.part
@@ -528,6 +528,19 @@ export function ActivityLog(props: {
                 ) : null}
                 {describeActivityEntry(selected).detail}
                 <EntryTechnicalDetails entry={selected} />
+                {selected.kind === "import" && selected.batch.reconciliationReport ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() =>
+                      downloadReconciliation(
+                        selected.batch.batchId,
+                        selected.batch.reconciliationReport,
+                      )
+                    }
+                  >
+                    Download reconciliation report (JSON)
+                  </Button>
+                ) : null}
               </div>
             </SidePanel>
           ) : null}

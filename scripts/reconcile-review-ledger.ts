@@ -31,8 +31,10 @@ type Receipt = {
 };
 
 async function receipts(db: Db, tenant: string, source: string, expected: Batch[]) {
-  const hashes = [...new Set(expected.map((p) => p.hash))];
-  check(hashes.length <= 256);
+  const hashes = [
+    ...new Set(expected.flatMap((p) => (p.altHash ? [p.altHash, p.hash] : [p.hash]))),
+  ];
+  check(hashes.length <= 512);
   const { rows } = await db.query<Receipt>(
     `select file_hash as hash,status,counts from import_batch
      where tenant_id=$1 and source=$2 and file_hash=any($3::text[]) limit 1025`,
@@ -76,7 +78,8 @@ async function receipts(db: Db, tenant: string, source: string, expected: Batch[
       excessRows = 0,
       reusedParts = 0;
     for (const part of parts) {
-      const c = completed.get(part.hash);
+      const matchedKey = part.altHash && completed.has(part.altHash) ? part.altHash : part.hash;
+      const c = completed.get(matchedKey);
       if (
         !c ||
         (part.multipart
@@ -86,8 +89,8 @@ async function receipts(db: Db, tenant: string, source: string, expected: Batch[
         missingRows += part.rows;
         continue;
       }
-      if (used.has(part.hash)) reusedParts++;
-      used.add(part.hash);
+      if (used.has(matchedKey)) reusedParts++;
+      used.add(matchedKey);
       matchedParts++;
       missingRows += Math.max(0, part.rows - c.total);
       excessRows += Math.max(0, c.total - part.rows);

@@ -4,6 +4,7 @@ import {
   DEFAULT_PUBLISH_POLICY,
   isRecord,
   parsePublishPolicy,
+  policyOptions,
   type PublishPolicyConfig,
 } from "./policy.ts";
 import { FLAG_CHECKS } from "./screening.ts";
@@ -32,10 +33,11 @@ export interface ConfigApproval {
   readonly plan_hash: string;
 }
 
+type ChangeValue = number | boolean | readonly string[] | null;
 interface Change {
   readonly path: string;
-  readonly before: number | boolean;
-  readonly after: number | boolean;
+  readonly before: ChangeValue;
+  readonly after: ChangeValue;
 }
 export interface ConfigPlan extends ConfigApproval {
   readonly changes: readonly Change[];
@@ -105,12 +107,20 @@ export function diffConfig(current: ConfigExport, raw: unknown): ConfigPlan {
   const next = readPolicy(raw, prior);
   const desired = { schema: SCHEMA, publish_policy: next } as const;
   const changes: Change[] = [];
-  function compare(path: string, before: number | boolean, after: number | boolean) {
-    if (before !== after) changes.push({ path: "publish_policy." + path, before, after });
+  function compare(path: string, before: ChangeValue, after: ChangeValue) {
+    if (JSON.stringify(before) !== JSON.stringify(after))
+      changes.push({ path: "publish_policy." + path, before, after });
   }
   for (const key of FLAG_CHECKS) compare("checks." + key, prior.checks[key], next.checks[key]);
   for (const key of ["auto_publish_clean", "decision_sla_hours", "deadline_days"] as const)
     compare(key, prior[key], next[key]);
+  const [priorOptions, nextOptions] = [policyOptions(prior), policyOptions(next)];
+  for (const key of [
+    "auto_publish_verified_only",
+    "auto_publish_clean_media",
+    "custom_profanity_words",
+  ] as const)
+    compare(key, priorOptions[key] ?? null, nextOptions[key] ?? null);
   return {
     tenant_id: current.tenant_id,
     base_revision: current.revision,

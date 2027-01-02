@@ -18,15 +18,31 @@ export type VideoWebhookEvent = {
       readonly status: "ready";
       readonly playbackUrl: string;
       readonly posterUrl: string;
+      /** The progressive MP4 Chrome, Edge and Firefox play natively, once the provider made it. */
+      readonly mp4Url: string | null;
       readonly errorCode: null;
     }
   | {
       readonly status: "processing" | "failed";
       readonly playbackUrl: null;
       readonly posterUrl: null;
+      readonly mp4Url: null;
       readonly errorCode: string | null;
     }
 );
+
+/**
+ * A Mux static MP4 rendition of an asset became ready. Its URL is the asset's public playback ID
+ * path plus `fileName`, so it is built from the stored playback URL.
+ */
+export interface VideoRenditionEvent {
+  readonly provider: VideoProvider;
+  readonly externalAssetId: string;
+  readonly status: "mp4_ready";
+  readonly fileName: string;
+}
+
+export type VideoProviderEvent = VideoWebhookEvent | VideoRenditionEvent;
 
 const SIGNATURE_WINDOW_SEC = 300;
 const CLOUDFLARE_SIGNATURE = { timestamp: "time", digest: "sig1" };
@@ -211,6 +227,7 @@ function normalizeWebhook(input: {
   duration: unknown;
   playback?: unknown;
   poster?: unknown;
+  mp4?: unknown;
   error?: unknown;
 }): VideoWebhookEvent | null {
   const { provider, externalAssetId, status } = input;
@@ -230,6 +247,7 @@ function normalizeWebhook(input: {
       status,
       playbackUrl: playback.href,
       posterUrl: poster.href,
+      mp4Url: parseVideoHttpsUrl(input.mp4)?.href ?? null,
       errorCode: null,
     };
   }
@@ -239,6 +257,7 @@ function normalizeWebhook(input: {
     status: status === "processing" ? status : "failed",
     playbackUrl: null,
     posterUrl: null,
+    mp4Url: null,
     errorCode: status === "ready" ? "duration_out_of_range" : parseErrorCode(input.error),
   };
 }
@@ -273,12 +292,39 @@ export function parseCloudflareStreamWebhook(body: unknown): VideoWebhookEvent |
     duration: body.duration,
     playback: isRecord(body.playback) ? body.playback.hls : null,
     poster: body.thumbnail,
+    mp4: cloudflareReadyDownloadUrl(body.downloads),
   });
 }
 
-export function parseMuxWebhook(body: unknown): VideoWebhookEvent | null {
-  if (!isRecord(body) || !isRecord(body.data) || !isVideoAssetId(body.data.id)) return null;
+/** `downloads.default.url` once Cloudflare reports the default MP4 download `ready`. */
+function cloudflareReadyDownloadUrl(downloads: unknown): string | null {
+  const download = isRecord(downloads) && isRecord(downloads.default) ? downloads.default : null;
+  return download?.status === "ready" && typeof download.url === "string" ? download.url : null;
+}
+
+export type Mp4RenditionState =
+  | { readonly status: "ready"; readonly url: string }
+  | { readonly status: "missing" | "preparing" | "failed" };
+
+/** The default MP4 download in a Cloudflare Stream `/downloads` result. */
+export function parseCloudflareStreamDownloads(result: unknown): Mp4RenditionState {
+  const download = isRecord(result) && isRecord(result.default) ? result.default : null;
+  if (!download) return { status: "missing" };
+  if (download.status === "error") return { status: "failed" };
+  const url = parseVideoHttpsUrl(cloudflareReadyDownloadUrl(result));
+  return url ? { status: "ready", url: url.href } : { status: "preparing" };
+}
+
+export function parseMuxWebhook(body: unknown): VideoProviderEvent | null {
+  if (!isRecord(body) || !isRecord(body.data)) return null;
   const data = body.data;
+  if (body.type === "video.asset.static_rendition.ready") {
+    const fileName = muxMp4FileName(data);
+    return fileName && isVideoAssetId(data.asset_id)
+      ? { provider: "mux", externalAssetId: data.asset_id, status: "mp4_ready", fileName }
+      : null;
+  }
+  if (!isVideoAssetId(data.id)) return null;
   let status: VideoWebhookEvent["status"];
   switch (body.type) {
     case "video.asset.created":
@@ -300,27 +346,76 @@ export function parseMuxWebhook(body: unknown): VideoWebhookEvent | null {
       return null;
   }
 
-  let playbackId: string | undefined;
-  if (status === "ready" && Array.isArray(data.playback_ids)) {
-    for (const playback of data.playback_ids) {
-      if (
-        isRecord(playback) &&
-        isVideoAssetId(playback.id) &&
-        (playback.policy === "public" || playback.policy === undefined)
-      ) {
-        playbackId = playback.id;
-        break;
-      }
-    }
-  }
+  const playbackId = status === "ready" ? muxPublicPlaybackId(data) : undefined;
+  const mp4 = playbackId ? parseMuxAssetMp4(data, playbackId) : null;
 
   return normalizeWebhook({
     provider: "mux",
-    externalAssetId: body.data.id,
+    externalAssetId: data.id,
     status,
     duration: data.duration,
     playback: playbackId ? `https://stream.mux.com/${playbackId}.m3u8` : null,
     poster: playbackId ? `https://image.mux.com/${playbackId}/thumbnail.jpg` : null,
+    mp4: mp4?.status === "ready" ? mp4.url : null,
     error: status === "failed" && isRecord(data.errors) ? data.errors.type : null,
   });
+}
+
+function muxPublicPlaybackId(asset: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(asset.playback_ids)) return undefined;
+  for (const playback of asset.playback_ids) {
+    if (
+      isRecord(playback) &&
+      isVideoAssetId(playback.id) &&
+      (playback.policy === "public" || playback.policy === undefined)
+    ) {
+      return playback.id;
+    }
+  }
+  return undefined;
+}
+
+/** A ready MP4 rendition's file name, such as `highest.mp4` or a legacy `high.mp4`. */
+function muxMp4FileName(file: Record<string, unknown>): string | null {
+  return file.ext === "mp4" &&
+    (file.status === "ready" || file.status === undefined) &&
+    typeof file.name === "string" &&
+    /^[a-z0-9-]{1,32}\.mp4$/.test(file.name)
+    ? file.name
+    : null;
+}
+
+const MUX_PLAYBACK_URL = /^https:\/\/stream\.mux\.com\/([A-Za-z0-9_-]{1,255})\.m3u8$/;
+
+/** The MP4 URL of the asset whose stored HLS URL is `playbackUrl`, or null for any other URL. */
+export function muxMp4Url(playbackUrl: string, fileName: string): string | null {
+  const playbackId = MUX_PLAYBACK_URL.exec(playbackUrl)?.[1];
+  return playbackId && muxMp4FileName({ ext: "mp4", name: fileName })
+    ? `https://stream.mux.com/${playbackId}/${fileName}`
+    : null;
+}
+
+/**
+ * The MP4 rendition of a Mux asset object. `highest.mp4` wins over any other ready MP4. A file
+ * that is not ready yet is `preparing`; an asset with no MP4 file requested is `missing`.
+ */
+export function parseMuxAssetMp4(asset: unknown, playbackId?: string): Mp4RenditionState {
+  if (!isRecord(asset)) return { status: "missing" };
+  const id = playbackId ?? muxPublicPlaybackId(asset);
+  const renditions = isRecord(asset.static_renditions) ? asset.static_renditions : {};
+  const files = Array.isArray(renditions.files) ? renditions.files.filter(isRecord) : [];
+  // Legacy `mp4_support` files carry no per-file status, only the top-level one.
+  const legacyReady = renditions.status === "ready";
+  const mp4s = files.filter((file) => file.ext === "mp4");
+  const ready = mp4s
+    .filter((file) => file.status === "ready" || (file.status === undefined && legacyReady))
+    .map(muxMp4FileName)
+    .filter((name) => name !== null)
+    .toSorted((a, b) => Number(b === "highest.mp4") - Number(a === "highest.mp4"));
+  if (mp4s.length === 0) return { status: "missing" };
+  if (!id) return { status: "failed" };
+  if (ready[0]) return { status: "ready", url: `https://stream.mux.com/${id}/${ready[0]}` };
+  return mp4s.every((file) => file.status === "errored" || file.status === "skipped")
+    ? { status: "failed" }
+    : { status: "preparing" };
 }

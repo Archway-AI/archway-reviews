@@ -1,0 +1,11 @@
+{
+  "name": "Archway Reviews",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
+  "remoteUser": "node",
+  "forwardPorts": [3000, 4420, 4430, 5173],
+  "containerEnv": {
+    "DATABASE_URL": "postgresql://node@localhost/reviews?host=/var/run/postgresql"
+  },
+  "postCreateCommand": "sudo corepack enable && corepack prepare pnpm@10.34.7 --activate && pnpm install && pnpm init:env && sudo apt-get update && sudo apt-get install -y postgresql-common && sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-18 && sudo service postgresql start && sudo -u postgres createuser --no-login reviews_app && sudo -u postgres createuser --no-login --bypassrls reviews_owner && sudo -u postgres createuser --member-of=reviews_app --member-of=reviews_owner node && sudo -u postgres createdb --owner=reviews_owner reviews && PGOPTIONS='-c role=reviews_owner' pnpm migrate && sudo -u postgres psql -v ON_ERROR_STOP=1 -c 'REVOKE reviews_owner FROM node' && sudo -u postgres psql -v ON_ERROR_STOP=1 -d reviews < scripts/grant-app-role.sql",
+  "postStartCommand": "sudo service postgresql start"
+}

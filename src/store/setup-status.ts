@@ -1,3 +1,4 @@
+import { ReviewError } from "../domain/errors.ts";
 import { requiredRow, type Db } from "./db.ts";
 import { ALERT_ACTIVE, AWAITING } from "./reads.ts";
 
@@ -6,7 +7,13 @@ export interface TenantInstallRow {
   readonly host: "shopify" | "commerce";
   readonly shopDomain: string | null;
   readonly deployment: string | null;
+  /** The install row says installed and the tenant is active. It says nothing about the token. */
   readonly connected: boolean;
+  /** When the host token exchange last succeeded; `null` means not authorized. */
+  readonly authorizedAt: Date | null;
+  /** The last token exchange failure, cleared by the next success. */
+  readonly tokenExchangeError: string | null;
+  readonly scopes: readonly string[];
 }
 
 /** The install row only. Token custody lives under its own GUC and is never read here. */
@@ -19,7 +26,9 @@ export async function tenantInstall(
        i.shop_domain as "shopDomain", i.deployment,
        coalesce(i.install_state = 'installed' and i.uninstalled_at is null, false)
          and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
-         as connected
+         as connected,
+       i.authorized_at as "authorizedAt", i.token_exchange_error as "tokenExchangeError",
+       coalesce(i.scopes, '{}') as scopes
      from tenant t
      left join host_install i on i.tenant_id = t.id and i.host = t.host
        and (t.host <> 'shopify' or lower(t.shop_key) = lower(i.shop_domain))
@@ -79,6 +88,7 @@ export interface SetupCountsRow {
   readonly productGroups: number;
   readonly outboundWebhooks: number;
   readonly retailTargets: number;
+  readonly openRemoderationItems: number;
 }
 
 export async function setupCounts(
@@ -96,7 +106,11 @@ export async function setupCounts(
        (select count(*)::int from outbound_webhook_endpoint
          where tenant_id = $1 and enabled) as "outboundWebhooks",
        (select count(*)::int from retail_syndication_target
-         where tenant_id = $1 and enabled) as "retailTargets"
+         where tenant_id = $1 and enabled) as "retailTargets",
+       (select count(*)::int from remoderation_item ri
+         join review r on r.tenant_id = ri.tenant_id and r.id = ri.review_id
+         where ri.tenant_id = $1 and ri.resolved_at is null and ri.superseded_at is null
+           and r.state <> 'erased' and r.scrubbed_at is null) as "openRemoderationItems"
      from (
        select count(*)::int as "decidedReviews",
               (count(*) filter (where state = 'published'))::int as "publishedReviews",
@@ -112,4 +126,31 @@ export async function setupCounts(
     [tenantId],
   );
   return requiredRow(rows);
+}
+
+/**
+ * Adds then removes Shopify lead user ids on the tenant's Shopify install, in one statement.
+ * Returns the new list, `undefined` when the tenant has no Shopify install, and throws
+ * `ReviewError("invalid_command", { reason: "last_lead" })` rather than leave it with none.
+ */
+export async function updateShopifyLeadUserIds(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  change: { readonly add: readonly string[]; readonly remove: readonly string[] },
+): Promise<readonly string[] | undefined> {
+  const { rows } = await db.query<{ leadUserIds: string[] }>(
+    `select lead_user_ids as "leadUserIds" from host_install
+     where tenant_id = $1 and host = 'shopify' for update`,
+    [tenantId],
+  );
+  const current = rows[0]?.leadUserIds;
+  if (current === undefined) return undefined;
+  const removed = new Set(change.remove);
+  const next = [...new Set([...current, ...change.add])].filter((id) => !removed.has(id));
+  if (next.length === 0) throw new ReviewError("invalid_command", { reason: "last_lead" });
+  await db.query(
+    `update host_install set lead_user_ids = $2 where tenant_id = $1 and host = 'shopify'`,
+    [tenantId, next],
+  );
+  return next;
 }

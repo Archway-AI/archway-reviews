@@ -3,13 +3,19 @@ import { bodyHash, parseAuthorDisplayName, parseImportedContent } from "../domai
 import { importRowConflict } from "../domain/csv-vendors.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { importKeyWindow, productMatchKeys, okendoProductId } from "../domain/import-key.ts";
+import {
+  importKeyWindow,
+  productMatchKeys,
+  okendoProductId,
+  type NormalizedImportRow,
+} from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW } from "../domain/media-upload.ts";
 import type { PublicationState } from "../domain/publication.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { insertSanitizedMedia } from "../store/requests.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import {
@@ -20,6 +26,7 @@ import {
 import {
   CSV_IMPORT_FORMATS,
   importKeyInput,
+  sliceCatalog,
   type CsvImportFormat,
   type ImportPicturesReport,
   type ImportServiceDeps,
@@ -41,7 +48,7 @@ const REFUSED = new Set(["401", "403", "429", "451"]);
 
 export interface ImportPicturesDeps extends Pick<
   ImportServiceDeps,
-  "resolveProductId" | "retainedKeyIds"
+  "resolveProductId" | "resolveProductRefs" | "retainedKeyIds"
 > {
   readonly pool: pg.Pool;
   readonly keyring: Keyring;
@@ -55,8 +62,21 @@ export interface ImportPicturesInput {
   readonly source: CsvImportFormat;
   /** Rows of an export below its header line. */
   readonly payload: string;
-  /** The first row to look at, counted from 0 below the header. */
-  readonly from: number;
+  /** The first row to look at, counted from 0 below the header. Same as `startIndex`. */
+  readonly from?: number;
+  /** The first row to look at. Pass the `nextIndex` of the last report to resume. Wins over `from`. */
+  readonly startIndex?: number;
+  /**
+   * Copies of a review that is already published go live at once, because the export marks the
+   * review public. Set false to hold them as pending for a person to approve. Default true. A
+   * review that is not published always keeps its copies pending.
+   */
+  readonly publishApprovedMedia?: boolean;
+}
+
+export interface ImportPicturesResult extends ImportPicturesReport {
+  /** Same value as `next`: the row to resume from, or null once every row was looked at. */
+  readonly nextIndex: number | null;
 }
 
 export interface ImportPictures {
@@ -64,7 +84,7 @@ export interface ImportPictures {
    * Copies the pictures of reviews that an import brought in. Safe to run again: a picture that a
    * review already has is not stored twice.
    */
-  copyPictures(tenantId: string, input: ImportPicturesInput): Promise<ImportPicturesReport>;
+  copyPictures(tenantId: string, input: ImportPicturesInput): Promise<ImportPicturesResult>;
 }
 
 interface SourceRef {
@@ -105,34 +125,49 @@ function matchesTarget(row: PictureRow, target: PictureTarget) {
 const refKey = ({ source, sourceId }: SourceRef) => `${source}\0${sourceId}`;
 
 export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
-  const { pool, keyring, clock, media, resolveProductId } = deps;
+  const { pool, keyring, clock, media } = deps;
   const startFetchesForMs = deps.startFetchesForMs ?? START_FETCHES_FOR_MS;
 
-  async function readRows(tenantId: string, input: ImportPicturesInput): Promise<PictureRow[]> {
+  async function readRows(
+    tenantId: string,
+    input: ImportPicturesInput,
+    startIndex: number,
+  ): Promise<PictureRow[]> {
     const { normalize, source } = CSV_IMPORT_FORMATS[input.source];
     const retained = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
-    const rows: PictureRow[] = [];
-    let index = -1;
+    const read: { readonly row: NormalizedImportRow; readonly index: number; urls: string[] }[] =
+      [];
+    let at = -1;
     for await (const { record } of streamCsvRecords([input.payload], {
       strictColumns: true,
       source,
     })) {
-      index++;
+      at++;
       const row = normalize(record);
       if (!row || importRowConflict(row)) continue;
       // The cursor limits transfers, never visibility evidence. Even a held row
       // with an expired or missing URL can contradict a public sibling.
       const urls =
-        index < input.from
+        at < startIndex
           ? []
           : [...new Set(row.imageUrls)].filter((url) => validateHttpsMediaUrl(url).ok);
       if (urls.length === 0 && row.sourceStatus === "published") continue;
+      read.push({ row, index: at, urls });
+    }
+    // The same lookup the review import used, so a Shopify store's products are found here too.
+    const catalog = await sliceCatalog(
+      deps,
+      tenantId,
+      read.map(({ row }) => row),
+    );
+    const rows: PictureRow[] = [];
+    for (const { row, index, urls } of read) {
       const content = parseImportedContent(row);
       const name = parseAuthorDisplayName(row.authorName);
       if (!content.ok || !name.ok) continue;
       const productId =
         row.subjectKind === "product"
-          ? resolveProductId({ productId: row.productId, handle: row.productHandle, sku: row.sku })
+          ? catalog.resolve({ productId: row.productId, handle: row.productHandle, sku: row.sku })
           : null;
       if (row.subjectKind === "product" && !productId) continue;
       const { body } = content.value;
@@ -209,9 +244,11 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
     target: FoundReview,
     pictures: readonly ImportedMedia[],
     generations: ReadonlyMap<string, string>,
+    publishApproved: boolean,
   ) {
     const reviewId = target.id;
     const kept = new Set<string>();
+    const published: EnqueueOutboxInput[] = [];
     let failed = 0;
     try {
       await withTenantTransaction(pool, tenantId, async (db) => {
@@ -270,18 +307,32 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             continue;
           }
           known.add(picture.sha256);
-          await insertSanitizedMedia(db, {
+          // copyPictures withholds a published review whose export rows disagree on visibility,
+          // so a picture that reaches this point has only public rows behind it.
+          const goLive = publishApproved && review.state === "published";
+          const { mediaId } = await insertSanitizedMedia(db, {
             ...picture,
             tenantId,
             reviewId,
-            // Other parts of the export may carry a stricter permission. Only
-            // an explicit decision on this image can publish it and queue refreshes.
-            requiresMediaApproval: true,
-            status: "pending",
+            // Otherwise only an explicit decision on this image can publish it and queue refreshes.
+            requiresMediaApproval: !goLive,
+            status: goLive ? "published" : "pending",
             now,
           });
+          if (goLive)
+            published.push({
+              tenantId,
+              reviewId,
+              productId: review.productId,
+              mediaId,
+              cause: "publish",
+              decisionId: null,
+              now,
+            });
           kept.add(picture.storageKey);
         }
+        // The same refreshes a person's media approval queues: purge caches, sync the widget.
+        await enqueueMany(db, published);
       });
     } catch (error) {
       kept.clear();
@@ -298,9 +349,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
     async copyPictures(tenantId, input) {
       const startedAt = performance.now();
       await withTenantTransaction(pool, tenantId, (db) => assertTenantActive(db, tenantId));
-      const rows = await readRows(tenantId, input);
+      const startIndex = input.startIndex ?? input.from ?? 0;
+      if (!Number.isSafeInteger(startIndex) || startIndex < 0)
+        throw new ReviewError("invalid_command", { field: "startIndex" });
+      const publishApproved = input.publishApprovedMedia ?? true;
+      const rows = await readRows(tenantId, input, startIndex);
       if (!rows.some(({ urls }) => urls.length))
-        return { next: null, added: 0, refused: 0, failed: 0 };
+        return { next: null, nextIndex: null, added: 0, refused: 0, failed: 0 };
       const reviews = await findReviews(tenantId, rows);
       // Resolve all visibility signals before scheduling any fetch. Different
       // vendor references and fallback keys can identify the same review.
@@ -330,7 +385,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       let at = 0;
       while (at < work.length) {
         if (at > 0 && performance.now() - startedAt >= startFetchesForMs)
-          return { ...report, next: work[at]!.index };
+          return { ...report, next: work[at]!.index, nextIndex: work[at]!.index };
         const slice: typeof work = [];
         for (let held = 0; at < work.length; at++) {
           const row = work[at]!;
@@ -393,7 +448,13 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            const { added, failed } = await attach(tenantId, review, pictures, generations);
+            const { added, failed } = await attach(
+              tenantId,
+              review,
+              pictures,
+              generations,
+              publishApproved,
+            );
             report.added += added;
             report.failed += failed;
           } catch (error) {
@@ -402,7 +463,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         }
         if (problem) throw problem.error;
       }
-      return { ...report, next: null };
+      return { ...report, next: null, nextIndex: null };
     },
   };
 }

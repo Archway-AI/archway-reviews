@@ -1,7 +1,7 @@
 {
   "schema": "archway.reviews.config.v1",
   "schema_version": "1",
-  "content_sha256": "0a00df49c78b8a8612169b0f01ec98c441b06ba3a922b3155a39a2a868f85aac",
+  "content_sha256": "d4154589e1b3a9b5437caa26cc056f45e5f76d83f348a186b5e26a3000eb20f1",
   "resources": {
     "host": {
       "kind": "shopify",
@@ -28,6 +28,9 @@
         "duplicate": true
       },
       "auto_publish_clean": false,
+      "auto_publish_verified_only": false,
+      "auto_publish_clean_media": false,
+      "custom_profanity_words": [],
       "decision_sla_hours": 36,
       "deadline_days": 10
     },
@@ -72,6 +75,7 @@
             "maxStars": 5,
             "starStyle": "stars",
             "starColor": "#00B67A",
+            "verifiedOnly": true,
             "labelTemplate": "{score} from {count} verified reviews",
             "backgroundColor": "#14213D",
             "textColor": "#FFFFFF"
@@ -111,7 +115,7 @@
       "code_prefix": "NORTH10",
       "expires_in_days": 30,
       "require_media": false,
-      "disclosure_text": "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings)."
+      "disclosure_text": "Reviewer received a thank-you coupon on orders of 50.00 or more after submitting an honest review (equal reward for all ratings)."
     },
     "product_review_groups": [
       {
@@ -190,6 +194,8 @@
         "enabled": true,
         "settings": {
           "trigger_on": "low_rating_published",
+          "triggers": ["new_question"],
+          "low_rating_max": 2,
           "subdomain": "northwind-goods",
           "api_user_email": "cx@northwind-goods.example"
         },

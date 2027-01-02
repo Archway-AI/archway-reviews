@@ -1,6 +1,6 @@
 // Entry for `dist/archway-reviews.js`: the storefront loader. It registers every element, adds
 // the floating tab when the page config asks for one, and exposes `window.ArchwayReviews` for
-// headless storefronts.
+// headless storefronts. Every element takes the page config's `theme` and `starStyle` (base.ts).
 //
 // Page config (written by the Shopify `reviews-core` app embed):
 //   <script type="application/json" id="archway-reviews-config">
@@ -12,9 +12,9 @@ import {
   ArchwayElement,
   ELEMENTS,
   defineArchwayElements,
-  openLightbox,
   readPageConfig,
 } from "./elements/index.ts";
+import { showLightbox } from "./elements/lazy-forms.ts";
 import { h } from "./elements/dom.ts";
 import { text } from "./elements/base.ts";
 import { FLOATING_TAB_TAG } from "./elements/floating-tab.ts";
@@ -24,13 +24,13 @@ declare global {
     ArchwayReviews?: {
       readonly version: string;
       readonly configure: (config: { publicKey?: string; apiOrigin?: string }) => void;
-      readonly openLightbox: typeof openLightbox;
+      readonly openLightbox: typeof showLightbox;
     };
   }
 }
 
 function addFloatingTab(): void {
-  const { floatingTab, theme } = readPageConfig(document);
+  const { floatingTab } = readPageConfig(document);
   if (!floatingTab || typeof floatingTab !== "object" || document.querySelector(FLOATING_TAB_TAG))
     return;
   const { position, label } = floatingTab as Record<string, unknown>;
@@ -38,7 +38,6 @@ function addFloatingTab(): void {
     h(FLOATING_TAB_TAG, {
       position: position === "left" ? "left" : "right",
       label: text(label),
-      theme: theme === "dark" || theme === "auto" ? theme : null,
     }),
   );
 }
@@ -62,5 +61,6 @@ if (typeof window.ArchwayReviews?.configure !== "function")
       const tags = ELEMENTS.map(([tag]) => tag).join();
       document.querySelectorAll<ArchwayElement>(tags).forEach((el) => el.reload?.());
     },
-    openLightbox,
+    // Loads the forms chunk on first use, so the lightbox stays out of this script.
+    openLightbox: showLightbox,
   };

@@ -1,6 +1,5 @@
 import { Button, Disclosure } from "@archwayai/ui";
 import { useState } from "react";
-import { CHECKOUT_BLOCK_SLOTS } from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
   CheckoutBlockSlot,
   CheckoutCroExperimentConfig,
@@ -10,10 +9,25 @@ import type {
 import { SectionCard } from "../../ui.tsx";
 import { NumberField, SelectField, TextField } from "./BlockEditor.tsx";
 import { stableJson } from "./draft.ts";
-import { describeBlock, HOLDOUT_BLOCKS, nextId, slotLabel } from "./model.ts";
+import {
+  describeBlock,
+  EXPERIMENT_SLOT_NOTE,
+  EXPERIMENT_SLOTS,
+  HOLDOUT_BLOCKS,
+  isExperimentSlot,
+  nextId,
+  slotLabel,
+} from "./model.ts";
 import { experimentErrors, hasFieldErrors } from "./validate.ts";
 
-const SLOT_OPTIONS = CHECKOUT_BLOCK_SLOTS.map((slot) => ({ value: slot, label: slotLabel(slot) }));
+const SLOT_OPTIONS = EXPERIMENT_SLOTS.map((slot) => ({ value: slot, label: slotLabel(slot) }));
+
+/** The pre-purchase slots, plus a loaded post-purchase slot so it shows as the current value instead of changing silently. */
+function slotOptions(current: CheckoutBlockSlot) {
+  return isExperimentSlot(current)
+    ? SLOT_OPTIONS
+    : [...SLOT_OPTIONS, { value: current, label: slotLabel(current) }];
+}
 
 /** Which choice of the "Shows" list a variant's blocks match. */
 function variantSource(
@@ -133,12 +147,18 @@ export function ExperimentForm(props: {
             error={errors.name}
             onChange={(name) => setExperiment({ ...experiment, name })}
           />
-          <SelectField
-            label="Where it shows"
-            value={experiment.slot}
-            options={SLOT_OPTIONS}
-            onChange={(slot: CheckoutBlockSlot) => setExperiment({ ...experiment, slot })}
-          />
+          <div className="min-w-0 space-y-1.5">
+            <SelectField
+              label="Where it shows"
+              value={experiment.slot}
+              options={slotOptions(experiment.slot)}
+              error={errors.slot}
+              onChange={(slot: CheckoutBlockSlot) => setExperiment({ ...experiment, slot })}
+            />
+            <p data-slot-note="" className="text-[0.8125rem] leading-[1.125rem] text-ds-dim">
+              {EXPERIMENT_SLOT_NOTE}
+            </p>
+          </div>
         </div>
         <ol className="min-w-0 grid gap-3 sm:grid-cols-2">
           {experiment.variants.map((variant, index) => (

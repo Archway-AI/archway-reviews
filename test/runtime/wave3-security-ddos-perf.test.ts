@@ -66,14 +66,16 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
     expect(store.consume("nonce-0", 60_000)).toBe(true);
   });
 
-  it("refuses ADMIN_HMAC_SECRET with HTTP_WORKERS > 1 in production", () => {
+  it("accepts ADMIN_HMAC_SECRET with HTTP_WORKERS > 1 in production", () => {
+    // Admin HMAC nonces live in Postgres, so every worker shares one replay guard.
     const env = { ...baseEnv(), NODE_ENV: "production", ADMIN_HMAC_SECRET: secret() };
-    expect(() =>
-      parseRuntimeConfig({ ...env, HTTP_WORKERS: "2", ALLOW_IN_MEMORY_MEDIA: "true" }),
-    ).toThrow("ADMIN_HMAC_SECRET");
-    expect(
-      parseRuntimeConfig({ ...env, HTTP_WORKERS: "1", ALLOW_IN_MEMORY_MEDIA: "true" }).httpWorkers,
-    ).toBe(1);
+    const config = parseRuntimeConfig({
+      ...env,
+      HTTP_WORKERS: "2",
+      MEDIA_STORAGE_DIR: "/srv/reviews-media",
+    });
+    expect(config.httpWorkers).toBe(2);
+    expect(config.adminHmacSecret).toBe(env.ADMIN_HMAC_SECRET);
   });
 
   it("degrades shared rate limiter IPC failures to HTTP 503 with Retry-After", async () => {
@@ -438,7 +440,7 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
     const w = await createWorld();
     try {
       const t1 = await w.tenant("batch-shop-1.myshopify.com");
-      const t2 = await w.tenant("batch-shop-2.myshopify.com");
+      const t2 = await w.liveTenant("batch-shop-2.myshopify.com");
 
       // Submit reviews across 3 products on one order; erase one to confirm exclusion.
       const r1 = await w.core.submitReview(

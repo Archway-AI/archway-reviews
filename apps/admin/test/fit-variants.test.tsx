@@ -45,6 +45,7 @@ it("claims only a selected published citation after an explicit ownership check"
     revision: 2,
     signal: "narrow" as const,
     quote: "Runs narrow.",
+    domain: "footwear" as const,
   };
   const current = {
     ...data.current,

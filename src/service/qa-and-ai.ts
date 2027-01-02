@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SenderPort } from "@archwayai/sender-port";
 import type { FitLanguage } from "../domain/fit-evidence.ts";
 import { importYotpoQa, type QaImportCommand } from "./yotpo-qa.ts";
 import { productFit } from "../store/fit-evidence.ts";
@@ -18,13 +19,20 @@ import {
   type TopicCandidate,
 } from "../domain/ai-topics.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac, emailHmacsForKeys } from "../domain/email.ts";
+import {
+  emailHmac,
+  emailHmacsForAllKeys,
+  emailHmacsForKeys,
+  isSingleEmailAddress,
+} from "../domain/email.ts";
+import { escapeHtml } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
-import type { Keyring } from "../domain/keyring.ts";
+import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
   redactPiiForAi,
   safeText,
+  type AnswerAuthorKind,
   validateAiDraftReply,
   validateAnswerBody,
   validateBalancedAiSummary,
@@ -45,12 +53,75 @@ import {
   lockTenantRedactionGateShared,
 } from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
-import type { StoredSummary } from "../store/qa-and-ai.ts";
+import type { SealedAskerEmail, StoredSummary } from "../store/qa-and-ai.ts";
+import { isSuppressedInDb } from "../store/requests.ts";
+import { MailDeliveryError, sendSupportEmail } from "./mail-providers.ts";
+import { UNCONFIGURED_SENDER_DOMAIN, readPolicy } from "./requests.ts";
 
 export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryModelOutput>;
 
 /** How far back the refresh pass looks for review changes. Older products wait for a new change. */
 const REFRESH_CHANGE_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
+
+/** How long a question keeps the asker's sealed address while it waits for an answer. */
+export const ASKER_EMAIL_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * The asker's address is sealed under `order_pii`, the purpose integration deliveries already
+ * seal the same address under. The `email` purpose keys the address HMACs and must not double
+ * as an encryption key.
+ */
+const ASKER_EMAIL_PURPOSE = "order_pii";
+
+/** Shown on a storefront while the refresh pass rebuilds it. Never a summary of erased text. */
+export type ServedSummary = StoredSummary & { readonly stale?: true };
+export type ServedTopic = PublicProductTopic & { readonly stale?: true };
+
+export type InsightFreshness = "fresh" | "stale" | "hidden";
+
+/**
+ * Reads in one statement how a product's stored AI summary or topic set may show now. A set of
+ * the reviews now published is fresh. While the refresh pass owes a rebuild it is stale, unless a
+ * review was erased, or taken down after the set was generated: it may quote removed text, so it
+ * hides, as it does when no rebuild is owed.
+ */
+export async function readInsightFreshness(db: Db, tenant: string, product: string, now: Date) {
+  const { inputHash, refreshPending, lastTakedownAt } = await store.insightReadState(
+    db,
+    tenant,
+    product,
+    new Date(now.getTime() - REFRESH_CHANGE_LOOKBACK_MS),
+    INSIGHT_REFRESH.minPublishedReviews,
+  );
+  return (
+    stored: readonly { readonly inputHash: string; readonly generatedAt: Date }[],
+  ): InsightFreshness => {
+    if (stored.every((set) => set.inputHash === inputHash)) return "fresh";
+    const takenDown =
+      lastTakedownAt !== null && stored.some((set) => set.generatedAt <= lastTakedownAt);
+    return refreshPending && !takenDown ? "stale" : "hidden";
+  };
+}
+
+const htmlLines = (text: string) => escapeHtml(text).replace(/\r?\n/g, "<br>");
+
+function answerNotice(input: {
+  readonly storeName: string | null;
+  readonly productName: string | null;
+  readonly question: string;
+  readonly answer: string;
+}) {
+  const about = input.productName ? ` about ${input.productName}` : "";
+  const intro = `${input.storeName ?? "The store"} answered your question${about}.`;
+  return {
+    subject: "Your question was answered",
+    text: `${intro}\n\nYour question:\n${input.question}\n\nThe answer:\n${input.answer}\n`,
+    html:
+      `<p>${htmlLines(intro)}</p>` +
+      `<p><strong>Your question:</strong><br>${htmlLines(input.question)}</p>` +
+      `<p><strong>The answer:</strong><br>${htmlLines(input.answer)}</p>`,
+  };
+}
 
 export interface InsightRefreshResult {
   /** Products whose topics, and maybe summary, were saved. Their widget metafields need a rewrite. */
@@ -172,7 +243,7 @@ export type QaLifecycleEvent =
       readonly tenantId: string;
       readonly questionId: string;
       readonly answerId: string;
-      readonly authorKind: "merchant" | "verified_buyer";
+      readonly authorKind: AnswerAuthorKind;
     };
 
 export function createQaAndAiService({
@@ -180,14 +251,29 @@ export function createQaAndAiService({
   keyring,
   clock,
   onQaEvent,
+  onQuestionSubmittedInTx,
   limitAiGeneration,
+  sender,
+  defaultSenderDomain,
+  defaultSupportEmail,
 }: {
   pool: pg.Pool;
   keyring: Keyring;
   clock: Clock;
   onQaEvent?: (event: QaLifecycleEvent) => void | Promise<void>;
+  /** Runs inside `submitQuestion`'s transaction so outbox rows commit with the new question. */
+  onQuestionSubmittedInTx?: (
+    db: Db,
+    event: Extract<QaLifecycleEvent, { kind: "question.submitted" }>,
+  ) => Promise<void>;
   /** Budget for model calls per actor and per tenant. Default: unlimited. */
   limitAiGeneration?: AiGenerationLimiter;
+  /** Emails an asker when a merchant answer is published. Without it no address is kept. */
+  sender?: Pick<SenderPort, "send">;
+  /** `DEFAULT_SENDER_DOMAIN`. Defaults to `UNCONFIGURED_SENDER_DOMAIN`. */
+  defaultSenderDomain?: string;
+  /** `DEFAULT_SUPPORT_EMAIL`: the From address when the tenant names no `senderDomain`. */
+  defaultSupportEmail?: string;
 }) {
   function run<T>(tenant: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenant, fn);
@@ -313,6 +399,72 @@ export function createQaAndAiService({
     };
   }
 
+  /**
+   * Emails the asker once, after a merchant answer is published, then drops their address. An
+   * expired, suppressed or refused address is dropped unsent. An unknown outcome keeps it, so a
+   * later publish retries under the same idempotency key until it expires. Never throws.
+   */
+  async function notifyAsker(tenant: string, questionId: string, answer: string) {
+    if (!sender) return;
+    try {
+      const notice = await run(tenant, async (db) => {
+        if ((await lockTenantLifecycle(db, tenant)) !== "active") return undefined;
+        const question = await store.askerNotice(db, tenant, questionId);
+        if (!question) return undefined;
+        const { sealed } = question;
+        if (
+          sealed.expiresAt <= clock.now() ||
+          (question.emailHmac !== null &&
+            (await isSuppressedInDb(db, tenant, question.emailHmac, null)))
+        ) {
+          await store.clearAskerEmail(db, tenant, questionId, sealed.ciphertext);
+          return undefined;
+        }
+        const { senderName, senderDomain } = (await readPolicy(db, tenant)).config;
+        return { question, sealed, senderName, senderDomain };
+      });
+      if (!notice) return;
+      const { question, sealed, senderName, senderDomain } = notice;
+      const message = answerNotice({
+        storeName: senderName ?? null,
+        productName: question.productName,
+        question: question.body,
+        answer,
+      });
+      let settled: boolean;
+      try {
+        const result = await sendSupportEmail(sender, {
+          idempotencyKey: `qa-answer-notice:${questionId}`,
+          workspaceId: tenant,
+          tenantKey: tenant,
+          stream: "transactional",
+          toEmail: decryptTenantText(
+            keyring,
+            tenant,
+            ASKER_EMAIL_PURPOSE,
+            sealed.keyId,
+            sealed.ciphertext,
+          ),
+          fromName: senderName ?? "Store Support",
+          fromEmail: senderDomain
+            ? `support@${senderDomain}`
+            : (defaultSupportEmail ??
+              `support@${defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN}`),
+          ...message,
+          metadata: { sourceApp: "reviews" },
+        });
+        settled = result.status !== "unknown" && result.status !== "paused_deliverability";
+      } catch (error) {
+        settled = error instanceof MailDeliveryError && error.outcome === "refused";
+      }
+      if (settled) {
+        await run(tenant, (db) => store.clearAskerEmail(db, tenant, questionId, sealed.ciphertext));
+      }
+    } catch {
+      console.error("Could not email the asker about an answer");
+    }
+  }
+
   return {
     importYotpoQa(tenant: string, actor: Actor, batch: unknown, command: QaImportCommand) {
       return importYotpoQa(pool, keyring, clock, tenant, actor, batch, command);
@@ -334,11 +486,37 @@ export function createQaAndAiService({
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
+      const rawEmail = input.email;
+      const notifiable =
+        sender !== undefined && rawEmail !== undefined && isSingleEmailAddress(rawEmail);
       const { created, replay } = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
         await lockTenantRedactionGateShared(db, tenant);
         const now = clock.now();
-        const row = await store.insertQuestion(db, tenant, product, name, email, body, now, digest);
+        const askerEmail: SealedAskerEmail | null =
+          notifiable &&
+          !(await isSuppressedInDb(
+            db,
+            tenant,
+            emailHmacsForAllKeys(keyring, tenant, rawEmail).map((h) => h.hmac),
+            null,
+          ))
+            ? {
+                ...encryptTenantText(keyring, tenant, ASKER_EMAIL_PURPOSE, rawEmail),
+                expiresAt: new Date(now.getTime() + ASKER_EMAIL_RETENTION_MS),
+              }
+            : null;
+        const row = await store.insertQuestion(
+          db,
+          tenant,
+          product,
+          name,
+          email,
+          body,
+          now,
+          digest,
+          askerEmail,
+        );
         if (!row) {
           const prior = digest && (await store.submittedQuestion(db, tenant, digest));
           if (
@@ -359,13 +537,22 @@ export function createQaAndAiService({
           if (!sameEmail) throw new ReviewError("command_conflict");
           return { created: receipt, replay: true };
         }
-        if (email && input.email !== undefined) {
-          const rawEmail = input.email;
+        if (email && rawEmail !== undefined) {
           await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
             emailHmacs: [{ hmac: email.hmac, keyId: email.keyId }],
             hmacForKeyId: (keyId: string) => emailHmac(keyring, tenant, rawEmail, keyId).hmac,
             fallbackKeyIds: keyring.keyIds(),
             now,
+          });
+        }
+        if (onQuestionSubmittedInTx) {
+          await onQuestionSubmittedInTx(db, {
+            kind: "question.submitted",
+            tenantId: tenant,
+            questionId: row.id,
+            productId: row.productId,
+            body: row.body,
+            ...(input.email !== undefined ? { email: input.email } : {}),
           });
         }
         return { created: row, replay: false };
@@ -444,6 +631,7 @@ export function createQaAndAiService({
         }
         return row;
       });
+      if (created.authorKind === "merchant") await notifyAsker(tenant, id, created.body);
       if (onQaEvent) {
         await Promise.resolve(
           onQaEvent({
@@ -491,6 +679,12 @@ export function createQaAndAiService({
           }),
         };
       });
+      if (
+        before !== "published" &&
+        updated.state === "published" &&
+        updated.authorKind === "merchant"
+      )
+        await notifyAsker(tenant, updated.questionId, updated.body);
       if (onQaEvent && before !== "published" && updated.state === "published") {
         await Promise.resolve(
           onQaEvent({
@@ -560,6 +754,10 @@ export function createQaAndAiService({
           clock.now(),
         );
       });
+    },
+    /** Drops up to 500 sealed asker addresses past their 30 days. Run it from a periodic worker. */
+    async purgeExpiredAskerEmails(tenant: string) {
+      return run(tenant, (db) => store.clearExpiredAskerEmails(db, tenant, clock.now()));
     },
     async eraseQaForEmailHmacs(tenant: string, emailHmacs: readonly string[]) {
       const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
@@ -659,12 +857,14 @@ export function createQaAndAiService({
         return result;
       });
     },
-    getProductAiSummary(tenant: string, product: string) {
+    /** The stored summary while it describes the published reviews, or stale while one is due. */
+    getProductAiSummary(tenant: string, product: string): Promise<ServedSummary | null> {
       return run(tenant, async (db) => {
         const summary = await store.findSummary(db, tenant, product);
         if (!summary) return null;
-        const current = await store.publishedInputHash(db, tenant, product);
-        return current === summary.inputHash ? summary : null;
+        const freshness = (await readInsightFreshness(db, tenant, product, clock.now()))([summary]);
+        if (freshness === "hidden") return null;
+        return freshness === "stale" ? { ...summary, stale: true } : summary;
       });
     },
     getFitEvidence(
@@ -678,13 +878,16 @@ export function createQaAndAiService({
         productFit(db, tenant, product, variant, clock.now(), audience, language),
       );
     },
-    /** The stored topics, only while they describe the reviews now published. Else empty. */
-    getProductTopics(tenant: string, product: string): Promise<PublicProductTopic[]> {
+    /** The stored topics while they describe the published reviews, or stale while a recount is due. */
+    getProductTopics(tenant: string, product: string): Promise<ServedTopic[]> {
       return run(tenant, async (db) => {
         const topics = await store.findTopics(db, tenant, product);
         if (topics.length === 0) return [];
-        const current = await store.publishedInputHash(db, tenant, product);
-        return topics.every((t) => t.inputHash === current) ? topics.map(publicTopic) : [];
+        const freshness = (await readInsightFreshness(db, tenant, product, clock.now()))(topics);
+        if (freshness === "hidden") return [];
+        return topics.map((t) =>
+          freshness === "stale" ? { ...publicTopic(t), stale: true as const } : publicTopic(t),
+        );
       });
     },
     /**

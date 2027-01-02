@@ -58,6 +58,8 @@ describe("private review order cohorts", () => {
     await submit(sibling.id, "a", 1);
     await submit(id, "store", 1, { subject: { kind: "store" } });
     await submit(id, "onsite", 1, { source: "onsite" });
+    // A buyer's review through a texted request link is as verified as an emailed one.
+    await submit(id, "texted", 4, { source: "request_sms" });
     await submit(id, "unverified", 1, {
       verification: { status: "unverified", method: "signed_link" },
     });
@@ -75,14 +77,16 @@ describe("private review order cohorts", () => {
       from,
       until,
       asOf: until,
-      orders: [{ orderId: "998877665544332211", ratings: [0, 0, 1, 0, 1] }],
+      orders: [{ orderId: "998877665544332211", ratings: [0, 0, 1, 1, 1] }],
     });
     await w.core.eraseReview(id, first);
     expect((await read(id, from, until)).orders).toEqual([
-      { orderId: "998877665544332211", ratings: [0, 0, 1, 0, 0] },
+      { orderId: "998877665544332211", ratings: [0, 0, 1, 1, 0] },
     ]);
     await w.core.eraseReview(id, last);
-    expect((await read(id, from, until)).orders).toEqual([]);
+    expect((await read(id, from, until)).orders).toEqual([
+      { orderId: "998877665544332211", ratings: [0, 0, 0, 1, 0] },
+    ]);
   });
 
   it("excludes undated reviews and rejects unsupported hosts and unsafe order keys", async () => {

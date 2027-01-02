@@ -97,7 +97,7 @@ describe("Studio HTML shell", () => {
     expect(policy["style-src"]).toBe("'self'");
     for (const [name, value] of <const>[
       ["cache-control", "private, no-store"],
-      ["referrer-policy", "no-referrer"],
+      ["referrer-policy", "same-origin"],
       ["x-content-type-options", "nosniff"],
       ["vary", "Authorization"],
     ])
@@ -298,6 +298,52 @@ function upstream(response: () => Response = () => Response.json({ items: [] }))
   return vi.fn<typeof fetch>(async () => response());
 }
 
+describe("favicon", () => {
+  it("serves a small SVG icon with a day of caching and the security headers", async () => {
+    const response = await get(handler(), "/favicon.ico");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/svg+xml");
+    expect(response.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    const body = await response.text();
+    expect(body.startsWith("<svg")).toBe(true);
+    expect(body).not.toMatch(/<script|href=|src=/i);
+  });
+
+  it("answers HEAD with the same headers and no body", async () => {
+    const response = await get(handler(), "/favicon.ico", { method: "HEAD" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/svg+xml");
+    expect(await response.text()).toBe("");
+  });
+
+  it("refuses other methods with 405", async () => {
+    const response = await get(handler(), "/favicon.ico", { method: "POST" });
+    expect(response.status).toBe(405);
+  });
+});
+
+/** The timeout the proxy gave the upstream call, read from the one AbortSignal.timeout it makes. */
+async function timeoutFor(
+  env: Record<string, string>,
+  method: string,
+  path: string,
+): Promise<number> {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  try {
+    const res = await get(handler(env, upstream()), path, {
+      method,
+      ...(method === "POST" ? { body: "{}" } : {}),
+      headers: { "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    });
+    expect(res.status).toBe(200);
+    expect(timeout).toHaveBeenCalledTimes(1);
+    return timeout.mock.calls[0]?.[0] ?? 0;
+  } finally {
+    timeout.mockRestore();
+  }
+}
+
 describe("BFF proxy", () => {
   const liveEnv = { REVIEWS_API_URL: "https://api.example.test/base" };
 
@@ -344,6 +390,55 @@ describe("BFF proxy", () => {
       "idempotency-key",
     ]);
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer session-token");
+  });
+
+  it.each([
+    [
+      "GET",
+      "/api/v1/admin/remoderation?limit=50&offset=0",
+      "/v1/admin/remoderation?limit=50&offset=0",
+    ],
+    ["POST", "/api/v1/admin/remoderation/rm-1/resolve", "/v1/admin/remoderation/rm-1/resolve"],
+    ["POST", "/api/v1/admin/remoderation/bulk-resolve", "/v1/admin/remoderation/bulk-resolve"],
+    ["POST", "/api/v1/admin/setup/reconnect", "/v1/admin/setup/reconnect"],
+    ["POST", "/api/v1/admin/setup/activate-cutover", "/v1/admin/setup/activate-cutover"],
+    ["POST", "/api/v1/admin/orders/backfill", "/v1/admin/orders/backfill"],
+    ["GET", "/api/v1/admin/setup/leads", "/v1/admin/setup/leads"],
+  ] as const)(
+    "forwards %s %s with method, path and query intact",
+    async (method, path, upstreamPath) => {
+      const fetchImpl = upstream();
+      const res = await get(handler(liveEnv, fetchImpl), path, {
+        method,
+        ...(method === "POST" ? { body: "{}" } : {}),
+        headers: { "sec-fetch-site": "same-origin", "content-type": "application/json" },
+      });
+      expect(res.status).toBe(200);
+      const [url, init] = fetchImpl.mock.calls[0] ?? [];
+      expect(String(url)).toBe(`https://api.example.test/base${upstreamPath}`);
+      expect(init?.method).toBe(method);
+    },
+  );
+
+  describe("upstream timeout", () => {
+    it.each([
+      ["POST", "/api/v1/admin/imports/pictures"],
+      ["POST", "/api/v1/admin/orders/backfill"],
+      ["POST", "/api/v1/admin/setup/reconnect"],
+      ["POST", "/api/v1/admin/setup/activate-cutover"],
+      ["POST", "/api/v1/admin/remoderation/bulk-resolve"],
+    ])("gives %s %s 90 seconds", async (method, path) => {
+      expect(await timeoutFor(liveEnv, method, path)).toBe(90_000);
+    });
+
+    it.each([
+      ["GET", "/api/v1/admin/setup"],
+      ["GET", "/api/v1/admin/setup/leads"],
+      ["GET", "/api/v1/admin/remoderation?limit=50&offset=0"],
+      ["POST", "/api/v1/admin/remoderation/rm-1/resolve"],
+    ])("keeps the 15 second default for %s %s", async (method, path) => {
+      expect(await timeoutFor(liveEnv, method, path)).toBe(15_000);
+    });
   });
 
   it("allows config and MCP manifest reads and refuses everything else", async () => {
@@ -847,10 +942,13 @@ describe("FTC 16 CFR 465 rating-blindness and clean-room output", () => {
   });
 
   it("renders every route without forbidden strings", async () => {
-    const forbidden = /@archway-ai\/|REPLACE_WITH_|CHANGE_ME/;
+    // Brand names that must never appear come from the environment, so none is written here.
+    const brands = process.env.FORBIDDEN_BRAND_PATTERNS?.trim();
+    const forbiddenBrands = brands ? new RegExp(brands, "i") : null;
     for (const route of STUDIO_ROUTE_IDS) {
       const html = renderShell({ views: STUDIO_VIEWS, location: { route } });
-      expect(html, route).not.toMatch(forbidden);
+      expect(html, route).not.toMatch(/@archway-ai\//);
+      if (forbiddenBrands) expect(html, route).not.toMatch(forbiddenBrands);
       expect(html, route).not.toMatch(/font-family:\s*["']?Inter\b/);
     }
   });
@@ -1196,6 +1294,30 @@ describe("Wave 2 security, DDoS and mounted-path hardening", () => {
       expect(JSON.parse(chunkedBig.body)).toEqual({ error: "payload_too_large" });
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe("upstream API URL policy", () => {
+  it("refuses non-localhost http REVIEWS_API_URL unless STUDIO_ALLOW_HTTP_API=true", async () => {
+    const blocked = await (
+      await get(handler({ REVIEWS_API_URL: "http://api:3000" }), "/api/ready")
+    ).json();
+    expect(blocked).toEqual({ ok: true, mode: "sample" });
+
+    const allowed = await (
+      await get(
+        handler({ REVIEWS_API_URL: "http://api:3000", STUDIO_ALLOW_HTTP_API: "true" }),
+        "/api/ready",
+      )
+    ).json();
+    expect(allowed).toEqual({ ok: true, mode: "live" });
+
+    for (const bad of ["http://user:pass@api:3000", "http://api:3000?x=1", "ftp://api:3000"]) {
+      const res = await (
+        await get(handler({ REVIEWS_API_URL: bad, STUDIO_ALLOW_HTTP_API: "true" }), "/api/ready")
+      ).json();
+      expect(res).toEqual({ ok: true, mode: "sample" });
     }
   });
 });

@@ -1,0 +1,1666 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Archway Reviews playground · Northwind Goods</title>
+    <meta
+      name="description"
+      content="Try the Archway Reviews storefront widgets live against your local Reviews API or built-in sample data."
+    />
+    <script type="application/json" id="playground-config">
+      {}
+    </script>
+    <style>
+      :root {
+        --font:
+          ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+          sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        --bar-bg: #18181b;
+        --bar-fg: #f4f4f5;
+        --bar-muted: #a1a1aa;
+        --bar-line: #2e2e33;
+        --bar-field: #232328;
+        --focus: #60a5fa;
+        color-scheme: light;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      html {
+        scroll-padding-top: 8rem;
+      }
+      body {
+        margin: 0;
+        font-family: var(--font);
+        font-size: 16px;
+        line-height: 1.55;
+        color: var(--page-fg);
+        background: var(--page-bg);
+        -webkit-font-smoothing: antialiased;
+      }
+      :focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+      }
+
+      /* Developer toolbar. It stays left-to-right and neutral whatever the storefront looks like. */
+      .toolbar {
+        position: sticky;
+        top: 0;
+        z-index: 50;
+        direction: ltr;
+        color: var(--bar-fg);
+        background: var(--bar-bg);
+        border-bottom: 1px solid var(--bar-line);
+        font-size: 13px;
+      }
+      .toolbar-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.75rem 1.25rem;
+        max-width: 1240px;
+        margin: 0 auto;
+        padding: 0.7rem 1.25rem;
+      }
+      .toolbar-row + .toolbar-row {
+        border-top: 1px solid var(--bar-line);
+      }
+      .brand {
+        display: grid;
+        gap: 0.1rem;
+        margin-inline-end: auto;
+        align-self: center;
+      }
+      .brand strong {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .brand span {
+        color: var(--bar-muted);
+      }
+      .field {
+        display: grid;
+        gap: 0.3rem;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        min-width: 0;
+      }
+      .field > :is(label, legend) {
+        padding: 0;
+        color: var(--bar-muted);
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .toolbar select,
+      .toolbar input[type="text"],
+      .toolbar input[type="url"] {
+        height: 32px;
+        padding: 0 0.6rem;
+        color: var(--bar-fg);
+        background: var(--bar-field);
+        border: 1px solid var(--bar-line);
+        border-radius: 6px;
+        font: inherit;
+      }
+      .toolbar input[type="text"],
+      .toolbar input[type="url"] {
+        width: 16rem;
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+      .segmented {
+        display: inline-flex;
+        padding: 2px;
+        background: var(--bar-field);
+        border: 1px solid var(--bar-line);
+        border-radius: 7px;
+      }
+      .segmented label {
+        position: relative;
+      }
+      .segmented input {
+        position: absolute;
+        inset: 0;
+        opacity: 0;
+        margin: 0;
+        cursor: pointer;
+      }
+      .segmented span {
+        display: block;
+        padding: 0.3rem 0.7rem;
+        border-radius: 5px;
+        color: var(--bar-muted);
+        white-space: nowrap;
+      }
+      .segmented input:checked + span {
+        color: var(--bar-bg);
+        background: var(--bar-fg);
+      }
+      .segmented input:focus-visible + span {
+        outline: 2px solid var(--focus);
+        outline-offset: 1px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        height: 32px;
+        padding: 0 0.85rem;
+        color: var(--bar-fg);
+        background: transparent;
+        border: 1px solid var(--bar-line);
+        border-radius: 6px;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .embed-toggle {
+        margin-inline-start: auto;
+        align-self: center;
+      }
+      .connect-toggle {
+        align-self: center;
+      }
+      .btn:hover {
+        border-color: var(--bar-muted);
+      }
+      .btn[aria-expanded="true"],
+      .btn-primary {
+        color: var(--bar-bg);
+        background: var(--bar-fg);
+        border-color: var(--bar-fg);
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        align-self: center;
+        color: var(--bar-muted);
+      }
+      .status::before {
+        content: "";
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--dot, #a1a1aa);
+      }
+      .status[data-mode="live"] {
+        --dot: #4ade80;
+      }
+      .status[data-mode="sample"] {
+        --dot: #fbbf24;
+      }
+      .status[data-mode="checking"] {
+        --dot: #60a5fa;
+      }
+      .status[data-mode="error"] {
+        --dot: #f87171;
+      }
+      .status[data-mode="live"]::before,
+      .status[data-mode="checking"]::before {
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--dot) 25%, transparent);
+      }
+      .status b {
+        color: var(--bar-fg);
+        font-weight: 500;
+      }
+      .status code {
+        font-family: var(--mono);
+        font-size: 12px;
+      }
+
+      .connect-fields {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.75rem 1rem;
+      }
+      .connect-fields input#product-id {
+        width: 10rem;
+      }
+      .connect-hint {
+        flex-basis: 100%;
+        margin: 0;
+        color: var(--bar-muted);
+      }
+      .connect-hint code {
+        font-family: var(--mono);
+        color: var(--bar-fg);
+      }
+
+      /* Embed code panel */
+      .embed {
+        max-width: 1240px;
+        margin: 0 auto;
+        padding: 0 1.25rem 1rem;
+      }
+      .tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem;
+        border-bottom: 1px solid var(--bar-line);
+      }
+      .tab {
+        padding: 0.55rem 0.8rem;
+        color: var(--bar-muted);
+        background: none;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .tab[aria-selected="true"] {
+        color: var(--bar-fg);
+        border-bottom-color: var(--bar-fg);
+      }
+      .snippet {
+        position: relative;
+        margin-top: 0.75rem;
+      }
+      .snippet pre {
+        margin: 0;
+        max-height: 22rem;
+        overflow: auto;
+        padding: 1rem 1.1rem;
+        color: #e4e4e7;
+        background: #0f0f12;
+        border: 1px solid var(--bar-line);
+        border-radius: 8px;
+        font: 12.5px/1.6 var(--mono);
+        tab-size: 2;
+      }
+      .snippet .btn {
+        position: absolute;
+        top: 0.6rem;
+        right: 0.6rem;
+        background: var(--bar-bg);
+      }
+      .snippet-note {
+        margin: 0.6rem 0 0;
+        color: var(--bar-muted);
+      }
+      .snippet-note code {
+        font-family: var(--mono);
+        color: var(--bar-fg);
+      }
+
+      /* Notices for missing builds, keys or server */
+      .notice {
+        max-width: 1240px;
+        margin: 1.25rem auto 0;
+        padding: 0 1.25rem;
+        direction: ltr;
+      }
+      .notice > div {
+        display: grid;
+        gap: 0.35rem;
+        padding: 1rem 1.15rem;
+        color: #1c1917;
+        background: #fffbeb;
+        border: 1px solid #fcd34d;
+        border-radius: 8px;
+        font-size: 14px;
+      }
+      .notice strong {
+        font-weight: 600;
+      }
+      .notice p {
+        margin: 0;
+      }
+      .notice code {
+        padding: 0.1rem 0.35rem;
+        background: #fef3c7;
+        border-radius: 4px;
+        font-family: var(--mono);
+        font-size: 13px;
+      }
+      .notice button {
+        justify-self: start;
+        margin-top: 0.35rem;
+        padding: 0.35rem 0.8rem;
+        color: #fff;
+        background: #1c1917;
+        border: 0;
+        border-radius: 6px;
+        font: inherit;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      /* Storefront presets: page colors plus the widgets' public --ar-* tokens. */
+      .store {
+        --page-bg: #ffffff;
+        --page-fg: #1c1917;
+        --page-muted: #57534e;
+        --page-line: #e7e5e4;
+        --page-soft: #f5f5f4;
+        --art-bg: #f1efe9;
+        --buy-bg: #1c1917;
+        --buy-fg: #ffffff;
+        --store-font: var(--font);
+        --ar-accent: #1c1917;
+        --ar-star-color: #c8900e;
+        --ar-radius: 10px;
+        color: var(--page-fg);
+        background: var(--page-bg);
+        font-family: var(--store-font);
+        min-height: 100vh;
+      }
+      .store[data-preset="minimal"] {
+        --page-line: #ededed;
+        --page-soft: #fafafa;
+        --art-bg: #f4f4f4;
+        --page-muted: #6b6b6b;
+        --buy-bg: #0a0a0a;
+        --ar-accent: #0a0a0a;
+        --ar-star-color: #0a0a0a;
+        --ar-star-empty: #e2e2e2;
+        --ar-border: #ededed;
+        --ar-surface: #fafafa;
+        --ar-muted: #6b6b6b;
+        --ar-radius: 0px;
+      }
+      .store[data-preset="warm"] {
+        --page-bg: #fbf8f3;
+        --page-fg: #2a2118;
+        --page-muted: #6e5d4b;
+        --page-line: #e3d8c7;
+        --page-soft: #f3ece1;
+        --art-bg: #efe4d3;
+        --buy-bg: #7c3a1d;
+        --store-font: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+        --ar-bg: #fbf8f3;
+        --ar-surface: #f3ece1;
+        --ar-border: #e3d8c7;
+        --ar-text: #2a2118;
+        --ar-muted: #6e5d4b;
+        --ar-accent: #7c3a1d;
+        --ar-accent-text: #ffffff;
+        --ar-star-color: #b5651d;
+        --ar-star-empty: #e6d9c6;
+        --ar-radius: 4px;
+        --ar-font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+      }
+      .store[data-preset="dark"] {
+        --page-bg: #111113;
+        --page-fg: #ededf0;
+        --page-muted: #a4a6b4;
+        --page-line: #2a2a31;
+        --page-soft: #1a1a1f;
+        --art-bg: #1d1d23;
+        --buy-bg: #ededf0;
+        --buy-fg: #111113;
+        --ar-accent: #ededf0;
+        --ar-accent-text: #111113;
+        --ar-star-color: #f2c14e;
+        --ar-radius: 12px;
+        color-scheme: dark;
+      }
+
+      .store-header {
+        border-bottom: 1px solid var(--page-line);
+      }
+      .store-header > div,
+      .store-main {
+        max-width: 1240px;
+        margin: 0 auto;
+        padding: 0 1.25rem;
+      }
+      .store-header > div {
+        display: flex;
+        align-items: center;
+        gap: 2rem;
+        height: 64px;
+      }
+      .logo {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .store-header nav {
+        display: flex;
+        gap: 1.5rem;
+        color: var(--page-muted);
+        font-size: 14px;
+      }
+      .store-header nav span:first-child {
+        color: var(--page-fg);
+      }
+      .cart {
+        margin-inline-start: auto;
+        color: var(--page-muted);
+        font-size: 14px;
+      }
+
+      .pdp {
+        display: grid;
+        grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+        gap: 3.5rem;
+        padding: 3rem 0 4rem;
+      }
+      .art {
+        display: grid;
+        place-items: center;
+        aspect-ratio: 1;
+        background: var(--art-bg);
+        border-radius: calc(var(--ar-radius) + 4px);
+      }
+      .art svg {
+        width: 62%;
+        height: auto;
+      }
+      .crumbs {
+        margin: 0 0 1rem;
+        color: var(--page-muted);
+        font-size: 13px;
+      }
+      .pdp h1 {
+        margin: 0 0 0.6rem;
+        font-size: clamp(1.9rem, 3vw, 2.5rem);
+        font-weight: 600;
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+      }
+      .price {
+        margin: 1.1rem 0 1.4rem;
+        font-size: 1.35rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .blurb {
+        margin: 0 0 1.75rem;
+        color: var(--page-muted);
+        max-width: 34rem;
+      }
+      .options {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin: 0 0 1.5rem;
+        padding: 0;
+        list-style: none;
+      }
+      .options li {
+        padding: 0.45rem 0.9rem;
+        border: 1px solid var(--page-line);
+        border-radius: var(--ar-radius);
+        font-size: 14px;
+      }
+      .options li:first-child {
+        border-color: var(--page-fg);
+      }
+      .buy {
+        width: 100%;
+        max-width: 26rem;
+        height: 50px;
+        color: var(--buy-fg);
+        background: var(--buy-bg);
+        border: 0;
+        border-radius: var(--ar-radius);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .perks {
+        display: grid;
+        gap: 0.4rem;
+        margin: 1.5rem 0 0;
+        padding: 1.25rem 0 0;
+        border-top: 1px solid var(--page-line);
+        color: var(--page-muted);
+        font-size: 14px;
+        list-style: none;
+      }
+
+      /* The demo copy stays English, so its punctuation keeps English order in RTL layouts. */
+      :is(.pdp, .section-head) :is(p, h1, h2, li) {
+        unicode-bidi: plaintext;
+        text-align: match-parent;
+      }
+      .section {
+        padding: 3.5rem 0;
+        border-top: 1px solid var(--page-line);
+      }
+      .section-head {
+        display: grid;
+        gap: 0.3rem;
+        margin-bottom: 1.75rem;
+      }
+      .section-head p {
+        margin: 0;
+        color: var(--page-muted);
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .section-head h2 {
+        margin: 0;
+        font-size: 1.6rem;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+      }
+      .store-footer {
+        padding: 2.5rem 1.25rem 5rem;
+        border-top: 1px solid var(--page-line);
+        color: var(--page-muted);
+        font-size: 13px;
+        text-align: center;
+      }
+
+      @media (max-width: 860px) {
+        .pdp {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 2rem;
+          padding-top: 1.5rem;
+        }
+        .store-header nav {
+          display: none;
+        }
+        .toolbar input[type="text"],
+        .toolbar input[type="url"] {
+          width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="toolbar" aria-label="Playground controls">
+      <div class="toolbar-row">
+        <div class="brand">
+          <strong>Archway Reviews playground</strong>
+          <span>Real storefront widgets on a demo product page</span>
+        </div>
+
+        <fieldset class="field">
+          <legend>Data</legend>
+          <div class="segmented">
+            <label><input type="radio" name="mode" value="sample" /><span>Sample data</span></label>
+            <label><input type="radio" name="mode" value="live" /><span>Live API</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>Theme</legend>
+          <div class="segmented">
+            <label><input type="radio" name="preset" value="classic" /><span>Classic</span></label>
+            <label><input type="radio" name="preset" value="minimal" /><span>Minimal</span></label>
+            <label
+              ><input type="radio" name="preset" value="warm" /><span>Warm Editorial</span></label
+            >
+            <label><input type="radio" name="preset" value="dark" /><span>Dark</span></label>
+          </div>
+        </fieldset>
+
+        <div class="field">
+          <label for="locale">Locale</label>
+          <select id="locale"></select>
+        </div>
+
+        <div class="field">
+          <label for="product">Product</label>
+          <select id="product"></select>
+        </div>
+      </div>
+
+      <form class="toolbar-row" id="connection" novalidate>
+        <p class="status" id="status" data-mode="sample" role="status"></p>
+        <button
+          type="button"
+          class="btn connect-toggle"
+          id="connect-toggle"
+          aria-expanded="false"
+          aria-controls="connect-fields"
+        >
+          Connect to local API
+        </button>
+        <div class="connect-fields" id="connect-fields" hidden>
+          <div class="field">
+            <label for="api">API origin</label>
+            <input id="api" type="url" spellcheck="false" autocomplete="off" required />
+          </div>
+          <div class="field">
+            <label for="pk">Public key</label>
+            <input
+              id="pk"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="pk_..."
+              required
+            />
+          </div>
+          <div class="field">
+            <label for="product-id">Product ID</label>
+            <input
+              id="product-id"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              list="seed-products"
+              placeholder="nw-mug"
+            />
+            <datalist id="seed-products">
+              <option value="nw-mug">Stoneware Pour-Over Mug</option>
+              <option value="nw-blanket">Wool Trail Blanket</option>
+              <option value="nw-organizer">Cedar Desk Organizer</option>
+            </datalist>
+          </div>
+          <button type="submit" class="btn btn-primary">Show live reviews</button>
+          <p class="connect-hint">
+            Start the Docker stack with <code>pnpm quickstart</code>. It prints the demo store's
+            public key. The demo store sells <code>nw-mug</code>, <code>nw-blanket</code> and
+            <code>nw-organizer</code>.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="btn embed-toggle"
+          id="embed-toggle"
+          aria-expanded="false"
+          aria-controls="embed"
+        >
+          Embed code
+        </button>
+      </form>
+
+      <section class="embed" id="embed" hidden aria-label="Embed code">
+        <div class="tabs" role="tablist" aria-label="Embed format">
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-html"
+            aria-controls="panel-html"
+            aria-selected="true"
+          >
+            HTML
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-react"
+            aria-controls="panel-react"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            React / Hydrogen
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-next"
+            aria-controls="panel-next"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            Next.js App Router
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
+            id="tab-curl"
+            aria-controls="panel-curl"
+            aria-selected="false"
+            tabindex="-1"
+          >
+            cURL API check
+          </button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-html" aria-labelledby="tab-html">
+          <pre tabindex="0"><code id="code-html"></code></pre>
+          <button type="button" class="btn" data-copy="code-html">Copy</button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-react" aria-labelledby="tab-react" hidden>
+          <pre tabindex="0"><code id="code-react"></code></pre>
+          <button type="button" class="btn" data-copy="code-react">Copy</button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-next" aria-labelledby="tab-next" hidden>
+          <pre tabindex="0"><code id="code-next"></code></pre>
+          <button type="button" class="btn" data-copy="code-next">Copy</button>
+        </div>
+        <div class="snippet" role="tabpanel" id="panel-curl" aria-labelledby="tab-curl" hidden>
+          <pre tabindex="0"><code id="code-curl"></code></pre>
+          <button type="button" class="btn" data-copy="code-curl">Copy</button>
+        </div>
+        <p class="snippet-note" id="snippet-note"></p>
+        <p class="sr-only" aria-live="polite" id="copy-status"></p>
+      </section>
+    </header>
+
+    <div class="store" id="store" data-preset="classic">
+      <div class="notice" id="notice" hidden role="alert"></div>
+
+      <header class="store-header">
+        <div>
+          <span class="logo">Northwind Goods</span>
+          <nav aria-label="Store"><span>Shop</span><span>Journal</span><span>About</span></nav>
+          <span class="cart">Cart (0)</span>
+        </div>
+      </header>
+
+      <main class="store-main" id="storefront">
+        <article class="pdp">
+          <div class="art" id="art" role="img" aria-label="Product photo placeholder"></div>
+          <div>
+            <p class="crumbs" id="crumbs">Shop / Skin</p>
+            <h1 id="title">Dewdrop Barrier Serum</h1>
+            <archway-star-badge data-widget href="#reviews"></archway-star-badge>
+            <p class="price" id="price">$38.00</p>
+            <p class="blurb" id="blurb"></p>
+            <ul class="options" id="options" aria-label="Options"></ul>
+            <button type="button" class="buy">Add to cart</button>
+            <ul class="perks">
+              <li>Free shipping on orders over $60</li>
+              <li>30-day returns on unused items</li>
+              <li>Ships within two business days</li>
+            </ul>
+          </div>
+        </article>
+
+        <section class="section" id="reviews" aria-labelledby="reviews-h">
+          <div class="section-head">
+            <p>Reviews and questions</p>
+            <h2 id="reviews-h">What buyers say about this product</h2>
+          </div>
+          <archway-reviews data-widget page-size="5"></archway-reviews>
+        </section>
+
+        <section class="section" aria-labelledby="carousel-h">
+          <div class="section-head">
+            <p>Across the store</p>
+            <h2 id="carousel-h">Recent reviews from Northwind customers</h2>
+          </div>
+          <archway-reviews-carousel
+            data-widget
+            data-store-wide
+            scope="all"
+            per-view="3"
+          ></archway-reviews-carousel>
+        </section>
+
+        <section class="section" aria-labelledby="all-h">
+          <div class="section-head">
+            <p>Reviews page</p>
+            <h2 id="all-h">Every review, filterable</h2>
+          </div>
+          <archway-all-reviews
+            data-widget
+            data-store-wide
+            scope="all"
+            page-size="6"
+          ></archway-all-reviews>
+        </section>
+
+        <archway-floating-tab data-widget position="right"></archway-floating-tab>
+      </main>
+
+      <footer class="store-footer">
+        Northwind Goods is a fictional store. Reviews in sample mode are demo data.
+      </footer>
+    </div>
+
+    <script>
+      "use strict";
+
+      // Widget locales the elements ship (packages/reviews-widgets/src/locales.ts WIDGET_LOCALES).
+      const LOCALES = [
+        ["en", "English"],
+        ["es", "Español"],
+        ["fr", "Français"],
+        ["de", "Deutsch"],
+        ["it", "Italiano"],
+        ["pt", "Português"],
+        ["nl", "Nederlands"],
+        ["sv", "Svenska"],
+        ["da", "Dansk"],
+        ["no", "Norsk"],
+        ["fi", "Suomi"],
+        ["pl", "Polski"],
+        ["ja", "日本語"],
+        ["ko", "한국어"],
+        ["zh", "中文"],
+        ["ar", "العربية"],
+        ["he", "עברית"],
+        ["tr", "Türkçe"],
+      ];
+      const RTL = new Set(["ar", "he"]);
+
+      // Sample mode serves these IDs. The bundled migration CSVs (examples/sample-*.csv) use them too.
+      const PRODUCTS = [
+        {
+          id: "8101",
+          title: "Dewdrop Barrier Serum",
+          handle: "dewdrop-barrier-serum",
+          crumb: "Skin",
+          price: "$38.00",
+          blurb:
+            "A lightweight, fragrance-free serum with ceramides and squalane that steadies dry, reactive skin. Layers under sunscreen.",
+          options: ["30 ml", "60 ml"],
+          art: "serum",
+          source: "sample",
+        },
+        {
+          id: "8102",
+          title: "Fieldnote Heavy Hoodie",
+          handle: "fieldnote-heavy-hoodie",
+          crumb: "Apparel",
+          price: "$96.00",
+          blurb:
+            "Heavyweight 480 gsm organic cotton, double-needle seams and a lined hood. Cut roomy for layering.",
+          options: ["S", "M", "L", "XL"],
+          art: "hoodie",
+          source: "sample",
+        },
+        {
+          id: "8103",
+          title: "Lantern Hour Soy Candle",
+          handle: "lantern-hour-soy-candle",
+          crumb: "Home",
+          price: "$32.00",
+          blurb:
+            "Cedar, smoked birch and a little vanilla, hand-poured into a reusable tin. About 50 hours of burn time.",
+          options: ["8 oz", "14 oz"],
+          art: "candle",
+          source: "sample",
+        },
+        // `pnpm quickstart` (tenant create --seed-demo) seeds these into the local Docker stack.
+        {
+          id: "nw-mug",
+          title: "Stoneware Pour-Over Mug",
+          handle: "stoneware-pour-over-mug",
+          crumb: "Kitchen",
+          price: "$34.00",
+          blurb:
+            "A wheel-thrown stoneware mug with a built-in pour-over cone. Holds 12 oz and keeps coffee hot longer.",
+          options: ["Clay", "Slate"],
+          art: "mug",
+          source: "seed",
+        },
+        {
+          id: "nw-blanket",
+          title: "Wool Trail Blanket",
+          handle: "wool-trail-blanket",
+          crumb: "Outdoors",
+          price: "$128.00",
+          blurb:
+            "Dense merino and recycled wool, woven tight enough for a damp campsite and soft enough for the couch.",
+          options: ["Harbor", "Moss"],
+          art: "blanket",
+          source: "seed",
+        },
+        {
+          id: "nw-organizer",
+          title: "Cedar Desk Organizer",
+          handle: "cedar-desk-organizer",
+          crumb: "Workspace",
+          price: "$58.00",
+          blurb:
+            "Solid cedar trays for pens, cards and a phone, joined with brass pins and finished in plant oil.",
+          options: ["Natural"],
+          art: "organizer",
+          source: "seed",
+        },
+      ];
+      const SAMPLE_DEFAULT = "8101";
+      const SEED_DEFAULT = "nw-mug";
+
+      const ART = {
+        serum:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><rect x="84" y="20" width="32" height="26" rx="6" fill="currentColor" opacity=".85"/><rect x="92" y="44" width="16" height="16" fill="currentColor" opacity=".55"/><rect x="62" y="60" width="76" height="120" rx="16" fill="currentColor" opacity=".18"/><rect x="62" y="96" width="76" height="84" rx="16" fill="currentColor" opacity=".22"/><rect x="76" y="112" width="48" height="30" rx="3" fill="var(--page-bg)" opacity=".9"/></svg>',
+        hoodie:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M70 40c8 14 52 14 60 0l34 18 18 52-22 8-10-24v86H50V94l-10 24-22-8 18-52z" fill="currentColor" opacity=".2"/><path d="M70 40c4 22 56 22 60 0-10 24-50 24-60 0z" fill="currentColor" opacity=".35"/><rect x="76" y="132" width="48" height="22" rx="4" fill="currentColor" opacity=".16"/></svg>',
+        candle:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M100 46c10 12 10 24 0 30-10-6-10-18 0-30z" fill="currentColor" opacity=".55"/><rect x="98" y="74" width="4" height="16" fill="currentColor" opacity=".7"/><rect x="48" y="90" width="104" height="84" rx="10" fill="currentColor" opacity=".2"/><rect x="48" y="90" width="104" height="14" rx="7" fill="currentColor" opacity=".28"/><rect x="72" y="120" width="56" height="30" rx="3" fill="var(--page-bg)" opacity=".9"/></svg>',
+        mug: '<svg viewBox="0 0 200 200" aria-hidden="true"><path d="M50 60h92l-8 112H58z" fill="currentColor" opacity=".22"/><rect x="46" y="52" width="100" height="14" rx="7" fill="currentColor" opacity=".32"/><path d="M140 84h14a18 18 0 0 1 0 36h-18" fill="none" stroke="currentColor" stroke-width="10" opacity=".28"/><path d="M92 20c8 8 8 16 0 22M108 24c6 6 6 12 0 16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" opacity=".4"/></svg>',
+        blanket:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><rect x="30" y="50" width="140" height="110" rx="10" fill="currentColor" opacity=".18"/><path d="M30 80h140M30 110h140M30 140h140" stroke="currentColor" stroke-width="6" opacity=".2"/><path d="M70 50v110M130 50v110" stroke="currentColor" stroke-width="4" opacity=".14"/><path d="M40 160v14M60 160v14M80 160v14M100 160v14M120 160v14M140 160v14M160 160v14" stroke="currentColor" stroke-width="3" opacity=".3"/></svg>',
+        organizer:
+          '<svg viewBox="0 0 200 200" aria-hidden="true"><rect x="30" y="100" width="140" height="66" rx="6" fill="currentColor" opacity=".22"/><rect x="42" y="70" width="40" height="40" rx="4" fill="currentColor" opacity=".16"/><path d="M54 40l6 44M66 36l2 48M76 44l-4 40" stroke="currentColor" stroke-width="5" stroke-linecap="round" opacity=".4"/><rect x="118" y="58" width="36" height="52" rx="6" fill="currentColor" opacity=".3"/><path d="M78 100v66M122 100v66" stroke="var(--page-bg)" stroke-width="4" opacity=".7"/></svg>',
+      };
+
+      // Each preset is the same set of --ar-* tokens the page writes on .store (see the CSS above).
+      const PRESET_TOKENS = {
+        classic: { "--ar-accent": "#1c1917", "--ar-star-color": "#c8900e", "--ar-radius": "10px" },
+        minimal: {
+          "--ar-accent": "#0a0a0a",
+          "--ar-star-color": "#0a0a0a",
+          "--ar-star-empty": "#e2e2e2",
+          "--ar-border": "#ededed",
+          "--ar-surface": "#fafafa",
+          "--ar-muted": "#6b6b6b",
+          "--ar-radius": "0px",
+        },
+        warm: {
+          "--ar-bg": "#fbf8f3",
+          "--ar-surface": "#f3ece1",
+          "--ar-border": "#e3d8c7",
+          "--ar-text": "#2a2118",
+          "--ar-muted": "#6e5d4b",
+          "--ar-accent": "#7c3a1d",
+          "--ar-accent-text": "#ffffff",
+          "--ar-star-color": "#b5651d",
+          "--ar-star-empty": "#e6d9c6",
+          "--ar-radius": "4px",
+          "--ar-font-family": '"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif',
+        },
+        dark: {
+          "--ar-accent": "#ededf0",
+          "--ar-accent-text": "#111113",
+          "--ar-star-color": "#f2c14e",
+          "--ar-radius": "12px",
+        },
+      };
+
+      const $ = (id) => document.getElementById(id);
+      const server = JSON.parse($("playground-config").textContent || "{}");
+      const params = new URLSearchParams(location.search);
+
+      const state = {
+        api: params.get("api") || server.api || "http://localhost:3000",
+        publicKey: params.get("pk") || server.publicKey || "",
+        preset: Object.hasOwn(PRESET_TOKENS, params.get("theme")) ? params.get("theme") : "classic",
+        locale: LOCALES.some(([code]) => code === params.get("locale"))
+          ? params.get("locale")
+          : "en",
+        product: params.get("product") || server.product || "",
+      };
+      const requested = params.get("mode");
+      state.mode =
+        requested === "sample" || requested === "live"
+          ? requested
+          : state.publicKey
+            ? "live"
+            : "sample";
+      // The offline mock API only knows the sample products.
+      if (
+        state.mode === "sample" &&
+        !PRODUCTS.some((p) => p.id === state.product && p.source === "sample")
+      )
+        state.product = SAMPLE_DEFAULT;
+      if (!state.product) state.product = SEED_DEFAULT;
+
+      if (!PRODUCTS.some((p) => p.id === state.product))
+        PRODUCTS.push({
+          id: state.product,
+          title: "Product " + state.product,
+          handle: "",
+          crumb: "Catalog",
+          price: "",
+          blurb: "A product from your catalog, loaded by ID from the live Reviews API.",
+          options: [],
+          art: "serum",
+          source: "custom",
+        });
+      const product = () => PRODUCTS.find((p) => p.id === state.product);
+
+      /* ---------- URL state ---------- */
+      function syncUrl() {
+        const next = new URLSearchParams(location.search);
+        next.set("mode", state.mode);
+        next.set("theme", state.preset);
+        next.set("locale", state.locale);
+        next.set("product", state.product);
+        if (state.mode === "live") {
+          next.set("api", state.api);
+          if (state.publicKey) next.set("pk", state.publicKey);
+        }
+        history.replaceState(null, "", "?" + next.toString());
+      }
+
+      function reloadWith(changes) {
+        Object.assign(state, changes);
+        syncUrl();
+        location.reload();
+      }
+
+      /* ---------- Notices ---------- */
+      function notice(title, lines, action) {
+        const box = document.createElement("div");
+        const strong = document.createElement("strong");
+        strong.textContent = title;
+        box.append(strong);
+        for (const line of lines) {
+          const p = document.createElement("p");
+          for (const part of line) {
+            if (typeof part === "string") p.append(part);
+            else {
+              const code = document.createElement("code");
+              code.textContent = part.code;
+              p.append(code);
+            }
+          }
+          box.append(p);
+        }
+        if (action) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = action.label;
+          button.addEventListener("click", action.run);
+          box.append(button);
+        }
+        $("notice").replaceChildren(box);
+        $("notice").hidden = false;
+      }
+
+      /* ---------- Page chrome ---------- */
+      function renderProduct() {
+        const p = product();
+        $("title").textContent = p.title;
+        $("crumbs").textContent = "Shop / " + p.crumb;
+        $("price").textContent = p.price;
+        $("price").hidden = !p.price;
+        $("blurb").textContent = p.blurb;
+        $("art").innerHTML = ART[p.art];
+        $("art").setAttribute("aria-label", p.title + " product photo placeholder");
+        $("options").replaceChildren(
+          ...p.options.map((o) => Object.assign(document.createElement("li"), { textContent: o })),
+        );
+        document.title = p.title + " · Northwind Goods · Archway Reviews playground";
+      }
+
+      /** The attributes each widget gets from the current settings. */
+      function widgetAttributes(el) {
+        const p = product();
+        const attrs = { locale: state.locale };
+        if (state.preset === "dark") attrs.theme = "dark";
+        if (!el.hasAttribute("data-store-wide")) attrs["product-id"] = p.id;
+        if (el.localName === "archway-reviews") {
+          attrs["product-name"] = p.title;
+          if (p.handle) attrs["product-url"] = "/products/" + p.handle;
+        }
+        if (el.localName === "archway-floating-tab") attrs["product-id"] = p.id;
+        return attrs;
+      }
+
+      // Elements read most settings when they connect, so each change mounts a fresh copy.
+      function renderWidgets() {
+        $("store").dataset.preset = state.preset;
+        const main = $("storefront");
+        main.lang = state.locale;
+        main.dir = RTL.has(state.locale) ? "rtl" : "ltr";
+        for (const el of main.querySelectorAll("[data-widget]")) {
+          const fresh = el.cloneNode(false);
+          for (const name of [
+            "theme",
+            "locale",
+            "lang",
+            "dir",
+            "product-id",
+            "product-name",
+            "product-url",
+          ])
+            fresh.removeAttribute(name);
+          for (const [name, value] of Object.entries(widgetAttributes(el)))
+            fresh.setAttribute(name, value);
+          el.replaceWith(fresh);
+        }
+      }
+
+      const i18nCache = new Map();
+      async function loadStrings(locale) {
+        if (!i18nCache.has(locale))
+          i18nCache.set(
+            locale,
+            // The static export inlines every locale, since file:// pages cannot fetch.
+            server.strings
+              ? Promise.resolve(JSON.stringify(server.strings[locale] ?? {}))
+              : fetch("i18n/" + locale + ".json")
+                  .then((r) => (r.ok ? r.text() : "{}"))
+                  .catch(() => "{}"),
+          );
+        let script = document.querySelector("script[data-archway-i18n]");
+        if (!script) {
+          script = document.createElement("script");
+          script.type = "application/json";
+          script.setAttribute("data-archway-i18n", "");
+          document.head.append(script);
+        }
+        script.textContent = await i18nCache.get(locale);
+      }
+
+      async function render() {
+        syncUrl();
+        renderProduct();
+        await loadStrings(state.locale);
+        renderWidgets();
+        renderSnippets();
+      }
+
+      /* ---------- Embed snippets ---------- */
+      function tokenLines(indent) {
+        return Object.entries(PRESET_TOKENS[state.preset]).map(
+          ([name, value]) => indent + name + ": " + value + ";",
+        );
+      }
+
+      function htmlAttrs(attrs) {
+        return Object.entries(attrs)
+          .map(([name, value]) => " " + name + '="' + String(value).replaceAll('"', "&quot;") + '"')
+          .join("");
+      }
+
+      /** `GET /v1/:publicKey/products/:productId/reviews`, the request the widgets send. */
+      function reviewsUrl(api, publicKey, productId) {
+        return (
+          api.replace(/\/+$/, "") +
+          "/v1/" +
+          encodeURIComponent(publicKey) +
+          "/products/" +
+          encodeURIComponent(productId) +
+          "/reviews"
+        );
+      }
+
+      /** The five widgets with the attributes the current settings give them. */
+      function snippetTags(p) {
+        const common = { locale: state.locale };
+        if (state.preset === "dark") common.theme = "dark";
+        const reviews = { "product-id": p.id, "product-name": p.title, ...common };
+        if (p.handle) reviews["product-url"] = "/products/" + p.handle;
+        return [
+          ["archway-star-badge", { "product-id": p.id, href: "#reviews", ...common }],
+          ["archway-reviews", { id: "reviews", ...reviews }],
+          ["archway-reviews-carousel", { scope: "all", "per-view": 3, ...common }],
+          ["archway-all-reviews", { scope: "all", "page-size": 6, ...common }],
+          ["archway-floating-tab", { position: "right", "product-id": p.id, ...common }],
+        ];
+      }
+
+      /** A React component that registers the elements in the browser only. */
+      function componentSource({ p, key, api, next }) {
+        const jsx = (attrs) =>
+          Object.entries(attrs)
+            .map(([name, value]) =>
+              name === "product-id"
+                ? " " + name + "={productId}"
+                : " " + name + "=" + JSON.stringify(String(value)),
+            )
+            .join("");
+        const publicKey = next
+          ? "process.env.NEXT_PUBLIC_ARCHWAY_PUBLIC_KEY ?? " + JSON.stringify(key)
+          : JSON.stringify(key);
+        const apiOrigin = next
+          ? "process.env.NEXT_PUBLIC_ARCHWAY_API_ORIGIN ?? " + JSON.stringify(api)
+          : JSON.stringify(api);
+        return [
+          ...(next ? ["// app/products/[handle]/product-reviews.tsx", '"use client";', ""] : []),
+          'import { useEffect, type CSSProperties } from "react";',
+          'import type {} from "@archwayai/reviews-widgets/react";',
+          "",
+          "const theme = {",
+          ...Object.entries(PRESET_TOKENS[state.preset]).map(
+            ([name, value]) => "  " + JSON.stringify(name) + ": " + JSON.stringify(value) + ",",
+          ),
+          "} as CSSProperties;",
+          "",
+          "export function ProductReviews({ productId = " +
+            JSON.stringify(p.id) +
+            " }: { productId?: string }) {",
+          "  useEffect(() => {",
+          "    // Custom elements exist only in the browser, so the server never imports them.",
+          '    void import("@archwayai/reviews-widgets/elements").then(',
+          "      ({ ArchwayElement, defineArchwayElements }) => {",
+          "        ArchwayElement.defaults = {",
+          "          publicKey: " + publicKey + ",",
+          "          apiOrigin: " + apiOrigin + ",",
+          "        };",
+          "        defineArchwayElements();",
+          "      },",
+          "    );",
+          "  }, []);",
+          "",
+          "  return (",
+          "    <section style={theme}>",
+          ...snippetTags(p).map(([tag, attrs]) => {
+            const a = { ...attrs };
+            if (tag === "archway-reviews") delete a["product-url"];
+            return "      <" + tag + jsx(a) + " />";
+          }),
+          "    </section>",
+          "  );",
+          "}",
+          ...(next
+            ? [
+                "",
+                "// app/products/[handle]/page.tsx is a server component that renders it:",
+                '//   import { ProductReviews } from "./product-reviews";',
+                "//   export default function Page() {",
+                "//     return <ProductReviews productId=" + JSON.stringify(p.id) + " />;",
+                "//   }",
+              ]
+            : []),
+        ].join("\n");
+      }
+
+      function renderSnippets() {
+        const p = product();
+        const live = state.mode === "live" && state.publicKey;
+        const key = live ? state.publicKey : "pk_your_public_key";
+        const api = state.mode === "live" ? state.api : "http://localhost:3000";
+        const tags = snippetTags(p);
+
+        const html = [
+          "<script>",
+          "  window.ArchwayReviewsConfig = {",
+          "    publicKey: " + JSON.stringify(key) + ",",
+          "    apiOrigin: " + JSON.stringify(api) + ",",
+          "  };",
+          "</" + "script>",
+          "<!-- Serve archway-reviews.js and archway-reviews-forms.js from the same folder. -->",
+          '<script src="/assets/archway-reviews.js" defer></' + "script>",
+          "",
+          "<style>",
+          "  :root {",
+          ...tokenLines("    "),
+          "  }",
+          "</style>",
+          "",
+          ...tags.map(([tag, attrs]) => "<" + tag + htmlAttrs(attrs) + "></" + tag + ">"),
+        ];
+        if (state.locale !== "en")
+          html.push(
+            "",
+            "<!-- Translated widget labels: put archway_reviews.widget from",
+            "     extensions/theme-app-extension/locales/ in",
+            '     <script type="application/json" data-archway-i18n>. -->',
+          );
+        $("code-html").textContent = html.join("\n");
+        $("code-react").textContent = componentSource({ p, key, api, next: false });
+        $("code-next").textContent = componentSource({ p, key, api, next: true });
+
+        const url = reviewsUrl(api, key, p.id);
+        $("code-curl").textContent = [
+          "# Reviews for " + p.id + ", the same request the widgets send",
+          'curl -s "' + url + '" | jq',
+          "",
+          "# Only the rating summary",
+          'curl -s "' + url + '?limit=1" | jq .summary',
+          "",
+          "# Is the API up?",
+          'curl -s "' + api.replace(/\/+$/, "") + '/readyz"',
+        ].join("\n");
+
+        const note = $("snippet-note");
+        note.replaceChildren(
+          "Reflects the current theme, locale and product. ",
+          live
+            ? "Uses your live API origin and public key."
+            : "Sample mode fills in a placeholder public key. Connect to your local API to use yours.",
+        );
+      }
+
+      /* ---------- Connection ---------- */
+      function setStatus(mode, label, detail) {
+        const status = $("status");
+        status.dataset.mode = mode;
+        const b = document.createElement("b");
+        b.textContent = label;
+        const code = document.createElement("code");
+        code.textContent = detail;
+        status.replaceChildren(b, " ", code);
+      }
+
+      function openConnect(open, focus = true) {
+        $("connect-fields").hidden = !open;
+        $("connect-toggle").setAttribute("aria-expanded", String(open));
+        if (open && focus) ($("pk").value ? $("product-id") : $("pk")).focus();
+      }
+
+      /** Asks the live API for the current product, so the status says whether it answers. */
+      async function checkLiveApi() {
+        const p = product();
+        const stackHint = [
+          "Start the local stack with ",
+          { code: "pnpm quickstart" },
+          " (or ",
+          { code: "docker compose up -d" },
+          "), then check ",
+          { code: state.api.replace(/\/+$/, "") + "/readyz" },
+          ".",
+        ];
+        let res;
+        try {
+          res = await fetch(reviewsUrl(state.api, state.publicKey, p.id) + "?limit=1", {
+            headers: { accept: "application/json" },
+            cache: "no-store",
+          });
+        } catch {
+          setStatus("error", "Live API unreachable", state.api);
+          openConnect(true, false);
+          notice("Could not reach " + state.api, [stackHint], {
+            label: "Use sample data instead",
+            run: () => reloadWith({ mode: "sample" }),
+          });
+          return;
+        }
+        if (!res.ok) {
+          setStatus("error", "Could not connect: HTTP " + res.status, state.api);
+          openConnect(true, false);
+          notice("The live API refused this request (HTTP " + res.status + ")", [
+            [
+              "Check the public key and product ID. ",
+              { code: "pnpm quickstart" },
+              " prints the demo store's public key, and the demo store sells ",
+              { code: "nw-mug" },
+              ", ",
+              { code: "nw-blanket" },
+              " and ",
+              { code: "nw-organizer" },
+              ".",
+            ],
+          ]);
+          return;
+        }
+        const isObject = (value) =>
+          value !== null && typeof value === "object" && !Array.isArray(value);
+        const isReview = (review) =>
+          isObject(review) &&
+          typeof review.id === "string" &&
+          review.id.trim().length > 0 &&
+          Number.isInteger(review.rating) &&
+          review.rating >= 1 &&
+          review.rating <= 5;
+        const isValidSummary = (summary, reviews) => {
+          if (!isObject(summary)) return false;
+          const { count, average } = summary;
+          if (!Number.isSafeInteger(count) || count < reviews.length) return false;
+          if (count === 0) return average == null || average === 0;
+          if (!Number.isFinite(average) || average < 1 || average > 5) return false;
+          const pageSum = reviews.reduce((sum, review) => sum + review.rating, 0);
+          const remaining = count - reviews.length;
+          const minSum = pageSum + remaining;
+          const maxSum = pageSum + remaining * 5;
+          // Ratings are whole stars, so the overall average is some whole total in
+          // [minSum, maxSum] over count: exact, or rounded to 2 decimals (as the API does) or 1.
+          // Rounding never decreases as the total grows, so if any total matches, one of the
+          // totals nearest average * count (clamped to the range) does.
+          const same = (a, b) => Math.abs(a - b) <= 1e-9;
+          const oneDecimal = same(Math.round(average * 10) / 10, average);
+          const gives = (total) => {
+            const mean = total / count;
+            return (
+              same(mean, average) ||
+              same(Math.round(mean * 100) / 100, average) ||
+              (oneDecimal && same(Math.round(mean * 10) / 10, average))
+            );
+          };
+          const nearest = Math.min(maxSum, Math.max(minSum, Math.round(average * count)));
+          return [nearest - 1, nearest, nearest + 1].some(
+            (total) => total >= minSum && total <= maxSum && gives(total),
+          );
+        };
+        let body;
+        try {
+          const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+          if (mime !== "application/json" && !mime.endsWith("+json"))
+            throw new Error("Expected JSON");
+          body = await res.json();
+          if (
+            !isObject(body) ||
+            !Array.isArray(body.reviews) ||
+            !body.reviews.every(isReview) ||
+            !isValidSummary(body.summary, body.reviews)
+          )
+            throw new Error("Expected reviews and summary");
+        } catch {
+          setStatus("error", "Could not connect: expected JSON reviews payload", state.api);
+          openConnect(true, false);
+          notice("Check that the API URL points to the Reviews API", [stackHint]);
+          return;
+        }
+        const { count } = body.summary;
+        setStatus(
+          "live",
+          "Connected to live API",
+          state.api + " · " + count + (count === 1 ? " review" : " reviews") + " for " + p.id,
+        );
+      }
+
+      /* ---------- Controls ---------- */
+      function setupControls() {
+        const locale = $("locale");
+        for (const [code, name] of LOCALES)
+          locale.append(
+            new Option(name + " (" + code + (RTL.has(code) ? ", RTL" : "") + ")", code),
+          );
+        locale.value = state.locale;
+        locale.addEventListener("change", () => {
+          state.locale = locale.value;
+          void render();
+        });
+
+        // Sample mode lists what the mock API serves. Live mode adds the Docker demo store first.
+        const select = $("product");
+        const groups =
+          state.mode === "live"
+            ? [
+                ["seed", "Docker demo store"],
+                ["custom", "Your catalog"],
+                ["sample", "Migration CSV samples"],
+              ]
+            : [["sample", "Sample data"]];
+        for (const [source, label] of groups) {
+          const items = PRODUCTS.filter((p) => p.source === source);
+          if (!items.length) continue;
+          const group = document.createElement("optgroup");
+          group.label = label;
+          for (const p of items) group.append(new Option(p.title + " (" + p.id + ")", p.id));
+          select.append(group);
+        }
+        select.value = state.product;
+        select.addEventListener("change", () => {
+          state.product = select.value;
+          void render();
+        });
+
+        for (const input of document.querySelectorAll('input[name="preset"]')) {
+          input.checked = input.value === state.preset;
+          input.addEventListener("change", () => {
+            state.preset = input.value;
+            void render();
+          });
+        }
+
+        for (const input of document.querySelectorAll('input[name="mode"]')) {
+          input.checked = input.value === state.mode;
+          input.addEventListener("change", () => {
+            if (input.value === "sample") return reloadWith({ mode: "sample" });
+            if (state.publicKey) return reloadWith({ mode: "live" });
+            // Live mode needs a public key first, so ask for one and stay on sample data.
+            document.querySelector('input[name="mode"][value="sample"]').checked = true;
+            openConnect(true);
+          });
+        }
+
+        $("api").value = state.api;
+        $("pk").value = state.publicKey;
+        $("product-id").value = state.mode === "live" ? state.product : "";
+        $("connect-toggle").textContent =
+          state.mode === "live" ? "Edit connection" : "Connect to local API";
+        $("connect-toggle").addEventListener("click", () =>
+          openConnect($("connect-fields").hidden),
+        );
+        $("connection").addEventListener("submit", (event) => {
+          event.preventDefault();
+          const api = $("api");
+          const pk = $("pk");
+          let origin = null;
+          try {
+            const url = new URL(api.value.trim());
+            if (url.protocol === "http:" || url.protocol === "https:") origin = url.origin;
+          } catch {}
+          api.setCustomValidity(origin ? "" : "Enter an http:// or https:// origin.");
+          pk.setCustomValidity(pk.value.trim() ? "" : "Paste the public key from your store.");
+          if (!$("connection").reportValidity()) return;
+          reloadWith({
+            mode: "live",
+            api: origin,
+            publicKey: pk.value.trim(),
+            product: $("product-id").value.trim() || SEED_DEFAULT,
+          });
+        });
+        for (const input of [$("api"), $("pk")])
+          input.addEventListener("input", () => input.setCustomValidity(""));
+        openConnect(state.mode === "live" && !state.publicKey, false);
+
+        if (state.mode === "live") setStatus("checking", "Connecting to live API", state.api);
+        else setStatus("sample", "Offline sample mode", "built-in mock API, no network");
+
+        const toggle = $("embed-toggle");
+        toggle.addEventListener("click", () => {
+          const open = toggle.getAttribute("aria-expanded") !== "true";
+          toggle.setAttribute("aria-expanded", String(open));
+          $("embed").hidden = !open;
+        });
+
+        const tabs = [...document.querySelectorAll('[role="tab"]')];
+        const selectTab = (tab) => {
+          for (const t of tabs) {
+            const on = t === tab;
+            t.setAttribute("aria-selected", String(on));
+            t.tabIndex = on ? 0 : -1;
+            $(t.getAttribute("aria-controls")).hidden = !on;
+          }
+          tab.focus();
+        };
+        for (const tab of tabs) {
+          tab.addEventListener("click", () => selectTab(tab));
+          tab.addEventListener("keydown", (event) => {
+            const index = tabs.indexOf(tab);
+            const next = {
+              ArrowRight: (index + 1) % tabs.length,
+              ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+              Home: 0,
+              End: tabs.length - 1,
+            }[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            selectTab(tabs[next]);
+          });
+        }
+
+        for (const button of document.querySelectorAll("[data-copy]"))
+          button.addEventListener("click", async () => {
+            const text = $(button.dataset.copy).textContent;
+            try {
+              await navigator.clipboard.writeText(text);
+              button.textContent = "Copied";
+              $("copy-status").textContent = "Snippet copied to the clipboard.";
+            } catch {
+              const range = document.createRange();
+              range.selectNodeContents($(button.dataset.copy));
+              getSelection().removeAllRanges();
+              getSelection().addRange(range);
+              button.textContent = "Selected";
+              $("copy-status").textContent = "Snippet selected. Press Ctrl+C or Cmd+C to copy.";
+            }
+            setTimeout(() => (button.textContent = "Copy"), 1600);
+          });
+      }
+
+      /* ---------- Bundle loading ---------- */
+      function loadScript(src) {
+        const script = document.createElement("script");
+        script.src = src;
+        script.addEventListener("error", () =>
+          notice("Could not load " + src, [["Check the playground server output for errors."]]),
+        );
+        document.body.append(script);
+      }
+
+      function start() {
+        setupControls();
+        void render();
+
+        if (location.protocol === "file:" && !server.static) {
+          notice("Open this page through the playground server", [
+            [
+              "The widgets need the local server for their scripts. Run ",
+              { code: "node examples/playground/serve.mjs" },
+              " and open http://127.0.0.1:4430/.",
+            ],
+          ]);
+          return;
+        }
+        if (state.mode === "sample") {
+          loadScript("sample-data.js");
+          return;
+        }
+        const useSample = {
+          label: "Use sample data instead",
+          run: () => reloadWith({ mode: "sample" }),
+        };
+        if (!server.widgetsBuilt) {
+          setStatus(
+            "error",
+            "Widget bundle not built",
+            server.buildCommand || "pnpm build:widgets",
+          );
+          notice(
+            "The widget bundle is not built yet",
+            [
+              [
+                "Live mode loads packages/reviews-widgets/dist/archway-reviews.js. Build it from the repository root:",
+              ],
+              [{ code: server.buildCommand || "pnpm build:widgets" }],
+              ["Then reload this page. Sample data works without a build."],
+            ],
+            useSample,
+          );
+          return;
+        }
+        if (!state.publicKey) {
+          setStatus("error", "Public key needed", state.api);
+          notice(
+            "Live mode needs a storefront public key",
+            [
+              [
+                "Paste it above, add ",
+                { code: "?pk=pk_..." },
+                " to the URL, or restart the server with ",
+                { code: "--public-key pk_..." },
+                ".",
+              ],
+            ],
+            useSample,
+          );
+          return;
+        }
+        // The page config the Shopify embed writes. Every element reads it (base.ts).
+        const config = document.createElement("script");
+        config.type = "application/json";
+        config.id = "archway-reviews-config";
+        config.textContent = JSON.stringify({ publicKey: state.publicKey, apiOrigin: state.api });
+        document.head.append(config);
+        loadScript(server.bundlePath || "widgets/archway-reviews.js");
+        void checkLiveApi();
+      }
+
+      start();
+    </script>
+  </body>
+</html>

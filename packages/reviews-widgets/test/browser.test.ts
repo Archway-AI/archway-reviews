@@ -155,7 +155,11 @@ describe("window.ArchwayReviews.configure", () => {
     expect(mock.calls).toHaveLength(0);
 
     const lists = () => mock.calls.filter((c) => c.path === "/v1/pk_late/products/p1/reviews");
+    // A key alone is not enough: there is no default origin, so nothing is sent yet.
     window.ArchwayReviews!.configure({ publicKey: "pk_late" });
+    await settle(60);
+    expect(mock.calls).toHaveLength(0);
+    window.ArchwayReviews!.configure({ apiOrigin: "https://api.test" });
     await until(() => hub.shadowRoot?.querySelectorAll(".ar-card").length === 2, "the hub cards");
     await settle(60);
     expect(lists()).toHaveLength(1);
@@ -170,7 +174,11 @@ describe("window.ArchwayReviews.configure", () => {
 describe("config sources", () => {
   it("reads window.ArchwayReviewsConfig between the page JSON and ArchwayElement.defaults", async () => {
     setup("pk_page");
-    ArchwayElement.defaults = { ...ArchwayElement.defaults, publicKey: "pk_default" };
+    ArchwayElement.defaults = {
+      ...ArchwayElement.defaults,
+      publicKey: "pk_default",
+      apiOrigin: "https://default.test",
+    };
     window.ArchwayReviewsConfig = { publicKey: "pk_window", apiOrigin: "https://window.test" };
 
     mountEl("archway-reviews-carousel", { "product-id": "p1" });
@@ -194,7 +202,19 @@ describe("config sources", () => {
     script.remove();
     mountEl("archway-reviews-carousel", { "product-id": "p1" });
     await settle();
-    expect(urls.at(-1)).toMatch(/\/v1\/pk_default\//);
+    expect(urls.at(-1)).toMatch(/^https:\/\/default\.test\/v1\/pk_default\//);
+  });
+
+  it("sends nothing anywhere without an API origin, and keeps the server-rendered HTML", async () => {
+    setup("pk_page");
+    ArchwayElement.defaults = { ...ArchwayElement.defaults, publicKey: "pk_default" };
+    window.ArchwayReviewsConfig = { publicKey: "pk_window" };
+    const hub = mountEl("archway-reviews", { "product-id": "p1", "public-key": "pk_attr" });
+    mountEl("archway-reviews-carousel", { "product-id": "p1" });
+    mountEl("archway-star-badge", { "product-id": "p1" });
+    await settle(60);
+    expect(urls).toEqual([]);
+    expect(hub.shadowRoot?.querySelector("slot")).not.toBeNull();
   });
 
   it("parses the page JSON in one place and ignores bad JSON", () => {

@@ -14,14 +14,22 @@ import {
   type RetailSyndicationTargetConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../domain/config-v1.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
+} from "../domain/email-template.ts";
 import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
+import type { IncentiveProgram } from "../domain/incentives.ts";
+import { canonicalIncentiveDisclosureFallback } from "../domain/incentive-disclosure.ts";
+import { presentationDisclosureFacts } from "../domain/incentive-program.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
   DEFAULT_REQUEST_POLICY,
   DEFAULT_REVIEWS_PROFILE,
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
+import { DEFAULT_SMS_SETTINGS, assembledSmsCopyIsRatingGated } from "../domain/sms-settings.ts";
 import * as configStore from "../store/config-v1.ts";
 import type { Db } from "../store/db.ts";
 import * as integrationStore from "../store/ecosystem-integrations.ts";
@@ -95,6 +103,10 @@ export async function readCurrentConfigInTx(
 ): Promise<{
   readonly doc: ReviewsConfigDocumentV1;
   readonly hasProfileRevision: boolean;
+  readonly requestPolicyRepaired: boolean;
+  readonly incentiveProgramRepaired: boolean;
+  /** The incentive program row as stored, before any cap or disclosure repair. */
+  readonly storedIncentiveProgram: IncentiveProgram | null;
   readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
   readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
   readonly storedIntegrationConnectors: readonly integrationStore.StoredIntegrationConnector[];
@@ -110,10 +122,81 @@ export async function readCurrentConfigInTx(
       requestPolicy: (await activeRequestPolicy(db, tenantId))?.config ?? DEFAULT_REQUEST_POLICY,
     };
 
-  const incentiveRow = await incentiveStore.getProgram(db, tenantId);
-  const incentiveConfig = incentiveRow
+  const incentiveFound = await incentiveStore.getProgramWithRepairStatus(db, tenantId);
+  const incentiveRow = incentiveFound?.program ?? null;
+  let incentiveProgramRepaired = Boolean(incentiveFound?.disclosureRepaired);
+  let requestPolicyRepaired = Boolean(
+    !options.profileOverride && profileRev?.requestPolicyRepaired,
+  );
+  let incentiveConfig = incentiveRow
     ? incentiveProgramFromDomain(incentiveRow)
     : DEFAULT_INCENTIVE_PROGRAM_V1;
+
+  // Normalize historical cross-resource combinations (e.g. individually valid SMS/email +
+  // incentive disclosure that concatenate into prohibited solicitation copy) so exported configs
+  // always pass combined validation and self-diff cleanly. Track both repair flags so live Config
+  // v1 apply persists coupled repairs atomically instead of letting historical fragments resurface.
+  let exportedRequestPolicy = profile.requestPolicy;
+  if (incentiveConfig.enabled) {
+    // The stored text counts too: a legacy disclosure replaced on read must not leave behind the
+    // merchant fragment it combined with.
+    const disclosures = [
+      ...new Set([incentiveConfig.disclosure_text, incentiveFound?.stored.disclosureText ?? ""]),
+    ].filter(Boolean);
+    const emailTpl = exportedRequestPolicy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
+    const smsSettings = exportedRequestPolicy.sms;
+    const emailCollides = disclosures.some((disclosure) =>
+      assembledEmailCopyIsRatingGated(
+        emailTpl,
+        exportedRequestPolicy.senderName,
+        null,
+        disclosure,
+        exportedRequestPolicy.postalAddress,
+      ),
+    );
+    const smsCollides = Boolean(
+      smsSettings &&
+      disclosures.some((disclosure) =>
+        assembledSmsCopyIsRatingGated(
+          smsSettings.messageTemplate,
+          exportedRequestPolicy.senderName,
+          disclosure,
+        ),
+      ),
+    );
+    if (emailCollides) {
+      exportedRequestPolicy = {
+        ...exportedRequestPolicy,
+        emailTemplate: DEFAULT_EMAIL_TEMPLATE,
+      };
+      requestPolicyRepaired = true;
+    }
+    if (smsCollides && smsSettings) {
+      exportedRequestPolicy = {
+        ...exportedRequestPolicy,
+        sms: { ...smsSettings, messageTemplate: DEFAULT_SMS_SETTINGS.messageTemplate },
+      };
+      requestPolicyRepaired = true;
+    }
+    if (emailCollides || smsCollides) {
+      const safeDisclosure = canonicalIncentiveDisclosureFallback(
+        presentationDisclosureFacts({
+          rewardType: incentiveConfig.reward_type,
+          rewardValue: incentiveConfig.reward_value,
+          currencyCode: incentiveConfig.currency_code,
+          minOrderCents: incentiveConfig.min_order_cents,
+          requireMedia: incentiveConfig.require_media,
+          ...(incentiveConfig.amount_unit_scale
+            ? { amountUnitScale: incentiveConfig.amount_unit_scale }
+            : {}),
+        }),
+      );
+      incentiveProgramRepaired = true;
+      if (safeDisclosure !== incentiveConfig.disclosure_text) {
+        incentiveConfig = { ...incentiveConfig, disclosure_text: safeDisclosure };
+      }
+    }
+  }
 
   const storedGroups = await configStore.listProductGroupsWithMembers(db, tenantId);
   const productGroups: ProductReviewGroupConfigV1[] = storedGroups.map((g) => ({
@@ -154,7 +237,7 @@ export async function readCurrentConfigInTx(
   const doc = buildReviewsConfigDocument({
     host: hostConfigFromProfile(profile.host, hostSecretRefs),
     publish_policy: profile.publishPolicy,
-    request_policy: requestPolicyFromProfile(profile.requestPolicy),
+    request_policy: requestPolicyFromProfile(exportedRequestPolicy),
     widgets: widgetsFromProfile(profile.widgets),
     checkout_cro: profile.checkoutCro,
     incentive_program: incentiveConfig,
@@ -167,6 +250,9 @@ export async function readCurrentConfigInTx(
   return {
     doc,
     hasProfileRevision: Boolean(profileRev),
+    requestPolicyRepaired,
+    incentiveProgramRepaired,
+    storedIncentiveProgram: incentiveFound?.stored ?? null,
     storedWebhooks,
     storedSyndicationTargets: storedTargets,
     storedIntegrationConnectors,

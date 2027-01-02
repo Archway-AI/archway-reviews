@@ -2,7 +2,7 @@ import { ReviewsHeader } from "./reviews/ReviewsHeader.tsx";
 import { Button } from "@archwayai/ui";
 import { useState } from "react";
 import type { DecidedFilters } from "./reviews/DecidedTab.tsx";
-import { useStudio } from "../runtime.tsx";
+import { useSetupCounts, useStudio } from "../runtime.tsx";
 import { Page, PageHeader } from "../ui.tsx";
 import { DecidedTab } from "./reviews/DecidedTab.tsx";
 import { QaTab } from "./reviews/QaTab.tsx";
@@ -33,6 +33,32 @@ export {
 export { EvidenceDialog, EvidenceForm } from "./reviews/EvidenceDialog.tsx";
 export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
+/** Overlap conflicts are resolved in Import; Reviews only points there. */
+function OverlapConflictsBanner() {
+  const { navigate } = useStudio();
+  const open = useSetupCounts()?.openRemoderationItems ?? 0;
+  if (open === 0) return null;
+  return (
+    <div
+      role="status"
+      data-overlap-banner=""
+      className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2 text-[0.8125rem] leading-[1.125rem]"
+    >
+      <span className="text-ds-foreground">
+        {open.toLocaleString("en-US")} imported {open === 1 ? "review differs" : "reviews differ"}{" "}
+        from the latest vendor export. Archway keeps its version until you decide.
+      </span>
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={() => navigate("catalog", { tab: "importers" })}
+      >
+        Resolve overlap conflicts
+      </Button>
+    </div>
+  );
+}
+
 export function ReviewsView() {
   const { location, setTab, session } = useStudio();
   const [state, setState] = useState<DecidedFilters["state"]>(
@@ -49,6 +75,7 @@ export function ReviewsView() {
         </Button>
       ) : null}
       <div data-review-list="" className="min-w-0 space-y-4">
+        {qa ? null : <OverlapConflictsBanner />}
         {qa ? (
           <QaTab />
         ) : location.tab === "queue" ? (

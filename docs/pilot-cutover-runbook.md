@@ -1,14 +1,14 @@
 # Pilot cutover runbook
 
 Move one pilot merchant onto Archway Reviews. Start the profile from
-`examples/merchant-pilot.reviews-profile.json`. Never paste real customer data, credentials or
+`examples/northwind-goods.reviews-profile.json`. Never paste real customer data, credentials or
 tokens into tickets, chat or this file. Stop at the first failed Verify.
 
 ## 1. Database
 
-1. Create a Neon Postgres 18 project with one `reviews` database per environment. Use the owner
-   role for migrations only. The owner needs `BYPASSRLS`, or the feed token and Commerce lookups
-   return nothing.
+1. Create a PostgreSQL 16 or later server (CI applies the migrations on 16, 17 and 18) with one `reviews` database per
+   environment. Use the owner role for migrations only. The owner needs `BYPASSRLS`, or the feed
+   token and Commerce lookups return nothing.
 2. As the owner, create the app role before the first migration. A migration grants its lookup
    function only to a role that exists.
 
@@ -438,25 +438,37 @@ serves traffic. It grants the sequence to `reviews_app` when the role exists, an
 `REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks `usage` on the sequence. A
 previous-release process can still save a summary, but it does not order its saves.
 
-### Rehearse the current candidate through 0059
+### Rehearse the current candidate through 0080
 
-Use an isolated PostgreSQL 18 database with the intended starting ledger. The current checkout
-includes 0047 through 0059 beyond the historical procedure below. Do not mix the migration
-runner from one revision with the grants or processes from another.
+Use an isolated database on the PostgreSQL major version you run, with the intended starting
+ledger. The current checkout holds 81 numbered migrations, `0001` through `0080`, counting both
+`0020` files. It includes `0047` through `0080` beyond the historical procedure below. Two pairs
+are staged: `0077` with `0080`, and `0078` with `0079`. The first file of each pair adds its check
+`NOT VALID`. The second file runs `VALIDATE CONSTRAINT` in its own transaction, so writes continue
+during the scan. Do not mix the migration runner from one revision with the grants or processes
+from another.
+
+`main` ends at `0070`. A production or staging database upgraded from `main` applies `0071`
+through `0080` forward with no checksum mismatch. A disposable release-candidate sandbox that ran
+an earlier draft commit of PR #130 can hold a migration file whose contents changed before merge.
+The runner stops on that file with `MigrationChecksumError`. Rebuild such a sandbox from a clean
+database, or restore its `0070` backup and run the current checkout forward. Do not edit
+`schema_migrations` or its `sha256` values to let the runner pass. The ledger must record the
+files that actually ran.
 
 1. Verify a restorable backup and compare the migration ledger with the checkout. Pause imports,
    checkout experiment writers, erasure workers, question and moderation writes, publication, offers and delivery. Reconcile
-   [outstanding coupons and jobs](reviews-acceptance.md#reconcile-pending-coupons). Keep previous
+   [outstanding coupons and jobs](notes/reviews-acceptance.md#reconcile-pending-coupons). Keep previous
    provider ownership intact. Use captured or disabled senders.
-2. Follow the [answer inventory and rollback rules](collection-and-queue-upgrade.md#rollout-and-rollback)
-   and the [private reply upgrade procedure](yotpo-overlap.md#upgrade-and-recovery). Preserve
+2. Follow the [answer inventory and rollback rules](notes/collection-and-queue-upgrade.md#rollout-and-rollback)
+   and the [private reply upgrade procedure](notes/yotpo-overlap.md#upgrade-and-recovery). Preserve
    evidence for previously rejected exports and unknown historical permissions.
-3. Use the authorized migration owner to run the existing runner in order through 0059.
+3. Use the authorized migration owner to run the existing runner in order through 0080.
    Apply the matching [application grants](../scripts/grant-app-role.sql) only after the final
    migration. Check the restricted runtime role, including the reply and collection commands
-   and private reply permissions. Follow the [checkout upgrade](checkout-measurement.md). Verify readiness and both public read paths before resuming.
+   and private reply permissions. Follow the [checkout upgrade](notes/checkout-measurement.md). Verify readiness and both public read paths before resuming.
 4. Upgrade workers, API, hosted pages and Studio together. On failure keep affected paths paused.
-   Keep [separate approval for later media](later-media.md) active on all moderation writers.
+   Keep [separate approval for later media](notes/later-media.md) active on all moderation writers.
    Earlier readers may disclose protected answers and earlier writers may ignore reply restrictions.
    Keep the ledger and use a compatible forward correction. Reversing [writer ownership](#rollback)
    is a separate operation. A clean local replay alone cannot qualify a populated production upgrade.
@@ -492,7 +504,8 @@ through 0046 was assessed by reading code. A populated upgrade still needs rehea
 
 ## 2. Secrets and service
 
-1. Create staging and production secret-manager configs (`stg` and `prd`) from `.env.example`. `DATABASE_URL` is the `reviews_app`
+1. Create one secret set per environment (`stg` and `prd`) in your secrets manager from
+   `.env.example`. `DATABASE_URL` is the `reviews_app`
    role. `MIGRATION_DATABASE_URL` is the owner role. Set `MAIL_PROVIDER` and its credentials now,
    before the first start. Setting it sends nothing: a tenant sends mail only after its
    `requestPolicy.senderAdapter` leaves `capture` (section 5).
@@ -502,8 +515,9 @@ through 0046 was assessed by reading code. A populated upgrade still needs rehea
 3. Rotate a keyring key in two steps: deploy the new key in `KEYRING_JSON` to every instance before
    you change `KEYRING_PRIMARY_KEY_ID`, and keep a retired key in `KEYRING_JSON` while any command,
    cookie or row may still match it.
-4. Inject secrets at launch from your secret manager or runtime environment. Never export secrets into a shell
-   profile.
+4. Inject the secrets at launch from your secrets manager (for example a systemd
+   `EnvironmentFile=` readable only by the service user, or your platform's secret store). Never
+   export secrets into a shell profile.
 5. Run `pnpm start`. To serve from more than one core on a host, set `HTTP_WORKERS` (2 to 32).
    One primary process then checks the configuration and the database role once and forks that
    many HTTP workers on `PORT`. Only the first worker runs maintenance. Each worker holds its own
@@ -553,7 +567,14 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 ## 4. Host integrations
 
-- **Install.** Register `/v1/auth/shopify/callback` or `/v1/auth/commerce/callback` on
+- **Install on Shopify.** Use Shopify managed installation. `shopify.app.toml` sets
+  `use_legacy_install_flow = false`, so Shopify grants the scopes at install time. Set
+  `SHOPIFY_ADMIN_SESSION_AUTH_ENABLED=true` on the API. On the first embedded Studio request the
+  API provisions the shop and runs token exchange. `POST /v1/admin/setup/reconnect` runs token
+  exchange again.
+- **Install with OAuth.** Archway Commerce installs through OAuth, because managed installation
+  is Shopify only. On Shopify, use OAuth only to recover a store that has no working offline token
+  after reconnect. Register `/v1/auth/shopify/callback` or `/v1/auth/commerce/callback` on
   `APP_BASE_URL` at the host. Open `/v1/auth/<host>/install?shop=<domain>` in the merchant's
   browser. The callback returns `200`. The OAuth state travels in a signed cookie that lasts 10
   minutes, so any instance that holds the keyring can serve the callback. Anonymous install
@@ -585,7 +606,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
    `widgets.metafieldSyncEnabled = false` by exporting it again. Keep external providers
    disconnected during rehearsal. The rating switch does not pause other worker operations.
 2. Export reviews from the previous vendor. Record independent source totals by product, visibility and star rating before relying on the file. For Yotpo, collect Q&A separately and plan a final overlapping export at least 24 hours after the last source submission. For Judge.me, split exports at the 100,000-review file limit. For Okendo, compare attributes, incentives, variants and video separately.
-   [Compare both Yotpo exports](yotpo-overlap.md) and investigate changed records and explicit removal labels. An omitted review alone cannot establish deletion.
+   [Compare both Yotpo exports](notes/yotpo-overlap.md) and investigate changed records and explicit removal labels. An omitted review alone cannot establish deletion.
 3. In Catalog & feeds → Import, check the preview against those totals. Resolve missing publication flags, private reply visibility, unreadable records, dates and omitted disclosures before sending data. The preview is advisory. It cannot validate product matches, tombstones, remote media or prior imports. Log aggregate discrepancies only.
    Select **Check against store** and save the row report. Compare all parts against the independent source total. A repeated item across parts can merge at import. Resolve ambiguous product IDs and validate variant mappings first. [Eligible rating-only rows](reviews-integration.md#import-safeguards) contribute published stars without invented review text. Check text feeds separately. Stop if any discrepancy is unexplained.
 4. Import at `/v1/admin/imports`.
@@ -633,7 +654,7 @@ Rollback deletes nothing. Do not drop the database or delete imported reviews.
    shows the previous values.
 6. Point Google Merchant Center and the syndication partners back at the previous vendor.
 7. Keep the service stopped. Re-enabling sync allows the worker to drain open rating jobs
-   and overwrite the restored metafields. Leave the database and secret configs in place for diagnosis. Record what
+   and overwrite the restored metafields. Leave the database and the secret sets in place for diagnosis. Record what
    ran, what was verified, the blocker and the remaining owner actions in the cutover ticket.
 
 ### Email withdrawals before a first order

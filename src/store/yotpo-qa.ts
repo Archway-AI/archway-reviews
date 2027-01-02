@@ -103,9 +103,10 @@ export async function stageThreads(
           from source returning id,yotpo_id
       ), replies as (
         insert into product_answer(tenant_id,question_id,yotpo_id,author_kind,author_display_name,body,state,created_at)
-        select $1,q.id,a.id,'merchant',a.name,a.body,'hidden',a."createdAt"
+        select $1,q.id,a.id,a."authorKind",a.name,a.body,'hidden',a."createdAt"
           from source s join added q on q.yotpo_id=s.id
-          cross join lateral jsonb_to_recordset(s.answers) as a(id text,name text,body text,"createdAt" timestamptz)
+          cross join lateral jsonb_to_recordset(s.answers)
+            as a(id text,"authorKind" text,name text,body text,"createdAt" timestamptz)
         returning id
       )
       select (select count(*)::int from added) questions,(select count(*)::int from replies) answers`,

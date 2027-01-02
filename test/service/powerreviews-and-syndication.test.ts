@@ -19,8 +19,8 @@ function importerFor(w: World) {
       if (productId === "PAGE-2") return "prod-lamp";
       return null;
     },
-    verifyOrderMatch: async ({ email, productId }) =>
-      email === "dana@example.com" && productId === "prod-mug",
+    verifyOrderMatch: async ({ email, claims }) =>
+      claims.map(({ productId }) => email === "dana@example.com" && productId === "prod-mug"),
   });
 }
 
@@ -139,10 +139,18 @@ describe("R6 service: PowerReviews/Yotpo importers, streaming seam, and syndicat
       code: "command_conflict",
     });
 
-    // A file that held no readable reviews can be run again.
+    // A file that held no readable reviews still accounts for its source rows and can be run again.
     const unreadable = "Stars,Words\n5,Great";
-    expect((await importer.importYotpoCsv(tenantId, unreadable)).counts.total).toBe(0);
-    expect((await importer.importYotpoCsv(tenantId, unreadable)).counts.total).toBe(0);
+    expect((await importer.importYotpoCsv(tenantId, unreadable)).counts).toMatchObject({
+      total: 1,
+      created: 0,
+      unmapped: 1,
+    });
+    expect((await importer.importYotpoCsv(tenantId, unreadable)).counts).toMatchObject({
+      total: 1,
+      created: 0,
+      unmapped: 1,
+    });
 
     // Erase Hal's Yotpo review; the tombstone blocks a re-import via the other vendor's export.
     const hal = await w.pool.query<{ id: string }>(

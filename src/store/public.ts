@@ -37,10 +37,15 @@ export interface PublicRowWithExtras extends PublicRow {
     readonly playbackUrl?: string;
     readonly posterUrl?: string;
     readonly durationMs?: number;
+    /** The provider's progressive MP4, once it exists, of a video whose asset is `ready`. */
+    readonly mp4Url?: string;
   }[];
   readonly helpfulYesCount: number;
   readonly helpfulNoCount: number;
   readonly attributes: readonly PublicReviewAttribute[];
+  /** The product's cached host title and storefront URL, on feed rows only. */
+  readonly productTitle?: string | null;
+  readonly productUrl?: string | null;
 }
 
 /** The columns of a published review `r` that do not need its revision. */
@@ -57,6 +62,11 @@ const ROW_COLUMNS = `${REVIEW_COLUMNS}, v.rating, v.title, v.body`;
 
 const EXTRAS_COLUMNS = `rpl.replies, med.media, coalesce(hs.yes_count, 0) as "helpfulYesCount",
   coalesce(hs.no_count, 0) as "helpfulNoCount", attr.attributes`;
+
+/** The product name columns a feed adds; `JOIN_PRODUCT_NAME` joins `pn` onto a page row `r`. */
+const PRODUCT_NAME_COLUMNS = `pn.name as "productTitle", pn.product_url as "productUrl"`;
+const JOIN_PRODUCT_NAME = `left join product_name pn
+  on pn.tenant_id = r.tenant_id and pn.product_id = r."productId"`;
 
 /** Joins `EXTRAS_COLUMNS` onto `r`, a row with the review's `id` and `tenant_id`. */
 const LATERAL_EXTRAS = `
@@ -76,7 +86,8 @@ const LATERAL_EXTRAS = `
       jsonb_agg(
         jsonb_build_object('id', m.id, 'kind', m.kind, 'width', m.width, 'height', m.height)
         || case when va.media_id is null then '{}'::jsonb else jsonb_strip_nulls(jsonb_build_object(
-          'playbackUrl', va.playback_url, 'posterUrl', va.poster_url, 'durationMs', va.duration_ms
+          'playbackUrl', va.playback_url, 'posterUrl', va.poster_url, 'durationMs', va.duration_ms,
+          'mp4Url', m.mp4_url
         )) end
         order by m.id
       ),
@@ -234,7 +245,8 @@ export interface QueriedRow extends PublicRowWithExtras {
 /**
  * One page of the subject's published reviews that the filters keep, in the query's sort, after
  * its cursor. The page is chosen first, then only its rows get their revision's text, replies,
- * media and attributes. Only a search reads the revision to choose the page.
+ * media and attributes, and on a feed their product's name. Only a search reads the revision to
+ * choose the page.
  */
 export async function queryPublishedReviews(
   db: Pick<Db, "query">,
@@ -264,6 +276,8 @@ export async function queryPublishedReviews(
       );
     }
   }
+  // A feed mixes products, so each review names its own. A product page is one product.
+  const feed = subject.kind === "feed";
   const order = (keyRef: string, prefix: string) =>
     `${key ? `${keyRef} ${key.direction}, ` : ""}${prefix}submitted_at desc, ${prefix}id desc`;
   const limit = params.add(query.limit);
@@ -279,10 +293,11 @@ export async function queryPublishedReviews(
      )
      select r.id, r."subjectKind", r."productId", v.rating, v.title, v.body, r."authorName",
        r.verified, r.affiliation, r.incentive, r.language, r.revision, r."submittedAt", r."sortKey",
-       ${EXTRAS_COLUMNS}
+       ${EXTRAS_COLUMNS}${feed ? `, ${PRODUCT_NAME_COLUMNS}` : ""}
      from page r
      ${JOIN_REVISION}
      ${LATERAL_EXTRAS}
+     ${feed ? JOIN_PRODUCT_NAME : ""}
      order by ${order('r."sortKey"', "r.")}`,
     params.values,
   );

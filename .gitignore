@@ -9,3 +9,6 @@ coverage
 !.env.example
 .shopify
 extensions/*/manifest.json
+.env
+.env.*
+!.env.example

@@ -66,30 +66,82 @@ export function classifyImportStatus(
   return { kind: "unknown" };
 }
 
+/**
+ * Where a ready row lands: published, waiting in timed moderation with an automatic deadline, or
+ * held offline until a person publishes it. Preview, import report and re-moderation share it.
+ */
+export type ImportOutcome = "published" | "pending" | "held";
+
+export function importOutcome(sourceStatus: CsvImportSourceStatus | string): ImportOutcome {
+  if (sourceStatus === "published") return "published";
+  return sourceStatus === "pending" ? "pending" : "held";
+}
+
 export function isExplicitPendingImportStatus(raw: string | null | undefined): boolean {
   return classifyImportStatus(raw).kind === "pending";
 }
 
 /**
- * Legacy CSV formats retain their original default when a file has no status column (`undefined`).
- * Guarded migration formats (`csv-vendors.ts#guarded`) additionally require an explicit status and
- * convert missing or unknown values into an indefinite `"hidden"` hold.
+ * The status of a row in any of the CSV formats. Only an explicit approval label publishes. A
+ * missing status column, a blank cell and a label no vendor documents all hold the review as
+ * `hidden`, offline until a person publishes it, so the deadline sweep never publishes it.
+ * Explicit pending labels wait in the timed queue.
  */
 export function normalizeCsvImportStatus(raw: string | undefined): CsvImportSourceStatus {
-  if (raw === undefined) return "published";
   const classified = classifyImportStatus(raw, { allowFeaturedAsPublished: true });
   switch (classified.kind) {
     case "published":
       return "published";
+    case "pending":
+      return "pending";
     case "held_back":
       return classified.heldBackAs;
     case "deleted":
-      return "hidden";
-    case "pending":
     case "missing":
     case "unknown":
-      return "pending";
+      return "hidden";
   }
+}
+
+/** The label confirms nothing: no status column, a blank cell, or a label no vendor documents. */
+export function isUnconfirmedCsvImportStatus(raw: string | undefined): boolean {
+  const { kind } = classifyImportStatus(raw, { allowFeaturedAsPublished: true });
+  return kind === "missing" || kind === "unknown";
+}
+
+/** Yes/no columns that keep a review offline whatever its status column says. */
+const RESTRICTIVE_FLAG_COLUMNS: Readonly<Record<string, HeldBackAs>> = {
+  deleted: "hidden",
+  is_deleted: "hidden",
+  isdeleted: "hidden",
+  removed: "hidden",
+  is_removed: "hidden",
+  spam: "hidden",
+  is_spam: "hidden",
+  hidden: "hidden",
+  is_hidden: "hidden",
+  ishidden: "hidden",
+  archived: "archived",
+  is_archived: "archived",
+  isarchived: "archived",
+  rejected: "rejected",
+  is_rejected: "rejected",
+};
+
+const NOT_SET = /^(?:false|f|no|n|0|none)$/i;
+
+/**
+ * The hold a restrictive yes/no column asks for. It outranks a published or curated status. A
+ * value that is neither clearly yes nor clearly no holds the review too.
+ */
+export function restrictiveFlagHold(
+  record: Readonly<Record<string, string | undefined>>,
+): HeldBackAs | null {
+  for (const [column, mark] of Object.entries(RESTRICTIVE_FLAG_COLUMNS)) {
+    const value = record[column]?.trim();
+    if (value && !NOT_SET.test(value)) return mark;
+  }
+  return null;
 }
 
 /** Only the vendor's explicit status label, before importer holds and legacy defaults. */

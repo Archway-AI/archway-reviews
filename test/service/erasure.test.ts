@@ -21,7 +21,7 @@ describe("erasure", () => {
   };
 
   it("takes the review off the public at once and removes its rating from the average", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const keep = await published(t.id, { content: { body: "keeper", rating: 5 } });
     const gone = await published(t.id, { content: { body: "goner", rating: 1 } });
     expect((await reads.productPage(t.id, "p-erase", {})).summary).toMatchObject({
@@ -47,7 +47,7 @@ describe("erasure", () => {
   });
 
   it("queues the host rewrite for a review that was published once, whatever state it is erased from", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const eraseJobKinds = async () =>
       (await w.core.outbox(t.id, { open: true }))
         .filter((job) => job.cause === "erase")
@@ -86,7 +86,7 @@ describe("erasure", () => {
   });
 
   it("is terminal: nothing moves an erased review", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const id = await published(t.id);
     await w.core.eraseReview(t.id, id);
     await expect(w.core.eraseReview(t.id, id)).rejects.toMatchObject({
@@ -98,7 +98,7 @@ describe("erasure", () => {
   });
 
   it("queues the removal jobs, and finalizes only after they are done", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const id = await published(t.id);
     await w.core.markOutboxDone(
       t.id,
@@ -119,13 +119,13 @@ describe("erasure", () => {
   });
 
   it("refuses to finalize a review that was not erased", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const id = await published(t.id);
     await expect(w.core.finalizeErasure(t.id, id)).rejects.toMatchObject({ code: "not_erased" });
   });
 
   it("leaves a tombstone: id, product id and dates only", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const id = await published(t.id, {
       content: { body: "Call Jo on +1 415 555 0100", rating: 2 },
       author: { customerId: "cust-5", displayName: "Jo", email: "jo@example.com" },
@@ -198,7 +198,7 @@ describe("erasure", () => {
   });
 
   it("scrubs the quoted evidence of a decision on an erased review, though the log is append-only", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(
       t.id,
       reviewInput({ content: { body: "Private detail here", rating: 2 } }),
@@ -227,8 +227,8 @@ describe("erasure", () => {
   });
 
   it("erases every review of a customer, or of an email address in any case, and only in that tenant", async () => {
-    const a = await w.tenant();
-    const b = await w.tenant();
+    const a = await w.liveTenant();
+    const b = await w.liveTenant();
     const mine1 = await published(a.id, {
       author: { customerId: "cust-x", email: "Kim@Example.com" },
     });

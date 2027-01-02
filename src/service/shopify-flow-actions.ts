@@ -2,14 +2,21 @@
 // incentive follows the merchant's FTC-neutral program, and the request goes through the normal
 // request policy, which enforces consent, suppression, dedup, test orders and plan limits at
 // send time.
+import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import { emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import type { FlowActionHandle } from "../store/ecosystem-integrations.ts";
-import { readRequestOrder } from "../store/requests.ts";
+import {
+  findRequestByOrderStep,
+  readRequestOrder,
+  type ReviewRequestOrderRow,
+} from "../store/requests.ts";
 import type { IncentiveService } from "./incentives.ts";
 import type { QaAndAiService, SummarizeProvider } from "./qa-and-ai.ts";
 import type { RequestService } from "./requests.ts";
@@ -27,6 +34,9 @@ export type FlowActionOutcome =
 export interface ShopifyFlowActionDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
+  /** With `senderHmacSecret`, finds the buyer's suppressions the way the request send does. */
+  readonly keyring: Keyring;
+  readonly senderHmacSecret: string;
   readonly requests: Pick<RequestService, "handleOrderFulfilled">;
   readonly incentives: Pick<IncentiveService, "issueForReview">;
   readonly qaAndAi: Pick<QaAndAiService, "generateProductSummary">;
@@ -65,18 +75,73 @@ export function createShopifyFlowActionService(
   const { pool, requests, incentives, qaAndAi, summarizeProvider } = deps;
   const log = deps.log ?? (() => {});
 
+  /** `opted_out` or `suppressed` when the buyer's address or customer is on a suppression list. */
+  async function suppression(
+    db: Db,
+    tenantId: string,
+    order: ReviewRequestOrderRow,
+  ): Promise<"opted_out" | "suppressed" | null> {
+    if (order.revokedAt !== null) return "suppressed";
+    let email: string | null = null;
+    try {
+      if (order.recipientEmailEnc && order.recipientEmailEncKeyId)
+        email = decryptTenantText(
+          deps.keyring,
+          tenantId,
+          "order_pii",
+          order.recipientEmailEncKeyId,
+          order.recipientEmailEnc,
+        );
+    } catch {}
+    const hashes = [
+      ...(order.emailHmac ? [order.emailHmac] : []),
+      ...(email ? emailHmacsForAllKeys(deps.keyring, tenantId, email).map((e) => e.hmac) : []),
+    ];
+    const senderHashes = email
+      ? [...hashes, deriveWorkspaceEmailHmac(deps.senderHmacSecret, tenantId, email)]
+      : hashes;
+    const { rows } = await db.query<{ optedOut: boolean }>(
+      `select reason in ('unsubscribe', 'host_consent') as "optedOut" from suppression
+       where tenant_id = $1 and (email_hmac = any($2::text[]) or customer_id = $3)
+       union all
+       select reason = 'unsubscribe' from mail_suppression_v2
+       where tenant_id = $1 and email_hmac = any($4::text[])`,
+      [tenantId, hashes, order.customerId, senderHashes],
+    );
+    if (rows.length === 0) return null;
+    return rows.some((row) => row.optedOut) ? "opted_out" : "suppressed";
+  }
+
   async function sendReviewRequest(
     tenantId: string,
     properties: Record<string, unknown>,
   ): Promise<FlowActionOutcome> {
     const orderId = numericId(properties.order_id, "Order");
     if (!orderId) return rejected("invalid_order_id");
-    const order = await withTenantTransaction(pool, tenantId, (db) =>
-      readRequestOrder(db, tenantId, orderId),
-    );
-    if (!order) return rejected("order_not_found");
+    const checked = await withTenantTransaction(pool, tenantId, async (db) => {
+      const order = await readRequestOrder(db, tenantId, orderId);
+      if (!order) return null;
+      const before = await findRequestByOrderStep(db, tenantId, orderId, "first");
+      return { order, before, refused: await suppression(db, tenantId, order) };
+    });
+    if (!checked) return rejected("order_not_found");
+    const notScheduled = (reason: string): FlowActionOutcome => ({
+      status: "completed",
+      result: { orderId, scheduled: false, reason },
+    });
+    if (checked.refused) return notScheduled(checked.refused);
     await requests.handleOrderFulfilled(tenantId, orderId);
-    return { status: "completed", result: { orderId, scheduled: true } };
+    // The request service may keep or exit the request; Flow hears what it actually did.
+    const after = await withTenantTransaction(pool, tenantId, (db) =>
+      findRequestByOrderStep(db, tenantId, orderId, "first"),
+    );
+    const { order, before } = checked;
+    if (before && before.state !== "waiting_for_trigger")
+      return notScheduled(before.exitReason ?? "duplicate");
+    if (after?.state === "scheduled")
+      return { status: "completed", result: { orderId, scheduled: true } };
+    if (after?.exitReason) return notScheduled(after.exitReason);
+    return notScheduled(order.cancelledAt ? "order_cancelled" : "not_scheduled");
   }
 
   async function issueReviewIncentive(

@@ -2,9 +2,11 @@ import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createMemoryCouponProvider } from "../../src/service/incentives.ts";
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
 import { createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
@@ -33,7 +35,12 @@ const PROGRAM = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Equal thank-you coupon for every 1-5 star review.",
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: false,
+    presetId: "standard",
+  }),
 };
 const TARGET = {
   partner: "walmart",
@@ -55,6 +62,8 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
     w = await createWorld();
     deps = composeReviewsApp(w.pool, config, w.clock, {
       billingProvider: createMemoryBillingProvider(),
+      // Enabling a coupon program needs a provider that can create its coupons.
+      couponProvider: createMemoryCouponProvider(),
       resolveShopSession: async () => ({
         graphqlEndpoint: "https://rbac-shop.myshopify.com/admin/api/{version}/graphql.json",
         accessToken: "shpat_rbac_fixture",

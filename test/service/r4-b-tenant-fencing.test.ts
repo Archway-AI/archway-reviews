@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { createAttributionService } from "../../src/service/attribution.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createIncentiveService } from "../../src/service/incentives.ts";
@@ -43,7 +44,12 @@ const PROGRAM = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+  disclosureText: renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: false,
+    presetId: "standard",
+  }),
 } as const;
 
 describe("R4 group B tenant lifecycle fencing", () => {

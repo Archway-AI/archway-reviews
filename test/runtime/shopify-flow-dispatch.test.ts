@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -24,16 +24,24 @@ function within<T>(promise: Promise<T>, ms = 5000): Promise<T> {
   ]);
 }
 
+// An anonymous review has no customer for the trigger's required customer_reference, so Flow
+// would refuse it and it is never sent.
 it.each([
-  ["review", (key: string) => `/v1/${key}/reviews`, { productId: "p1", rating: 5, body: "Great" }],
+  [
+    "review",
+    (key: string) => `/v1/${key}/reviews`,
+    { productId: "101", rating: 5, body: "Great" },
+    false,
+  ],
   [
     "question",
-    (key: string) => `/v1/public/${key}/products/p1/questions`,
+    (key: string) => `/v1/public/${key}/products/101/questions`,
     { body: "Does it fit?", authorDisplayName: "Sam" },
+    true,
   ],
 ] as const)(
   "answers a public %s POST without waiting for the Shopify Flow trigger",
-  async (_kind, path, body) => {
+  async (_kind, path, body, triggered) => {
     const w = await createWorld();
     try {
       const sessionLookups: string[] = [];
@@ -56,7 +64,8 @@ it.each([
         ),
       );
       expect(response.status).toBe(201);
-      expect(sessionLookups).toEqual([id]);
+      // The trigger is recorded in the delivery outbox first, then sent without holding the answer.
+      await vi.waitFor(() => expect(sessionLookups).toEqual(triggered ? [id] : []));
     } finally {
       await w.close();
     }

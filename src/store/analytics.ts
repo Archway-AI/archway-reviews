@@ -129,7 +129,7 @@ export async function readAnalytics(
        select v.order_id, v.product_id collate "C" as product_id, v.state = 'published' as published
        from orders o join review v on v.tenant_id = o.tenant_id and v.order_id = o.order_id
        where o.selected and o.reviewed and v.state <> 'erased'
-         and v.verification_method = 'signed_link' and v.source = 'request_email'
+         and v.verification_method = 'signed_link' and v.source in ('request_email', 'request_sms')
          and v.product_id is not null and v.submitted_at between o.sent_at and $5
      ), leading_products as (
        select product_id as "productId", count(*) as submitted,

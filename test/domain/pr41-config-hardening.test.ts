@@ -9,6 +9,7 @@ import {
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { MAX_SIGNAL_FINDINGS, findForbiddenSignals } from "../../src/domain/policy.ts";
 import { canonicalJson, diffProfile } from "../../src/domain/reviews-profile.ts";
 
@@ -26,7 +27,7 @@ const base = createDefaultReviewsConfigV1("shopify");
 const incentive = {
   ...base.resources.incentive_program,
   enabled: true,
-  reward_type: "percentage_off",
+  reward_type: "percentage_off" as const,
   reward_value: 10,
   require_media: true,
   min_order_cents: 2000,
@@ -36,7 +37,7 @@ const withIncentive = applied(base, { incentive_program: incentive });
 const largePercent = { ...incentive, reward_value: 50, min_order_cents: null };
 const largeFixed = {
   ...incentive,
-  reward_type: "fixed_amount_off",
+  reward_type: "fixed_amount_off" as const,
   reward_value: 50_000,
   currency_code: "USD",
 };
@@ -53,6 +54,29 @@ const group = {
   ],
 };
 const withGroup = applied(base, { product_review_groups: [group] });
+
+function alternateMediaDisclosure(
+  current: ReviewsConfigDocumentV1,
+  program: Pick<
+    ReviewsConfigDocumentV1["resources"]["incentive_program"],
+    "reward_type" | "reward_value" | "currency_code" | "min_order_cents" | "require_media"
+  >,
+) {
+  const facts = {
+    rewardType: program.reward_type,
+    currencyCode: program.currency_code,
+    minOrderCents: program.min_order_cents,
+    requireMedia: program.require_media,
+    presetId: "media_required" as const,
+  };
+  const specific = renderStructuredIncentiveDisclosure({
+    ...facts,
+    rewardValue: program.reward_value,
+  });
+  return specific === current.resources.incentive_program.disclosure_text
+    ? renderStructuredIncentiveDisclosure({ ...facts, rewardValue: null })
+    : specific;
+}
 
 describe("config diff risk", () => {
   it.each([
@@ -121,7 +145,10 @@ describe("config diff risk", () => {
     const plan = diffReviewsConfigV1(
       withIncentive,
       doc({
-        incentive_program: { ...incentive, disclosure_text: "Thanks for your honest review!" },
+        incentive_program: {
+          ...incentive,
+          disclosure_text: alternateMediaDisclosure(withIncentive, incentive),
+        },
       }),
     );
     expect(plan.risk.level).not.toBe("high");
@@ -136,7 +163,12 @@ describe("config diff risk", () => {
     expect(noop.risk.level, noop.risk.reasons.join("; ")).toBe("low");
     const copy = diffReviewsConfigV1(
       current,
-      doc({ incentive_program: { ...program, disclosure_text: "Thanks for your honest review!" } }),
+      doc({
+        incentive_program: {
+          ...program,
+          disclosure_text: alternateMediaDisclosure(current, program),
+        },
+      }),
     );
     expect(copy.has_changes).toBe(true);
     expect(copy.risk.level, copy.risk.reasons.join("; ")).toBe("low");

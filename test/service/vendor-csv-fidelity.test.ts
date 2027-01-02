@@ -101,10 +101,13 @@ describe.each(formats)("$source review history", ({ source, header, product, cla
       const result = await upload();
       expect(result.counts).toMatchObject({
         total: 6,
-        created: 6,
-        publishedOnImport: 4,
+        created: 5,
+        publishedOnImport: 3,
         queuedForModeration: 2,
+        unmapped: 1,
       });
+      // A date that does not exist is refused at its place in the file, not dated now.
+      expect(result.unmapped).toEqual([{ rowIndex: 2, reason: "invalid_date" }]);
       await expect(upload()).rejects.toMatchObject({ code: "command_conflict" });
       w.clock.advance(30 * DAY);
       expect(await core.sweepDeadlines(id)).toEqual([]);
@@ -124,12 +127,10 @@ describe.each(formats)("$source review history", ({ source, header, product, cla
         ["before", "902", new Date("2026-02-28T22:59:59.000Z"), null, "Fast"],
         ["gift", "902", new Date("2026-03-03T09:15:00.000Z"), "hidden", "Free sample"],
         ["hidden", "902", new Date("2026-03-01T02:30:00.000Z"), "hidden", "Not visible"],
-        ["invalid", "902", new Date("2026-12-01T09:00:00.000Z"), null, "Average"],
         ["unknown", "902", new Date("2026-04-05T14:00:00.000Z"), null, "Fits my kitchen"],
       ]);
       const page = await reads.productPage(id, "101", {});
       expect(page.reviews.map((r) => r.body).toSorted()).toEqual([
-        "Average",
         "Fast",
         "Fits my kitchen",
         first,

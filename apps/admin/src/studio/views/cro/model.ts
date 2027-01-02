@@ -1,4 +1,7 @@
-import { formatReviewCount } from "../../../../../../src/domain/checkout-cro-spec.ts";
+import {
+  CHECKOUT_BLOCK_SLOTS,
+  formatReviewCount,
+} from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
   CheckoutBlockSlot,
   CheckoutCroBlockSpec,
@@ -15,6 +18,26 @@ export const CHECKOUT_SLOT_LABELS: Readonly<Record<CheckoutBlockSlot, string>> =
   thank_you_after_details: "Thank-you page, after order details",
   order_status_after_details: "Order status page, after order details",
 };
+
+/** Slots on the Thank You and Order Status pages. The buyer has already paid, so no experiment can measure checkout completion there. */
+export const POST_PURCHASE_SLOTS = [
+  "thank_you_after_details",
+  "order_status_after_details",
+] as const satisfies readonly CheckoutBlockSlot[];
+
+export type ExperimentSlot = Exclude<CheckoutBlockSlot, (typeof POST_PURCHASE_SLOTS)[number]>;
+
+/** The slots an experiment may use: every block slot before purchase. Static blocks keep all slots. */
+export const EXPERIMENT_SLOTS: readonly ExperimentSlot[] = CHECKOUT_BLOCK_SLOTS.filter(
+  (slot): slot is ExperimentSlot => !(POST_PURCHASE_SLOTS as readonly string[]).includes(slot),
+);
+
+export function isExperimentSlot(slot: string): slot is ExperimentSlot {
+  return (EXPERIMENT_SLOTS as readonly string[]).includes(slot);
+}
+
+export const EXPERIMENT_SLOT_NOTE =
+  "Cart-completion experiments run on pre-purchase checkout slots. Use static blocks for Thank You and Order Status pages.";
 
 export const BLOCK_TYPE_LABELS: Readonly<Record<BlockType, string>> = {
   rating_banner: "Rating banner",

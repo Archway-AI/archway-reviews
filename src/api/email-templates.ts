@@ -5,6 +5,8 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
 import {
+  DEFAULT_EMAIL_TEMPLATE,
+  assembledEmailCopyIsRatingGated,
   previewCollectPath,
   SAMPLE_EMAIL_ITEMS,
   parseEmailTemplate,
@@ -16,6 +18,8 @@ import {
   type RenderedEmail,
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
+import type { IncentiveDisclosureFacts } from "../domain/incentive-disclosure.ts";
+import { isProgramOfferable, type CanOfferProgram } from "../domain/incentives.ts";
 import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -32,6 +36,7 @@ import { assertTenantActive } from "../store/tenants.ts";
 import { jsonResponse, readJsonBody, reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { keyedRateLimiter, rateLimitedResponse, type SharedRateLimit } from "./rate-limit.ts";
+import { UNCONFIGURED_SENDER_DOMAIN } from "../service/requests.ts";
 
 const MAX_ITEMS = 7;
 const TEST_SENDS_PER_MINUTE = 5;
@@ -40,9 +45,12 @@ const CONTROL = /\p{Cc}/u;
 export interface EmailTemplatesHandlerDeps {
   readonly pool: pg.Pool;
   readonly core: Pick<ReviewCore, "exportProfile">;
-  readonly sender: Pick<UnifiedSenderService, "send">;
+  /** The request sender; its `defaultSenderDomain` is `DEFAULT_SENDER_DOMAIN`. */
+  readonly sender: Pick<UnifiedSenderService, "send"> & { readonly defaultSenderDomain?: string };
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly getEntitlements?: GetEntitlements;
+  /** Whether the coupon provider can create the offered coupon; a preview shows no other offer. */
+  readonly canOfferProgram?: CanOfferProgram;
   readonly sharedRateLimit?: SharedRateLimit;
   readonly publicBaseUrl?: string;
   /**
@@ -170,15 +178,44 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
     }
     const locale = isLocale(body.locale) ? body.locale : widgets.defaultLocale;
     const items = useItems ? parseItems(body.items, issues) : undefined;
-    if (issues.length > 0) return invalidContent(issues);
 
     let incentiveDisclosure: string | null = null;
+    let incentiveRewardType: string | null = null;
+    let incentiveFacts: IncentiveDisclosureFacts | null = null;
     if (allowsCapability(await deps.getEntitlements?.(tenantId), "incentiveCoupons")) {
       const program = await withTenantTransaction(deps.pool, tenantId, (db) =>
         getProgram(db, tenantId),
       );
-      if (program?.enabled) incentiveDisclosure = program.disclosureText;
+      if (
+        isProgramOfferable(program) &&
+        (!deps.canOfferProgram || (await deps.canOfferProgram(tenantId, program)))
+      ) {
+        incentiveDisclosure = program.disclosureText;
+        incentiveRewardType = program.rewardType;
+        incentiveFacts = {
+          rewardType: program.rewardType,
+          rewardValue: program.rewardValue,
+          currencyCode: program.currencyCode,
+          minOrderCents: program.minOrderCents,
+          requireMedia: program.requireMedia,
+        };
+      }
     }
+    if (
+      assembledEmailCopyIsRatingGated(
+        template ?? DEFAULT_EMAIL_TEMPLATE,
+        policy.senderName,
+        items?.[0]?.title ?? null,
+        incentiveDisclosure,
+        policy.postalAddress,
+        items?.map((item) => item.title),
+      )
+    ) {
+      issues.push(
+        "emailTemplate combines with senderName or across fields to ask for or reward a particular rating",
+      );
+    }
+    if (issues.length > 0) return invalidContent(issues);
     const base = trimTrailingSlashes(deps.publicBaseUrl ?? new URL(request.url).origin);
     const collectUrl = `${base}${previewCollectPath(locale)}`;
     const email = renderReviewRequestEmail({
@@ -188,6 +225,8 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       collectUrl,
       items: items ?? SAMPLE_EMAIL_ITEMS,
       incentiveDisclosure,
+      incentiveRewardType,
+      incentiveFacts,
       postalAddress: policy.postalAddress,
       unsubscribeUrl: null,
       ...(locale ? { locale } : {}),
@@ -195,7 +234,8 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
     return {
       email,
       fromName: policy.senderName ?? "Store Reviews",
-      fromDomain: policy.senderDomain ?? "reviews.archwayai.com",
+      fromDomain:
+        policy.senderDomain ?? deps.sender.defaultSenderDomain ?? UNCONFIGURED_SENDER_DOMAIN,
       collectUrl,
       step,
     };

@@ -64,4 +64,86 @@ describe("screening checks", () => {
       runScreening({ ...base, body: "shit https://x.example" }, off, { duplicate: false }),
     ).toEqual([]);
   });
+
+  it.each([
+    "Order #12345678 arrived fast.",
+    "SKU 1234567890 is the one I bought.",
+    "Item 98765432.",
+  ])("does not flag an order or SKU number as a phone: %s", (body) => {
+    expect(runScreening({ ...base, body }, on, { duplicate: false })).toEqual([]);
+  });
+
+  it.each([
+    "Bought on 2024-01-15 and it still works.",
+    "Delivered 2024-01-15 10:30, used 2024-01-16.",
+    "I ordered sizes 32 34 36 to compare.",
+    "Fits a 12 14 16 frame.",
+  ])("does not flag a date or a list of sizes as a phone: %s", (body) => {
+    expect(runScreening({ ...base, body }, on, { duplicate: false })).toEqual([]);
+  });
+
+  it.each(["5551234567", "(555) 123-4567", "+1 (555) 123-4567"])(
+    "flags %s as a phone number",
+    (phone) => {
+      const flags = runScreening({ ...base, body: `Text ${phone} please.` }, on, {
+        duplicate: false,
+      });
+      expect(flags).toMatchObject([{ check: "personal_info", span: phone }]);
+    },
+  );
+
+  it("needs at least seven digits for a phone number", () => {
+    expect(
+      runScreening({ ...base, body: "Rated +1........2 by a friend, 1 2 3 and 4-5-6." }, on, {
+        duplicate: false,
+      }),
+    ).toEqual([]);
+  });
+
+  it.each(["(555) 123-4567", "555-123-4567", "+1 555 123 4567"])(
+    "still flags the formatted phone number %s",
+    (phone) => {
+      const flags = runScreening({ ...base, body: `Call me on ${phone} now.` }, on, {
+        duplicate: false,
+      });
+      expect(flags.map((f) => f.check)).toEqual(["personal_info"]);
+      expect(flags[0]?.span).toContain("555");
+    },
+  );
+
+  it("flags a tenant's custom words, whole word and any case, next to the built-in list", () => {
+    const flags = runScreening({ ...base, body: "This FRAK thing is a frakking shit." }, on, {
+      duplicate: false,
+      customProfanityWords: ["frak", "Gorram"],
+    });
+    expect(flags.map((f) => [f.check, f.span])).toEqual([
+      ["profanity", "shit"],
+      ["profanity", "FRAK"],
+    ]);
+    expect(
+      runScreening({ ...base, body: "A gorram fine mug." }, on, {
+        duplicate: false,
+        customProfanityWords: ["frak", "Gorram"],
+      }).map((f) => f.span),
+    ).toEqual(["gorram"]);
+    expect(runScreening({ ...base, body: "A frak." }, on, { duplicate: false })).toEqual([]);
+    expect(
+      runScreening(
+        { ...base, body: "a.b (c) frak" },
+        { ...on, profanity: false },
+        {
+          duplicate: false,
+          customProfanityWords: ["frak", "a.b (c"],
+        },
+      ),
+    ).toEqual([]);
+  });
+
+  it("escapes regex characters in custom words", () => {
+    const flags = runScreening({ ...base, body: "what the f*ck" }, on, {
+      duplicate: false,
+      customProfanityWords: ["f*ck", "(["],
+    });
+    expect(flags.map((f) => f.span)).toEqual(["f*ck"]);
+  });
 });

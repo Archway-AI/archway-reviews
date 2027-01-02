@@ -243,22 +243,98 @@ describe("sampling invitations", () => {
     expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0 });
     expect(mail.sent).toHaveLength(0);
   });
+
+  it("replaces a historical rating-gated campaign disclosure with FREE_PRODUCT_DISCLOSURE_TEXT on invite send and form load", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    const legacyBad =
+      "Received free product in exchange for an honest review. Give us at least a 4 for a coupon.";
+    await w.pool.query(
+      "update sampling_campaign set disclosure_text = $2 where tenant_id = $1 and id = $3",
+      [tenantId, legacyBad, campaign.id],
+    );
+    await enrollAndShip(sampling, tenantId, campaign.id, ["legacy@example.com"]);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+    expect(mail.htmls[0]).not.toContain("at least a 4");
+    expect(mail.htmls[0]).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+    const token = linkFrom(mail.htmls[0] as string);
+    const form = await sampling.loadSampleForm(token);
+    expect(form.disclosureText).toBe(FREE_PRODUCT_DISCLOSURE_TEXT);
+  });
+
+  it("refuses to dispatch or accept historical unsubmittable productIds (R27-05)", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    const [badShipped, badInvited] = await enrollAndShip(sampling, tenantId, campaign.id, [
+      "bad-shipped@example.com",
+      "bad-invited@example.com",
+    ]);
+    const legacyBadProductId = "Blue Mug";
+    await w.pool.query(
+      "update sampling_recipient set product_id = $2 where tenant_id = $1 and id = $3",
+      [tenantId, legacyBadProductId, badShipped!.id],
+    );
+    await w.pool.query(
+      "update sampling_recipient set product_id = $2, status = 'invited', invited_at = $4 where tenant_id = $1 and id = $3",
+      [tenantId, "x".repeat(129), badInvited!.id, w.clock.now()],
+    );
+
+    // Due historical row with an invalid productId fails permanently with zero mail sent.
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({
+      claimed: 1,
+      invited: 0,
+      failed: 1,
+    });
+    expect(mail.sent).toHaveLength(0);
+    const { rows: failedRows } = await w.pool.query<{
+      last_invite_error: string | null;
+      invite_due_at: Date | null;
+    }>(
+      "select last_invite_error, invite_due_at from sampling_recipient where tenant_id = $1 and id = $2",
+      [tenantId, badShipped!.id],
+    );
+    expect(failedRows[0]).toEqual({ last_invite_error: "invalid_product_id", invite_due_at: null });
+
+    // Pre-existing signed token for a 129-char historical productId rejects on both form load and submit.
+    const longToken = mintSamplingToken(
+      keyring,
+      {
+        tenantId,
+        campaignId: campaign.id,
+        recipientId: badInvited!.id,
+        productId: "x".repeat(129),
+      },
+      Math.floor(w.clock.now().getTime() / 1000),
+    );
+    await expect(sampling.loadSampleForm(longToken)).rejects.toMatchObject({
+      code: "illegal_transition",
+      detail: { reason: "invalid_product_id" },
+    });
+    await expect(
+      sampling.submitSample(longToken, { rating: 5, body: "Great item" }),
+    ).rejects.toMatchObject({
+      code: "illegal_transition",
+      detail: { reason: "invalid_product_id" },
+    });
+  });
 });
 
-describe("sampling submissions", () => {
-  async function invited(
-    tenantId: string,
-    sampling: SamplingService,
-    mail: HtmlCapture,
-    email: string,
-  ) {
-    const campaign = await activeCampaign(sampling, tenantId, 1);
-    await enrollAndShip(sampling, tenantId, campaign.id, [email]);
-    w.clock.advance(2 * DAY);
-    await sampling.dispatchDueInvites(tenantId);
-    return { campaign, token: linkFrom(mail.htmls[mail.htmls.length - 1] as string) };
-  }
+async function invited(
+  tenantId: string,
+  sampling: SamplingService,
+  mail: HtmlCapture,
+  email: string,
+) {
+  const campaign = await activeCampaign(sampling, tenantId, 1);
+  await enrollAndShip(sampling, tenantId, campaign.id, [email]);
+  w.clock.advance(2 * DAY);
+  await sampling.dispatchDueInvites(tenantId);
+  return { campaign, token: linkFrom(mail.htmls[mail.htmls.length - 1] as string) };
+}
 
+describe("sampling submissions", () => {
   it("stores every rating as a verified free-product review", async () => {
     const { tenantId, sampling, mail } = await setup();
     const campaign = await activeCampaign(sampling, tenantId, 1);
@@ -423,7 +499,7 @@ describe("sampling submissions", () => {
         codePrefix: "THANKS",
         expiresInDays: 14,
         requireMedia: false,
-        disclosureText: "Reviewer received a thank-you coupon.",
+        disclosurePresetId: "concise",
       },
       lead,
     );

@@ -209,11 +209,14 @@ it.each(scenarios)(
                 (select count(*)::int from decision where tenant_id=$1) as decisions,
                 (select count(*)::int from outbox where tenant_id=$1 and cause='publish') as jobs,
                 (select count(distinct (review_id,kind))::int from outbox
-                 where tenant_id=$1 and cause='publish') as unique_jobs`,
+                 where tenant_id=$1 and cause='publish') as unique_jobs,
+                (select count(*)::int from outbox
+                 where tenant_id=$1 and kind='sync_rating') as rating_jobs`,
           [id],
         );
+        // A new store is in migration mode: a rehearsal import writes no host rating metafield.
         expect(rows).toEqual([
-          { reviews: n, refs: n, decisions: n, jobs: n * 4, unique_jobs: n * 4 },
+          { reviews: n, refs: n, decisions: n, jobs: n * 3, unique_jobs: n * 3, rating_jobs: 0 },
         ]);
       };
 

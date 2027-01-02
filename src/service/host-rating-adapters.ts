@@ -7,7 +7,7 @@ import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import {
   createPinnedHttpsTransport,
   defaultResolveHostIps,
-  selectPinnedIp,
+  selectPinnedIps,
 } from "./pinned-https.ts";
 import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { HostMetafieldWritePayload, RatingSyncServiceDeps } from "./rating-sync.ts";
@@ -200,7 +200,7 @@ export async function postAdminGraphql<T>(
   return body.data as T;
 }
 
-function assertNoUserErrors(
+export function assertNoUserErrors(
   operation: string,
   result: { readonly userErrors?: readonly GraphqlUserError[] } | null | undefined,
 ): void {
@@ -489,11 +489,12 @@ export function createStorefrontRevalidationAdapter(
     }
     const { url } = checked;
     const ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, "")).catch(() => []);
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) {
+    const pinnedIps = selectPinnedIps(ips);
+    const pinnedIp = pinnedIps?.[0];
+    if (!pinnedIps || !pinnedIp) {
       throw new HostAdapterError("invalid_endpoint", "Revalidation requires a public address");
     }
-    return (body: string) => transport({ url, pinnedIp, headers, body, timeoutMs });
+    return (body: string) => transport({ url, pinnedIp, pinnedIps, headers, body, timeoutMs });
   }
 
   async function revalidate(tenantId: string, tags: readonly string[]): Promise<number> {

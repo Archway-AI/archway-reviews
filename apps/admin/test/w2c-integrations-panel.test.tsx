@@ -4,7 +4,7 @@ import { FeedTokenRevealDialog } from "../src/studio/views/CatalogView.tsx";
 import { HELPDESK_FTC_REMINDER } from "../../../src/domain/ecosystem-integrations.ts";
 import { WebhookSecretBanner } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ReviewsAdminApiError, type ReviewsAdminClient } from "../src/client.ts";
+import { type AdminSaveIntegrationInput, ReviewsAdminApiError } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { IntegrationsPanel } from "../src/studio/views/settings/IntegrationsPanel.tsx";
 import {
@@ -13,6 +13,7 @@ import {
   mount,
   chooseOption,
   optionLabels,
+  runtimeFor,
   setValue,
   settle,
 } from "./dom-harness.tsx";
@@ -30,15 +31,20 @@ afterEach(() => {
 
 const NOW = new Date("2026-03-04T12:00:00.000Z");
 
-async function open() {
+async function open(savedLoyalty?: AdminSaveIntegrationInput) {
   const client = createSampleReviewsAdminClient({ now: () => NOW });
+  if (savedLoyalty) await client.saveIntegration("loyalty", savedLoyalty);
   const spies = {
     save: vi.spyOn(client, "saveIntegration"),
     remove: vi.spyOn(client, "deleteIntegration"),
     test: vi.spyOn(client, "testIntegration"),
     deliveries: vi.spyOn(client, "listIntegrationDeliveries"),
   };
-  const view = mount(<IntegrationsPanel />, { client: client as Partial<ReviewsAdminClient> });
+  // Every card, the Archway suite's own targets included, as `STUDIO_ENABLE_ARCHWAY_INTEGRATIONS=true` shows them.
+  const runtime = runtimeFor(client);
+  const view = mount(<IntegrationsPanel />, {
+    runtime: { ...runtime, session: { ...runtime.session, archwayIntegrationsEnabled: true } },
+  });
   mounted.push(view);
   await settle();
   await settle();
@@ -285,6 +291,119 @@ describe("W2-C Integrations panel", () => {
     });
   });
 
+  it.each([
+    ["Smile", "fixture", "apiKey"],
+    ["Smile", "archway-native:v1:{", "apiKey"],
+    ["Smile", 'archway-native:v1:{"apiKey":" "}', "apiKey"],
+    ["LoyaltyLion", "fixture", "token"],
+    ["LoyaltyLion", 'archway-native:v1:{"token":"tok"}', "secret"],
+    ["LoyaltyLion", 'archway-native:v1:{"secret":"key"}', "token"],
+  ])(
+    "blocks invalid native %s credentials without an address (case %#)",
+    async (label, value, required) => {
+      const { root, spies } = await open();
+      const loyalty = card(root, "Loyalty points hook", "form");
+      if (label === "Smile") chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), label);
+      const input = loyalty.querySelector<HTMLInputElement>('input[type="password"]')!;
+      setValue(input, value);
+      submit(loyalty);
+      await settle();
+      expect(spies.save).not.toHaveBeenCalled();
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      const error = loyalty.querySelector('form [role="alert"]')?.textContent;
+      expect(error).toContain("archway-native:v1:");
+      expect(error).toContain(required);
+      expect(error).toContain("https://");
+    },
+  );
+
+  it.each([
+    ["smile", 'archway-native:v1:{"apiKey":"sk_live"}'],
+    ["loyaltylion", 'archway-native:v1:{"token":"tok","secret":"key"}'],
+  ])("saves native %s credentials without an address", async (provider, credential) => {
+    const { root, spies } = await open();
+    const loyalty = card(root, "Loyalty points hook", "form");
+    if (provider === "smile") chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
+    setValue(loyalty.querySelector<HTMLInputElement>('input[type="password"]')!, credential);
+    submit(loyalty);
+    await settle();
+    expect(spies.save).toHaveBeenCalledWith("loyalty", {
+      enabled: true,
+      settings: { provider, endpointUrl: null },
+      credential,
+    });
+  });
+
+  it.each([
+    ["endpoint_missing", "https:// delivery address"],
+    ["native_credential_invalid", "Check the native API credentials"],
+    ["credential_invalid", "Replace the invalid credential"],
+  ])("explains %s inline when the server rejects a loyalty save", async (reason, message) => {
+    const { root, spies } = await open();
+    const loyalty = card(root, "Loyalty points hook", "form");
+    spies.save.mockRejectedValueOnce(
+      new ReviewsAdminApiError(422, "invalid_content", "Invalid", { reason }),
+    );
+    setValue(
+      field<HTMLInputElement>(loyalty, "Native API credential"),
+      'archway-native:v1:{"token":"tok","secret":"key"}',
+    );
+    submit(loyalty);
+    await settle();
+    expect(loyalty.textContent).toContain(message);
+  });
+
+  it("requires a native credential when removing a saved webhook address", async () => {
+    const { root, spies } = await open({
+      enabled: true,
+      settings: { provider: "loyaltylion", endpointUrl: "https://points.example.com/a" },
+      credential: "whsec_fixture",
+    });
+    const loyalty = card(root, "Loyalty points hook", "form");
+    setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "");
+    submit(loyalty);
+    await settle();
+    expect(spies.save).not.toHaveBeenCalled();
+    expect(field(loyalty, "Native API credential").getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("keeps a saved native key only for the same provider and delivery method", async () => {
+    const { root, spies } = await open({
+      enabled: true,
+      settings: { provider: "loyaltylion", endpointUrl: null },
+      credential: 'archway-native:v1:{"token":"tok","secret":"key"}',
+    });
+    const loyalty = card(root, "Loyalty points hook", "form");
+    submit(loyalty);
+    await settle();
+    expect(spies.save).toHaveBeenCalledTimes(1);
+    expect(spies.save.mock.calls[0]?.[1]).not.toHaveProperty("credential");
+    chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
+    submit(loyalty);
+    await settle();
+    expect(spies.save).toHaveBeenCalledTimes(1);
+    expect(field(loyalty, "Native API credential").getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("requires a webhook address for Yotpo and rejects native credentials there", async () => {
+    const { root, spies } = await open();
+    const loyalty = card(root, "Loyalty points hook", "form");
+    chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Yotpo Loyalty");
+    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec_fixture");
+    submit(loyalty);
+    await settle();
+    expect(field(loyalty, "Delivery address").getAttribute("aria-invalid")).toBe("true");
+    setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "https://points.example.com/a");
+    setValue(
+      field<HTMLInputElement>(loyalty, "Signing key"),
+      'archway-native:v1:{"apiKey":"sk_live"}',
+    );
+    submit(loyalty);
+    await settle();
+    expect(field(loyalty, "Signing key").getAttribute("aria-invalid")).toBe("true");
+    expect(spies.save).not.toHaveBeenCalled();
+  });
+
   it("refuses an http loyalty endpoint and saves a good one", async () => {
     const { root, spies } = await open();
     const loyalty = card(root, "Loyalty points hook", "form");
@@ -292,7 +411,7 @@ describe("W2-C Integrations panel", () => {
     setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "http://points.example.com/a");
     expect(field(loyalty, "Signing key").closest("details")).toBeNull();
     expect(loyalty.textContent).toContain("For developers");
-    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec-1");
+    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec_fixture");
     submit(loyalty);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
@@ -303,7 +422,7 @@ describe("W2-C Integrations panel", () => {
     expect(spies.save).toHaveBeenCalledWith("loyalty", {
       enabled: true,
       settings: { provider: "smile", endpointUrl: "https://points.example.com/a" },
-      credential: "whsec-1",
+      credential: "whsec_fixture",
     });
   });
 

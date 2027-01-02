@@ -197,6 +197,7 @@ const base = {
   KEYRING_PRIMARY_KEY_ID: "primary",
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
+  DEFAULT_SENDER_DOMAIN: "reviews.example.org",
 };
 const resendWebhookKeyBytes = randomBytes(32);
 const resendWebhookSecret = `whsec_${resendWebhookKeyBytes.toString("base64")}`;
@@ -559,11 +560,15 @@ describe("trusted proxy hops", () => {
   });
   it("defaults the database pool to twenty connections and accepts one through one hundred", () => {
     expect(parseRuntimeConfig(base).databasePoolMax).toBe(20);
-    for (const max of ["1", "20", "100"]) {
+    for (const max of ["2", "20", "100"]) {
       expect(parseRuntimeConfig({ ...base, DATABASE_POOL_MAX: max }).databasePoolMax).toBe(
         Number(max),
       );
     }
+    const withoutMaintenance = { ...base, REVIEWS_DISABLE_BACKGROUND_WORKER: "true" };
+    expect(
+      parseRuntimeConfig({ ...withoutMaintenance, DATABASE_POOL_MAX: "1" }).databasePoolMax,
+    ).toBe(1);
     for (const max of ["0", "-1", "1.5", "101", "", "ten", "1e2"]) {
       expect(() => parseRuntimeConfig({ ...base, DATABASE_POOL_MAX: max })).toThrow(
         "DATABASE_POOL_MAX",
@@ -573,9 +578,8 @@ describe("trusted proxy hops", () => {
   it("serves from one process by default and accepts one through thirty-two HTTP workers", () => {
     expect(parseRuntimeConfig(base)).toMatchObject({ httpWorkers: 1, backgroundWorker: true });
     for (const workers of ["1", "4", "32"]) {
-      expect(parseRuntimeConfig({ ...base, HTTP_WORKERS: workers }).httpWorkers).toBe(
-        Number(workers),
-      );
+      const clustered = { ...base, MEDIA_STORAGE_DIR: "/srv/reviews-media", HTTP_WORKERS: workers };
+      expect(parseRuntimeConfig(clustered).httpWorkers).toBe(Number(workers));
     }
     for (const workers of ["0", "-1", "2.5", "33", "", "four", "1e1", " 2"]) {
       expect(() => parseRuntimeConfig({ ...base, HTTP_WORKERS: workers })).toThrow("HTTP_WORKERS");
@@ -591,7 +595,7 @@ describe("trusted proxy hops", () => {
     );
   });
   it("runs maintenance in the first cluster worker only", () => {
-    const clusterEnv = { ...base, HTTP_WORKERS: "3" };
+    const clusterEnv = { ...base, MEDIA_STORAGE_DIR: "/srv/reviews-media", HTTP_WORKERS: "3" };
     expect(httpWorkerEnv(clusterEnv, 1)).toBe(clusterEnv);
     expect(parseRuntimeConfig(httpWorkerEnv(clusterEnv, 1)).backgroundWorker).toBe(true);
     for (const index of [2, 3]) {
@@ -921,7 +925,7 @@ it("drains published reviews through configured host, CDN and storefront adapter
     }),
   );
   try {
-    const { id } = await world.tenant();
+    const { id } = await world.liveTenant();
     const { reviewId } = await world.core.submitReview(
       id,
       reviewInput({ subject: { kind: "product", productId: "123" } }),
@@ -994,7 +998,7 @@ it("keeps the rating job open without reading a grant when the installation belo
   const getGrant = vi.spyOn(custody, "get");
   const send = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No upstream access"));
   try {
-    const { id } = await world.tenant("rating-install.myshopify.com");
+    const { id } = await world.liveTenant("rating-install.myshopify.com");
     await world.pool.query(
       `insert into host_install (tenant_id, host, deployment, shop_domain, installed_at, updated_at)
        values ($1,'shopify','424242','other-install.myshopify.com',$2,$2)`,
@@ -2036,7 +2040,7 @@ describe("Node HTTP adapter", () => {
     await withServer("0", async (port) => {
       const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
       try {
-        const paths = [METADATA_PATH, "/v1/pk_adapter_test/summary", METADATA_PATH];
+        const paths = [METADATA_PATH, "/v1/pk_adapter_test/reviews", METADATA_PATH];
         const answers: Exchange[] = [];
         for (const path of paths) answers.push(await exchange(port, agent, { path }));
         expect(answers.map((answer) => answer.reusedSocket)).toEqual([false, true, true]);
@@ -2386,6 +2390,7 @@ function collectRuntimeEnvKeysReadByBehavior(): ReadonlySet<string> {
     KEYRING_PRIMARY_KEY_ID: "k1",
     CHECKOUT_SIGNING_SECRET: secret32,
     SENDER_HMAC_SECRET: secret32,
+    DEFAULT_SENDER_DOMAIN: "reviews.example.org",
     MEDIA_S3_ENDPOINT: "https://s3.example.com",
     MEDIA_S3_BUCKET: "reviews-media",
     MEDIA_S3_REGION: "auto",
@@ -2517,6 +2522,21 @@ function collectRuntimeEnvKeysReadByBehavior(): ReadonlySet<string> {
     MAIL_PROVIDER: "klaviyo_event",
     KLAVIYO_API_KEY: "klaviyo-private-key-123",
     KLAVIYO_API_BASE_URL: "https://a.klaviyo.com",
+  });
+
+  // Mode 5: Postmark Mail
+  runMode({ MAIL_PROVIDER: "postmark", POSTMARK_SERVER_TOKEN: "postmark-server-token-123" });
+
+  // Mode 6: SMTP Mail
+  runMode({
+    MAIL_PROVIDER: "smtp",
+    SMTP_HOST: "smtp.example.com",
+    SMTP_PORT: "587",
+    SMTP_USER: "reviews",
+    SMTP_PASS: "smtp-password-123",
+    SMTP_SECURE: "false",
+    SMTP_REQUIRE_TLS: "true",
+    SMTP_ALLOW_PRIVATE_HOST: "false",
   });
 
   return readKeys;

@@ -149,7 +149,8 @@ CREATE TYPE public.review_source AS ENUM (
     'import_klaviyo',
     'import_reviewsio',
     'shop_app',
-    'sampling'
+    'sampling',
+    'request_sms'
 );
 
 CREATE TYPE public.rule_name AS ENUM (
@@ -539,6 +540,28 @@ CREATE FUNCTION public.checkout_cro_top_quote_verified_5(p_tenant_id uuid, p_car
         end;
         $$;
 
+CREATE FUNCTION public.claim_api_replay_nonce(p_scope text, p_nonce_hash bytea, p_expires_at timestamp with time zone, p_now timestamp with time zone) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    SET row_security TO 'off'
+    AS $$
+DECLARE
+  v_inserted pg_catalog.int8;
+BEGIN
+  DELETE FROM public.api_replay_nonce
+   WHERE scope OPERATOR(pg_catalog.=) p_scope
+     AND nonce_hash OPERATOR(pg_catalog.=) p_nonce_hash
+     AND expires_at OPERATOR(pg_catalog.<=) p_now;
+  INSERT INTO public.api_replay_nonce (scope, nonce_hash, expires_at)
+  VALUES (p_scope, p_nonce_hash, p_expires_at)
+  ON CONFLICT DO NOTHING;
+  GET DIAGNOSTICS v_inserted = ROW_COUNT;
+  RETURN v_inserted OPERATOR(pg_catalog.=) 1;
+END;
+$$;
+
+COMMENT ON FUNCTION public.claim_api_replay_nonce(p_scope text, p_nonce_hash bytea, p_expires_at timestamp with time zone, p_now timestamp with time zone) IS 'Returns true only for the first live claim of (scope, nonce_hash). An expired claim is replaced.';
+
 CREATE FUNCTION public.erase_review_follow_up() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'public'
@@ -824,7 +847,8 @@ begin
            jsonb_agg(
              jsonb_build_object('id', m.id, 'kind', m.kind, 'width', m.width, 'height', m.height)
              || case when va.media_id is null then '{}'::jsonb else jsonb_strip_nulls(jsonb_build_object(
-               'playbackUrl', va.playback_url, 'posterUrl', va.poster_url, 'durationMs', va.duration_ms
+               'playbackUrl', va.playback_url, 'posterUrl', va.poster_url, 'durationMs', va.duration_ms,
+               'mp4Url', m.mp4_url
              )) end
              order by m.id
            ),
@@ -1011,6 +1035,22 @@ CREATE FUNCTION public.import_reply_reference(uuid, text, text) RETURNS bytea
     LANGUAGE sql STABLE STRICT PARALLEL SAFE
     AS $_$ select sha256(convert_to(jsonb_build_array($1,$2,$3)::text,'UTF8')) $_$;
 
+CREATE FUNCTION public.lookup_onsite_verification_tenant(p_token_hash bytea) RETURNS uuid
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    SET row_security TO 'off'
+    AS $$
+  SELECT v.tenant_id
+    FROM public.review_onsite_verification v
+    JOIN public.tenant t ON t.id OPERATOR(pg_catalog.=) v.tenant_id
+   WHERE v.token_hash OPERATOR(pg_catalog.=) p_token_hash
+     AND t.uninstalled_at IS NULL
+     AND t.redact_requested_at IS NULL
+     AND t.redacted_at IS NULL;
+$$;
+
+COMMENT ON FUNCTION public.lookup_onsite_verification_tenant(p_token_hash bytea) IS 'Resolves the tenant of an on-site verification token before tenant scope is bound. Token expiry is checked under tenant scope.';
+
 CREATE FUNCTION public.product_feeding_groups(p_tenant_id uuid, p_product_id text) RETURNS TABLE(tenant_id uuid, group_id uuid)
     LANGUAGE sql STABLE ROWS 4
     AS $$
@@ -1057,6 +1097,30 @@ BEGIN
   RETURN new;
 END;
 $$;
+
+CREATE FUNCTION public.prune_api_replay_nonces(p_before timestamp with time zone, p_limit integer DEFAULT 5000) RETURNS integer
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    SET row_security TO 'off'
+    AS $$
+  WITH doomed AS (
+    SELECT n.scope, n.nonce_hash
+      FROM public.api_replay_nonce n
+     WHERE n.expires_at OPERATOR(pg_catalog.<=) p_before
+     ORDER BY n.expires_at
+     LIMIT p_limit
+       FOR UPDATE SKIP LOCKED
+  ), deleted AS (
+    DELETE FROM public.api_replay_nonce n
+     USING doomed d
+     WHERE n.scope OPERATOR(pg_catalog.=) d.scope
+       AND n.nonce_hash OPERATOR(pg_catalog.=) d.nonce_hash
+    RETURNING 1
+  )
+  SELECT pg_catalog.count(*)::pg_catalog.int4 FROM deleted;
+$$;
+
+COMMENT ON FUNCTION public.prune_api_replay_nonces(p_before timestamp with time zone, p_limit integer) IS 'Deletes at most p_limit replay nonces that expired at or before p_before and returns the count.';
 
 CREATE FUNCTION public.queue_deleted_video_reference() RETURNS trigger
     LANGUAGE plpgsql
@@ -2117,6 +2181,17 @@ $$;
 
 SET default_tablespace = '';
 
+CREATE TABLE public.api_replay_nonce (
+    scope text NOT NULL,
+    nonce_hash bytea NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+ALTER TABLE ONLY public.api_replay_nonce FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.api_replay_nonce IS 'Cross-replica replay guard for signed API requests. Reached only through claim_api_replay_nonce and prune_api_replay_nonces.';
+
 CREATE TABLE public.attribution_rollup_state (
     tenant_id uuid NOT NULL,
     watermark_at timestamp with time zone NOT NULL,
@@ -2279,6 +2354,24 @@ ALTER TABLE ONLY public.custom_question_definition FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.custom_question_definition IS 'Merchant-configured custom review question definitions and variant applicability.';
 
+CREATE TABLE public.customer_data_request_export (
+    id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    shopify_data_request_id text,
+    payload_json jsonb NOT NULL,
+    review_count integer DEFAULT 0 NOT NULL,
+    question_count integer DEFAULT 0 NOT NULL,
+    sampling_count integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    customer_id text,
+    email_hmac bytea
+);
+
+ALTER TABLE ONLY public.customer_data_request_export FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.customer_data_request_export IS 'Assembled customer data request exports, held until expires_at for merchant download.';
+
 CREATE TABLE public.customer_redaction_job (
     id uuid NOT NULL,
     tenant_id uuid NOT NULL,
@@ -2420,12 +2513,22 @@ CREATE TABLE public.host_install (
     scopes text[] DEFAULT '{}'::text[] NOT NULL,
     installed_at timestamp with time zone NOT NULL,
     uninstalled_at timestamp with time zone,
-    updated_at timestamp with time zone NOT NULL
+    updated_at timestamp with time zone NOT NULL,
+    storefront_config_digest text,
+    authorized_at timestamp with time zone,
+    token_exchange_error text,
+    lead_user_ids text[] DEFAULT '{}'::text[] NOT NULL
 );
 
 ALTER TABLE ONLY public.host_install FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.host_install IS 'Per-tenant host installation records for Shopify and Archway Commerce deployments.';
+
+COMMENT ON COLUMN public.host_install.authorized_at IS 'When the host token exchange last succeeded for this install. NULL means the install is not authorized yet.';
+
+COMMENT ON COLUMN public.host_install.token_exchange_error IS 'The last host token exchange failure for this install, cleared when an exchange succeeds.';
+
+COMMENT ON COLUMN public.host_install.lead_user_ids IS 'Host staff user ids recorded as leads for this install.';
 
 CREATE TABLE public.host_token_custody (
     tenant_key text NOT NULL,
@@ -2514,12 +2617,15 @@ CREATE TABLE public.import_batch (
     counts jsonb DEFAULT '{}'::jsonb NOT NULL,
     unmapped jsonb DEFAULT '[]'::jsonb NOT NULL,
     created_at timestamp with time zone NOT NULL,
-    finished_at timestamp with time zone
+    finished_at timestamp with time zone,
+    reconciliation_report jsonb
 );
 
 ALTER TABLE ONLY public.import_batch FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.import_batch IS 'Migration and CSV review import batch jobs and completion receipts.';
+
+COMMENT ON COLUMN public.import_batch.reconciliation_report IS 'The reconciliation report of the finished import: what matched, changed, conflicted or was skipped.';
 
 CREATE TABLE public.import_preview (
     tenant_id uuid NOT NULL,
@@ -2584,6 +2690,11 @@ CREATE TABLE public.incentive_issuance (
     revocation_next_attempt_at timestamp with time zone,
     emailed_at timestamp with time zone,
     unresolved_creates bigint DEFAULT 0 NOT NULL,
+    amount_unit_scale text DEFAULT 'legacy_hundredths'::text NOT NULL,
+    min_order_cents integer,
+    min_order_snapshotted boolean DEFAULT false NOT NULL,
+    CONSTRAINT incentive_issuance_amount_unit_scale_check CHECK ((amount_unit_scale = ANY (ARRAY['legacy_hundredths'::text, 'iso4217_minor'::text]))),
+    CONSTRAINT incentive_issuance_min_order_cents_check CHECK (((min_order_cents IS NULL) OR (min_order_cents >= 0))),
     CONSTRAINT incentive_issuance_reward_type_check CHECK ((reward_type = ANY (ARRAY['percentage_off'::text, 'fixed_amount_off'::text, 'free_shipping'::text, 'loyalty_points'::text]))),
     CONSTRAINT incentive_issuance_reward_value_check CHECK ((reward_value >= 0)),
     CONSTRAINT incentive_issuance_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'issued'::text, 'revoked'::text, 'erased'::text])))
@@ -2592,6 +2703,12 @@ CREATE TABLE public.incentive_issuance (
 ALTER TABLE ONLY public.incentive_issuance FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.incentive_issuance IS 'Issued discount coupon codes and redemption linkage for incentivized reviews.';
+
+COMMENT ON COLUMN public.incentive_issuance.amount_unit_scale IS 'The unit of reward_value for an amount off, copied from the program when the coupon was reserved, and legacy_hundredths for a row written without it. No coupon is created from a legacy_hundredths reservation in a currency with other than 2 decimals.';
+
+COMMENT ON COLUMN public.incentive_issuance.min_order_cents IS 'The minimum order reserved with the coupon, in the unit of amount_unit_scale. Null is no minimum.';
+
+COMMENT ON COLUMN public.incentive_issuance.min_order_snapshotted IS 'Whether min_order_cents was recorded with the reservation. The default stays false, so a row written without it, such as every reservation made before 0078, creates no coupon until a person reconciles it.';
 
 CREATE TABLE public.incentive_program (
     tenant_id uuid NOT NULL,
@@ -2605,6 +2722,8 @@ CREATE TABLE public.incentive_program (
     require_media boolean DEFAULT false NOT NULL,
     disclosure_text text NOT NULL,
     updated_at timestamp with time zone NOT NULL,
+    amount_unit_scale text DEFAULT 'legacy_hundredths'::text NOT NULL,
+    CONSTRAINT incentive_program_amount_unit_scale_check CHECK ((amount_unit_scale = ANY (ARRAY['legacy_hundredths'::text, 'iso4217_minor'::text]))),
     CONSTRAINT incentive_program_code_prefix_check CHECK ((code_prefix ~ '^[A-Z0-9]{2,12}$'::text)),
     CONSTRAINT incentive_program_expires_in_days_check CHECK (((expires_in_days >= 1) AND (expires_in_days <= 365))),
     CONSTRAINT incentive_program_min_order_cents_check CHECK (((min_order_cents IS NULL) OR (min_order_cents >= 0))),
@@ -2615,6 +2734,8 @@ CREATE TABLE public.incentive_program (
 ALTER TABLE ONLY public.incentive_program FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.incentive_program IS 'Tenant-scoped review incentive program rules and coupon templates.';
+
+COMMENT ON COLUMN public.incentive_program.amount_unit_scale IS 'The unit of reward_value and min_order_cents for an amount off: iso4217_minor (the currency''s minor unit) or legacy_hundredths (hundredths of the major unit, written before 0077, and the default for a row written without it). No coupon is issued from a legacy_hundredths program in a currency with other than 2 decimals.';
 
 CREATE TABLE public.integration_connector (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
@@ -2836,6 +2957,25 @@ ALTER TABLE public.outbox ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
     CACHE 1
 );
 
+CREATE TABLE public.pending_host_order_event (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    order_id text NOT NULL,
+    topic text NOT NULL,
+    event_key text NOT NULL,
+    payload_json jsonb NOT NULL,
+    received_at timestamp with time zone NOT NULL,
+    reconciled_at timestamp with time zone,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text,
+    CONSTRAINT pending_host_order_event_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT pending_host_order_event_topic_check CHECK ((topic = ANY (ARRAY['orders/fulfilled'::text, 'orders/cancelled'::text, 'fulfillments/update'::text, 'fulfillment_events/create'::text])))
+);
+
+ALTER TABLE ONLY public.pending_host_order_event FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.pending_host_order_event IS 'Host order webhooks received before their order is known, held until a reconcile pass applies them.';
+
 CREATE TABLE public.product_ai_refresh_state (
     tenant_id uuid NOT NULL,
     product_id text NOT NULL,
@@ -2929,7 +3069,7 @@ CREATE TABLE public.product_answer (
     state text NOT NULL,
     created_at timestamp with time zone NOT NULL,
     yotpo_id text,
-    CONSTRAINT product_answer_author_kind_check CHECK ((author_kind = ANY (ARRAY['merchant'::text, 'verified_buyer'::text]))),
+    CONSTRAINT product_answer_author_kind_check CHECK ((author_kind = ANY (ARRAY['merchant'::text, 'verified_buyer'::text, 'community'::text]))),
     CONSTRAINT product_answer_state_check CHECK ((state = ANY (ARRAY['published'::text, 'hidden'::text, 'erased'::text]))),
     CONSTRAINT product_answer_yotpo_id_check CHECK ((yotpo_id ~ '^[1-9][0-9]{0,29}$'::text))
 );
@@ -2943,6 +3083,7 @@ CREATE TABLE public.product_name (
     product_id text NOT NULL,
     name text NOT NULL,
     named_at timestamp with time zone NOT NULL,
+    product_url text,
     CONSTRAINT product_name_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200)))
 );
 
@@ -2964,6 +3105,10 @@ CREATE TABLE public.product_question (
     yotpo_id text,
     yotpo_mapping text,
     submission_digest text,
+    asker_email_ciphertext bytea,
+    asker_email_key_id text,
+    asker_email_expires_at timestamp with time zone,
+    CONSTRAINT product_question_asker_email_key CHECK (((asker_email_ciphertext IS NULL) = (asker_email_key_id IS NULL))),
     CONSTRAINT product_question_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'published'::text, 'hidden'::text, 'erased'::text]))),
     CONSTRAINT product_question_submission_digest_check CHECK (((submission_digest IS NULL) OR (submission_digest ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT question_yotpo_source CHECK ((((yotpo_id IS NULL) = (yotpo_mapping IS NULL)) AND (yotpo_id ~ '^[1-9][0-9]{0,29}$'::text) AND (yotpo_mapping ~ '^[a-f0-9]{64}$'::text)))
@@ -3088,12 +3233,53 @@ CREATE TABLE public.remoderation_item (
     source_status_before text NOT NULL,
     source_status_after text NOT NULL,
     created_at timestamp with time zone NOT NULL,
-    resolved_at timestamp with time zone
+    resolved_at timestamp with time zone,
+    conflict_kind text DEFAULT 'status'::text NOT NULL,
+    incoming_rating smallint,
+    incoming_title text,
+    incoming_body text,
+    incoming_reply_body text,
+    incoming_reply_public boolean,
+    incoming_reply_posted_at timestamp with time zone,
+    resolution text,
+    resolved_by text,
+    expected_review_revision integer,
+    incoming_reply_permission text,
+    target_reply_id uuid,
+    target_reply_edited_at timestamp with time zone,
+    incoming_incentive_disclosed boolean,
+    incoming_incentive_kind text,
+    incoming_affiliation text,
+    superseded_at timestamp with time zone,
+    superseded_by uuid,
+    CONSTRAINT remoderation_item_conflict_kind_check CHECK ((conflict_kind = ANY (ARRAY['status'::text, 'content'::text, 'rating'::text, 'reply'::text, 'multiple'::text]))),
+    CONSTRAINT remoderation_item_incoming_affiliation_check CHECK (((incoming_affiliation IS NULL) OR (incoming_affiliation = ANY (ARRAY['none'::text, 'employee'::text, 'affiliated'::text])))),
+    CONSTRAINT remoderation_item_incoming_rating_check CHECK (((incoming_rating IS NULL) OR ((incoming_rating >= 1) AND (incoming_rating <= 5)))),
+    CONSTRAINT remoderation_item_incoming_reply_permission_check CHECK (((incoming_reply_permission IS NULL) OR (incoming_reply_permission = ANY (ARRAY['public'::text, 'private'::text, 'email_only'::text, 'unspecified'::text])))),
+    CONSTRAINT remoderation_item_resolution_check CHECK (((resolution IS NULL) OR (resolution = ANY (ARRAY['keep_existing'::text, 'accept_incoming'::text, 'hold_offline'::text]))))
 );
 
 ALTER TABLE ONLY public.remoderation_item FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.remoderation_item IS 'Queue of previously decided reviews flagged for re-moderation after policy or edit changes.';
+
+COMMENT ON COLUMN public.remoderation_item.expected_review_revision IS 'The review''s current_revision when the item was opened. Resolving against a later revision is a conflict.';
+
+COMMENT ON COLUMN public.remoderation_item.incoming_reply_permission IS 'Who may see the incoming reply: public, private, email_only or unspecified.';
+
+COMMENT ON COLUMN public.remoderation_item.target_reply_id IS 'The existing reply the incoming reply would replace, as it was when the item was opened.';
+
+COMMENT ON COLUMN public.remoderation_item.target_reply_edited_at IS 'The target reply''s edited_at when the item was opened. A later edit means a person changed it.';
+
+COMMENT ON COLUMN public.remoderation_item.incoming_incentive_disclosed IS 'Whether the incoming version discloses an incentive.';
+
+COMMENT ON COLUMN public.remoderation_item.incoming_incentive_kind IS 'The incentive kind the incoming version names.';
+
+COMMENT ON COLUMN public.remoderation_item.incoming_affiliation IS 'The reviewer affiliation the incoming version names: none, employee or affiliated.';
+
+COMMENT ON COLUMN public.remoderation_item.superseded_at IS 'When a newer item for the same review replaced this one. A superseded item is history and never changes.';
+
+COMMENT ON COLUMN public.remoderation_item.superseded_by IS 'The item that replaced this one.';
 
 CREATE TABLE public.reply (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
@@ -3559,7 +3745,8 @@ CREATE TABLE public.review_media (
     status public.media_status DEFAULT 'pending'::public.media_status NOT NULL,
     width integer,
     height integer,
-    requires_media_approval boolean DEFAULT false NOT NULL
+    requires_media_approval boolean DEFAULT false NOT NULL,
+    mp4_url text
 );
 
 ALTER TABLE ONLY public.review_media FORCE ROW LEVEL SECURITY;
@@ -3597,6 +3784,7 @@ CREATE TABLE public.review_media_video_asset (
     created_at timestamp with time zone NOT NULL,
     updated_at timestamp with time zone NOT NULL,
     deleted_at timestamp with time zone,
+    mp4_next_attempt_at timestamp with time zone,
     CONSTRAINT review_media_video_asset_duration_ms_check CHECK (((duration_ms >= 0) AND (duration_ms <= 600000))),
     CONSTRAINT review_media_video_asset_external_asset_id_check CHECK (((external_asset_id IS NULL) OR ((length(external_asset_id) >= 1) AND (length(external_asset_id) <= 255)))),
     CONSTRAINT review_media_video_asset_external_upload_id_check CHECK (((external_upload_id IS NULL) OR ((length(external_upload_id) >= 1) AND (length(external_upload_id) <= 255)))),
@@ -3631,6 +3819,22 @@ CREATE TABLE public.review_media_video_cleanup (
 ALTER TABLE ONLY public.review_media_video_cleanup FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.review_media_video_cleanup IS 'Immutable provider cleanup ledger ensuring external video assets are deleted.';
+
+CREATE TABLE public.review_onsite_verification (
+    id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    review_id uuid NOT NULL,
+    token_hash bytea NOT NULL,
+    email_hmac bytea NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    verified_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    email_hmacs text[]
+);
+
+ALTER TABLE ONLY public.review_onsite_verification FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.review_onsite_verification IS 'Single-use email verification tokens that mark an on-site review as verified.';
 
 CREATE TABLE public.review_request_order (
     tenant_id uuid NOT NULL,
@@ -3852,6 +4056,41 @@ ALTER TABLE ONLY public.shopify_flow_action_run FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.shopify_flow_action_run IS 'Idempotency and execution ledger for inbound Shopify Flow actions.';
 
+CREATE TABLE public.shopify_flow_delivery (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    event_id text NOT NULL,
+    handle text NOT NULL,
+    payload_json jsonb NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    delivered_at timestamp with time zone,
+    review_id uuid,
+    shopify_customer_id text,
+    shopify_order_id text,
+    lease_token uuid,
+    leased_until timestamp with time zone,
+    CONSTRAINT shopify_flow_delivery_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT shopify_flow_delivery_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'delivered'::text, 'skipped_missing_fields'::text, 'failed'::text, 'dead_letter'::text])))
+);
+
+ALTER TABLE ONLY public.shopify_flow_delivery FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.shopify_flow_delivery IS 'Outbox of Shopify Flow trigger deliveries, one row per event, retried until delivered or dead-lettered.';
+
+COMMENT ON COLUMN public.shopify_flow_delivery.review_id IS 'The review the payload names. Erasing the review deletes the delivery.';
+
+COMMENT ON COLUMN public.shopify_flow_delivery.shopify_customer_id IS 'The Shopify customer id the payload names. Redacting the customer deletes the delivery.';
+
+COMMENT ON COLUMN public.shopify_flow_delivery.shopify_order_id IS 'The Shopify order id the payload names. Redacting the order deletes the delivery.';
+
+COMMENT ON COLUMN public.shopify_flow_delivery.lease_token IS 'The token of the worker that holds the delivery. Only that worker may record the outcome.';
+
+COMMENT ON COLUMN public.shopify_flow_delivery.leased_until IS 'When the worker lease ends. After it, another worker may take the delivery.';
+
 CREATE TABLE public.sms_send_idempotency (
     tenant_id uuid NOT NULL,
     idempotency_key text NOT NULL,
@@ -3985,6 +4224,43 @@ ALTER TABLE ONLY public.tenant_profile_revision FORCE ROW LEVEL SECURITY;
 
 COMMENT ON TABLE public.tenant_profile_revision IS 'Append-only versioned tenant configuration profile snapshots.';
 
+CREATE TABLE public.tenant_sms_credential (
+    tenant_id uuid NOT NULL,
+    provider text NOT NULL,
+    account_sid text,
+    auth_token_ciphertext bytea,
+    auth_token_key_id text,
+    sender_numbers text[] DEFAULT '{}'::text[] NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT tenant_sms_credential_auth_token_key CHECK (((auth_token_ciphertext IS NULL) = (auth_token_key_id IS NULL)))
+);
+
+ALTER TABLE ONLY public.tenant_sms_credential FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.tenant_sms_credential IS 'Per-tenant SMS provider account, encrypted auth token, and sender numbers.';
+
+CREATE TABLE public.widget_refresh_job (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    profile_version integer NOT NULL,
+    reason text NOT NULL,
+    after_product_id text DEFAULT ''::text NOT NULL,
+    processed_count integer DEFAULT 0 NOT NULL,
+    failed_count integer DEFAULT 0 NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    CONSTRAINT widget_refresh_job_failed_count_check CHECK ((failed_count >= 0)),
+    CONSTRAINT widget_refresh_job_processed_count_check CHECK ((processed_count >= 0)),
+    CONSTRAINT widget_refresh_job_profile_version_check CHECK ((profile_version >= 1)),
+    CONSTRAINT widget_refresh_job_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'completed'::text, 'superseded'::text])))
+);
+
+ALTER TABLE ONLY public.widget_refresh_job FORCE ROW LEVEL SECURITY;
+
+COMMENT ON TABLE public.widget_refresh_job IS 'Resumable jobs that refresh every product widget after a widget profile change, paged by product id.';
+
 CREATE TABLE public.workflow_runs (
     run_id uuid NOT NULL,
     workspace_id text NOT NULL,
@@ -4050,6 +4326,9 @@ COMMENT ON TABLE public.workflow_steps IS 'Recorded workflow step checkpoints sc
 
 ALTER TABLE ONLY public.workflow_signals ALTER COLUMN signal_id SET DEFAULT nextval('public.workflow_signals_signal_id_seq'::regclass);
 
+ALTER TABLE ONLY public.api_replay_nonce
+    ADD CONSTRAINT api_replay_nonce_pkey PRIMARY KEY (scope, nonce_hash);
+
 ALTER TABLE ONLY public.attribution_rollup_state
     ADD CONSTRAINT attribution_rollup_state_pkey PRIMARY KEY (tenant_id);
 
@@ -4076,6 +4355,9 @@ ALTER TABLE ONLY public.custom_question_definition
 
 ALTER TABLE ONLY public.custom_question_definition
     ADD CONSTRAINT custom_question_definition_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.customer_data_request_export
+    ADD CONSTRAINT customer_data_request_export_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.customer_redaction_job
     ADD CONSTRAINT customer_redaction_job_pkey PRIMARY KEY (id);
@@ -4196,6 +4478,12 @@ ALTER TABLE ONLY public.outbound_webhook_endpoint
 
 ALTER TABLE ONLY public.outbox
     ADD CONSTRAINT outbox_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.pending_host_order_event
+    ADD CONSTRAINT pending_host_order_event_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.pending_host_order_event
+    ADD CONSTRAINT pending_host_order_event_tenant_id_order_id_topic_event_key_key UNIQUE (tenant_id, order_id, topic, event_key);
 
 ALTER TABLE ONLY public.product_ai_refresh_state
     ADD CONSTRAINT product_ai_refresh_state_pkey PRIMARY KEY (tenant_id, product_id);
@@ -4371,6 +4659,12 @@ ALTER TABLE ONLY public.review_media_video_cleanup
 ALTER TABLE ONLY public.review_media_video_cleanup
     ADD CONSTRAINT review_media_video_cleanup_tenant_id_provider_ref_kind_exte_key UNIQUE (tenant_id, provider, ref_kind, external_ref_id);
 
+ALTER TABLE ONLY public.review_onsite_verification
+    ADD CONSTRAINT review_onsite_verification_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.review_onsite_verification
+    ADD CONSTRAINT review_onsite_verification_token_hash_key UNIQUE (token_hash);
+
 ALTER TABLE ONLY public.review
     ADD CONSTRAINT review_pkey PRIMARY KEY (id);
 
@@ -4419,6 +4713,12 @@ ALTER TABLE ONLY public.shop_app_sync_lease
 ALTER TABLE ONLY public.shopify_flow_action_run
     ADD CONSTRAINT shopify_flow_action_run_pkey PRIMARY KEY (tenant_id, action_run_id);
 
+ALTER TABLE ONLY public.shopify_flow_delivery
+    ADD CONSTRAINT shopify_flow_delivery_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.shopify_flow_delivery
+    ADD CONSTRAINT shopify_flow_delivery_tenant_id_event_id_key UNIQUE (tenant_id, event_id);
+
 ALTER TABLE ONLY public.sms_send_idempotency
     ADD CONSTRAINT sms_send_idempotency_pkey PRIMARY KEY (tenant_id, idempotency_key);
 
@@ -4449,6 +4749,12 @@ ALTER TABLE ONLY public.tenant_profile_revision
 ALTER TABLE ONLY public.tenant
     ADD CONSTRAINT tenant_public_key_key UNIQUE (public_key);
 
+ALTER TABLE ONLY public.tenant_sms_credential
+    ADD CONSTRAINT tenant_sms_credential_pkey PRIMARY KEY (tenant_id);
+
+ALTER TABLE ONLY public.widget_refresh_job
+    ADD CONSTRAINT widget_refresh_job_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY public.workflow_runs
     ADD CONSTRAINT workflow_runs_pkey PRIMARY KEY (run_id);
 
@@ -4467,6 +4773,8 @@ CREATE INDEX answer_question ON public.product_answer USING btree (tenant_id, qu
 
 CREATE UNIQUE INDEX answer_yotpo_identity ON public.product_answer USING btree (tenant_id, yotpo_id) WHERE (yotpo_id IS NOT NULL);
 
+CREATE INDEX api_replay_nonce_expires_at ON public.api_replay_nonce USING btree (expires_at);
+
 CREATE INDEX attribute_values ON public.review_attribute USING btree (tenant_id, attribute_key, value_text);
 
 CREATE INDEX checkout_cro_by_order ON public.checkout_cro_order_attribution USING btree (tenant_id, order_id);
@@ -4482,6 +4790,14 @@ CREATE INDEX collection_command_review ON public.collection_command USING btree 
 CREATE INDEX config_apply_receipt_tenant_created ON public.config_apply_receipt USING btree (tenant_id, created_at DESC);
 
 CREATE INDEX custom_question_definition_order ON public.custom_question_definition USING btree (tenant_id, sort_order, created_at);
+
+CREATE INDEX customer_data_request_export_expires_at ON public.customer_data_request_export USING btree (expires_at);
+
+CREATE INDEX customer_data_request_export_tenant_customer ON public.customer_data_request_export USING btree (tenant_id, customer_id) WHERE (customer_id IS NOT NULL);
+
+CREATE INDEX customer_data_request_export_tenant_email ON public.customer_data_request_export USING btree (tenant_id, email_hmac) WHERE (email_hmac IS NOT NULL);
+
+CREATE INDEX customer_data_request_export_tenant_page ON public.customer_data_request_export USING btree (tenant_id, created_at DESC, id);
 
 CREATE UNIQUE INDEX customer_redaction_job_open ON public.customer_redaction_job USING btree (tenant_id, customer_id) WHERE (completed_at IS NULL);
 
@@ -4563,7 +4879,13 @@ CREATE UNIQUE INDEX outbound_webhook_endpoint_tenant_config_key ON public.outbou
 
 CREATE INDEX outbox_open ON public.outbox USING btree (tenant_id, id) WHERE (done_at IS NULL);
 
+CREATE INDEX pending_host_order_event_open_order_idx ON public.pending_host_order_event USING btree (tenant_id, order_id) WHERE (reconciled_at IS NULL);
+
+CREATE INDEX pending_host_order_event_reconcile_idx ON public.pending_host_order_event USING btree (received_at) WHERE (reconciled_at IS NULL);
+
 CREATE INDEX product_ai_refresh_due ON public.product_ai_refresh_state USING btree (tenant_id, next_attempt_at);
+
+CREATE INDEX product_question_asker_email_exp ON public.product_question USING btree (tenant_id, asker_email_expires_at) WHERE (asker_email_ciphertext IS NOT NULL);
 
 CREATE INDEX product_review_group_member_product ON public.product_review_group_member USING btree (tenant_id, product_id);
 
@@ -4580,6 +4902,12 @@ CREATE UNIQUE INDEX question_submission_receipt ON public.product_question USING
 CREATE UNIQUE INDEX question_yotpo_identity ON public.product_question USING btree (tenant_id, yotpo_id) WHERE (yotpo_id IS NOT NULL);
 
 CREATE INDEX rating_sync_log_tenant_product ON public.rating_sync_log USING btree (tenant_id, product_id, synced_at DESC);
+
+CREATE UNIQUE INDEX remoderation_item_one_active_per_review ON public.remoderation_item USING btree (tenant_id, review_id) WHERE ((resolved_at IS NULL) AND (superseded_at IS NULL));
+
+CREATE INDEX remoderation_item_open_idx ON public.remoderation_item USING btree (tenant_id, created_at DESC) WHERE (resolved_at IS NULL);
+
+CREATE INDEX remoderation_item_superseded_by_idx ON public.remoderation_item USING btree (superseded_by) WHERE (superseded_by IS NOT NULL);
 
 CREATE UNIQUE INDEX reply_command_email ON public.reply_command USING btree (tenant_id, review_id, reply_id) WHERE (email_status IS NOT NULL);
 
@@ -4618,6 +4946,12 @@ CREATE INDEX review_follow_up_owner ON public.review_follow_up USING btree (tena
 CREATE INDEX review_follow_up_tags ON public.review_follow_up USING gin (tags);
 
 CREATE UNIQUE INDEX review_media_video_asset_parent ON public.review_media USING btree (tenant_id, review_id, id);
+
+CREATE INDEX review_onsite_verification_expires_at ON public.review_onsite_verification USING btree (expires_at);
+
+CREATE INDEX review_onsite_verification_tenant_email_created ON public.review_onsite_verification USING btree (tenant_id, email_hmac, created_at);
+
+CREATE INDEX review_onsite_verification_tenant_review ON public.review_onsite_verification USING btree (tenant_id, review_id);
 
 CREATE INDEX review_order_lookup ON public.review USING hash (order_id) WHERE (order_id IS NOT NULL);
 
@@ -4685,6 +5019,16 @@ CREATE INDEX shop_intake_recent ON public.import_batch USING btree (tenant_id, c
 
 CREATE INDEX shopify_flow_action_run_log ON public.shopify_flow_action_run USING btree (tenant_id, created_at DESC);
 
+CREATE INDEX shopify_flow_delivery_customer_idx ON public.shopify_flow_delivery USING btree (tenant_id, shopify_customer_id) WHERE (shopify_customer_id IS NOT NULL);
+
+CREATE INDEX shopify_flow_delivery_due_idx ON public.shopify_flow_delivery USING btree (tenant_id, next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'failed'::text]));
+
+CREATE INDEX shopify_flow_delivery_order_idx ON public.shopify_flow_delivery USING btree (tenant_id, shopify_order_id) WHERE (shopify_order_id IS NOT NULL);
+
+CREATE INDEX shopify_flow_delivery_recent_idx ON public.shopify_flow_delivery USING btree (tenant_id, created_at DESC, id DESC);
+
+CREATE INDEX shopify_flow_delivery_review_idx ON public.shopify_flow_delivery USING btree (tenant_id, review_id) WHERE (review_id IS NOT NULL);
+
 CREATE INDEX sms_send_idempotency_phone_created_idx ON public.sms_send_idempotency USING btree (tenant_id, phone_hmac, created_at);
 
 CREATE INDEX sms_send_idempotency_provider_message_idx ON public.sms_send_idempotency USING btree (tenant_id, provider_message_id);
@@ -4695,11 +5039,15 @@ CREATE INDEX suppression_email ON public.suppression USING btree (tenant_id, ema
 
 CREATE INDEX syndication_export_log_tenant_channel ON public.syndication_export_log USING btree (tenant_id, channel, exported_at DESC);
 
+CREATE INDEX video_asset_ready_mp4_due ON public.review_media_video_asset USING btree (tenant_id, mp4_next_attempt_at NULLS FIRST, updated_at) WHERE ((status = 'ready'::text) AND (external_asset_id IS NOT NULL));
+
 CREATE INDEX video_asset_tenant_processing ON public.review_media_video_asset USING btree (tenant_id, status) WHERE (status = ANY (ARRAY['queued'::text, 'processing'::text]));
 
 CREATE INDEX video_asset_tenant_review ON public.review_media_video_asset USING btree (tenant_id, review_id);
 
 CREATE INDEX video_cleanup_due ON public.review_media_video_cleanup USING btree (tenant_id, next_attempt_at) WHERE (completed_at IS NULL);
+
+CREATE INDEX widget_refresh_job_pending_idx ON public.widget_refresh_job USING btree (tenant_id, created_at) WHERE (status = 'pending'::text);
 
 CREATE TRIGGER config_apply_receipt_append_only BEFORE DELETE OR UPDATE ON public.config_apply_receipt FOR EACH ROW EXECUTE FUNCTION public.reviews_strict_append_only();
 
@@ -4803,6 +5151,9 @@ ALTER TABLE ONLY public.config_apply_receipt
 ALTER TABLE ONLY public.custom_question_definition
     ADD CONSTRAINT custom_question_definition_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY public.customer_data_request_export
+    ADD CONSTRAINT customer_data_request_export_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.customer_redaction_job
     ADD CONSTRAINT customer_redaction_job_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
 
@@ -4899,6 +5250,9 @@ ALTER TABLE ONLY public.outbound_webhook_endpoint
 ALTER TABLE ONLY public.outbox
     ADD CONSTRAINT outbox_tenant_id_review_id_fkey FOREIGN KEY (tenant_id, review_id) REFERENCES public.review(tenant_id, id);
 
+ALTER TABLE ONLY public.pending_host_order_event
+    ADD CONSTRAINT pending_host_order_event_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.product_ai_refresh_state
     ADD CONSTRAINT product_ai_refresh_state_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
 
@@ -4949,6 +5303,9 @@ ALTER TABLE ONLY public.rating_sync_log
 
 ALTER TABLE ONLY public.remoderation_item
     ADD CONSTRAINT remoderation_item_import_batch_id_fkey FOREIGN KEY (import_batch_id) REFERENCES public.import_batch(id);
+
+ALTER TABLE ONLY public.remoderation_item
+    ADD CONSTRAINT remoderation_item_superseded_by_fkey FOREIGN KEY (superseded_by) REFERENCES public.remoderation_item(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.remoderation_item
     ADD CONSTRAINT remoderation_item_tenant_id_review_id_fkey FOREIGN KEY (tenant_id, review_id) REFERENCES public.review(tenant_id, id);
@@ -5067,6 +5424,12 @@ ALTER TABLE ONLY public.review_media_video_asset
 ALTER TABLE ONLY public.review_media_video_cleanup
     ADD CONSTRAINT review_media_video_cleanup_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id);
 
+ALTER TABLE ONLY public.review_onsite_verification
+    ADD CONSTRAINT review_onsite_verification_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.review_onsite_verification
+    ADD CONSTRAINT review_onsite_verification_tenant_id_review_id_fkey FOREIGN KEY (tenant_id, review_id) REFERENCES public.review(tenant_id, id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.review_request_order
     ADD CONSTRAINT review_request_order_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id);
 
@@ -5118,6 +5481,9 @@ ALTER TABLE ONLY public.shop_app_sync_lease
 ALTER TABLE ONLY public.shopify_flow_action_run
     ADD CONSTRAINT shopify_flow_action_run_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY public.shopify_flow_delivery
+    ADD CONSTRAINT shopify_flow_delivery_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.sms_send_idempotency
     ADD CONSTRAINT sms_send_idempotency_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
 
@@ -5139,11 +5505,19 @@ ALTER TABLE ONLY public.tenant_billing_subscription
 ALTER TABLE ONLY public.tenant_profile_revision
     ADD CONSTRAINT tenant_profile_revision_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id);
 
+ALTER TABLE ONLY public.tenant_sms_credential
+    ADD CONSTRAINT tenant_sms_credential_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.widget_refresh_job
+    ADD CONSTRAINT widget_refresh_job_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenant(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.workflow_signals
     ADD CONSTRAINT workflow_signals_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.workflow_runs(run_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.workflow_steps
     ADD CONSTRAINT workflow_steps_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.workflow_runs(run_id) ON DELETE CASCADE;
+
+ALTER TABLE public.api_replay_nonce ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE public.attribution_rollup_state ENABLE ROW LEVEL SECURITY;
 
@@ -5174,6 +5548,10 @@ CREATE POLICY config_apply_receipt_tenant_isolation ON public.config_apply_recei
 ALTER TABLE public.custom_question_definition ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY custom_question_definition_tenant_isolation ON public.custom_question_definition USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
+ALTER TABLE public.customer_data_request_export ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY customer_data_request_export_tenant_isolation ON public.customer_data_request_export USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE public.customer_redaction_job ENABLE ROW LEVEL SECURITY;
 
@@ -5290,6 +5668,10 @@ CREATE POLICY outbound_webhook_endpoint_tenant_isolation ON public.outbound_webh
 ALTER TABLE public.outbox ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY outbox_tenant_isolation ON public.outbox USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
+ALTER TABLE public.pending_host_order_event ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY pending_host_order_event_tenant_isolation ON public.pending_host_order_event USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE public.product_ai_refresh_state ENABLE ROW LEVEL SECURITY;
 
@@ -5475,6 +5857,10 @@ ALTER TABLE public.review_media_video_asset ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE public.review_media_video_cleanup ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE public.review_onsite_verification ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY review_onsite_verification_tenant_isolation ON public.review_onsite_verification USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
 ALTER TABLE public.review_request_order ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY review_request_order_tenant_isolation ON public.review_request_order USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
@@ -5527,6 +5913,10 @@ ALTER TABLE public.shopify_flow_action_run ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY shopify_flow_action_run_tenant_isolation ON public.shopify_flow_action_run USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
+ALTER TABLE public.shopify_flow_delivery ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY shopify_flow_delivery_tenant_isolation ON public.shopify_flow_delivery USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
 ALTER TABLE public.sms_send_idempotency ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY sms_send_idempotency_tenant_isolation ON public.sms_send_idempotency USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
@@ -5569,9 +5959,17 @@ CREATE POLICY tenant_scope ON public.review_follow_up USING ((tenant_id = ( SELE
 
 CREATE POLICY tenant_scope ON public.review_workspace USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
+ALTER TABLE public.tenant_sms_credential ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_sms_credential_tenant_isolation ON public.tenant_sms_credential USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
 CREATE POLICY video_asset_tenant_isolation ON public.review_media_video_asset USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 CREATE POLICY video_cleanup_tenant_isolation ON public.review_media_video_cleanup USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
+
+ALTER TABLE public.widget_refresh_job ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY widget_refresh_job_tenant_isolation ON public.widget_refresh_job USING ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id))) WITH CHECK ((tenant_id = ( SELECT public.archway_tenant_id() AS archway_tenant_id)));
 
 ALTER TABLE public.workflow_runs ENABLE ROW LEVEL SECURITY;
 

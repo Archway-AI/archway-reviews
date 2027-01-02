@@ -59,7 +59,7 @@ import {
   createDispatchLookup,
   createPinnedHttpsTransport,
   defaultResolveHostIps,
-  selectPinnedIp,
+  selectPinnedIps,
   type PinnedHttpsTransport,
 } from "./pinned-https.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
@@ -174,8 +174,9 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       if (error instanceof Error && error.message === "timeout") return fail("timeout");
       return fail("ssrf_rejected:dns_error");
     }
-    const pinnedIp = selectPinnedIp(ips);
-    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+    const pinnedIps = selectPinnedIps(ips);
+    const pinnedIp = pinnedIps?.[0];
+    if (!pinnedIps || !pinnedIp) return fail("ssrf_rejected:private_ip");
 
     let secret: string;
     try {
@@ -230,6 +231,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       const { status, retryAfter } = await transport({
         url: checked.url,
         pinnedIp,
+        pinnedIps,
         headers,
         body,
         timeoutMs,

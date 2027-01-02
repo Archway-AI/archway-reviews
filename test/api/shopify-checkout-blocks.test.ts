@@ -38,7 +38,7 @@ const cart = {
 const base = parseProfile(
   JSON.parse(
     readFileSync(
-      new URL("../../examples/merchant-pilot.reviews-profile.json", import.meta.url),
+      new URL("../../examples/northwind-goods.reviews-profile.json", import.meta.url),
       "utf8",
     ),
   ),
@@ -289,7 +289,7 @@ describe("Shopify checkout render bridge", () => {
           expect(JSON.stringify(nodes)).toContain("My daughter loved her book.");
         } else {
           expect(nodes[1]).toMatchObject({ type: "trust_grid" });
-          expect(JSON.stringify(nodes)).toContain("Premium Quality");
+          expect(JSON.stringify(nodes)).toContain("Built to Last");
         }
       }
       expect(result.cartAttributes).toEqual({
@@ -708,7 +708,7 @@ describe("Shopify checkout render bridge", () => {
         expect(await response.json()).toEqual({ error: "internal_error" });
         expect(response.headers.get("cache-control")).toBe("no-store");
         expect(response.headers.get("x-content-type-options")).toBe("nosniff");
-        expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+        expect(response.headers.get("access-control-allow-origin")).toBe("*");
       } finally {
         await failing.end();
       }
@@ -794,6 +794,86 @@ describe("Shopify checkout render bridge", () => {
     },
   );
 
+  describe("CORS for sandboxed extension workers", () => {
+    const workerOrigins = [
+      "https://extensions.shopifycdn.com",
+      "null",
+      "https://abc.shopifycdn.com",
+      "https://checkout.example-shop.com",
+    ];
+    let open: ReturnType<typeof createShopifyCheckoutBlocksHandler>;
+    let listed: ReturnType<typeof createShopifyCheckoutBlocksHandler>;
+    beforeAll(() => {
+      const common = {
+        cro,
+        pool: w.pool,
+        clock: w.clock,
+        shopifyClientId: clientId,
+        shopifyClientSecret: clientSecret,
+      };
+      open = createShopifyCheckoutBlocksHandler(common);
+      listed = createShopifyCheckoutBlocksHandler({
+        ...common,
+        allowedOrigins: ["https://merchant.example"],
+      });
+    });
+
+    it.each(workerOrigins)(
+      "answers * to %s by default, preflight and errors included",
+      async (source) => {
+        const preflight = await open(
+          new Request(endpoint, { method: "OPTIONS", headers: { origin: source } }),
+        );
+        expect(preflight.status).toBe(204);
+        expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+        expect(preflight.headers.get("access-control-allow-methods")).toContain("POST");
+        expect(preflight.headers.get("access-control-allow-headers")).toContain("authorization");
+        expect(preflight.headers.has("access-control-allow-credentials")).toBe(false);
+        const headers = { origin: source };
+        const missing = await open(new Request(endpoint, { method: "POST", headers }));
+        const invalid = await open(
+          new Request(endpoint, {
+            method: "POST",
+            headers: { ...headers, authorization: "Bearer " + token({}, "wrong-secret") },
+            body: JSON.stringify(cart),
+          }),
+        );
+        const ok = await open(
+          new Request(endpoint, {
+            method: "POST",
+            headers: { ...headers, authorization: "Bearer " + token() },
+            body: JSON.stringify({ ...cart, slot: "before_pay_button" }),
+          }),
+        );
+        const notFound = await open(new Request(endpoint + "x", { method: "POST", headers }));
+        expect([missing.status, invalid.status, ok.status, notFound.status]).toEqual([
+          401, 401, 200, 404,
+        ]);
+        for (const response of [missing, invalid, ok, notFound]) {
+          expect(response.headers.get("access-control-allow-origin")).toBe("*");
+          expect(response.headers.has("access-control-allow-credentials")).toBe(false);
+        }
+      },
+    );
+
+    it("echoes only listed origins and the Shopify CDN when an allowlist is given", async () => {
+      for (const [source, expected] of [
+        ["https://merchant.example", "https://merchant.example"],
+        ["https://extensions.shopifycdn.com", "https://extensions.shopifycdn.com"],
+        ["https://abc.shopifycdn.com", null],
+        ["null", null],
+      ] as const) {
+        const response = await listed(
+          new Request(endpoint, { method: "OPTIONS", headers: { origin: source } }),
+        );
+        expect(response.status).toBe(204);
+        expect(response.headers.get("access-control-allow-origin")).toBe(expected);
+        expect(response.headers.get("vary")).toBe("Origin");
+        expect(response.headers.has("access-control-allow-credentials")).toBe(false);
+      }
+    });
+  });
+
   it("rejects malformed JSON and cancels a stream as soon as it exceeds 256 KiB", async () => {
     expect((await post(undefined, "{")).status).toBe(400);
     let chunks = 0;
@@ -856,20 +936,34 @@ describe("Shopify checkout network budget", () => {
     expect(called).toBe(false);
     expect(response).toEqual(fallback);
   });
-  it("sends the session token only to the canonical origin unless the build allowlists another", async () => {
+  it("sends the session token to no origin unless the build names one or accepts any", async () => {
     const urls: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
       urls.push(String(input));
       return Response.json({ blocks: [], cartAttributes: {} });
     };
+    // There is no hosted default origin: an unconfigured build calls nothing.
     expect(await fetchShopifyCheckoutBlocks({ ...options, fetchImpl })).toEqual(fallback);
-    const canonical = await fetchShopifyCheckoutBlocks({
+    expect(
+      await fetchShopifyCheckoutBlocks({
+        ...options,
+        apiBaseUrl: "https://api.reviews.archwayai.com",
+        fetchImpl,
+      }),
+    ).toEqual(fallback);
+    expect(urls).toEqual([]);
+    const pinned = await fetchShopifyCheckoutBlocks({
       ...options,
-      apiBaseUrl: "https://api.reviews.archwayai.com",
+      allowedOrigins: [apiBaseUrl],
       fetchImpl,
     });
-    expect(canonical.ok).toBe(true);
-    expect(urls).toEqual(["https://api.reviews.archwayai.com/v1/checkout-blocks/shopify-render"]);
+    const selfHosted = await fetchShopifyCheckoutBlocks({
+      ...options,
+      allowAnyHttpsOrigin: true,
+      fetchImpl,
+    });
+    expect([pinned.ok, selfHosted.ok]).toEqual([true, true]);
+    expect(urls).toEqual([endpoint, endpoint]);
   });
   it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
     const urls: string[] = [];

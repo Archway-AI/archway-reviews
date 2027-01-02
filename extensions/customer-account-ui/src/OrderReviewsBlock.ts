@@ -6,7 +6,12 @@
 // FTC 16 CFR 465: the block invites every buyer equally and never shows or branches on a rating,
 // so it cannot steer only happy customers toward reviewing.
 
-import { validateExtensionBaseUrl } from "../../shared/api-base-url.ts";
+import {
+  apiBaseUrlSetupNotice,
+  validateApiBaseUrlSetting,
+  validateExtensionBaseUrl,
+} from "./api-base-url.ts";
+import { isRatingGatedCopy } from "./incentive-disclosure.ts";
 
 export type OrderReviewItemStatus = "not_reviewed" | "submitted" | "published";
 
@@ -23,6 +28,8 @@ export interface OrderReviewStatusResponse {
   readonly items: readonly OrderReviewItem[];
   /** Merchant offers an incentive for any honest review, positive or negative. */
   readonly incentiveOffered: boolean;
+  readonly totalLineItems?: number;
+  readonly hasMore?: boolean;
 }
 
 export interface FetchOrderReviewStatusOptions {
@@ -33,31 +40,34 @@ export interface FetchOrderReviewStatusOptions {
   readonly fetchImpl?: typeof fetch;
   readonly allowLocalhost?: boolean;
   readonly allowedOrigins?: readonly string[];
+  /** Accept any public HTTPS origin when `allowedOrigins` is unset. The block entry sets it. */
+  readonly allowAnyHttpsOrigin?: boolean;
 }
 
 export const ORDER_REVIEWS_BUDGET_MS = 800;
 const MAX_ITEMS = 50;
+const MAX_PAGES = 5;
 const EMPTY: OrderReviewStatusResponse = { ok: false, items: [], incentiveOffered: false };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function apiBaseUrlFor(
-  apiBaseUrl: string,
-  allowLocalhost: boolean,
-  allowedOrigins: readonly string[] | undefined,
-): URL | null {
-  const result = validateExtensionBaseUrl(apiBaseUrl, { allowLocalhost, allowedOrigins });
-  return result.ok ? new URL(result.baseUrl) : null;
-}
+const COLLECT_PATH = /\/v1\/collect\/[^/]+\/?$/;
 
-function reviewUrlFor(raw: unknown, apiOrigin: string): string | undefined {
+/**
+ * Keeps a review link only on the API's origin, at `/v1/collect/<token>` either at the root or
+ * under the API's own mount path (for a self-hosted API served at `https://host/reviews`).
+ */
+function reviewUrlFor(raw: unknown, api: URL): string | undefined {
   if (typeof raw !== "string") return undefined;
   try {
     const url = new URL(raw);
-    return url.origin === apiOrigin &&
-      /^\/v1\/collect\/[^/]+\/?$/.test(url.pathname) &&
+    const match = COLLECT_PATH.exec(url.pathname);
+    const prefix = match ? url.pathname.slice(0, match.index) : null;
+    const mount = api.pathname.replace(/\/+$/, "");
+    return url.origin === api.origin &&
+      (prefix === "" || prefix === mount) &&
       !url.username &&
       !url.password
       ? url.href
@@ -67,12 +77,12 @@ function reviewUrlFor(raw: unknown, apiOrigin: string): string | undefined {
   }
 }
 
-function parseItem(raw: unknown, apiOrigin: string): OrderReviewItem | null {
+function parseItem(raw: unknown, api: URL): OrderReviewItem | null {
   if (!isRecord(raw)) return null;
   const { productId, title, status } = raw;
   if (typeof productId !== "string" || !productId || typeof title !== "string") return null;
   if (status !== "not_reviewed" && status !== "submitted" && status !== "published") return null;
-  const reviewUrl = status === "not_reviewed" ? reviewUrlFor(raw.reviewUrl, apiOrigin) : undefined;
+  const reviewUrl = status === "not_reviewed" ? reviewUrlFor(raw.reviewUrl, api) : undefined;
   return { productId, title, status, ...(reviewUrl ? { reviewUrl } : {}) };
 }
 
@@ -89,42 +99,136 @@ export async function fetchCustomerOrderReviewStatus({
   fetchImpl = fetch,
   allowLocalhost = false,
   allowedOrigins,
+  allowAnyHttpsOrigin = false,
 }: FetchOrderReviewStatusOptions): Promise<OrderReviewStatusResponse> {
   try {
-    const url = apiBaseUrlFor(apiBaseUrl, allowLocalhost, allowedOrigins);
-    if (!url || !sessionToken || !orderId || timeoutMs <= 0) return EMPTY;
-    const apiOrigin = url.origin;
-    url.pathname =
-      url.pathname.replace(/\/+$/, "") +
+    const base = validateExtensionBaseUrl(apiBaseUrl, {
+      allowLocalhost,
+      allowedOrigins,
+      allowAnyHttpsOrigin,
+    });
+    if (!base.ok || !sessionToken || !orderId || timeoutMs <= 0) return EMPTY;
+    const api = new URL(base.baseUrl);
+    const basePath =
+      new URL(base.baseUrl).pathname.replace(/\/+$/, "") +
       `/v1/customer-account/orders/${encodeURIComponent(orderId)}/reviews`;
-    const signal = AbortSignal.timeout(Math.min(timeoutMs, ORDER_REVIEWS_BUDGET_MS));
+    const budget = Math.min(timeoutMs, ORDER_REVIEWS_BUDGET_MS);
+    const signal = AbortSignal.timeout(budget);
     const expired = new Promise<OrderReviewStatusResponse>((resolve) => {
       signal.addEventListener("abort", () => resolve(EMPTY), { once: true });
     });
-    const request = fetchImpl(url.href, {
-      method: "GET",
-      headers: { authorization: `Bearer ${sessionToken}`, accept: "application/json" },
-      redirect: "error",
-      signal,
-    }).then(async (response): Promise<OrderReviewStatusResponse> => {
-      if (!response.ok) return EMPTY;
-      const data: unknown = await response.json();
-      if (!isRecord(data) || !Array.isArray(data.items)) return EMPTY;
-      const items = data.items
-        .slice(0, MAX_ITEMS)
-        .map((item) => parseItem(item, apiOrigin))
-        .filter((item): item is OrderReviewItem => item !== null);
-      return { ok: true, items, incentiveOffered: data.incentiveOffered === true };
-    });
-    return await Promise.race([request, expired]);
+    const loadPages = (async (): Promise<OrderReviewStatusResponse> => {
+      const items: OrderReviewItem[] = [];
+      let incentiveOffered = false;
+      let totalLineItems: number | undefined;
+      let hasMore = false;
+      let offset = 0;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const url = new URL(base.baseUrl);
+        url.pathname = basePath;
+        if (offset > 0) {
+          url.searchParams.set("offset", String(offset));
+          url.searchParams.set("limit", String(MAX_ITEMS));
+        }
+        const response = await fetchImpl(url.href, {
+          method: "GET",
+          headers: { authorization: `Bearer ${sessionToken}`, accept: "application/json" },
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok)
+          return page === 0
+            ? EMPTY
+            : {
+                ok: true,
+                items,
+                incentiveOffered,
+                ...(totalLineItems === undefined ? {} : { totalLineItems }),
+                hasMore: true,
+              };
+        const data: unknown = await response.json();
+        if (!isRecord(data) || !Array.isArray(data.items)) {
+          return page === 0
+            ? EMPTY
+            : {
+                ok: true,
+                items,
+                incentiveOffered,
+                ...(totalLineItems === undefined ? {} : { totalLineItems }),
+                hasMore: true,
+              };
+        }
+        const parsed = data.items
+          .slice(0, MAX_ITEMS)
+          .map((item) => parseItem(item, api))
+          .filter((item): item is OrderReviewItem => item !== null);
+        items.push(...parsed);
+        if (page === 0) incentiveOffered = data.incentiveOffered === true;
+        if (typeof data.totalLineItems === "number" && Number.isSafeInteger(data.totalLineItems)) {
+          totalLineItems = data.totalLineItems;
+        }
+        const next =
+          typeof data.nextOffset === "number" &&
+          Number.isSafeInteger(data.nextOffset) &&
+          data.nextOffset > offset
+            ? data.nextOffset
+            : null;
+        hasMore = data.hasMore === true && next !== null;
+        if (!hasMore || next === null) break;
+        offset = next;
+      }
+      return {
+        ok: true,
+        items,
+        incentiveOffered,
+        ...(totalLineItems === undefined ? {} : { totalLineItems }),
+        ...(hasMore ? { hasMore } : {}),
+      };
+    })();
+    return await Promise.race([loadPages, expired]);
   } catch {
     return EMPTY;
   }
 }
 
+/** Strips real HTML tags and comments (handling quoted attributes with `>`) while keeping math like `<5 µm / >10 L/min`. */
+function stripHtmlTags(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith("<!--", i)) {
+      const end = text.indexOf("-->", i + 4);
+      if (end === -1) break;
+      i = end + 3;
+      continue;
+    }
+    if (text[i] === "<" && /^<\/?[a-zA-Z][a-zA-Z0-9-]*(?=[\s/>])/.test(text.slice(i))) {
+      let j = i + 1;
+      let quote: string | null = null;
+      while (j < text.length) {
+        const ch = text[j] as string;
+        if (quote !== null) {
+          if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === ">") {
+          break;
+        }
+        j += 1;
+      }
+      if (j < text.length && text[j] === ">") {
+        i = j + 1;
+        continue;
+      }
+    }
+    out += text[i] as string;
+    i += 1;
+  }
+  return out;
+}
+
 function plain(text: string): string {
-  return text
-    .replace(/<[^>]*>/g, "")
+  return stripHtmlTags(text)
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .slice(0, 200);
@@ -147,30 +251,73 @@ const STATUS_LABELS: Record<OrderReviewItemStatus, string> = {
   published: "Your review is live",
 };
 
+export const DEFAULT_ORDER_REVIEWS_HEADING = "Review your order";
+
+/** Approved neutral headings for the Customer Accounts order-review prompt (FTC 16 CFR 465). */
+export const APPROVED_ORDER_REVIEWS_HEADINGS = [
+  DEFAULT_ORDER_REVIEWS_HEADING,
+  "Tell us what you think",
+  "Share your honest review",
+  "Your reviews",
+  "Your order reviews",
+] as const;
+
+const APPROVED_HEADINGS_BY_LOWER = new Map<string, string>(
+  APPROVED_ORDER_REVIEWS_HEADINGS.map((heading) => [heading.toLowerCase(), heading]),
+);
+
+function neutralHeading(raw: string | undefined): string {
+  const cleaned = plain(raw ?? "");
+  return APPROVED_HEADINGS_BY_LOWER.get(cleaned.toLowerCase()) ?? DEFAULT_ORDER_REVIEWS_HEADING;
+}
+
 export const INCENTIVE_DISCLOSURE =
   "You may receive a reward for an honest review, whether it is positive or negative.";
 
+/** Names how many items are shown when the page budget stops before the order ends. */
+function truncationDisclosure(
+  response: Pick<OrderReviewStatusResponse, "items" | "totalLineItems">,
+): string {
+  const shown = response.items.length;
+  const total = response.totalLineItems;
+  return total !== undefined && total > shown
+    ? `Showing the first ${shown} of ${total} items in this order.`
+    : `Showing the first ${shown} items in this order.`;
+}
+
+/** Defense-in-depth client guard so solicitation embedded in a product title never reaches the UI. */
+function safeOrderItemTitle(raw: string): string {
+  const cleaned = plain(raw);
+  return cleaned && !isRatingGatedCopy(cleaned) ? cleaned : "Product";
+}
+
 /** Pure projection of the API response. Renders nothing when the fetch failed or is empty. */
 export function buildOrderReviewsViewModel(
-  response: Pick<OrderReviewStatusResponse, "ok" | "items" | "incentiveOffered">,
+  response: Pick<
+    OrderReviewStatusResponse,
+    "ok" | "items" | "incentiveOffered" | "totalLineItems" | "hasMore"
+  >,
   options: { readonly heading?: string } = {},
 ): OrderReviewsViewNode[] {
   if (!response.ok || response.items.length === 0) return [];
   const nodes: OrderReviewsViewNode[] = [
-    { type: "heading", text: plain(options.heading ?? "") || "Review your order" },
+    { type: "heading", text: neutralHeading(options.heading) },
   ];
   for (const item of response.items) {
     const href = item.status === "not_reviewed" ? item.reviewUrl : undefined;
     nodes.push({
       type: "item",
       productId: item.productId,
-      title: plain(item.title) || "Product",
+      title: safeOrderItemTitle(item.title),
       statusLabel: STATUS_LABELS[item.status],
       action: href ? { label: "Write a review", href } : null,
     });
   }
   if (response.incentiveOffered && response.items.some((item) => item.status === "not_reviewed")) {
     nodes.push({ type: "disclosure", text: INCENTIVE_DISCLOSURE });
+  }
+  if (response.hasMore === true) {
+    nodes.push({ type: "disclosure", text: truncationDisclosure(response) });
   }
   return nodes;
 }
@@ -191,6 +338,8 @@ declare const document: {
 };
 declare const shopify: {
   settings: Signal<{ api_base_url?: string; heading?: string }>;
+  /** `editor` is set only while the block renders in an editor. */
+  extension?: { editor?: { type?: string } };
   order: Signal<{ id: string } | undefined>;
   sessionToken: { get(): Promise<string> };
 };
@@ -199,6 +348,15 @@ function element(tag: string, text: string): UiElement {
   const child = document.createElement(tag);
   child.textContent = text;
   return child;
+}
+
+function renderSetupNotice(reason: string): UiElement[] {
+  if (!shopify.extension?.editor) return [];
+  const { title, body } = apiBaseUrlSetupNotice(reason);
+  const banner = document.createElement("s-banner");
+  banner.setAttribute("tone", "warning");
+  banner.append(element("s-heading", title), element("s-text", body));
+  return [banner];
 }
 
 function renderNode(node: OrderReviewsViewNode): UiElement {
@@ -241,9 +399,14 @@ export default function orderReviewsBlock(options?: {
   let revision = 0;
   async function refresh(current: number) {
     const deadline = Date.now() + budgetMs;
-    const { api_base_url: apiBaseUrl, heading } = shopify.settings.value;
+    const { api_base_url: setting, heading } = shopify.settings.value;
+    const base = validateApiBaseUrlSetting(setting, options?.allowedOrigins);
+    if (!base.ok) {
+      document.body.replaceChildren(...renderSetupNotice(base.reason));
+      return;
+    }
     const orderId = shopify.order.value?.id;
-    if (!apiBaseUrl || !orderId) {
+    if (!orderId) {
       document.body.replaceChildren();
       return;
     }
@@ -255,11 +418,13 @@ export default function orderReviewsBlock(options?: {
       return;
     }
     const response = await fetchCustomerOrderReviewStatus({
-      apiBaseUrl,
+      apiBaseUrl: base.baseUrl,
       sessionToken,
       orderId: orderId.replace("gid://shopify/Order/", ""),
       timeoutMs: remainingMs,
-      ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
+      ...(options?.allowedOrigins
+        ? { allowedOrigins: options.allowedOrigins }
+        : { allowAnyHttpsOrigin: true }),
     });
     if (current !== revision) return;
     document.body.replaceChildren(

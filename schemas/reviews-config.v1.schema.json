@@ -82,6 +82,24 @@
             "auto_publish_clean": {
               "type": "boolean"
             },
+            "auto_publish_verified_only": {
+              "type": "boolean",
+              "description": "Auto-publish clean reviews from verified buyers only; other reviews wait for a person."
+            },
+            "auto_publish_clean_media": {
+              "type": "boolean",
+              "description": "Media waiting on an auto-published review publishes with it unless it needs approval."
+            },
+            "custom_profanity_words": {
+              "type": "array",
+              "maxItems": 200,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "pattern": "\\S"
+              }
+            },
             "decision_sla_hours": {
               "type": "integer",
               "minimum": 1,
@@ -245,6 +263,12 @@
                   "minLength": 1,
                   "maxLength": 320,
                   "description": "May use {{storeName}} and {{link}}. {{link}} is required."
+                },
+                "sms_delay_hours_after_email": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 168,
+                  "description": "Whole hours the first text waits after the order's first review request email. Omit for 0."
                 }
               }
             }
@@ -420,13 +444,7 @@
                   },
                   "slot": {
                     "type": "string",
-                    "enum": [
-                      "before_express_checkout",
-                      "after_order_summary",
-                      "before_pay_button",
-                      "thank_you_after_details",
-                      "order_status_after_details"
-                    ]
+                    "enum": ["before_express_checkout", "after_order_summary", "before_pay_button"]
                   },
                   "status": {
                     "type": "string",
@@ -527,7 +545,13 @@
             "disclosure_text": {
               "type": "string",
               "minLength": 8,
-              "maxLength": 240
+              "maxLength": 240,
+              "description": "Vetted FTC 16 CFR 465 catalog disclosure matching the configured reward facts (INCENTIVE_DISCLOSURE_PRESETS)."
+            },
+            "amount_unit_scale": {
+              "type": "string",
+              "enum": ["legacy_hundredths", "iso4217_minor"],
+              "description": "The unit reward_value and min_order_cents are in. An export states legacy_hundredths only for a fixed_amount_off saved in hundredths before 0077 in a currency whose minor unit is not hundredths; such a program issues nothing until a person confirms its amounts. Omitted means iso4217_minor."
             }
           },
           "allOf": [
@@ -797,6 +821,21 @@
                           "type": "string",
                           "enum": ["all_published", "low_rating_published", "new_question"]
                         },
+                        "triggers": {
+                          "type": "array",
+                          "minItems": 1,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "enum": ["all_published", "low_rating_published", "new_question"]
+                          },
+                          "description": "More triggers on top of trigger_on; a ticket opens when any of them matches."
+                        },
+                        "low_rating_max": {
+                          "type": "integer",
+                          "enum": [1, 2, 3],
+                          "description": "The top rating low_rating_published opens a ticket for. Omit for 2."
+                        },
                         "endpoint_url": {
                           "type": "string",
                           "format": "uri",
@@ -827,6 +866,21 @@
                         "trigger_on": {
                           "type": "string",
                           "enum": ["all_published", "low_rating_published", "new_question"]
+                        },
+                        "triggers": {
+                          "type": "array",
+                          "minItems": 1,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "enum": ["all_published", "low_rating_published", "new_question"]
+                          },
+                          "description": "More triggers on top of trigger_on; a ticket opens when any of them matches."
+                        },
+                        "low_rating_max": {
+                          "type": "integer",
+                          "enum": [1, 2, 3],
+                          "description": "The top rating low_rating_published opens a ticket for. Omit for 2."
                         },
                         "account": {
                           "type": "string",
@@ -862,6 +916,21 @@
                           "type": "string",
                           "enum": ["all_published", "low_rating_published", "new_question"]
                         },
+                        "triggers": {
+                          "type": "array",
+                          "minItems": 1,
+                          "uniqueItems": true,
+                          "items": {
+                            "type": "string",
+                            "enum": ["all_published", "low_rating_published", "new_question"]
+                          },
+                          "description": "More triggers on top of trigger_on; a ticket opens when any of them matches."
+                        },
+                        "low_rating_max": {
+                          "type": "integer",
+                          "enum": [1, 2, 3],
+                          "description": "The top rating low_rating_published opens a ticket for. Omit for 2."
+                        },
                         "subdomain": {
                           "type": "string",
                           "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
@@ -890,7 +959,7 @@
                     "settings": {
                       "type": "object",
                       "additionalProperties": false,
-                      "required": ["provider", "endpoint_url"],
+                      "required": ["provider"],
                       "properties": {
                         "provider": {
                           "type": "string",
@@ -903,10 +972,11 @@
                           ]
                         },
                         "endpoint_url": {
-                          "type": "string",
+                          "type": ["string", "null"],
                           "format": "uri",
                           "pattern": "^https://",
-                          "maxLength": 2048
+                          "maxLength": 2048,
+                          "description": "May be null or left out only for providers smile, loyaltylion, whose native credential sends awards to the provider's own API."
                         }
                       }
                     }

@@ -1,4 +1,5 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
+import { Window } from "happy-dom";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAdminSamplingHandler, createPublicSamplingHandler } from "../../src/api/sampling.ts";
 import type { Actor } from "../../src/domain/actor.ts";
@@ -174,14 +175,94 @@ describe("public sampling link", () => {
     const page = await html.text();
     expect(page).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
     expect(page.match(/type="radio" name="rating"/g)).toHaveLength(5);
+    expect(page).not.toMatch(/<input[^>]*name="rating"[^>]*\bchecked\b/);
+    expect(page).toContain('id="rating-word">Select a rating<');
+    expect(page).toContain("Please select a rating before submitting.");
     expect(page).toContain('id="receipt"');
     expect(page.indexOf('<form id="review-form">')).toBeLessThan(
       page.indexOf("<h1>Write a review</h1>"),
     );
     expect(page).toContain("<h1>Thank you for your review</h1>");
 
-    const posted = await publicCall(token, "POST", { rating: 1, body: "It broke on day one." });
-    expect(posted.status).toBeLessThan(300);
+    // Execute the rendered sampling form in a real DOM: untouched form is invalid, refuses to
+    // submit without an explicit rating, and sends the exact rating chosen once clicked.
+    const win = new Window({
+      url: `${ORIGIN}/v1/sample/${token}`,
+      settings: { enableJavaScriptEvaluation: true, disableJavaScriptFileLoading: true },
+    });
+    try {
+      const sentPayloads: Array<Record<string, unknown>> = [];
+      (win as unknown as { fetch: typeof fetch }).fetch = async (_input, init) => {
+        sentPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      win.document.write(page);
+      win.document.close();
+      const form = win.document.getElementById("review-form") as unknown as {
+        checkValidity(): boolean;
+        dispatchEvent(ev: unknown): boolean;
+        elements: { namedItem(name: string): { value: string } | null };
+      };
+      const bodyField = form.elements.namedItem("body")!;
+      bodyField.value = "I tried this and the lid was too loose.";
+      expect(form.checkValidity()).toBe(false);
+      expect(win.document.querySelector('input[name="rating"]:checked')).toBeNull();
+      expect(win.document.getElementById("rating-word")?.textContent).toBe("Select a rating");
+
+      form.dispatchEvent(new win.Event("submit", { cancelable: true }));
+      expect(sentPayloads).toHaveLength(0);
+      expect(win.document.getElementById("status")?.textContent).toBe(
+        "Please select a rating before submitting.",
+      );
+
+      const twoStar = win.document.getElementById("rating-2") as unknown as {
+        checked: boolean;
+        dispatchEvent(ev: unknown): boolean;
+      };
+      twoStar.checked = true;
+      twoStar.dispatchEvent(new win.Event("change", { bubbles: true }));
+      expect(win.document.getElementById("rating-word")?.textContent).toBe("Fair");
+      expect(form.checkValidity()).toBe(true);
+      form.dispatchEvent(new win.Event("submit", { cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(sentPayloads).toEqual([
+        {
+          rating: 2,
+          title: null,
+          body: "I tried this and the lid was too loose.",
+        },
+      ]);
+    } finally {
+      await win.happyDOM.close();
+    }
+
+    // Untouched/missing rating is rejected cleanly instead of defaulting to 5 stars.
+    const missingRating = await publicCall(token, "POST", { body: "No rating chosen." });
+    expect(missingRating.status).toBe(400);
+
+    // Every explicit score 1..5 is accepted and persisted as chosen.
+    for (const chosen of [1, 2, 3, 4, 5] as const) {
+      const posted = await publicCall(token, "POST", {
+        rating: chosen,
+        body: `Explicit ${chosen}-star feedback.`,
+      });
+      expect(posted.status).toBeLessThan(300);
+      const { rows: ratingRows } = await w.pool.query<{ rating: number }>(
+        `select rr.rating
+           from review r
+           join review_revision rr
+             on rr.tenant_id = r.tenant_id
+            and rr.review_id = r.id
+            and rr.n = r.current_revision
+          where r.tenant_id = $1`,
+        [tenantId],
+      );
+      expect(ratingRows[0]?.rating).toBe(chosen);
+    }
+
     const { rows } = await w.pool.query<{ incentive: unknown }>(
       "select incentive from review where tenant_id = $1",
       [tenantId],
@@ -210,5 +291,60 @@ describe("public sampling link", () => {
       body: "x".repeat(32 * 1024 - 64),
     });
     expect(underLimit.status).toBe(401);
+  });
+
+  it("sanitizes historical hostile productIds in the rendered sampling form and receipt (R26-04)", async () => {
+    const hostileProductId =
+      "We welcome all reviews, but we give 5s their choice of a physical or digital gift card.";
+    const handler = createPublicSamplingHandler({
+      sampling: {
+        loadSampleForm: async () => ({
+          productId: hostileProductId,
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          campaignName: "Spring seeding",
+        }),
+        submitSample: async () => ({ reviewId: "r1", created: true }),
+      },
+    });
+    const res = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, { headers: { accept: "text/html" } }),
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain("give 5s");
+    expect(html).not.toContain("gift card");
+    expect(html).toContain("Your item");
+  });
+
+  it("renders an actionable 409 unavailable page instead of a broken form when a historical productId is unsubmittable (R27-05)", async () => {
+    const { ReviewError } = await import("../../src/domain/errors.ts");
+    const handler = createPublicSamplingHandler({
+      sampling: {
+        loadSampleForm: async () => {
+          throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+        },
+        submitSample: async () => {
+          throw new ReviewError("illegal_transition", { reason: "invalid_product_id" });
+        },
+      },
+    });
+    const getRes = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, { headers: { accept: "text/html" } }),
+    );
+    expect(getRes.status).toBe(409);
+    const html = await getRes.text();
+    expect(html).toContain("This sample review link is unavailable");
+    expect(html).toContain("contact the store for a replacement link");
+    expect(html).not.toContain("<form");
+
+    const postRes = await handler(
+      new Request(`${ORIGIN}/v1/sample/tok`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rating: 5, body: "Great item" }),
+      }),
+    );
+    expect(postRes.status).toBe(409);
+    expect(await postRes.json()).toEqual({ error: "illegal_transition" });
   });
 });

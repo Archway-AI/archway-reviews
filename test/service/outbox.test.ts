@@ -33,7 +33,7 @@ describe("outbox and feed state", () => {
     ).rows[0]?.state;
 
   it("writes the four jobs with the decision when a review is unpublished", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input("p-77"));
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "o-1");
     const unpublish = await w.decide(
@@ -63,7 +63,7 @@ describe("outbox and feed state", () => {
   });
 
   it("writes jobs for a publish and for the undo that publishes again, but none for a reject of a pending review", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const rejected = (await w.core.submitReview(t.id, input())).reviewId;
     await w.decide(
       t.id,
@@ -90,7 +90,7 @@ describe("outbox and feed state", () => {
   });
 
   it("writes only a CDN purge for a store review, which has no product", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(
       t.id,
       reviewInput({ subject: { kind: "store" } }),
@@ -100,7 +100,7 @@ describe("outbox and feed state", () => {
   });
 
   it("leaves no decision, no state change, no feed change and no job when the commit never happens", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "o-8");
     await w.pool.query("update feed_entry set state = 'sent' where review_id = $1", [reviewId]);
@@ -142,7 +142,7 @@ describe("outbox and feed state", () => {
   });
 
   it("moves the feed state with the decision: spam reasons and withdrawn reasons differ, and undo restores", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const make = async (cid: string) => {
       const { reviewId } = await w.core.submitReview(t.id, input());
       await w.decide(t.id, reviewId, { action: "publish" }, lead, `${cid}-p`);
@@ -174,7 +174,7 @@ describe("outbox and feed state", () => {
   });
 
   it("keeps a review that never reached a feed at not_sent, and has no feed row for a store review", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "n-1");
     await w.decide(
@@ -191,7 +191,7 @@ describe("outbox and feed state", () => {
   });
 
   it("lets the consumer mark jobs done", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "d-1");
     const open = await w.core.outbox(t.id, { open: true });
@@ -204,7 +204,7 @@ describe("outbox and feed state", () => {
   });
 
   it("reads the outbox in bounded pages and still drains a backlog larger than one page", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input("p-backlog"));
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "b-1");
     await w.pool.query(
@@ -242,7 +242,7 @@ describe("outbox and feed state", () => {
   });
 
   it("stops a drain at the newest job that was open when it started", async () => {
-    const t = await w.tenant();
+    const t = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(t.id, input("p-arrivals"));
     await w.decide(t.id, reviewId, { action: "publish" }, lead, "a-1");
     const arrive = (from: number) =>

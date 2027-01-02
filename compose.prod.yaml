@@ -1,0 +1,20 @@
+# The API and migration job must run the same release. Set APP_BASE_URL to
+# your HTTPS origin in .env, or use the Caddy overlay to supply it.
+x-api-image: &api-image ghcr.io/archway-ai/archway-reviews:${ARCHWAY_REVIEWS_TAG:-v1.0.0-rc.1}
+
+services:
+  migrate:
+    build: !reset null
+    image: *api-image
+  api:
+    build: !reset null
+    image: *api-image
+    environment:
+      NODE_ENV: ${ARCHWAY_REVIEWS_ENV:-production}
+      # Only for the bundled, unpublished postgres service on this host.
+      ALLOW_INSECURE_INTERNAL_DB: "true"
+  studio:
+    build: !reset null
+    image: ghcr.io/archway-ai/archway-reviews-studio:${ARCHWAY_REVIEWS_TAG:-v1.0.0-rc.1}
+    environment:
+      NODE_ENV: ${ARCHWAY_REVIEWS_ENV:-production}

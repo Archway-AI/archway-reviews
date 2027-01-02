@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -9,6 +9,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -18,6 +20,7 @@ import {
   CLI_EXIT_CODES,
   handleStdioMcpRequest,
   runReviewsCli,
+  planIdempotencyKey,
   runStdioMcpServer,
 } from "../../src/cli/reviews-cli.ts";
 import {
@@ -25,8 +28,12 @@ import {
   REVIEWS_CONFIG_SCHEMA_VERSION,
   canonicalizeReviewsConfigV1,
   createDefaultReviewsConfigV1,
+  validateReviewsConfigV1,
 } from "../../src/domain/config-v1.ts";
+import { REVIEWS_MCP_TOOLS } from "../../src/domain/mcp-catalog.ts";
+import { runCliProcess, startFakeApi, stdioMcp } from "./cli-process.ts";
 
+const CLI_MAIN = join(import.meta.dirname, "../../src/cli/reviews-cli-main.ts");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix = "archway-reviews-cli-"): string {
@@ -226,9 +233,11 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     const ver = await runReviewsCli(["--version", "--json", "--compact"]);
     expect(ver.exitCode).toBe(CLI_EXIT_CODES.OK);
     expect(ver.stdout.trim()).not.toContain("\n");
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     expect(JSON.parse(ver.stdout)).toMatchObject({
       schema_version: "1",
       name: "archway-reviews",
+      version: pkg.version,
       config_schema: REVIEWS_CONFIG_SCHEMA_ID,
     });
 
@@ -384,6 +393,93 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     // Missing file -> exit code 4
     const missing = await runReviewsCli(["config", "validate", join(dir, "nope.json"), "--json"]);
     expect(missing.exitCode).toBe(CLI_EXIT_CODES.NOT_FOUND);
+  });
+
+  it("ships an agent-pack config example that validates with no warnings", () => {
+    const examplePath = join(import.meta.dirname, "../../agent-pack/reviews/config.example.json");
+    const raw = JSON.parse(readFileSync(examplePath, "utf8")) as { content_sha256: string };
+    const result = validateReviewsConfigV1(raw);
+    expect(result.issues).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(result.valid).toBe(true);
+    expect(result.content_sha256).toBe(raw.content_sha256);
+  });
+
+  it("derives a deterministic Idempotency-Key for live remote config apply unless one is given", async () => {
+    const dir = makeTempDir();
+    const desiredPath = join(dir, "desired.json");
+    writeFileSync(desiredPath, JSON.stringify(createDefaultReviewsConfigV1("shopify")));
+    const planHash = `sha256:${"ab".repeat(32)}`;
+    const revision = "cfg_0123456789abcdef";
+    const sent: { header: string | undefined; body: Record<string, unknown> }[] = [];
+    let replay = false;
+    const server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => (raw += chunk.toString("utf8")));
+      req.on("end", () => {
+        sent.push({
+          header: req.headers["idempotency-key"] as string | undefined,
+          body: JSON.parse(raw) as Record<string, unknown>,
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ applied: !replay, idempotent_replay: replay, dry_run: false }));
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const { port } = server.address() as AddressInfo;
+    // The real CLI binary, so the header is what actually goes over the wire.
+    const cli = (...args: string[]) =>
+      new Promise<{ code: number; stdout: string; stderr: string }>((done) => {
+        execFile(
+          process.execPath,
+          [CLI_MAIN, "config", "apply", desiredPath, ...args, "--json"],
+          {
+            env: {
+              PATH: process.env.PATH,
+              REVIEWS_URL: `http://127.0.0.1:${port}`,
+              REVIEWS_ADMIN_TOKEN: "t",
+            },
+          },
+          (error, stdout, stderr) =>
+            done({ code: error ? Number(error.code ?? 1) : 0, stdout, stderr }),
+        );
+      });
+    const live = ["--confirm", "--expected-revision", revision, "--plan-hash"];
+    try {
+      const expectedKey = `cli-plan-${"ab".repeat(16)}`;
+      expect(planIdempotencyKey(planHash)).toBe(expectedKey);
+
+      const first = await cli(...live, planHash);
+      const retry = await cli(...live, planHash);
+      expect(first.code, first.stderr).toBe(CLI_EXIT_CODES.OK);
+      expect(retry.code, retry.stderr).toBe(CLI_EXIT_CODES.OK);
+      expect(first.stderr).toBe("");
+      expect(sent.map((s) => s.header)).toEqual([expectedKey, expectedKey]);
+      expect(sent.map((s) => s.body.idempotency_key)).toEqual([expectedKey, expectedKey]);
+
+      await cli(...live, `sha256:${"cd".repeat(32)}`);
+      expect(sent.at(-1)!.header).toBe(`cli-plan-${"cd".repeat(16)}`);
+
+      await cli(...live, planHash, "--idempotency-key", "my-run-7");
+      expect(sent.at(-1)!.header).toBe("my-run-7");
+      expect(sent.at(-1)!.body.idempotency_key).toBe("my-run-7");
+
+      await cli("--dry-run");
+      expect(sent.at(-1)!.header).toBeUndefined();
+      expect(sent.at(-1)!.body).not.toHaveProperty("idempotency_key");
+
+      replay = true;
+      const replayed = await cli(...live, planHash);
+      expect(replayed.code).toBe(CLI_EXIT_CODES.OK);
+      expect(JSON.parse(replayed.stdout)).toMatchObject({ idempotent_replay: true });
+      expect(replayed.stderr).toContain(expectedKey);
+      expect(replayed.stderr).toContain("--idempotency-key");
+      const explicitReplay = await cli(...live, planHash, "--idempotency-key", "k");
+      expect(explicitReplay.stderr).toBe("");
+      expect(sent).toHaveLength(7);
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
   });
 
   it("maps HTTP auth (401/403 -> exit 3), conflict (409 -> exit 5), and upstream (503 -> exit 7) without logging tokens", async () => {
@@ -710,7 +806,7 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
         jsonrpc: "2.0",
         id: 13,
         method: "tools/call",
-        params: { name: "reviews_config_apply", arguments: { ...applyArgs, prune: false } },
+        params: { name: "reviews_config_apply", arguments: applyArgs },
       },
     ]);
 
@@ -731,8 +827,602 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     reply = { status: 401, body: { error: "unauthorized" } };
     expect((await call(15, "reviews_config_export", {}))?.error).toMatchObject({
       code: -32000,
-      message: "export_failed",
+      message: "tool_call_failed",
     });
+  });
+
+  it("with REVIEWS_URL, lists exactly the tools the API lists and forwards every call, config tools included", async () => {
+    // An API without AI providers lists 40 tools, and may word a schema its own way.
+    const AI_TOOLS = new Set(["reviews_ai_summary_generate", "reviews_ai_reply_draft"]);
+    const remoteTools = REVIEWS_MCP_TOOLS.filter((tool) => !AI_TOOLS.has(tool.name)).map(
+      (tool) => ({
+        name: tool.name,
+        description:
+          tool.name === "reviews_moderation_queue" ? "Remote wording." : tool.description,
+        inputSchema: tool.inputSchema,
+        annotations: {
+          readOnlyHint: tool.readOnly,
+          destructiveHint: !tool.readOnly,
+          personOnly: tool.personOnly,
+          approvalRequired: !tool.readOnly,
+        },
+      }),
+    );
+    expect(remoteTools).toHaveLength(40);
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: { tools: remoteTools } } },
+    });
+    try {
+      const bearer = { REVIEWS_URL: api.url, REVIEWS_ADMIN_TOKEN: "tok-proxy" };
+      const [list] = await stdioMcp(
+        [{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+        bearer,
+      );
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools: remoteTools } });
+      expect(api.seen).toHaveLength(1);
+      expect(api.seen[0]!.path).toBe("/v1/mcp");
+      expect(api.seen[0]!.headers.authorization).toBe("Bearer tok-proxy");
+      expect(JSON.parse(api.seen[0]!.body)).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      });
+
+      const remoteResult = { content: [{ type: "text", text: "[]" }], structuredContent: [] };
+      api.setRoutes({
+        "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: remoteResult } },
+      });
+      const queueCall = { name: "reviews_moderation_queue", arguments: { limit: 5 } };
+      // reviews_config_validate goes to the API too, with its arguments as the agent sent them.
+      const validateCall = { name: "reviews_config_validate", arguments: { config: { x: 1 } } };
+      const [queue, validate, unknown] = await stdioMcp(
+        [
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params: queueCall },
+          { jsonrpc: "2.0", id: 3, method: "tools/call", params: validateCall },
+          {
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "reviews_nope", arguments: {} },
+          },
+        ],
+        bearer,
+      );
+      expect(queue).toEqual({ jsonrpc: "2.0", id: 2, result: remoteResult });
+      expect(validate).toEqual({ jsonrpc: "2.0", id: 3, result: remoteResult });
+      // A name this CLI does not know is the API's to accept or refuse (it may be newer).
+      expect(unknown).toEqual({ jsonrpc: "2.0", id: 4, result: remoteResult });
+      expect(api.seen.slice(1).map((r) => JSON.parse(r.body))).toEqual([
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: queueCall },
+        { jsonrpc: "2.0", id: 3, method: "tools/call", params: validateCall },
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "reviews_nope", arguments: {} },
+        },
+      ]);
+
+      // A list that is not a tools list is refused, never filled in from the local catalog.
+      api.setRoutes({
+        "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 0, result: { tools: "all" } } },
+      });
+      const [bogus] = await stdioMcp([{ jsonrpc: "2.0", id: 5, method: "tools/list" }], bearer);
+      expect(bogus?.error).toMatchObject({
+        code: -32000,
+        message: "tools_list_failed",
+        data: { error: { code: "UNEXPECTED_RESPONSE" } },
+      });
+
+      api.setRoutes({
+        "/v1/mcp": { status: 401, body: { error: { code: "UNAUTHORIZED", message: "no" } } },
+      });
+      const tenant = "0f6c1c2e-8f0e-4c55-9d2b-5d9d3f7a1b11";
+      const [refusedList, refused] = await stdioMcp(
+        [
+          { jsonrpc: "2.0", id: 6, method: "tools/list" },
+          { jsonrpc: "2.0", id: 7, method: "tools/call", params: queueCall },
+        ],
+        bearer,
+      );
+      expect(refusedList?.error).toMatchObject({ code: -32000, message: "tools_list_failed" });
+      expect(refused?.error).toMatchObject({
+        code: -32000,
+        message: "tool_call_failed",
+        data: { error: { code: "UNAUTHORIZED" } },
+      });
+      const seenBefore = api.seen.length;
+      const [halfHmac] = await stdioMcp(
+        [{ jsonrpc: "2.0", id: 8, method: "tools/call", params: queueCall }],
+        { REVIEWS_URL: api.url, REVIEWS_TENANT_ID: tenant },
+      );
+      expect(JSON.stringify(halfHmac?.error)).toContain("REVIEWS_ADMIN_HMAC_SECRET");
+      expect(api.seen).toHaveLength(seenBefore);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it.each<[string, unknown]>([
+    ["null", [null]],
+    ["a number", [123]],
+    ["an empty object", [{}]],
+    ["an empty name", [{ name: "" }]],
+    ["a blank name", [{ name: "   " }]],
+    ["a numeric name", [{ name: 7 }]],
+    ["a non-string description", [{ name: "ok", description: 5 }]],
+    ["no inputSchema", [{ name: "ok" }]],
+    ["a string inputSchema", [{ name: "ok", inputSchema: "bad" }]],
+    ["an array inputSchema", [{ name: "ok", inputSchema: [] }]],
+    ["an inputSchema without a type", [{ name: "ok", inputSchema: {} }]],
+    ["an array-typed inputSchema", [{ name: "remote_tool", inputSchema: { type: "array" } }]],
+    [
+      "numeric properties",
+      [{ name: "remote_tool", inputSchema: { type: "object", properties: 42 } }],
+    ],
+    [
+      "a property that is not a schema",
+      [{ name: "remote_tool", inputSchema: { type: "object", properties: { a: "not-a-schema" } } }],
+    ],
+    [
+      "a numeric required",
+      [{ name: "remote_tool", inputSchema: { type: "object", required: 12 } }],
+    ],
+    [
+      "an empty required name",
+      [{ name: "remote_tool", inputSchema: { type: "object", required: [""] } }],
+    ],
+    [
+      "a string additionalProperties",
+      [{ name: "remote_tool", inputSchema: { type: "object", additionalProperties: "nope" } }],
+    ],
+    ["one bad entry among good ones", [{ name: "ok", inputSchema: { type: "object" } }, null]],
+    ...(
+      [
+        ["a numeric property type", { properties: { id: { type: 42 } } }],
+        ["an unknown property type", { properties: { id: { type: "text" } } }],
+        ["an empty type list", { properties: { id: { type: [] } } }],
+        ["a repeated type", { properties: { id: { type: ["string", "string"] } } }],
+        ["a nested numeric required", { properties: { filter: { type: "object", required: 12 } } }],
+        ["a repeated required name", { required: ["id", "id"] }],
+        [
+          "a nested repeated required name",
+          { properties: { nested: { type: "object", required: ["a", "a"] } } },
+        ],
+        ["numeric array items", { properties: { tags: { type: "array", items: 123 } } }],
+        [
+          "a bad Draft-07 tuple item",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { pair: { type: "array", items: [{ type: "string" }, 1] } },
+          },
+        ],
+        [
+          "a bad nested additionalProperties",
+          { properties: { map: { type: "object", additionalProperties: { type: 1 } } } },
+        ],
+        ["an empty enum", { properties: { kind: { enum: [] } } }],
+        ["an empty oneOf", { properties: { id: { oneOf: [] } } }],
+        ["a bad anyOf branch", { properties: { id: { anyOf: [{ type: "string" }, "x"] } } }],
+        ["a bad allOf branch", { allOf: [{ required: [1] }] }],
+        ["a bad not", { properties: { id: { not: { type: 7 } } } }],
+        // Parsed, as an object literal with a `then` key is a thenable.
+        ["a bad then", JSON.parse('{"if":{"type":"object"},"then":{"required":"id"}}')],
+        ["a bad $defs entry", { $defs: { id: { type: "uuid" } } }],
+        ["a bad definitions entry", { definitions: { id: null } }],
+        ["a bad patternProperties entry", { patternProperties: { ".*": { type: 42 } } }],
+        ["a patternProperties key that is not a regex", { patternProperties: { "[": {} } }],
+        ["a bad prefixItems entry", { prefixItems: [{ type: 42 }] }],
+        ["an empty prefixItems", { prefixItems: [] }],
+        ["a negative nested minLength", { properties: { id: { type: "string", minLength: -1 } } }],
+        ["a fractional maxLength", { properties: { id: { maxLength: 1.5 } } }],
+        ["minLength above maxLength", { properties: { id: { minLength: 5, maxLength: 2 } } }],
+        ["minItems above maxItems", { properties: { tags: { minItems: 3, maxItems: 1 } } }],
+        ["minProperties above maxProperties", { minProperties: 2, maxProperties: 1 }],
+        [
+          "minContains above maxContains",
+          { properties: { t: { minContains: 2, maxContains: 1 } } },
+        ],
+        ["a negative maxItems", { properties: { tags: { type: "array", maxItems: -2 } } }],
+        ["a zero multipleOf", { properties: { n: { type: "number", multipleOf: 0 } } }],
+        ["a negative multipleOf", { properties: { n: { multipleOf: -2 } } }],
+        ["minimum above maximum", { properties: { n: { minimum: 5, maximum: 1 } } }],
+        ["a string minimum", { properties: { n: { minimum: "1" } } }],
+        ["a boolean exclusiveMinimum", { properties: { n: { exclusiveMinimum: true } } }],
+        ["an invalid pattern", { properties: { id: { type: "string", pattern: "[" } } }],
+        ["a numeric pattern", { properties: { id: { pattern: 7 } } }],
+        ["a bad dependentSchemas entry", { dependentSchemas: { a: { type: 42 } } }],
+        ["a bad dependentRequired list", { dependentRequired: { a: ["b", "b"] } }],
+        [
+          "a bad Draft-07 dependencies entry",
+          { $schema: "http://json-schema.org/draft-07/schema#", dependencies: { a: [1] } },
+        ],
+        ["a numeric unevaluatedProperties", { unevaluatedProperties: 42 }],
+        ["a bad unevaluatedItems", { properties: { t: { unevaluatedItems: { type: 1 } } } }],
+        [
+          "a bad Draft-07 additionalItems",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { t: { additionalItems: "no" } },
+          },
+        ],
+        ["a bad contains", { properties: { t: { contains: { minLength: -1 } } } }],
+        ["a bad propertyNames", { propertyNames: { pattern: "(" } }],
+        ["a bad contentSchema", { properties: { b: { contentSchema: { type: 9 } } } }],
+        ["a string uniqueItems", { properties: { t: { uniqueItems: "yes" } } }],
+        ["an empty $ref", { properties: { id: { $ref: "" } } }],
+        ["a $ref with a space", { properties: { id: { $ref: "#/$defs/an id" } } }],
+        ["an empty $id", { $id: "" }],
+        ["an $id with a line break", { $id: "urn:example:\nreviews" }],
+        ["a $dynamicRef with a tab", { properties: { id: { $dynamicRef: "#\tnode" } } }],
+        // Draft 2020-12, named or by default, spells tuples as prefixItems.
+        ...[
+          {},
+          { $schema: "https://json-schema.org/draft/2020-12/schema" },
+          { $schema: "http://json-schema.org/draft/2020-12/schema#" },
+        ].flatMap((dialect) =>
+          (
+            [
+              [
+                "Draft-07 tuple items",
+                { properties: { a: { type: "array", items: [{ type: "number" }] } } },
+              ],
+              ["additionalItems", { properties: { a: { type: "array", additionalItems: false } } }],
+              ["dependencies", { dependencies: { a: ["b"] } }],
+              ["an $anchor with spaces", { $defs: { a: { $anchor: "not a valid anchor" } } }],
+              ["an $anchor with a colon", { $defs: { a: { $anchor: "order:item" } } }],
+              ["a $dynamicAnchor led by a digit", { $defs: { a: { $dynamicAnchor: "123bad" } } }],
+            ] as const
+          ).map(([label, schema]): [string, object] => [
+            `${label} under ${dialect.$schema ?? "the default Draft 2020-12"}`,
+            { ...dialect, ...schema },
+          ]),
+        ),
+        [
+          "Draft 2020-12 prefixItems under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", prefixItems: [true] },
+        ],
+        [
+          "an $anchor under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", $defs: { a: { $anchor: "a" } } },
+        ],
+        [
+          "$defs under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", $defs: { a: true } },
+        ],
+        [
+          "unevaluatedProperties under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", unevaluatedProperties: false },
+        ],
+        [
+          "dependentRequired under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", dependentRequired: { a: ["b"] } },
+        ],
+        [
+          "minContains under Draft-07",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { t: { minContains: 1 } },
+          },
+        ],
+        [
+          "Draft 2020-12 prefixItems under Draft 2019-09",
+          { $schema: "https://json-schema.org/draft/2019-09/schema", prefixItems: [true] },
+        ],
+        [
+          "a $dynamicAnchor under Draft 2019-09",
+          {
+            $schema: "https://json-schema.org/draft/2019-09/schema",
+            $defs: { a: { $dynamicAnchor: "a" } },
+          },
+        ],
+        [
+          "an $anchor led by an underscore under Draft 2019-09",
+          {
+            $schema: "https://json-schema.org/draft/2019-09/schema",
+            $defs: { a: { $anchor: "_a" } },
+          },
+        ],
+        ["an unknown $schema", { $schema: "https://example.com/custom-schema" }],
+        ["a Draft-04 $schema", { $schema: "http://json-schema.org/draft-04/schema#" }],
+        ["a numeric $schema", { $schema: 2020 }],
+        [
+          "an unknown nested $schema",
+          { properties: { a: { $schema: "https://example.com/custom-schema" } } },
+        ],
+        [
+          "Draft-07 tuple items beside a nested Draft-07 $schema",
+          {
+            properties: {
+              a: { $schema: "http://json-schema.org/draft-07/schema#", type: "object" },
+              b: { type: "array", items: [{ type: "number" }] },
+            },
+          },
+        ],
+        ["a numeric format", { properties: { id: { format: 1 } } }],
+        ["a numeric title", { properties: { id: { title: 1 } } }],
+        [
+          "more than 1000 schemas",
+          {
+            properties: Object.fromEntries(
+              Array.from({ length: 1000 }, (_, i) => [`p${i}`, { type: "string" }]),
+            ),
+          },
+        ],
+        [
+          "nesting deeper than 12",
+          Array.from({ length: 13 }).reduce<Record<string, unknown>>(
+            (inner) => ({ type: "object", properties: { next: inner } }),
+            { type: "string" },
+          ),
+        ],
+      ] as const
+    ).map(([label, schema]): [string, unknown] => [
+      label,
+      [{ name: "remote_tool", inputSchema: { type: "object", ...schema } }],
+    ]),
+  ])("refuses a remote tools/list whose tools hold %s", async (_label, tools) => {
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(api.seen).toHaveLength(1);
+      expect(list).not.toHaveProperty("result");
+      expect(list?.error).toMatchObject({
+        code: -32000,
+        message: "tools_list_failed",
+        data: { error: { code: "UNEXPECTED_RESPONSE" } },
+      });
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("relays a remote tools/list of every shipped tool, schemas unchanged", async () => {
+    const tools = REVIEWS_MCP_TOOLS.map(({ name, description, inputSchema }) => ({
+      name,
+      description,
+      inputSchema,
+    }));
+    expect(tools).toHaveLength(42);
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools } });
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("relays a remote tools/list whose tools carry an object inputSchema", async () => {
+    const tools = [
+      {
+        name: "reviews_nested",
+        inputSchema: {
+          type: "object",
+          properties: {
+            filter: {
+              type: "object",
+              properties: { tags: { type: "array", items: { type: "string" } } },
+              required: ["tags"],
+              additionalProperties: false,
+            },
+            pair: {
+              type: "array",
+              prefixItems: [{ type: "string" }, { type: ["integer", "null"] }],
+            },
+            kind: { enum: ["a", "b"] },
+            id: { anyOf: [{ type: "string" }, { $ref: "#/$defs/id" }], not: { type: "null" } },
+          },
+          $defs: { id: { type: "integer", minimum: 1 } },
+          if: { required: ["kind"] },
+          ...JSON.parse('{"then":{"required":["id"]}}'),
+          else: { properties: { id: { type: "string" } } },
+          allOf: [{ type: "object" }],
+          oneOf: [{ required: ["filter"] }, { required: ["pair"] }],
+        },
+      },
+      {
+        name: "reviews_draft_2020_12",
+        inputSchema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          $id: "urn:example:reviews",
+          $comment: "every keyword family",
+          title: "All keywords",
+          description: "A schema using every keyword family",
+          type: "object",
+          properties: {
+            anything: true,
+            nothing: false,
+            name: { type: "string", minLength: 1, maxLength: 80, pattern: "^\\p{L}+$" },
+            body: {
+              contentEncoding: "base64",
+              contentMediaType: "application/json",
+              contentSchema: true,
+            },
+            tags: {
+              type: "array",
+              prefixItems: [{ type: "string" }, true],
+              items: false,
+              contains: { const: "a" },
+              minContains: 1,
+              maxContains: 2,
+              minItems: 1,
+              maxItems: 1,
+              uniqueItems: true,
+              unevaluatedItems: false,
+            },
+            score: {
+              type: "number",
+              minimum: 1,
+              maximum: 1,
+              exclusiveMinimum: 0,
+              exclusiveMaximum: 6,
+              multipleOf: 0.5,
+              default: 3,
+              examples: [1, 2],
+            },
+            id: { $ref: "#/$defs/id", readOnly: true, writeOnly: false, deprecated: false },
+            when: { type: "string", format: "date-time" },
+          },
+          patternProperties: { "^x-": { type: "string" }, "^\\d+$": true },
+          propertyNames: { pattern: "^[a-z0-9-]+$" },
+          additionalProperties: false,
+          unevaluatedProperties: false,
+          minProperties: 0,
+          maxProperties: 20,
+          dependentRequired: { name: ["body"] },
+          dependentSchemas: { tags: { required: ["name"] }, score: true },
+          $defs: {
+            id: { $anchor: "order_item", type: "integer", minimum: 1 },
+            node: { $dynamicAnchor: "_node", $id: "urn:example:node" },
+            tree: { $dynamicRef: "#_node" },
+            never: false,
+          },
+          $vocabulary: { "https://json-schema.org/draft/2020-12/vocab/core": true },
+          definitions: { legacy: true },
+          not: false,
+        },
+      },
+      {
+        name: "reviews_draft_07",
+        inputSchema: {
+          $schema: "http://json-schema.org/draft-07/schema#",
+          $id: "http://example.com/reviews.json",
+          type: "object",
+          properties: {
+            pair: {
+              type: "array",
+              items: [{ type: "number" }, { type: "string" }],
+              additionalItems: false,
+            },
+            list: { type: "array", items: { type: "string" } },
+            id: { $ref: "#/definitions/id" },
+          },
+          dependencies: { pair: ["id"], list: { required: ["id"] } },
+          definitions: { id: { type: "integer", minimum: 1 } },
+        },
+      },
+      {
+        name: "reviews_draft_2019_09",
+        inputSchema: {
+          $schema: "https://json-schema.org/draft/2019-09/schema#",
+          type: "object",
+          properties: {
+            pair: {
+              type: "array",
+              items: [{ type: "number" }],
+              additionalItems: { type: "string" },
+            },
+            list: { type: "array", items: true, unevaluatedItems: false, minContains: 0 },
+          },
+          $defs: { id: { $anchor: "order:item", type: "integer" } },
+          dependentRequired: { pair: ["list"] },
+        },
+      },
+      {
+        name: "reviews_nested_dialect",
+        inputSchema: {
+          type: "object",
+          properties: {
+            legacy: {
+              $schema: "http://json-schema.org/draft-07/schema#",
+              $id: "urn:example:legacy",
+              type: "array",
+              items: [{ type: "number" }],
+              additionalItems: false,
+            },
+            modern: { type: "array", prefixItems: [{ type: "number" }], items: false },
+          },
+        },
+      },
+      { name: "reviews_a", inputSchema: { type: "object" } },
+      {
+        name: "remote_tool",
+        description: "ok",
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "reviews_c",
+        inputSchema: { type: "object", additionalProperties: { type: "number" } },
+      },
+    ];
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools } });
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("keeps stdio MCP offline to the 4 config tools without REVIEWS_URL", async () => {
+    const [list, queue, resources] = await stdioMcp(
+      [
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "reviews_moderation_queue", arguments: {} },
+        },
+        { jsonrpc: "2.0", id: 3, method: "resources/list" },
+      ],
+      {},
+    );
+    expect((list!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name)).toEqual([
+      "reviews_config_export",
+      "reviews_config_validate",
+      "reviews_config_diff",
+      "reviews_config_apply",
+    ]);
+    expect(queue?.error).toEqual({
+      code: -32602,
+      message: "Unknown tool: reviews_moderation_queue",
+    });
+    expect(resources?.result).toMatchObject({
+      resources: [{ uri: "archway://reviews/config/schema" }],
+    });
+  });
+
+  it("prints --help with one contiguous Examples list followed by the Idempotency-Key note", async () => {
+    const help = await runCliProcess(["--help"]);
+    expect(help.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(help.stderr).toBe("");
+    const lines = help.stdout.split("\n");
+    const start = lines.indexOf("Examples:");
+    const end = lines.indexOf("", start);
+    const examples = lines.slice(start + 1, end);
+    expect(examples.length).toBeGreaterThan(3);
+    expect(examples.every((line) => line.startsWith("  archway-reviews "))).toBe(true);
+    expect(examples.some((line) => line.includes(" migrate import "))).toBe(true);
+    expect(examples.some((line) => line.includes(" doctor "))).toBe(true);
+    const note = lines.findIndex((line) => line.includes("Idempotency-Key"));
+    expect(note).toBeGreaterThan(end);
+    expect(lines.slice(end).some((line) => line.startsWith("  archway-reviews "))).toBe(false);
+    for (const usage of ["migrate import <export.csv>", "doctor [--url <url>]"]) {
+      expect(help.stdout).toContain(`  archway-reviews ${usage}`);
+    }
   });
 
   it("enforces P0-1/P1-1/P1-8/P2-5 CLI & stdio MCP security hardening (flags, preconditions, log safety, atomic writes, missing --current)", async () => {

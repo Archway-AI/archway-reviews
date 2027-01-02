@@ -26,6 +26,7 @@ describe("Studio information architecture (wave 2)", () => {
       "Review rules",
       "Services",
       "Billing",
+      "Privacy requests",
       "Import and export",
     ]);
     expect(STUDIO_ROUTES.catalog.label).toBe("Catalog and feeds");

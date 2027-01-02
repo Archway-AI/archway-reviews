@@ -3,18 +3,83 @@
   "version": "0.2.0",
   "license": "Apache-2.0",
   "description": "Headless storefront review widgets, SSR renderers, Shadow-DOM Web Components, and XSS-safe Product JSON-LD for Archway Commerce and Shopify Hydrogen",
-  "type": "module",
-  "exports": {
-    ".": "./src/index.ts",
-    "./elements": "./src/elements/index.ts"
+  "keywords": [
+    "shopify",
+    "reviews",
+    "web-components",
+    "shadow-dom",
+    "hydrogen",
+    "nextjs",
+    "ssr",
+    "json-ld",
+    "rtl",
+    "custom-elements",
+    "product-reviews",
+    "ugc"
+  ],
+  "homepage": "https://github.com/Archway-AI/archway-reviews/tree/main/packages/reviews-widgets#readme",
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-reviews/issues"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-reviews.git",
+    "directory": "packages/reviews-widgets"
+  },
+  "type": "module",
+  "sideEffects": [
+    "./dist/archway-reviews.js",
+    "./dist/archway-reviews-forms.js",
+    "./dist/widgets.iife.js"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./elements": {
+      "types": "./dist/types/elements/index.d.ts",
+      "import": "./dist/elements.js",
+      "default": "./dist/elements.js"
+    },
+    "./jsx": {
+      "types": "./dist/jsx.d.ts"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts"
+    },
+    "./archway-reviews.js": {
+      "types": "./dist/archway-reviews.d.ts",
+      "default": "./dist/archway-reviews.js"
+    },
+    "./archway-reviews-forms.js": "./dist/archway-reviews-forms.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "types",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
   "scripts": {
     "build": "node scripts/build.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "prepack": "node scripts/build.ts"
   },
   "devDependencies": {
     "esbuild": "0.25.12",
     "happy-dom": "21.0.4",
     "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

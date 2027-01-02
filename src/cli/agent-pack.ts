@@ -10,7 +10,7 @@ import {
   type Stats,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { REVIEWS_MCP_TOOLS } from "../api/mcp.ts";
+import { REVIEWS_MCP_TOOLS } from "../domain/mcp-catalog.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   assertSafeJsonStructure,

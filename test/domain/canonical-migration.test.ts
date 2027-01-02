@@ -256,7 +256,7 @@ describe("archway.migration.v1 Draft 2020-12 schema validator", () => {
     });
 
     expect(
-      validateCanonicalMigrationRecord({ ...sampleReview(), source_system: "judgeme" }),
+      validateCanonicalMigrationRecord({ ...sampleReview(), source_system: "trustpilot" }),
     ).toMatchObject({ ok: false, error: { field: "source_system" } });
 
     expect(
@@ -332,6 +332,19 @@ describe("archway.migration.v1 Draft 2020-12 schema validator", () => {
 });
 
 describe("canonical review normalization, watermark guard, and NDJSON parser", () => {
+  it("stores a Shopify product GID as its number, as the CSV importers do", () => {
+    const parsed = parseCanonicalReviewInput({
+      ...sampleReview(),
+      product_external_id: "gid://shopify/Product/8123",
+    });
+    expect(parsed.ok && parsed.value.productId).toBe("8123");
+    const other = parseCanonicalReviewInput({
+      ...sampleReview(),
+      product_external_id: "gid://shopify/Collection/8123",
+    });
+    expect(other.ok && other.value.productId).toBe("gid://shopify/Collection/8123");
+  });
+
   it("normalizes review fields, import_key, FTC 16 CFR 465 fields, and sparse soft-delete tombstones", () => {
     const okRes = parseCanonicalReviewInput(sampleReview());
     expect(okRes.ok).toBe(true);

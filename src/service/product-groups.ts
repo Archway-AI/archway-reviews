@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
@@ -61,6 +62,17 @@ export interface ProductGroupService {
     groupKey: string,
     productId: string,
   ): Promise<{ removed: boolean }>;
+  /**
+   * Deletes the group with its members and shares. Rollups and shared-review pages are computed
+   * on read, so every former member stops seeing its siblings at once; cached public pages
+   * carrying the group tag expire on their short TTL. Throws `not_found` for an unknown key.
+   * `actor` must be a lead; the API checks it, the service re-checks it.
+   */
+  deleteGroup(
+    tenantId: string,
+    groupKey: string,
+    actor: Actor,
+  ): Promise<{ deleted: true; productIds: readonly string[] }>;
   listGroups(tenantId: string): Promise<readonly ProductGroup[]>;
   /** Run as the owner tenant: the grant is always written under the owner's RLS context. */
   grantShare(ownerTenantId: string, target: ShareTarget): Promise<ProductGroupShare>;
@@ -209,6 +221,24 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
         return removeProductGroupMember(db, tenantId, key, product);
       });
       return { removed };
+    },
+
+    async deleteGroup(tenantId, groupKey, actor) {
+      requireLead(actor);
+      requireTenant(tenantId);
+      const key = parseGroupKey(groupKey);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        await assertTenantActive(db, tenantId);
+        const group = await findProductGroup(db, tenantId, key);
+        if (!group) throw new ReviewError("not_found");
+        // Members and shares go with the group (on delete cascade).
+        await db.query("delete from product_review_group where tenant_id = $1 and id = $2", [
+          tenantId,
+          group.id,
+        ]);
+        return { deleted: true as const, productIds: group.productIds };
+      });
     },
 
     async listGroups(tenantId) {

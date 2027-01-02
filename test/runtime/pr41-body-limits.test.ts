@@ -152,6 +152,8 @@ describe("admin request limits", () => {
       expect(await post("/v1/admin/imports")).toBe(200);
       expect(await post("/v1/admin/imports/")).toBe(200);
       expect(await post("/v1/admin/imports/other")).toBe(413);
+      // The opt-out import shares the 12 MiB import cap: the body reaches the handler.
+      expect(await post("/v1/admin/imports/opt-outs")).not.toBe(413);
       expect(imported).toEqual([tenantId, tenantId]);
     } finally {
       await http.close();

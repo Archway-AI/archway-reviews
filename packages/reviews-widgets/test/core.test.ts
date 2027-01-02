@@ -1,7 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildProductQaJsonLd } from "../src/index.ts";
-import { createApi, REPORT_REASONS } from "../src/elements/api.ts";
+import { buildProductQaJsonLd, renderProductQaHtml } from "../src/index.ts";
+import {
+  askQuestion,
+  createApi,
+  customQuestions,
+  REPORT_REASONS,
+  submitReview,
+  uploadReviewMedia,
+} from "../src/elements/api.ts";
 import { requestRating } from "../src/elements/batch.ts";
 import { reviewCard, resetVotes } from "../src/elements/card.ts";
 import { h, safeUrl, stars } from "../src/elements/dom.ts";
@@ -241,6 +248,8 @@ describe("API client", () => {
       showVerifiedBadge: false,
       showPhotos: false,
       richSnippetsProductJsonLd: false,
+      // An empty Studio theme still resolves to the defaults.
+      theme: { vars: "", darkVars: "", colorScheme: "light", layout: "list", starStyle: "star" },
     });
   });
 
@@ -256,6 +265,25 @@ describe("API client", () => {
     });
     const page = await api.productReviews("p1", { query: DEFAULT_QUERY, limit: 5 });
     expect(page.reviews.map((r) => r.id)).toEqual(["r1"]);
+  });
+
+  it("renders an imported community answer with no Verified Buyer badge (FTC)", () => {
+    const html = renderProductQaHtml([
+      {
+        id: "q1",
+        state: "published",
+        body: "Does it fit?",
+        authorDisplayName: null,
+        answers: [
+          { authorKind: "verified_buyer", authorDisplayName: "Ann", body: "Runs small." },
+          { authorKind: "community", authorDisplayName: "Sam", body: "Fits me." },
+        ],
+      },
+    ]);
+    const answers = html.split('<div class="archway-answer">').slice(1);
+    expect(answers[0]).toContain("Verified");
+    expect(answers[1]).toContain("Fits me.");
+    expect(answers[1]).not.toContain("archway-badge");
   });
 
   it("never turns an unmarked answer into a Verified Buyer (FTC)", async () => {
@@ -291,10 +319,17 @@ describe("API client", () => {
       "shopper",
       "shopper",
     ]);
-    // The FAQPage helper reads only the answer text, so a shopper is never relabelled.
+    // The FAQPage names no author, so a shopper is never relabelled. The store's answer is the
+    // one accepted answer, and the count covers every answer.
     const faq = toQaItem(question!);
     expect(JSON.stringify(faq)).toContain("Fine.");
-    expect(buildProductQaJsonLd([faq])).toContain("No kind at all.");
+    const [entity] = JSON.parse(buildProductQaJsonLd([faq])).mainEntity;
+    expect(entity).toEqual({
+      "@type": "Question",
+      name: "Does it fit?",
+      answerCount: 5,
+      acceptedAnswer: { "@type": "Answer", text: "Yes." },
+    });
   });
 
   it("treats a 404 on optional features as off", async () => {
@@ -306,7 +341,7 @@ describe("API client", () => {
     });
     expect(await api.aiSummary("p1")).toBeNull();
     expect(await api.groupRollup("p1")).toBeNull();
-    expect(await api.customQuestions("p1")).toEqual([]);
+    expect(await customQuestions(api, "p1")).toEqual([]);
   });
 
   it("votes with { vote } and reports with an ABUSE_REASONS reason (M3, M4, M5)", async () => {
@@ -460,7 +495,7 @@ describe("API client", () => {
           ],
         }),
     });
-    expect(await api.customQuestions("p1")).toEqual([
+    expect(await customQuestions(api, "p1")).toEqual([
       {
         attributeKey: "fit",
         label: "Fit",
@@ -515,11 +550,11 @@ describe("API client", () => {
       email: "sam@example.com",
       website: "",
     };
-    const plain = await api.submitReview({ ...base, customAnswers: {} });
+    const plain = await submitReview(api, { ...base, customAnswers: {} });
     expect(mock.calls[0]?.body).not.toHaveProperty("customAnswers");
     expect(plain.state).toBe("pending");
 
-    const result = await api.submitReview({
+    const result = await submitReview(api, {
       ...base,
       customAnswers: { fit: 4, size: "M", used_with: ["Toner", "Mask"] },
     });
@@ -530,10 +565,10 @@ describe("API client", () => {
     expect(result.uploadToken).toBeTruthy();
 
     const file = new File(["x"], "a.jpg", { type: "image/jpeg" });
-    await api.uploadReviewMedia(result.reviewId!, file, result.uploadToken);
+    await uploadReviewMedia(api, result.reviewId!, file, result.uploadToken);
     expect(mock.calls[2]?.path).toBe(`/v1/pk_test/reviews/${result.reviewId}/media`);
     expect(mock.uploads.at(-1)?.uploadToken).toBe(result.uploadToken);
-    await expect(api.uploadReviewMedia(result.reviewId!, file, "wrong")).rejects.toMatchObject({
+    await expect(uploadReviewMedia(api, result.reviewId!, file, "wrong")).rejects.toMatchObject({
       status: 401,
     });
   });
@@ -545,7 +580,7 @@ describe("API client", () => {
       publicKey: "pk_test",
       fetchImpl: mock.fetch,
     });
-    await api.askQuestion("p1", {
+    await askQuestion(api, "p1", {
       body: "Does it run small?",
       authorDisplayName: "",
       email: "",
@@ -568,7 +603,7 @@ describe("API client", () => {
       fetchImpl: (async () => new Response(response, { status: 201 })) as typeof fetch,
     });
     await expect(
-      api.askQuestion("p1", {
+      askQuestion(api, "p1", {
         body: "Is this washable?",
         email: "",
         authorDisplayName: "",
@@ -584,7 +619,7 @@ describe("API client", () => {
       fetchImpl: (async () => new Response('{"accepted":true}', { status: 202 })) as typeof fetch,
     });
     await expect(
-      api.askQuestion("p1", {
+      askQuestion(api, "p1", {
         body: "Is this washable?",
         email: "",
         authorDisplayName: "",
@@ -738,10 +773,15 @@ describe("<archway-media-lightbox>", () => {
 
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
     expect(root.querySelector("img")?.getAttribute("src")).toBe("https://cdn.example/2.jpg");
+    // The keys stop where the buttons do: Next is disabled on the last item, Previous on the first.
+    expect(root.querySelector<HTMLButtonElement>(".ar-lb-next")?.disabled).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>(".ar-lb-prev")?.disabled).toBe(false);
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" }));
+    expect(box.currentIndex).toBe(1);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
     expect(box.currentIndex).toBe(0);
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }));
-    expect(box.currentIndex).toBe(1);
+    expect(box.currentIndex).toBe(0);
 
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     expect(box.isOpen).toBe(false);
@@ -774,7 +814,7 @@ describe("<archway-media-lightbox>", () => {
 
   it("keeps focus in the gallery when a new photo replaces a focused product link", async () => {
     const review = await parsedReview({
-      media: photos(2),
+      media: photos(3),
       productTitle: "Cup",
       productUrl: "https://store.example/cup",
       insiderLabel: "Affiliated",
@@ -785,11 +825,19 @@ describe("<archway-media-lightbox>", () => {
     summary.focus();
     expect(root.activeElement).toBe(summary);
     press(summary, "ArrowRight");
-    expect(root.activeElement).toBe(root.querySelector(".ar-lb-next"));
+    const next = root.querySelector<HTMLButtonElement>(".ar-lb-next")!;
+    expect(root.activeElement).toBe(next);
     const close = root.querySelector<HTMLButtonElement>(".ar-lb-close")!;
     close.focus();
     press(close, "ArrowLeft");
     expect(root.activeElement).toBe(close);
+    // Reaching the last item disables a focused Next, so focus moves to Previous.
+    next.focus();
+    next.click();
+    next.click();
+    expect(box.currentIndex).toBe(2);
+    expect(next.disabled).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector(".ar-lb-prev"));
     box.close();
   });
 

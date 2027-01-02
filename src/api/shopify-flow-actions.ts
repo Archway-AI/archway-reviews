@@ -1,5 +1,5 @@
 // POST /v1/shopify/flow/actions/:handle, the runtime URL of the Flow actions declared in
-// extensions/flow-actions. Flow signs the raw body with the app client secret
+// extensions/flow-action-*. Flow signs the raw body with the app client secret
 // (`x-shopify-hmac-sha256`, base64 HMAC-SHA256). Nothing reads the database before that check.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type pg from "pg";

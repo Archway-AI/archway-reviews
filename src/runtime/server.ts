@@ -32,12 +32,25 @@ import {
   hardenNodeHttpServer,
   MAX_TOKEN_BYTES,
 } from "../api/console-auth.ts";
-import { createHostOAuthHandler, ensureManagedShopifyTenant } from "../api/host-oauth.ts";
+import {
+  createHostOAuthHandler,
+  createManagedShopifyProvisioner,
+  createShopifyRoleResolver,
+  createStorefrontConfigSync,
+  ensureManagedShopifyTenant,
+} from "../api/host-oauth.ts";
 import { createShopifyShellBridgeHandler } from "../api/shopify-shell-bridge.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
+import {
+  canonicalStorefrontPath,
+  matchStorefrontRoute,
+  storefrontAllowMethods,
+  storefrontHandler,
+  type StorefrontMatch,
+} from "../api/public-routes.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
-import { hasCapability } from "../domain/billing.ts";
+import { FULL_ENTITLEMENTS, hasCapability } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -48,7 +61,8 @@ import {
   moderationAlertEventId,
 } from "../domain/moderation-alerts.ts";
 import { emailHmacsForKeys } from "../domain/email.ts";
-import { DEFAULT_REQUEST_POLICY, DEFAULT_WIDGETS_CONFIG } from "../domain/reviews-profile.ts";
+import { prepareOutboundPayload } from "../domain/outbound-webhooks.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import {
   ADMIN_SIGNATURE_PATTERN,
   isFreshAdminTimestamp,
@@ -59,6 +73,7 @@ import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
 import { createCanonicalImportService } from "../service/canonical-import.ts";
 import {
   createGraphqlCatalogResolver,
+  createShopifyProductIdResolver,
   type CatalogResolver,
 } from "../service/catalog-and-media-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
@@ -69,8 +84,12 @@ import { createCollectionService } from "../service/collection.ts";
 import { createHelpfulness } from "../service/helpfulness.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createCustomQuestionService } from "../service/custom-questions.ts";
-import { createGoogleFeedService } from "../service/google-feed.ts";
-import { createHostWebhookBridge, type HostWebhookBridgeDeps } from "../service/host-bridge.ts";
+import { createFeedVariantCatalog, createGoogleFeedService } from "../service/google-feed.ts";
+import {
+  createHostWebhookBridge,
+  createPendingOrderEventReconciler,
+  type HostWebhookBridgeDeps,
+} from "../service/host-bridge.ts";
 import {
   createHostGraphqlRatingAdapter,
   createStorefrontRevalidationAdapter,
@@ -80,9 +99,11 @@ import {
 import {
   acceptsArchwayContext,
   createCampaignsMailProvider,
-  createKlaviyoEventMailProvider,
+  createPerTenantKlaviyoMailProvider,
+  createPostmarkMailProvider,
   createResendMailProvider,
   createSesMailProvider,
+  createSmtpMailProvider,
 } from "../service/mail-providers.ts";
 import { createRemoteMediaImporter } from "../service/catalog-and-media-import.ts";
 import { createImportPictures, PICTURE_FETCH_TIMEOUT_MS } from "../service/import-pictures.ts";
@@ -94,7 +115,12 @@ import {
   createUnavailableCouponProvider,
   type CouponProvider,
 } from "../service/incentives.ts";
-import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
+import {
+  checkMediaStorageDir,
+  createFileSystemMediaStorage,
+  createInMemoryMediaStorage,
+  createS3MediaStorage,
+} from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
 import {
   createQaAndAiService,
@@ -103,8 +129,17 @@ import {
   type SummarizeProvider,
 } from "../service/qa-and-ai.ts";
 import { createPublicReads } from "../service/public-reads.ts";
-import { createRatingSyncService, enqueueWidgetRefresh } from "../service/rating-sync.ts";
+import {
+  createRatingSyncService,
+  drainWidgetRefreshJobs,
+  enqueueWidgetRefresh,
+} from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
+import { createRemoderationService } from "../service/remoderation.ts";
+import {
+  createHistoricalOrderBackfill,
+  createShopifyOrderVerifier,
+} from "../service/historical-order-backfill.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createSmsProvider, type SmsProvider } from "../service/sms-providers.ts";
 import { createPgSendIdempotencyStore, keepAcceptedSends } from "../service/sender-stores.ts";
@@ -113,7 +148,13 @@ import {
   type RetailSyndicationDeliveryDeps,
   type SyndicationHttpTransport,
 } from "../service/retail-syndication-delivery.ts";
-import { createReviewCore, type ReviewCore } from "../service/review-core.ts";
+import {
+  createReviewCore,
+  type EraseReviewsForRedactionOptions,
+  type ReviewCore,
+  type ReviewLifecycleEvent,
+  type ReviewPublishedLifecycleEvent,
+} from "../service/review-core.ts";
 import {
   SHADOW_RESOLVE_HOST_IPS,
   createShadowAiProviders,
@@ -128,7 +169,11 @@ import type { SftpTransportAdapter } from "../service/sftp-transport.ts";
 import { createSamplingService } from "../service/sampling.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
-import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import {
+  createShopifyFlowDeliveryOutbox,
+  createShopifyFlowDispatcher,
+  type ShopifyFlowTrigger,
+} from "../service/shopify-flow.ts";
 import { createAnalyticsService } from "../service/analytics.ts";
 import { createShopifyFlowActionService } from "../service/shopify-flow-actions.ts";
 import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts";
@@ -147,6 +192,7 @@ import {
 } from "../service/video-processing.ts";
 import {
   createBillingService,
+  type BillingService,
   createOutboundWebhookService,
   createShopifyBillingProvider,
   type BillingProvider,
@@ -158,24 +204,43 @@ import {
   resolveInstalledShopifyTenant,
   resolveInstalledShopifyTenantWithGeneration,
 } from "../store/checkout-cro.ts";
+import {
+  pruneExpiredDataRequestExports,
+  saveDataRequestExport,
+} from "../store/data-request-exports.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import {
+  deleteFlowDeliveriesForReview,
+  hasActiveFlowDeliveryForReview,
+  type LeasedFlowDelivery,
+} from "../store/shopify-flow-deliveries.ts";
 import { emailKeys } from "../store/qa-and-ai.ts";
+import { createPgReplayNonceStore } from "../store/replay-nonces.ts";
+import { readTenantSmsCredential } from "../store/sms.ts";
 import {
   findActiveTenantByPublicKey,
   findTenantByPublicKey,
+  lockTenantState,
   tenantExists,
 } from "../store/tenants.ts";
 import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { createPostgresDeliveryLog, createPostgresReplayLedger } from "../store/webhook-ledger.ts";
-import { parseRuntimeConfig, resolveClientIp, type RuntimeConfig } from "./config.ts";
+import {
+  parseRuntimeConfig,
+  resolveClientIp,
+  type BillingMode,
+  type RuntimeConfig,
+} from "./config.ts";
 import { createPrimaryRateLimit, startHttpCluster } from "./http-cluster.ts";
 
 const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
 const MAX_BODY = 12 * 1024 * 1024;
 const MAX_JSON_BODY = 1024 * 1024;
 const SHUTDOWN_DRAIN_MS = 20_000;
+/** How long a `customers/data_request` export stays downloadable: Shopify's 30-day window. */
+const DATA_REQUEST_EXPORT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 class PayloadTooLargeError extends Error {
   override readonly name = "PayloadTooLargeError";
@@ -234,6 +299,7 @@ function isLargeBodyRoute(pathname: string): boolean {
     normalizedPath === "/v1/admin/imports/preview" ||
     normalizedPath === "/v1/admin/imports" ||
     normalizedPath === "/v1/admin/imports/pictures" ||
+    normalizedPath === "/v1/admin/imports/opt-outs" ||
     normalizedPath === "/v1/import/canonical-ndjson"
   );
 }
@@ -276,6 +342,8 @@ interface ServerDeps extends ReviewsAppRouterDeps {
   deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
   incentiveAutomation?: NonNullable<ReviewsWorkerDeps["incentiveAutomation"]>;
   aiInsights?: NonNullable<ReviewsWorkerDeps["aiInsights"]>;
+  widgetRefresh?: NonNullable<ReviewsWorkerDeps["widgetRefresh"]>;
+  shopifyFlowDeliveries?: NonNullable<ReviewsWorkerDeps["shopifyFlowDeliveries"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -392,7 +460,7 @@ async function toRequest(
     }
     return new Request(origin + path, { method, headers });
   }
-  if (method === "POST" && isMediaUploadPath(pathname)) {
+  if (method === "POST" && isMediaUploadPath(canonicalStorefrontPath(pathname))) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
     return new Request(origin + path, {
       method,
@@ -428,45 +496,9 @@ async function toRequest(
   });
 }
 
-/**
- * The `:publicKey` segment of a storefront route. Route families that share the `/v1/<segment>/`
- * shape are never a public key, so `/v1/admin/*` and friends can never get `Access-Control-Allow-Origin: *`.
- */
-const STOREFRONT_KEY = String.raw`(?!admin/|auth/|config/|collect/|feeds/|host/|import/|webhooks/|checkout-blocks/|customer-account/|unsubscribe/|public/|mcp(?:/|$))[^/]+`;
-const STOREFRONT_READ = new RegExp(
-  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
-);
-/** Review submission, its photo and video uploads, votes, reports and batch ratings. */
-const STOREFRONT_POST = new RegExp(
-  String.raw`^/v1/${STOREFRONT_KEY}/(?:reviews/?|reviews/[^/]+/(?:vote|report|media)/?|products/ratings-batch/?)$`,
-);
-
-function isPublicStorefrontRead(path: string): boolean {
-  return path.startsWith("/v1/public/") || STOREFRONT_READ.test(path);
-}
-
-/** The storefront routes a browser POSTs to. */
-function isPublicStorefrontPost(path: string): boolean {
-  return (
-    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) ||
-    STOREFRONT_POST.test(path) ||
-    isPublicTelemetryPost(path)
-  );
-}
-
-/** The feed path also takes a review submission; every other POST route is POST only. */
-const STOREFRONT_FEED = new RegExp(String.raw`^/v1/${STOREFRONT_KEY}/reviews/?$`);
-
-function storefrontPreflightMethods(path: string): string {
-  if (!isPublicStorefrontPost(path)) return "GET, OPTIONS";
-  return STOREFRONT_FEED.test(path) ? "GET, POST, OPTIONS" : "POST, OPTIONS";
-}
-
-/** The storefront widget beacon, `POST /v1/:publicKey/telemetry`. */
-function isPublicTelemetryPost(path: string): boolean {
-  return /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|public\/|mcp(?:\/|$))[^/]+\/telemetry\/?$/.test(
-    path,
-  );
+/** A string event property, or "" for anything else. */
+function stringOr(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 function setAdminHeaders(res: ServerResponse) {
@@ -505,16 +537,13 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     readyInFlight = probe;
     return probe;
   }
-  async function dispatch(request: Request, path: string) {
-    if (
-      request.method === "OPTIONS" &&
-      (isPublicStorefrontRead(path) || isPublicStorefrontPost(path))
-    ) {
+  async function dispatch(request: Request, path: string, storefront: StorefrontMatch | null) {
+    if (request.method === "OPTIONS" && storefront) {
       return new Response(null, {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": storefrontPreflightMethods(path),
+          "access-control-allow-methods": storefrontAllowMethods(storefront.route),
           "access-control-allow-headers": "content-type, x-upload-token",
           "access-control-max-age": "86400",
         },
@@ -532,12 +561,11 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   }
   async function route(request: Request) {
     const path = new URL(request.url).pathname;
+    const storefront = matchStorefrontRoute(path);
     return {
       path,
-      response: await dispatch(request, path),
-      allowAnyOrigin:
-        (request.method === "GET" && isPublicStorefrontRead(path)) ||
-        (request.method === "POST" && isPublicStorefrontPost(path)),
+      response: await dispatch(request, path, storefront),
+      allowAnyOrigin: storefront !== null && storefrontHandler(storefront, request.method) !== null,
     };
   }
   function isAdminRequest(req: IncomingMessage): boolean {
@@ -667,6 +695,12 @@ interface Adapters {
   /** Replaces the Admin GraphQL catalog resolver the syndication feeds read product data from. */
   catalog?: CatalogResolver;
   confirmOrderOwnership?: HostWebhookBridgeDeps["confirmOrderOwnership"];
+  /** Replaces the default sink, which saves each export for leads to download for 30 days. */
+  onDataRequest?: HostWebhookBridgeDeps["onDataRequest"];
+  shopifyTokenExchangeFetch?: typeof fetch;
+  shopifyTokenExchangeBaseOrigin?: string;
+  /** Replaces `fetch` for Shopify Flow `flowTriggerReceive` calls. */
+  shopifyFlowFetch?: typeof fetch;
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
@@ -797,6 +831,25 @@ async function resolveTenantSenderAdapter(pool: pg.Pool, tenantId: string) {
   });
 }
 
+/** The outbound webhook a review lifecycle event sends. Its id is stable per event. */
+function reviewWebhook(event: ReviewLifecycleEvent) {
+  return {
+    eventId:
+      event.kind === "review.submitted"
+        ? `${event.kind}:${event.reviewId}`
+        : `${event.kind}:${event.decisionId}`,
+    topic: event.kind,
+    payload: {
+      reviewId: event.reviewId,
+      productId: event.productId,
+      customerId: event.customerId,
+      verifiedBuyer: event.verifiedBuyer,
+      incentiveDisclosed: event.incentiveDisclosed,
+      ...(event.kind !== "review.submitted" ? { hasMedia: event.hasMedia } : {}),
+    },
+  };
+}
+
 export function composeReviewsApp(
   pool: pg.Pool,
   config: RuntimeConfig,
@@ -805,8 +858,51 @@ export function composeReviewsApp(
 ) {
   const { keyring, appBaseUrl, senderHmacSecret, media, oauth, shopify, commerce } = config;
   const { consoleOidc, consoleS2s } = config;
+  const common = { pool, clock, keyring };
+  const senderDomain = config.defaultSenderDomain
+    ? { defaultSenderDomain: config.defaultSenderDomain }
+    : {};
+  const custody = adapters.custody ?? createPostgresTokenCustody({ pool, keyring, clock });
+  const syncStorefrontConfig =
+    shopify && !config.shadowMode
+      ? createStorefrontConfigSync({
+          pool,
+          clock,
+          custody,
+          apiOrigin: appBaseUrl,
+          apiVersion: config.shopifyApiVersion,
+          ...(adapters.shopifyTokenExchangeFetch
+            ? { fetchImpl: adapters.shopifyTokenExchangeFetch }
+            : {}),
+          ...(adapters.shopifyTokenExchangeBaseOrigin
+            ? { baseOrigin: adapters.shopifyTokenExchangeBaseOrigin }
+            : {}),
+        })
+      : undefined;
+  const shopifyProvisioner =
+    shopify && config.shopifyAdminSession && !config.shadowMode
+      ? createManagedShopifyProvisioner({
+          pool,
+          clock,
+          leadUserIds: config.shopifyAdminSession.leadUserIds,
+          custody,
+          clientId: shopify.clientId,
+          clientSecret: shopify.clientSecret,
+          apiVersion: config.shopifyApiVersion,
+          ...(syncStorefrontConfig ? { syncStorefrontConfig } : {}),
+          ...(adapters.shopifyTokenExchangeFetch
+            ? { fetchImpl: adapters.shopifyTokenExchangeFetch }
+            : {}),
+          ...(adapters.shopifyTokenExchangeBaseOrigin
+            ? { baseOrigin: adapters.shopifyTokenExchangeBaseOrigin }
+            : {}),
+        })
+      : undefined;
+  // One store for every replay guard, so all workers and containers on the database share it.
+  const replayNonces = createPgReplayNonceStore(pool, clock);
   const authenticateAdmin = createAdminAuthenticator({
     clock,
+    replayNonceStore: replayNonces,
     ...(config.adminHmacSecret ? { adminHmacSecret: config.adminHmacSecret } : {}),
     ...(oauth ? { oauth } : {}),
     ...(consoleOidc ? { consoleOidc } : {}),
@@ -820,16 +916,20 @@ export function composeReviewsApp(
             clientId: shopify.clientId,
             clientSecret: shopify.clientSecret,
             role: config.shopifyAdminSession.role,
+            resolveShopifyRole: createShopifyRoleResolver({
+              pool,
+              leadUserIds: config.shopifyAdminSession.leadUserIds,
+            }),
             resolveInstalledTenant: (shopDomain: string) =>
               resolveInstalledShopifyTenant(pool, shopDomain),
-            resolveTenant: (shopDomain: string) =>
-              ensureManagedShopifyTenant(pool, shopDomain, clock.now()),
+            resolveTenant:
+              shopifyProvisioner ??
+              ((shopDomain: string) =>
+                ensureManagedShopifyTenant(pool, shopDomain, clock.now(), custody)),
           },
         }
       : {}),
   });
-  const common = { pool, clock, keyring };
-  const custody = adapters.custody ?? createPostgresTokenCustody({ pool, keyring, clock });
   const configuredAi = config.ai
     ? createAiProviders({
         ...config.ai,
@@ -1011,8 +1111,26 @@ export function composeReviewsApp(
 
   const shopifyFlow =
     shadowMode || shopify || adapters.resolveShopSession
-      ? createShopifyFlowDispatcher({ resolveShopSession, ...shadowServiceFlags })
+      ? createShopifyFlowDispatcher({
+          pool,
+          clock,
+          resolveShopSession,
+          apiVersion: config.shopifyApiVersion,
+          ...(adapters.shopifyFlowFetch ? { fetchImpl: adapters.shopifyFlowFetch } : {}),
+          ...shadowServiceFlags,
+        })
       : null;
+  /**
+   * Records a Flow trigger in the delivery outbox and sends it once; the worker retries a failed
+   * send. Runs after the event committed, so a failure is logged and swallowed. A publish this
+   * misses is recorded by the worker's drain from its decision row.
+   */
+  const dispatchFlow = async (tenantId: string, eventId: string, trigger: ShopifyFlowTrigger) => {
+    if (!shopifyFlow) return;
+    await shopifyFlow
+      .dispatch(tenantId, { eventId, trigger })
+      .catch(() => console.error("Shopify Flow delivery enqueue failed"));
+  };
 
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
@@ -1020,17 +1138,20 @@ export function composeReviewsApp(
     createHmac("sha256", config.checkoutSigningSecret).update(`cro-bucketing:${id}`).digest("hex");
   const billingProvider =
     adapters.billingProvider ??
-    (shopify
+    (shopify && config.billingMode === "shopify"
       ? shadowMode
         ? createShadowBillingProvider(shadowSinkOptions)
-        : createShopifyBillingProvider({ resolveShopSession })
+        : createShopifyBillingProvider({ resolveShopSession, apiVersion: config.shopifyApiVersion })
       : undefined);
-  const billing = createBillingService({
-    pool,
-    clock,
-    testMode: config.billingTestMode,
-    ...(billingProvider ? { provider: billingProvider } : {}),
-  });
+  const billing = withBillingMode(
+    config.billingMode,
+    createBillingService({
+      pool,
+      clock,
+      testMode: config.billingTestMode,
+      ...(billingProvider ? { provider: billingProvider } : {}),
+    }),
+  );
   const getEntitlements = async (tenantId: string) =>
     (await billing.getSubscription(tenantId)).entitlements;
   const outboundWebhooks = createOutboundWebhookService({
@@ -1053,24 +1174,30 @@ export function composeReviewsApp(
   });
   // Klaviyo, helpdesk and loyalty deliveries. Shadow mode swaps in the recording transport and
   // the synthetic DNS answer inside the service, so no adapter can reach a live endpoint then.
-  const integrations = createIntegrationDeliveryService({
-    pool,
-    clock,
-    keyring,
-    senderHmacSecret,
-    studioBaseUrl: config.studioBaseUrl ?? null,
-    handlers: { "loyalty.award": prepareLoyaltyAward },
-    ...(shadowMode
-      ? shadowServiceFlags
-      : {
-          ...(adapters.integrationTransport
-            ? { transportImpl: adapters.integrationTransport }
-            : {}),
-          ...(adapters.integrationResolveHostIps
-            ? { resolveHostIps: adapters.integrationResolveHostIps }
-            : {}),
-        }),
-  });
+  // The admin integrations routes also list and replay Flow deliveries, through the last two.
+  const flowOutbox = shopifyFlow ?? createShopifyFlowDeliveryOutbox({ pool, clock });
+  const integrations = {
+    ...createIntegrationDeliveryService({
+      pool,
+      clock,
+      keyring,
+      senderHmacSecret,
+      studioBaseUrl: config.studioBaseUrl ?? null,
+      handlers: { "loyalty.award": prepareLoyaltyAward },
+      ...(shadowMode
+        ? shadowServiceFlags
+        : {
+            ...(adapters.integrationTransport
+              ? { transportImpl: adapters.integrationTransport }
+              : {}),
+            ...(adapters.integrationResolveHostIps
+              ? { resolveHostIps: adapters.integrationResolveHostIps }
+              : {}),
+          }),
+    }),
+    listFlowDeliveries: flowOutbox.listDeliveries,
+    replayFlowDelivery: flowOutbox.replay,
+  };
   /** Post-commit only: a failure here is logged and never reaches the caller. */
   const enqueueIntegrations = (
     tenantId: string,
@@ -1080,7 +1207,11 @@ export function composeReviewsApp(
       .enqueueForEvent(tenantId, event)
       .catch(() => console.error("Integration delivery enqueue failed"));
   };
-  const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
+  const storage = media
+    ? createS3MediaStorage({ ...media, clock })
+    : config.mediaStorageDir
+      ? createFileSystemMediaStorage(config.mediaStorageDir)
+      : createInMemoryMediaStorage();
   const { video } = config;
   const videoAdapter =
     adapters.videoAdapter ??
@@ -1105,6 +1236,8 @@ export function composeReviewsApp(
   const widgetReads = createPublicReads(pool, {
     videoProcessorConfigured: Boolean(videoProcessing),
   });
+  const publicMediaUrl = (publicKey: string, mediaId: string) =>
+    `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`;
   const loadWidgetPayload = async (input: {
     readonly tenantId: string;
     readonly productId: string;
@@ -1116,8 +1249,7 @@ export function composeReviewsApp(
     const publicKey = rows[0]?.public_key;
     if (!publicKey) throw new Error("Missing tenant public key for widget");
     return widgetReads.productWidgetBundle(input.tenantId, input.productId, {
-      mediaUrlFor: (id) =>
-        `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+      mediaUrlFor: (id) => publicMediaUrl(publicKey, id),
     });
   };
   const shellRatings =
@@ -1164,7 +1296,7 @@ export function composeReviewsApp(
   const queueWidgetRefresh = async (
     tenantId: string,
     reason: string,
-    target: (db: Db) => Promise<Parameters<typeof enqueueWidgetRefresh>[2]>,
+    target: (db: Db) => Promise<readonly string[]>,
   ): Promise<void> => {
     try {
       await withTenantTransaction(pool, tenantId, async (db) =>
@@ -1174,32 +1306,31 @@ export function composeReviewsApp(
       console.error("Widget metafield refresh enqueue failed");
     }
   };
-  const widgetsOf = async (tenantId: string) =>
-    (await withTenantTransaction(pool, tenantId, (db) => activeProfileRevision(db, tenantId)))
-      ?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+  const widgetRefresh = {
+    drain: (
+      tenantId: string,
+      options: { readonly maxBatches: number; readonly shouldStop?: () => boolean },
+    ) => drainWidgetRefreshJobs(pool, clock, tenantId, options),
+  };
   /**
-   * Runs a change to the tenant's profile. When it changed the widget settings, the reviewed
-   * products get a metafield rewrite, most recently published first and at most 500.
+   * After a profile change commits: runs the first batch of the refresh job the change queued in
+   * its own transaction. The drain first queues the job from the stored revisions when an older
+   * writer skipped it. The worker runs the rest, so a failure here is only logged.
    */
+  const queueWidgetRefreshJob = async (tenantId: string): Promise<void> => {
+    try {
+      await widgetRefresh.drain(tenantId, { maxBatches: 1 });
+    } catch {
+      console.error("Widget metafield refresh enqueue failed");
+    }
+  };
+  /** Runs a change to the tenant's profile, then refreshes the widgets if their settings changed. */
   const refreshWidgetsIfChanged = async <T>(
     tenantId: string,
     apply: () => Promise<T>,
   ): Promise<T> => {
-    const before = await widgetsOf(tenantId).then(
-      (widgets) => JSON.stringify(widgets),
-      () => undefined,
-    );
     const result = await apply();
-    try {
-      if (before !== undefined && JSON.stringify(await widgetsOf(tenantId)) !== before) {
-        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
-          allReviewedProducts: true,
-          limit: 500,
-        }));
-      }
-    } catch {
-      console.error("Widget metafield refresh enqueue failed");
-    }
+    await queueWidgetRefreshJob(tenantId);
     return result;
   };
   // A review the checks held back earns its coupon once it passes: published, or edited clean.
@@ -1207,11 +1338,144 @@ export function composeReviewsApp(
     incentiveAutomation
       .enqueueLatePass(tenantId, reviewId)
       .catch(() => console.error("Incentive issuance enqueue failed"));
+  /** Leased Flow deliveries persisted inside an originating transaction, awaiting immediate send. */
+  const submittedFlowDeliveries = new Map<string, LeasedFlowDelivery>();
+  const queuedFlowDeliveries = new Map<string, LeasedFlowDelivery>();
+  const rememberQueuedFlow = (eventId: string, delivery: LeasedFlowDelivery | null) => {
+    if (!delivery) return;
+    if (queuedFlowDeliveries.size >= 1_000) {
+      const oldestKey = queuedFlowDeliveries.keys().next().value;
+      if (oldestKey !== undefined) queuedFlowDeliveries.delete(oldestKey);
+    }
+    queuedFlowDeliveries.set(eventId, delivery);
+  };
+  const takeQueuedFlow = (eventId: string): LeasedFlowDelivery | undefined => {
+    const delivery = queuedFlowDeliveries.get(eventId);
+    if (delivery) queuedFlowDeliveries.delete(eventId);
+    return delivery;
+  };
+  /**
+   * Erasure deletes the review's Flow deliveries in its own transaction, after any send gate that
+   * holds one. The log records a delivery a sender still held: one past its gate decided to send
+   * before this erasure and may be sending now.
+   */
+  const withFlowErasure = (
+    tenantId: string,
+    options: EraseReviewsForRedactionOptions | undefined,
+  ): EraseReviewsForRedactionOptions => ({
+    ...options,
+    async onCapturedInTx(db, captured) {
+      await options?.onCapturedInTx?.(db, captured);
+      if (await hasActiveFlowDeliveryForReview(db, tenantId, captured.id, clock.now())) {
+        console.warn(JSON.stringify({ event: "shopify_flow.erased_while_leased", tenantId }));
+      }
+      await deleteFlowDeliveriesForReview(db, tenantId, captured.id);
+    },
+  });
+  /** Review webhook events enqueued inside the transaction that made them, awaiting its event. */
+  const webhooksInTx = new Set<string>();
+  /**
+   * Enqueues a review's webhook in the review's own transaction, so it commits with the review or
+   * not at all. It enqueues nothing where the post-commit enqueue would have refused, an inactive
+   * shop or a payload the webhook rejects, so the review never fails for its webhook.
+   */
+  const enqueueReviewWebhookInTx = async (db: Db, event: ReviewLifecycleEvent) => {
+    const webhook = reviewWebhook(event);
+    if (!prepareOutboundPayload(webhook.topic, webhook.payload).ok) return;
+    if ((await lockTenantState(db, event.tenantId)) !== "active") return;
+    await outboundWebhooks.enqueueEventsInTx(db, event.tenantId, [webhook]);
+    if (webhooksInTx.size >= 1_000) {
+      const oldest = webhooksInTx.values().next().value;
+      if (oldest !== undefined) webhooksInTx.delete(oldest);
+    }
+    webhooksInTx.add(webhook.eventId);
+  };
+  const onReviewEvent = async (event: ReviewLifecycleEvent) => {
+    // Events without an in-transaction hook, such as review.rejected, enqueue here.
+    const webhook = reviewWebhook(event);
+    if (!webhooksInTx.delete(webhook.eventId)) {
+      await outboundWebhooks.enqueueEvent(event.tenantId, webhook).catch(() => {});
+    }
+    // Runs after the review commit. Helpdesk tickets go out only for published reviews, and
+    // nothing here can hold, delay or undo the review itself.
+    if (event.kind === "review.submitted") {
+      enqueueIntegrations(event.tenantId, {
+        kind: "review.submitted",
+        reviewId: event.reviewId,
+        productId: event.productId,
+        verifiedBuyer: event.verifiedBuyer,
+        incentiveDisclosed: event.incentiveDisclosed,
+      });
+    } else if (event.kind === "review.published") {
+      enqueueIntegrations(event.tenantId, {
+        kind: "review.published",
+        reviewId: event.reviewId,
+        decisionId: event.decisionId,
+        productId: event.productId,
+        verifiedBuyer: event.verifiedBuyer,
+        incentiveDisclosed: event.incentiveDisclosed,
+        hasMedia: event.hasMedia,
+      });
+      await queueLateIncentive(event.tenantId, event.reviewId);
+    }
+    if (event.kind === "review.submitted" && event.verifiedBuyer) {
+      await incentiveAutomation
+        .enqueue(event.tenantId, event.reviewId, "submitted")
+        .catch(() => console.error("Incentive issuance enqueue failed"));
+    }
+    if (event.kind === "review.submitted") {
+      // `core.submitReview` recorded it with the review; this only sends it.
+      const recorded = submittedFlowDeliveries.get(event.reviewId);
+      if (recorded) void shopifyFlow?.sendLeased(event.tenantId, recorded);
+      else
+        void dispatchFlow(event.tenantId, `review-submitted:${event.reviewId}`, {
+          handle: "review-submitted",
+          productId: event.productId,
+          customerId: event.customerId,
+          reviewId: event.reviewId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+        });
+    } else if (event.kind === "review.published") {
+      const eventId = `review-published:${event.decisionId}`;
+      const recorded = takeQueuedFlow(eventId);
+      if (recorded) await shopifyFlow?.sendLeased(event.tenantId, recorded);
+      else
+        await dispatchFlow(event.tenantId, eventId, {
+          handle: "review-published",
+          productId: event.productId,
+          customerId: event.customerId,
+          reviewId: event.reviewId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+          hasMedia: event.hasMedia,
+        });
+    }
+  };
+  /** Records a publish's webhook and Flow trigger in the publish's own transaction. */
+  const onReviewPublishedInTx = async (db: Db, event: ReviewPublishedLifecycleEvent) => {
+    await enqueueReviewWebhookInTx(db, event);
+    if (!shopifyFlow) return;
+    const eventId = `review-published:${event.decisionId}`;
+    const delivery = await shopifyFlow.enqueueInTx(db, event.tenantId, {
+      eventId,
+      trigger: {
+        handle: "review-published",
+        productId: event.productId,
+        customerId: event.customerId,
+        reviewId: event.reviewId,
+        verifiedBuyer: event.verifiedBuyer,
+        incentiveDisclosed: event.incentiveDisclosed,
+        hasMedia: event.hasMedia,
+      },
+    });
+    rememberQueuedFlow(eventId, delivery);
+  };
   const baseCore = createReviewCore({
     ...common,
-    onDeadlinePublished: queueLateIncentive,
     ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
+    onReviewPublishedInTx,
     onModerationAlertsInTx: async (db, tenantId, alerts) => {
       await outboundWebhooks.enqueueEventsInTx(
         db,
@@ -1239,77 +1503,13 @@ export function composeReviewsApp(
         })),
       );
     },
-    onReviewEvent: async (event) => {
-      const eventId =
-        event.kind === "review.submitted"
-          ? `${event.kind}:${event.reviewId}`
-          : `${event.kind}:${event.decisionId}`;
-      await outboundWebhooks
-        .enqueueEvent(event.tenantId, {
-          eventId,
-          topic: event.kind,
-          payload: {
-            reviewId: event.reviewId,
-            productId: event.productId,
-            customerId: event.customerId,
-            verifiedBuyer: event.verifiedBuyer,
-            incentiveDisclosed: event.incentiveDisclosed,
-            ...(event.kind !== "review.submitted" ? { hasMedia: event.hasMedia } : {}),
-          },
-        })
-        .catch(() => {});
-      // Runs after the review commit. Helpdesk tickets go out only for published reviews, and
-      // nothing here can hold, delay or undo the review itself.
-      if (event.kind === "review.submitted") {
-        enqueueIntegrations(event.tenantId, {
-          kind: "review.submitted",
-          reviewId: event.reviewId,
-          productId: event.productId,
-          verifiedBuyer: event.verifiedBuyer,
-          incentiveDisclosed: event.incentiveDisclosed,
-        });
-      } else if (event.kind === "review.published") {
-        enqueueIntegrations(event.tenantId, {
-          kind: "review.published",
-          reviewId: event.reviewId,
-          decisionId: event.decisionId,
-          productId: event.productId,
-          verifiedBuyer: event.verifiedBuyer,
-          incentiveDisclosed: event.incentiveDisclosed,
-          hasMedia: event.hasMedia,
-        });
-        await queueLateIncentive(event.tenantId, event.reviewId);
-      }
-      if (event.kind === "review.submitted" && event.verifiedBuyer) {
-        await incentiveAutomation
-          .enqueue(event.tenantId, event.reviewId, "submitted")
-          .catch(() => console.error("Incentive issuance enqueue failed"));
-      }
-      if (shopifyFlow && event.kind === "review.submitted") {
-        void shopifyFlow
-          .dispatch(event.tenantId, {
-            handle: "review-submitted",
-            productId: event.productId,
-            customerId: event.customerId,
-            reviewId: event.reviewId,
-            verifiedBuyer: event.verifiedBuyer,
-            incentiveDisclosed: event.incentiveDisclosed,
-          })
-          .catch(() => console.error("Shopify Flow review trigger failed"));
-      } else if (shopifyFlow && event.kind === "review.published") {
-        await shopifyFlow
-          .dispatch(event.tenantId, {
-            handle: "review-published",
-            productId: event.productId,
-            customerId: event.customerId,
-            reviewId: event.reviewId,
-            verifiedBuyer: event.verifiedBuyer,
-            incentiveDisclosed: event.incentiveDisclosed,
-            hasMedia: event.hasMedia,
-          })
-          .catch(() => {});
-      }
-    },
+    onReviewEvent,
+  });
+  const remoderation = createRemoderationService({
+    pool,
+    clock,
+    onReviewEvent,
+    onReviewPublishedInTx,
   });
   // Every consumer below gets this one, so no path that applies a profile skips the refresh.
   const core: ReviewCore = {
@@ -1318,6 +1518,56 @@ export function composeReviewsApp(
       refreshWidgetsIfChanged(tenantId, () => baseCore.applyConfig(tenantId, ...rest)),
     applyProfile: (tenantId, ...rest) =>
       refreshWidgetsIfChanged(tenantId, () => baseCore.applyProfile(tenantId, ...rest)),
+    // The `review.submitted` webhook and `review-submitted` Flow delivery commit with the review,
+    // so a crash after the commit leaves them for the workers. `onReviewEvent` sends Flow's right
+    // after.
+    async submitReview(tenantId, input, options = {}) {
+      let reviewId: string | undefined;
+      try {
+        return await baseCore.submitReview(tenantId, input, {
+          ...options,
+          async writeInTx(db, id) {
+            await options.writeInTx?.(db, id);
+            reviewId = id;
+            const submitted = {
+              kind: "review.submitted",
+              tenantId,
+              reviewId: id,
+              productId: input.subject.kind === "product" ? input.subject.productId : null,
+              customerId: input.author?.customerId ?? null,
+              verifiedBuyer: input.verification?.status === "verified_buyer",
+              incentiveDisclosed: input.incentive?.disclosed === true,
+            } as const;
+            await enqueueReviewWebhookInTx(db, submitted);
+            if (!shopifyFlow) return;
+            const delivery = await shopifyFlow.enqueueInTx(db, tenantId, {
+              eventId: `review-submitted:${id}`,
+              trigger: {
+                handle: "review-submitted",
+                productId: submitted.productId,
+                customerId: submitted.customerId,
+                reviewId: id,
+                verifiedBuyer: submitted.verifiedBuyer,
+                incentiveDisclosed: submitted.incentiveDisclosed,
+              },
+            });
+            if (delivery) submittedFlowDeliveries.set(id, delivery);
+          },
+        });
+      } finally {
+        if (reviewId) submittedFlowDeliveries.delete(reviewId);
+      }
+    },
+    eraseReview: (tenantId, reviewId, options) =>
+      baseCore.eraseReview(tenantId, reviewId, withFlowErasure(tenantId, options)),
+    eraseReviewsForCustomer: (tenantId, customerId, options) =>
+      baseCore.eraseReviewsForCustomer(tenantId, customerId, withFlowErasure(tenantId, options)),
+    eraseReviewsForEmail: (tenantId, email, options) =>
+      baseCore.eraseReviewsForEmail(tenantId, email, withFlowErasure(tenantId, options)),
+    eraseReviewsForEmailHmacs: (tenantId, hmacs, options) =>
+      baseCore.eraseReviewsForEmailHmacs(tenantId, hmacs, withFlowErasure(tenantId, options)),
+    eraseReviewsForOrders: (tenantId, orderIds, options) =>
+      baseCore.eraseReviewsForOrders(tenantId, orderIds, withFlowErasure(tenantId, options)),
     // A buyer's edit sends no event of its own, and a clean one can be what earns the coupon.
     async submitRevision(tenantId, reviewId, content, options) {
       const result = await baseCore.submitRevision(tenantId, reviewId, content, options);
@@ -1350,6 +1600,30 @@ export function composeReviewsApp(
     ...services,
     tenantSecret: croBucketingSecret,
     entitlementsForSubscription: billing.entitlementsForSubscription,
+    ...(shopifyFlow
+      ? {
+          onExperimentConvertedInTx: async (db, event) => {
+            if (event.event_name !== "checkout_experiment_converted") return;
+            const props = event.properties as Record<string, unknown>;
+            const eventId = `checkout-experiment-converted:${event.event_id}`;
+            const delivery = await shopifyFlow.enqueueInTx(db, event.tenant_id, {
+              eventId,
+              trigger: {
+                handle: "checkout-experiment-converted",
+                orderId: stringOr(props.order_id),
+                experimentKey: stringOr(props.experiment_id),
+                variantKey: stringOr(props.variant_key),
+                orderSubtotalMinor:
+                  typeof props.order_subtotal_minor === "number"
+                    ? props.order_subtotal_minor
+                    : null,
+                currencyCode: stringOr(props.currency_code),
+              },
+            });
+            rememberQueuedFlow(eventId, delivery);
+          },
+        }
+      : {}),
     onEvent: async (event) => {
       // Every CRO event, `checkout_block_viewed` included, goes to the pixel ingest.
       pixelForwarder?.forward(event);
@@ -1362,21 +1636,22 @@ export function composeReviewsApp(
           })
           .catch(() => {});
         if (shopifyFlow) {
-          const props = event.properties as Record<string, unknown>;
-          const orderId = typeof props.order_id === "string" ? props.order_id : "";
-          const experimentKey = typeof props.experiment_id === "string" ? props.experiment_id : "";
-          const variantKey = typeof props.variant_key === "string" ? props.variant_key : "";
-          const cents = typeof props.order_total_cents === "number" ? props.order_total_cents : 0;
-          if (orderId && experimentKey && variantKey) {
-            await shopifyFlow
-              .dispatch(event.tenant_id, {
-                handle: "checkout-experiment-converted",
-                orderId,
-                experimentKey,
-                variantKey,
-                orderSubtotal: Math.round(cents) / 100,
-              })
-              .catch(() => {});
+          const eventId = `checkout-experiment-converted:${event.event_id}`;
+          const recorded = takeQueuedFlow(eventId);
+          if (recorded) {
+            await shopifyFlow.sendLeased(event.tenant_id, recorded);
+          } else {
+            const props = event.properties as Record<string, unknown>;
+            // The event id derives from the experiment and the order, so a repeat converts once.
+            await dispatchFlow(event.tenant_id, eventId, {
+              handle: "checkout-experiment-converted",
+              orderId: stringOr(props.order_id),
+              experimentKey: stringOr(props.experiment_id),
+              variantKey: stringOr(props.variant_key),
+              orderSubtotalMinor:
+                typeof props.order_subtotal_minor === "number" ? props.order_subtotal_minor : null,
+              currencyCode: stringOr(props.currency_code),
+            });
           }
         }
       }
@@ -1386,7 +1661,11 @@ export function composeReviewsApp(
     ? createShadowCouponProvider(shadowSinkOptions)
     : (adapters.couponProvider ??
       (shopify
-        ? createSessionShopifyCouponProvider({ resolveShopSession, clock })
+        ? createSessionShopifyCouponProvider({
+            resolveShopSession,
+            clock,
+            apiVersion: config.shopifyApiVersion,
+          })
         : createUnavailableCouponProvider()));
   const incentives = createIncentiveService({
     pool,
@@ -1447,8 +1726,19 @@ export function composeReviewsApp(
         effectiveMailProvider = createResendMailProvider(mail);
         break;
       case "klaviyo_event":
-        effectiveMailProvider = createKlaviyoEventMailProvider(mail);
+        effectiveMailProvider = createPerTenantKlaviyoMailProvider({
+          pool,
+          keyring,
+          ...(mail.apiKey ? { fallbackApiKey: mail.apiKey } : {}),
+          ...(mail.baseUrl ? { baseUrl: mail.baseUrl } : {}),
+        });
         expectedSenderAdapter = "klaviyo_event";
+        break;
+      case "postmark":
+        effectiveMailProvider = createPostmarkMailProvider(mail);
+        break;
+      case "smtp":
+        effectiveMailProvider = createSmtpMailProvider({ ...mail, clock });
         break;
     }
   }
@@ -1465,9 +1755,11 @@ export function composeReviewsApp(
     ...services,
     idempotencyStore: sends.store,
     senderHmacSecret,
+    ...senderDomain,
     appBaseUrl,
     getEntitlements,
     getEntitlementsInTx: billing.entitlementsInTx,
+    canOfferProgram: incentives.canOfferProgram,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
@@ -1517,6 +1809,7 @@ export function composeReviewsApp(
     sender: requests.sender,
     appBaseUrl,
     senderHmacSecret,
+    ...senderDomain,
     contextHeaders: transactionalContextHeaders,
     ...(requiredSamplingAdapter
       ? {
@@ -1553,6 +1846,25 @@ export function composeReviewsApp(
   const baseQaAndAi = createQaAndAiService({
     ...common,
     ...(limitAiGeneration ? { limitAiGeneration } : {}),
+    ...(guardedTransactionalSender ? { sender: guardedTransactionalSender() } : {}),
+    ...senderDomain,
+    ...(config.defaultSupportEmail ? { defaultSupportEmail: config.defaultSupportEmail } : {}),
+    ...(shopifyFlow
+      ? {
+          onQuestionSubmittedInTx: async (db, event) => {
+            const eventId = `question-submitted:${event.questionId}`;
+            const delivery = await shopifyFlow.enqueueInTx(db, event.tenantId, {
+              eventId,
+              trigger: {
+                handle: "question-submitted",
+                productId: event.productId,
+                questionId: event.questionId,
+              },
+            });
+            rememberQueuedFlow(eventId, delivery);
+          },
+        }
+      : {}),
     onQaEvent: async (event) => {
       const eventId =
         event.kind === "answer.published"
@@ -1583,14 +1895,16 @@ export function composeReviewsApp(
           ...(event.email !== undefined ? { email: event.email } : {}),
         });
       }
-      if (shopifyFlow && event.kind === "question.submitted") {
-        void shopifyFlow
-          .dispatch(event.tenantId, {
+      if (event.kind === "question.submitted") {
+        const flowEventId = `question-submitted:${event.questionId}`;
+        const recorded = takeQueuedFlow(flowEventId);
+        if (recorded) void shopifyFlow?.sendLeased(event.tenantId, recorded);
+        else
+          void dispatchFlow(event.tenantId, flowEventId, {
             handle: "question-submitted",
             productId: event.productId,
             questionId: event.questionId,
-          })
-          .catch(() => console.error("Shopify Flow question trigger failed"));
+          });
       }
     },
   });
@@ -1726,6 +2040,8 @@ export function composeReviewsApp(
         actions: createShopifyFlowActionService({
           pool,
           clock,
+          keyring,
+          senderHmacSecret,
           requests,
           incentives,
           qaAndAi,
@@ -1736,15 +2052,70 @@ export function composeReviewsApp(
         }),
       })
     : undefined;
+  /** The store's own storefront origin from its active profile, or "" when it has none. */
+  async function storefrontBase(tenantId: string): Promise<string> {
+    const prof = await withTenantTransaction(pool, tenantId, (db) =>
+      activeProfileRevision(db, tenantId),
+    );
+    return (
+      prof?.profile.host.storefrontBaseUrl ||
+      (prof?.profile.host.shopDomain ? `https://${prof.profile.host.shopDomain}` : "")
+    );
+  }
   const importMatching: Pick<ImportServiceDeps, "retainedKeyIds" | "resolveProductId"> = {
     retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   };
-  const importer = createImportService({ ...services, ...importMatching });
+  // A Shopify store's imports find their real products and check buyers against its orders. A
+  // store with no Shopify session keeps the plain mapping. One resolver per slice, so a product
+  // added to the shop later is found on the next import.
+  const shopifyImports = !shadowMode && shopify;
+  const resolveProductRefs: ImportServiceDeps["resolveProductRefs"] = async (tenantId, refs) => {
+    if (await resolveShopSession(tenantId)) {
+      const resolved = await createShopifyProductIdResolver({
+        resolveShopSession,
+        apiVersion: config.shopifyApiVersion,
+      })(tenantId, refs);
+      // The resolver answers `/products/<handle>`; feeds and widgets need the storefront's URL.
+      const base = await storefrontBase(tenantId);
+      return resolved.map((product) =>
+        product?.productUrl
+          ? { ...product, productUrl: base ? new URL(product.productUrl, base).href : null }
+          : product,
+      );
+    }
+    return refs.map((ref) => {
+      const productId = importMatching.resolveProductId(ref);
+      return productId ? { productId, productTitle: null, productUrl: null } : null;
+    });
+  };
+  const importer = createImportService({
+    ...services,
+    ...importMatching,
+    ...(shopifyImports
+      ? {
+          ...(adapters.resolveProductId ? {} : { resolveProductRefs }),
+          verifyOrderMatch: createShopifyOrderVerifier({
+            resolveShopSession,
+            apiVersion: config.shopifyApiVersion,
+          }),
+        }
+      : {}),
+  });
+  const orderBackfill = shopifyImports
+    ? createHistoricalOrderBackfill({
+        pool,
+        clock,
+        requests,
+        resolveShopSession,
+        apiVersion: config.shopifyApiVersion,
+      })
+    : undefined;
   const importPictures = createImportPictures({
     ...services,
     ...importMatching,
+    ...(shopifyImports && !adapters.resolveProductId ? { resolveProductRefs } : {}),
     media: createRemoteMediaImporter({
       putMediaBlob: storage.putMediaBlob,
       timeoutMs: PICTURE_FETCH_TIMEOUT_MS,
@@ -1829,6 +2200,8 @@ export function composeReviewsApp(
   const bridge = {
     pool,
     clock,
+    keyring,
+    apiVersion: config.shopifyApiVersion,
     core,
     requests,
     cro,
@@ -1843,11 +2216,31 @@ export function composeReviewsApp(
     ...(adapters.confirmOrderOwnership
       ? { confirmOrderOwnership: adapters.confirmOrderOwnership }
       : {}),
+    onDataRequest:
+      adapters.onDataRequest ??
+      (async (dataExport, owner) => {
+        const createdAt = clock.now();
+        await saveDataRequestExport(pool, {
+          tenantId: dataExport.tenantId,
+          shopifyDataRequestId: dataExport.dataRequestId ?? null,
+          customerId: dataExport.customerId,
+          emailHmac: owner.emailHmac,
+          payload: dataExport,
+          reviewCount: dataExport.reviews.length,
+          questionCount: dataExport.questions.length,
+          samplingCount: dataExport.sampling.length,
+          createdAt,
+          expiresAt: new Date(createdAt.getTime() + DATA_REQUEST_EXPORT_TTL_MS),
+        });
+      }),
     billingTestMode: config.billingTestMode,
+    senderHmacSecret,
     custody,
     deliveries: createPostgresDeliveryLog({ pool, clock }),
     replays: createPostgresReplayLedger({ pool, clock }),
   };
+  // Shopify order webhooks can come before `orders/create`; the worker replays what they buffered.
+  const pendingOrderEvents = hosts.shopify ? createPendingOrderEventReconciler(bridge) : undefined;
   const webhooks = {
     ...(hosts.shopify && !adapters.webhooks?.shopify
       ? { shopify: createHostWebhookBridge({ ...bridge, host: hosts.shopify }) }
@@ -1899,6 +2292,10 @@ export function composeReviewsApp(
       pool,
       appBaseUrl,
       senderHmacSecret,
+      resolveTenantCredential: (tenantId: string) =>
+        withTenantTransaction(pool, tenantId, (db) =>
+          readTenantSmsCredential(db, keyring, tenantId),
+        ),
       ...(config.sms?.provider === "twilio"
         ? { authToken: config.sms.authToken, senderBindings: config.sms.senderBindings }
         : {}),
@@ -1915,6 +2312,8 @@ export function composeReviewsApp(
           appBaseUrl,
           custody,
           hosts: oauthHosts,
+          replayNonceStore: replayNonces,
+          ...(syncStorefrontConfig ? { syncStorefrontConfig } : {}),
           ...(commerce?.orgId ? { commerceOrgId: commerce.orgId } : {}),
           ...(config.shopifyAppRedirectUrl ? { appRedirectUrl: config.shopifyAppRedirectUrl } : {}),
         })
@@ -1924,7 +2323,12 @@ export function composeReviewsApp(
     putMediaBlob: storage.putMediaBlob,
     deleteMediaBlob: storage.deleteMediaBlob,
     getEntitlements,
+    canOfferProgram: incentives.canOfferProgram,
     ...(videoProcessing ? { videoProcessing } : {}),
+    ...(guardedTransactionalSender ? { sender: guardedTransactionalSender() } : {}),
+    publicBaseUrl: appBaseUrl,
+    ...senderDomain,
+    senderHmacSecret,
   });
   const collection: typeof collectionService = {
     ...collectionService,
@@ -1952,16 +2356,7 @@ export function composeReviewsApp(
         createGraphqlCatalogResolver({
           resolveShopSession,
           apiVersion: config.shopifyApiVersion,
-          storefrontBaseUrl: async (tenantId) => {
-            const prof = await withTenantTransaction(pool, tenantId, (db) =>
-              activeProfileRevision(db, tenantId),
-            );
-            return (
-              prof?.profile.host.storefrontBaseUrl ||
-              (prof?.profile.host.shopDomain ? `https://${prof.profile.host.shopDomain}` : "") ||
-              appBaseUrl
-            );
-          },
+          storefrontBaseUrl: async (tenantId) => (await storefrontBase(tenantId)) || appBaseUrl,
         }))
       : undefined;
   const feedCatalogOptions = feedCatalog
@@ -1970,7 +2365,23 @@ export function composeReviewsApp(
         onCatalogError: () => console.error("Feed catalog lookup failed"),
       }
     : {};
-  const feed = createGoogleFeedService({ ...services, getEntitlements, ...feedCatalogOptions });
+  // The Google feed also lists every variant's SKU and barcode, and each review's photos.
+  const feed = createGoogleFeedService({
+    ...services,
+    getEntitlements,
+    ...feedCatalogOptions,
+    ...(feedCatalog
+      ? {
+          catalog: createFeedVariantCatalog({
+            base: feedCatalog,
+            resolveShopSession,
+            apiVersion: config.shopifyApiVersion,
+            onError: () => console.error("Feed variant lookup failed"),
+          }),
+        }
+      : {}),
+    mediaUrlFor: ({ publicKey, mediaId }) => publicMediaUrl(publicKey, mediaId),
+  });
   // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
   // never reaches a live provider. Without a configured provider, requests use a capture provider.
   const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
@@ -1987,6 +2398,7 @@ export function composeReviewsApp(
   };
   const incentiveAutomation = createIncentiveAutomation({
     pool,
+    ...senderDomain,
     getEntitlements,
     clock,
     keyring,
@@ -2005,6 +2417,8 @@ export function composeReviewsApp(
   const replies = createReplyService({
     ...services,
     senderHmacSecret,
+    ...senderDomain,
+    ...(config.defaultSupportEmail ? { defaultSupportEmail: config.defaultSupportEmail } : {}),
     ...(guardedTransactionalSender ? { sender: guardedTransactionalSender() } : {}),
     contextHeaders: transactionalContextHeaders,
   });
@@ -2018,6 +2432,9 @@ export function composeReviewsApp(
   const analytics = createAnalyticsService({ pool, clock });
   const setupStatus = createSetupStatusService({
     pool,
+    clock,
+    core,
+    ...(shopifyProvisioner ? { reconnectShopify: shopifyProvisioner.reconnect } : {}),
     ...(effectiveMailProvider
       ? { mailProvider: expectedSenderAdapter ?? effectiveMailProvider.provider }
       : {}),
@@ -2071,9 +2488,11 @@ export function composeReviewsApp(
     clock,
     keyring,
     getEntitlements: (tenantId, db) => billing.entitlementsInTx(db, tenantId),
+    checkIncentiveCompatibility: incentives.checkProgramCompatibility,
   });
   // Also applies a profile revision, so it refreshes the widget metafield like `core.applyProfile`.
-  // The receipt holds the settings before and after, so no extra read or connection is needed.
+  // The receipt holds the settings before and after, so an apply that leaves the widgets alone
+  // opens no second connection.
   const configV1: typeof baseConfigV1 = {
     ...baseConfigV1,
     async applyConfigV1(tenantId, ...rest) {
@@ -2085,10 +2504,7 @@ export function composeReviewsApp(
         JSON.stringify(receipt.rollback_snapshot.resources.widgets) !==
           JSON.stringify(receipt.config.resources.widgets)
       ) {
-        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
-          allReviewedProducts: true,
-          limit: 500,
-        }));
+        await queueWidgetRefreshJob(tenantId);
       }
       return receipt;
     },
@@ -2119,10 +2535,12 @@ export function composeReviewsApp(
     core,
     cro,
     requests,
+    ...(orderBackfill ? { orderBackfill } : {}),
     collection,
     feed,
     replies,
     importer,
+    remoderation,
     importPictures,
     canonicalImporter,
     productGroups,
@@ -2140,6 +2558,8 @@ export function composeReviewsApp(
     sampling,
     outboundWebhooks,
     integrations,
+    widgetRefresh,
+    ...(shopifyFlow ? { shopifyFlowDeliveries: shopifyFlow } : {}),
     ...(flowActionsHandler ? { shopifyFlowActions: flowActionsHandler } : {}),
     billing,
     getEntitlements,
@@ -2147,6 +2567,10 @@ export function composeReviewsApp(
     configV1,
     retailSyndicationDelivery,
     deleteHostGrant,
+    ...(pendingOrderEvents
+      ? { reconcilePendingOrderEvents: pendingOrderEvents.reconcilePendingOrderEvents }
+      : {}),
+    ...(syncStorefrontConfig ? { syncStorefrontConfig } : {}),
     ...(shopAppSync ? { shopAppSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     ...(ratingSync ? { ratingSync } : {}),
@@ -2187,6 +2611,9 @@ export function composeReviewsApp(
             secret: config.shopifyShellSecret,
             pool,
             clock,
+            keyring,
+            senderHmacSecret,
+            replayNonceStore: replayNonces,
             core,
             requests,
             cro,
@@ -2244,6 +2671,57 @@ export function composeReviewsApp(
         }
       : {}),
   } satisfies ServerDeps;
+}
+
+/**
+ * One log line for a failed start. Config validation errors name the setting, never its value.
+ * Anything else (a driver or network error) may quote a connection string, so URL credentials and
+ * `password=` parameters are redacted before the message is logged.
+ */
+export function startupFailureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : "Unknown error.";
+  return message
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1[redacted]@")
+    .replace(/(password|passwd|pwd|secret|token|key)=[^\s&;]*/gi, "$1=[redacted]")
+    .replace(/[\r\n]+/g, " ")
+    .slice(0, 1000);
+}
+
+/**
+ * `BILLING_MODE=disabled` (self-hosted): every tenant gets `FULL_ENTITLEMENTS`, and the
+ * subscription view says so with `billingMode` so Studio can hide upgrade prompts. The
+ * subscription shows the same unlimited plan, never the stored or default trial row.
+ */
+function withBillingMode(mode: BillingMode, billing: BillingService) {
+  if (mode === "shopify") {
+    return {
+      ...billing,
+      async getSubscription(tenantId: string) {
+        return { ...(await billing.getSubscription(tenantId)), billingMode: mode };
+      },
+    };
+  }
+  return {
+    ...billing,
+    async getSubscription(tenantId: string) {
+      const { subscription } = await billing.getSubscription(tenantId);
+      return {
+        subscription: {
+          ...subscription,
+          planTier: FULL_ENTITLEMENTS.planTier,
+          status: FULL_ENTITLEMENTS.status,
+          monthlyOrderLimit: FULL_ENTITLEMENTS.monthlyOrderLimit,
+          externalSubscriptionId: null,
+          currentPeriodEnd: null,
+        },
+        entitlements: FULL_ENTITLEMENTS,
+        billingMode: mode,
+      };
+    },
+    entitlementsInTx: async () => FULL_ENTITLEMENTS,
+    entitlementsReadOnlyInTx: async () => FULL_ENTITLEMENTS,
+    entitlementsForSubscription: () => FULL_ENTITLEMENTS,
+  };
 }
 
 export class DatabaseRoleError extends Error {
@@ -2445,7 +2923,10 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
   });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
-    if (!cluster.isWorker) await checkDatabaseRole(pool, config, adapters);
+    if (!cluster.isWorker) {
+      if (config.mediaStorageDir) await checkMediaStorageDir(config.mediaStorageDir);
+      await checkDatabaseRole(pool, config, adapters);
+    }
     const deps = composeReviewsApp(pool, config, systemClock, {
       ...(cluster.isWorker ? { sharedRateLimit: createPrimaryRateLimit() } : {}),
       ...adapters,
@@ -2455,6 +2936,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
     const worker = config.backgroundWorker
       ? createReviewsWorkerRunner({
           pool,
+          // Several containers may share one database: only the lock holder ticks.
+          leaderLock: true,
           clock: deps.clock,
           keyring: deps.keyring,
           core: deps.core,
@@ -2468,9 +2951,23 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
+          widgetRefresh: deps.widgetRefresh,
+          ...(deps.shopifyFlowDeliveries
+            ? { shopifyFlowDeliveries: deps.shopifyFlowDeliveries }
+            : {}),
           deleteHostGrant: deps.deleteHostGrant,
+          ...(deps.reconcilePendingOrderEvents
+            ? { reconcilePendingOrderEvents: deps.reconcilePendingOrderEvents }
+            : {}),
+          ...(deps.syncStorefrontConfig ? { syncStorefrontConfig: deps.syncStorefrontConfig } : {}),
+          replayNonces: createPgReplayNonceStore(pool, deps.clock),
+          dataRequestExports: {
+            pruneExpired: (tenantId) =>
+              pruneExpiredDataRequestExports(pool, tenantId, deps.clock.now()),
+          },
           aiInsights: deps.aiInsights,
           ...(deps.attribution ? { attribution: deps.attribution } : {}),
+          qaRetention: deps.qaAndAi,
           onError: ({ stage }) => console.error("Maintenance failed", stage),
         })
       : null;
@@ -2482,7 +2979,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
     }
     if (worker) {
       if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
-      if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
+      if (!config.media && !config.mediaStorageDir)
+        console.warn("Media storage is in memory and will reset on restart.");
       if (config.video && !config.video.webhookSecret) {
         console.warn("Video webhook secret unset. Provider status webhooks will be refused.");
       }
@@ -2538,6 +3036,7 @@ export async function startClusterFromEnv(
 ): Promise<{ close(): Promise<void> }> {
   const config = parseRuntimeConfig(env);
   if (config.httpWorkers === 1) return startFromEnv(env, adapters);
+  if (config.mediaStorageDir) await checkMediaStorageDir(config.mediaStorageDir);
   const pool = new pg.Pool({
     connectionString: config.databaseUrl,
     connectionTimeoutMillis: 5000,
@@ -2579,8 +3078,7 @@ export async function startClusterFromEnv(
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const start = cluster.isWorker ? startFromEnv : startClusterFromEnv;
   start(process.env).catch((error: unknown) => {
-    if (error instanceof DatabaseRoleError) console.error(error.message);
-    console.error("Reviews startup failed. Check runtime configuration.");
+    console.error(`Reviews startup failed. ${startupFailureMessage(error)}`);
     process.exitCode = 1;
   });
 }

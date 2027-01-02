@@ -1,9 +1,10 @@
-import { checkoutDecimals } from "../../../src/domain/checkout-currency.ts";
-import { CANONICAL_API_ORIGIN, validateExtensionBaseUrl } from "../../shared/api-base-url.ts";
-import type {
-  CheckoutBlockRenderRequest,
-  RenderedCheckoutBlock,
-} from "../../../src/domain/checkout-cro.ts";
+import {
+  apiBaseUrlSetupNotice,
+  validateApiBaseUrlSetting,
+  validateExtensionBaseUrl,
+} from "./api-base-url.ts";
+import { checkoutDecimals } from "./checkout-currency.ts";
+import type { CheckoutBlockRenderRequest, RenderedCheckoutBlock } from "./render-contract.ts";
 
 type RenderOptions = CheckoutBlockRenderRequest & {
   apiBaseUrl: string;
@@ -12,23 +13,14 @@ type RenderOptions = CheckoutBlockRenderRequest & {
   fetchImpl?: typeof fetch;
   allowLocalhost?: boolean;
   allowedOrigins?: readonly string[];
+  /** Accept any public HTTPS origin when `allowedOrigins` is unset. The block entry sets it. */
+  allowAnyHttpsOrigin?: boolean;
 };
 
 interface RenderResponse {
   ok: boolean;
   blocks: readonly RenderedCheckoutBlock[];
   cartAttributes: { checkout_experiments?: string };
-}
-
-export { CANONICAL_API_ORIGIN };
-
-function apiBaseUrlFor(
-  apiBaseUrl: string,
-  allowLocalhost: boolean,
-  allowedOrigins: readonly string[] | undefined,
-): URL | null {
-  const result = validateExtensionBaseUrl(apiBaseUrl, { allowLocalhost, allowedOrigins });
-  return result.ok ? new URL(result.baseUrl) : null;
 }
 
 export async function fetchShopifyCheckoutBlocks({
@@ -43,11 +35,17 @@ export async function fetchShopifyCheckoutBlocks({
   fetchImpl = fetch,
   allowLocalhost = false,
   allowedOrigins,
+  allowAnyHttpsOrigin = false,
 }: RenderOptions): Promise<RenderResponse> {
   const empty: RenderResponse = { ok: false, blocks: [], cartAttributes: {} };
   try {
-    const url = apiBaseUrlFor(apiBaseUrl, allowLocalhost, allowedOrigins);
-    if (!url || !sessionToken || timeoutMs <= 0) return empty;
+    const base = validateExtensionBaseUrl(apiBaseUrl, {
+      allowLocalhost,
+      allowedOrigins,
+      allowAnyHttpsOrigin,
+    });
+    if (!base.ok || !sessionToken || timeoutMs <= 0) return empty;
+    const url = new URL(base.baseUrl);
     url.pathname = url.pathname.replace(/\/+$/, "") + "/v1/checkout-blocks/shopify-render";
     const signal = AbortSignal.timeout(Math.min(timeoutMs, 800));
     // Bound the entire response, including readers that ignore cancellation.
@@ -224,6 +222,8 @@ declare const document: {
 };
 declare const shopify: {
   settings: Signal<{ api_base_url?: string; slot?: string }>;
+  /** `editor` is set only while the block renders in the checkout editor. */
+  extension?: { editor?: { type?: string } };
   checkoutToken?: Signal<string | undefined>;
   orderConfirmation?: Signal<{ order?: { id?: string } } | undefined>;
   order?: Signal<{ id?: string } | undefined>;
@@ -249,6 +249,15 @@ function element(tag: string, text: string): CheckoutElement {
   const child = document.createElement(tag);
   child.textContent = text;
   return child;
+}
+
+function renderSetupNotice(reason: string): CheckoutElement[] {
+  if (!shopify.extension?.editor) return [];
+  const { title, body } = apiBaseUrlSetupNotice(reason);
+  const banner = document.createElement("s-banner");
+  banner.setAttribute("tone", "warning");
+  banner.append(element("s-heading", title), element("s-text", body));
+  return [banner];
 }
 
 function renderNode(node: ViewNode): CheckoutElement {
@@ -369,10 +378,15 @@ export default function checkoutBlocks(options?: {
   let revision = 0;
   async function refresh(current: number) {
     const deadline = Date.now() + budgetMs;
-    const { api_base_url: apiBaseUrl, slot: chosen } = shopify.settings.value;
+    const { api_base_url: setting, slot: chosen } = shopify.settings.value;
+    const base = validateApiBaseUrlSetting(setting, options?.allowedOrigins);
+    if (!base.ok) {
+      document.body.replaceChildren(...renderSetupNotice(base.reason));
+      return;
+    }
     const slot = slotForTarget(target, chosen);
     const cartToken = cartTokenFor(target);
-    if (!apiBaseUrl || !cartToken) {
+    if (!cartToken) {
       document.body.replaceChildren();
       return;
     }
@@ -388,7 +402,7 @@ export default function checkoutBlocks(options?: {
       return;
     }
     const response = await fetchShopifyCheckoutBlocks({
-      apiBaseUrl,
+      apiBaseUrl: base.baseUrl,
       slot,
       cartToken,
       currencyCode,
@@ -408,7 +422,9 @@ export default function checkoutBlocks(options?: {
       }),
       sessionToken,
       timeoutMs: remainingMs,
-      ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
+      ...(options?.allowedOrigins
+        ? { allowedOrigins: options.allowedOrigins }
+        : { allowAnyHttpsOrigin: true }),
     });
     if (current !== revision) return;
     document.body.replaceChildren(...buildShopifyCheckoutViewModel(response).map(renderNode));

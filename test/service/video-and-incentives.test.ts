@@ -140,7 +140,7 @@ describe("review incentives", () => {
   });
 
   it("reuses the reserved code on retry, propagates disclosure for published reviews, and retries failed revocations", async () => {
-    const { id } = await w.tenant();
+    const { id } = await w.liveTenant();
     const { reviewId } = await w.core.submitReview(id, reviewInput());
     await w.decide(id, reviewId, { action: "publish" }, lead, "pub-for-incentive");
     const priorJobs = await w.core.outbox(id, { open: true });
@@ -449,7 +449,11 @@ describe("Shopify single-use discounts", () => {
         rewardType: "fixed_amount_off",
         currencyCode: "USD",
       }),
-    ).rejects.toThrow("currency must match");
+    ).rejects.toMatchObject({
+      name: "CouponPreDispatchError",
+      code: "invalid_command",
+      detail: { reason: "discount_currency_mismatch", shopCurrency: "CAD", currencyCode: "USD" },
+    });
   });
 
   it("rejects invalid shop domains and fails closed on rejected or incomplete responses", async () => {
