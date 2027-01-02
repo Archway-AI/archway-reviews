@@ -19,6 +19,7 @@ RUN apt-get update \
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY package.json ./
 COPY src/ ./src/
+COPY schemas/ ./schemas/
 COPY migrations/ ./migrations/
 COPY scripts/migrate.ts ./scripts/migrate.ts
 # Owner-run grants for the reviews_app role, so the image alone can bootstrap a database.

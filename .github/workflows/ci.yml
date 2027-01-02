@@ -301,6 +301,15 @@ jobs:
         # SFTP delivery runs /usr/bin/sftp (src/service/sftp-transport.ts). OpenSSH's sftp has no
         # version flag, so check the binary and print the OpenSSH version.
         run: docker compose exec -T api sh -c 'test -x /usr/bin/sftp && ssh -V'
+      - name: Check the API serves OpenAPI 3.1 and the dev explorer
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 30 http://127.0.0.1:3000/v1/openapi.json | node -e '
+            const doc = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (doc.openapi !== "3.1.0") throw new Error("unexpected openapi version: " + doc.openapi);
+          '
+          code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/docs)"
+          test "$code" = 200 || { echo "GET /docs returned ${code}, want 200" >&2; exit 1; }
       - name: Validate the example agent-pack config with no warnings
         run: |
           set -euo pipefail
