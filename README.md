@@ -348,7 +348,7 @@ Thank you page and Order status page blocks for the Basic plan or higher.
 
 [docs/benchmarks.md](docs/benchmarks.md) lists each measured number with the command that
 reproduces it. It covers bundle size, the one-statement product page, the Rust and WebAssembly
-kernels, the row level security gate and the size of the test suite (6,701 tests).
+kernels, the row level security gate and the size of the test suite (6,737 tests).
 
 `pnpm loadtest --database-url=postgres://<superuser>@<host>:<port>/postgres` runs four suites against
 a throwaway database: a mixed-traffic soak, tenant isolation and race checks, black-box security

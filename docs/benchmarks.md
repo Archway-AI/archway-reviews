@@ -15,8 +15,8 @@ the command to check a number on your own hardware.
 | SQL statements per warm, unfiltered product page | 1                                      | Measured | `pnpm exec vitest run test/store/product-rating-summary.test.ts`       |
 | JPEG marker scan, 10 MiB mixed stream            | 37.9 ms Wasm, 64.1 ms scalar (medians) | Measured | `node tools/reviews-jpeg/benchmark.mjs 5`                              |
 | Tables with `FORCE ROW LEVEL SECURITY`           | 104 of 105                             | Measured | See [the contract gate](#row-level-security-contract-gate)             |
-| Root test suite                                  | 5,203 tests in 483 files               | Measured | `pnpm exec vitest list --json=<file>`                                  |
-| Studio test suite                                | 1,498 tests in 102 files               | Measured | `cd apps/admin && pnpm exec vitest list --json=<file>`                 |
+| Root test suite                                  | 5,232 tests in 483 files               | Measured | `pnpm exec vitest list --json=<file>`                                  |
+| Studio test suite                                | 1,505 tests in 102 files               | Measured | `cd apps/admin && pnpm exec vitest list --json=<file>`                 |
 | Ratings comparison tool tests                    | 12 Rust tests, 12 passed               | Measured | `cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml` |
 
 ## Storefront bundle size
@@ -175,8 +175,8 @@ pnpm exec vitest list --json=/tmp/root-tests.json
 node -e 'for (const f of ["/tmp/root-tests.json","/tmp/admin-tests.json"]) { const j = require(f); console.log(f, j.length, new Set(j.map((t) => t.file)).size); }'
 ```
 
-The list holds 5,203 root tests in 483 files, which include the widget package tests, and 1,498
-Studio tests in 102 files. That is 6,701 tests in total. The list needs no PostgreSQL server.
+The list holds 5,232 root tests in 483 files, which include the widget package tests, and 1,505
+Studio tests in 102 files. That is 6,737 tests in total. The list needs no PostgreSQL server.
 
 The root suite has 489 `*.test.ts` files on disk, and 482 of them list tests. The 483rd listed file
 is the type test `test/domain/decision-types.test-d.ts`. Five of the 7 unlisted files run only when
