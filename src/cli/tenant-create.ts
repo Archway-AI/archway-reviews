@@ -146,10 +146,14 @@ export function formatTenantCreate(result: TenantCreateResult): string {
     `TENANT_ID=${result.tenantId}`,
     `PUBLIC_KEY=${result.publicKey}`,
     "",
-    "# Paste into your .env (the CLI and Studio read REVIEWS_TENANT_ID;",
-    `# storefront widgets call /v1/${result.publicKey}/products/<productId>/reviews)`,
-    `REVIEWS_TENANT_ID=${result.tenantId}`,
+    "# Studio: paste into apps/admin/.env",
+    `STUDIO_DEFAULT_TENANT_ID=${result.tenantId}`,
     `REVIEWS_PUBLIC_KEY=${result.publicKey}`,
+    "",
+    "# CLI and MCP: export next to REVIEWS_URL",
+    `REVIEWS_TENANT_ID=${result.tenantId}`,
+    "",
+    `# Storefront widgets call /v1/${result.publicKey}/products/<productId>/reviews`,
   ];
   if (result.demo) {
     const d = result.demo;

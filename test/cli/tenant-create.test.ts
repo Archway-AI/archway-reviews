@@ -145,7 +145,9 @@ describe("tenant create", () => {
     expect(out.exitCode).toBe(0);
     expect(out.stdout).toMatch(/^TENANT_ID=[0-9a-f-]{36}$/m);
     expect(out.stdout).toMatch(/^PUBLIC_KEY=pk_/m);
-    expect(out.stdout).toMatch(/^REVIEWS_TENANT_ID=/m);
+    const tenantId = /^TENANT_ID=(\S+)$/m.exec(out.stdout)![1];
+    expect(out.stdout).toMatch(new RegExp(`^STUDIO_DEFAULT_TENANT_ID=${tenantId}$`, "m"));
+    expect(out.stdout).toMatch(new RegExp(`^REVIEWS_TENANT_ID=${tenantId}$`, "m"));
   });
 
   it("points storefront widgets at the canonical read path and lists the demo product IDs", () => {
@@ -157,7 +159,16 @@ describe("tenant create", () => {
       created: true,
     };
     const plain = formatTenantCreate(base);
-    expect(plain).toContain("# storefront widgets call /v1/pk_test/products/<productId>/reviews)");
+    expect(plain).toContain("# Storefront widgets call /v1/pk_test/products/<productId>/reviews");
+    // Studio reads STUDIO_DEFAULT_TENANT_ID from apps/admin/.env; the CLI and MCP read REVIEWS_TENANT_ID.
+    const studio = plain.slice(plain.indexOf("apps/admin/.env"), plain.indexOf("# CLI and MCP"));
+    expect(studio).toContain(
+      `STUDIO_DEFAULT_TENANT_ID=${base.tenantId}\nREVIEWS_PUBLIC_KEY=pk_test`,
+    );
+    expect(studio).not.toContain("REVIEWS_TENANT_ID=");
+    expect(plain.slice(plain.indexOf("# CLI and MCP"))).toContain(
+      `REVIEWS_TENANT_ID=${base.tenantId}`,
+    );
     expect(plain).not.toContain("/v1/public/");
     expect(plain).not.toContain("Demo product IDs");
 
