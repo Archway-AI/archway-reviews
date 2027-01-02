@@ -326,8 +326,24 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
   const preview = {
     id: "2f1c3e4d-0000-4000-8000-000000000001",
     rows: [
-      { row: 1, action: "create", reason: "new" },
-      { row: 2, action: "hold", reason: "held_back" },
+      {
+        row: 1,
+        action: "create",
+        reason: "new",
+        productId: "p-1",
+        sourceVariantId: null,
+        privateReply: false,
+        rating: 5,
+      },
+      {
+        row: 2,
+        action: "hold",
+        reason: "held_back",
+        productId: null,
+        sourceVariantId: "v-2",
+        privateReply: true,
+        rating: null,
+      },
     ],
   };
   const routes: FakeRoutes = {
@@ -480,6 +496,13 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     '{"batchId":"b1","counts":{"total":1e999}}',
     '{"batchId":"b1","counts":{"total":9007199254740992}}',
     '{"batchId":"b1","counts":[]}',
+    '{"batchId":"ok","counts":{"total":2,"created":"oops","merged":null}}',
+    '{"batchId":"ok","counts":{"total":2,"created":1.5}}',
+    '{"batchId":"ok","counts":{"total":2,"rejected":null}}',
+    '{"batchId":"b1","counts":{"total":0,"note":"none new"}}',
+    '{"batchId":"b1","counts":{"total":1,"merged":true}}',
+    '{"batchId":"b1","counts":{"total":1,"merged":{}}}',
+    '{"batchId":"b1","counts":{"created":1}}',
   ];
 
   it.each(MALFORMED_RECEIPTS)("exits 1 when the import receipt is %s", async (body) => {
@@ -499,6 +522,43 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     '{"id":"p1","rows":[[]]}',
     '{"id":"  ","rows":[]}',
     '{"id":7,"rows":[]}',
+    '{"id":"p","rows":[{}]}',
+    '{"id":"p","rows":[{"action":"oops"}]}',
+    ...[
+      { row: 0 },
+      { row: 1.5 },
+      { row: "1" },
+      { action: "oops" },
+      { action: undefined },
+      { reason: 7 },
+      { reason: undefined },
+      { productId: 7 },
+      { productId: undefined },
+      { sourceVariantId: 7 },
+      { privateReply: "no" },
+      { privateReply: undefined },
+      { rating: 3.5 },
+      { rating: 0 },
+      { rating: 6 },
+      { rating: "5" },
+      { rating: undefined },
+    ].map((change) =>
+      JSON.stringify({
+        id: "p",
+        rows: [
+          {
+            row: 1,
+            action: "create",
+            reason: "ok",
+            productId: null,
+            sourceVariantId: null,
+            privateReply: false,
+            rating: 5,
+            ...change,
+          },
+        ],
+      }),
+    ),
   ];
 
   it.each(MALFORMED_PREVIEWS)("exits 1 when the dry-run preview is %s", async (body) => {
@@ -511,8 +571,8 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
     expect(JSON.parse(result.stdout).error.code).toBe("UNEXPECTED_RESPONSE");
   });
 
-  it("accepts a receipt whose counts hold zeroes and words", async () => {
-    const receipt = { batchId: "b1", counts: { total: 0, created: 0, note: "none new" } };
+  it("accepts a receipt whose counts are all zero", async () => {
+    const receipt = { batchId: "b1", counts: { total: 0, created: 0 } };
     const api = await rawApi({ "/v1/admin/imports": jsonRoute(200, receipt) });
     const result = await runCliProcess(
       ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],

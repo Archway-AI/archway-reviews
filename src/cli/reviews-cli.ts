@@ -969,38 +969,62 @@ const isNonBlankString = (value: unknown): value is string =>
 const isCount = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+const PREVIEW_ACTIONS: ReadonlySet<unknown> = new Set([
+  "create",
+  "hold",
+  "merge",
+  "reject",
+  "skip",
+]);
+
+const isNullableString = (value: unknown) => value === null || typeof value === "string";
+
+/** One PreviewRow of `src/service/importers.ts`. */
+const isPreviewRow = (row: unknown): row is { action: string } =>
+  isPlainObject(row) &&
+  typeof row.row === "number" &&
+  Number.isSafeInteger(row.row) &&
+  row.row >= 1 &&
+  PREVIEW_ACTIONS.has(row.action) &&
+  typeof row.reason === "string" &&
+  isNullableString(row.productId) &&
+  (row.sourceVariantId === undefined || isNullableString(row.sourceVariantId)) &&
+  typeof row.privateReply === "boolean" &&
+  (row.rating === null ||
+    (typeof row.rating === "number" &&
+      Number.isInteger(row.rating) &&
+      row.rating >= 1 &&
+      row.rating <= 5));
+
 /** `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview). */
-const isImportPreview = (body: unknown): body is { id: string; rows: unknown[] } =>
+const isImportPreview = (body: unknown): body is { id: string; rows: { action: string }[] } =>
   isPlainObject(body) &&
   isNonBlankString(body.id) &&
   Array.isArray(body.rows) &&
-  body.rows.every(isPlainObject);
+  body.rows.every(isPreviewRow);
 
-/** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`. */
+/** `POST /v1/admin/imports` answers an ImportReport: `{ batchId, counts: { total, ... } }`, all counts. */
 const isImportReceipt = (
   body: unknown,
-): body is { batchId: string; counts: Record<string, unknown> } =>
+): body is { batchId: string; counts: Record<string, number> } =>
   isPlainObject(body) &&
   isNonBlankString(body.batchId) &&
   isPlainObject(body.counts) &&
   isCount(body.counts.total) &&
-  Object.values(body.counts).every((value) => typeof value !== "number" || isCount(value));
+  Object.values(body.counts).every(isCount);
 
-/** Adds up the numbers in `counts` across receipts. */
-function sumCounts(all: readonly Readonly<Record<string, unknown>>[]): Record<string, number> {
+/** Adds up `counts` across receipts. */
+function sumCounts(all: readonly Readonly<Record<string, number>>[]): Record<string, number> {
   const sum: Record<string, number> = {};
   for (const counts of all)
-    for (const [key, value] of Object.entries(counts))
-      if (typeof value === "number") sum[key] = (sum[key] ?? 0) + value;
+    for (const [key, value] of Object.entries(counts)) sum[key] = (sum[key] ?? 0) + value;
   return sum;
 }
 
 /** Preview rows by the action the import would take (create, hold, merge, reject, skip). */
-function previewActionCounts(rows: readonly unknown[]): Record<string, number> {
+function previewActionCounts(rows: readonly { action: string }[]): Record<string, number> {
   const counts: Record<string, number> = { rows: rows.length };
-  for (const row of rows)
-    if (isPlainObject(row) && typeof row.action === "string")
-      counts[row.action] = (counts[row.action] ?? 0) + 1;
+  for (const { action } of rows) counts[action] = (counts[action] ?? 0) + 1;
   return counts;
 }
 
@@ -1111,8 +1135,8 @@ async function migrateImport(
         parts: parts.length,
         parts_skipped: skippedParts,
         counts: dryRun
-          ? previewActionCounts(receipts.flatMap((r) => (r as { rows: unknown[] }).rows))
-          : sumCounts(receipts.map((r) => (r as { counts: Record<string, unknown> }).counts)),
+          ? previewActionCounts(receipts.flatMap((r) => (r as { rows: { action: string }[] }).rows))
+          : sumCounts(receipts.map((r) => (r as { counts: Record<string, number> }).counts)),
         receipts,
       },
       compact,
@@ -2155,12 +2179,24 @@ interface RemoteMcp {
   readonly env: Readonly<Record<string, string | undefined>>;
 }
 
-/** An entry of a remote `tools/list`: a named tool, its optional fields well typed. */
+/** A tool's `inputSchema` as MCP requires it: an object schema whose parts are well formed. */
+const isValidMcpInputSchema = (schema: unknown) =>
+  isPlainObject(schema) &&
+  schema.type === "object" &&
+  (schema.properties === undefined ||
+    (isPlainObject(schema.properties) && Object.values(schema.properties).every(isPlainObject))) &&
+  (schema.required === undefined ||
+    (Array.isArray(schema.required) && schema.required.every(isNonBlankString))) &&
+  (schema.additionalProperties === undefined ||
+    typeof schema.additionalProperties === "boolean" ||
+    isPlainObject(schema.additionalProperties));
+
+/** An entry of a remote `tools/list`: a named tool with a valid `inputSchema`, as MCP requires. */
 const isRemoteMcpTool = (value: unknown) =>
   isPlainObject(value) &&
   isNonBlankString(value.name) &&
   (value.description === undefined || typeof value.description === "string") &&
-  (value.inputSchema === undefined || isPlainObject(value.inputSchema));
+  isValidMcpInputSchema(value.inputSchema);
 
 /** A JSON-RPC answer from the API: a result object, or an error object. */
 const isRpcAnswer = (body: unknown) =>

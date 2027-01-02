@@ -950,9 +950,32 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     ["a blank name", [{ name: "   " }]],
     ["a numeric name", [{ name: 7 }]],
     ["a non-string description", [{ name: "ok", description: 5 }]],
+    ["no inputSchema", [{ name: "ok" }]],
     ["a string inputSchema", [{ name: "ok", inputSchema: "bad" }]],
     ["an array inputSchema", [{ name: "ok", inputSchema: [] }]],
-    ["one bad entry among good ones", [{ name: "ok", inputSchema: {} }, null]],
+    ["an inputSchema without a type", [{ name: "ok", inputSchema: {} }]],
+    ["an array-typed inputSchema", [{ name: "remote_tool", inputSchema: { type: "array" } }]],
+    [
+      "numeric properties",
+      [{ name: "remote_tool", inputSchema: { type: "object", properties: 42 } }],
+    ],
+    [
+      "a property that is not a schema",
+      [{ name: "remote_tool", inputSchema: { type: "object", properties: { a: "not-a-schema" } } }],
+    ],
+    [
+      "a numeric required",
+      [{ name: "remote_tool", inputSchema: { type: "object", required: 12 } }],
+    ],
+    [
+      "an empty required name",
+      [{ name: "remote_tool", inputSchema: { type: "object", required: [""] } }],
+    ],
+    [
+      "a string additionalProperties",
+      [{ name: "remote_tool", inputSchema: { type: "object", additionalProperties: "nope" } }],
+    ],
+    ["one bad entry among good ones", [{ name: "ok", inputSchema: { type: "object" } }, null]],
   ])("refuses a remote tools/list whose tools hold %s", async (_label, tools) => {
     const api = await startFakeApi({
       "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
@@ -974,10 +997,23 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     }
   });
 
-  it("relays a remote tools/list whose tools name themselves, with or without the optional fields", async () => {
+  it("relays a remote tools/list whose tools carry an object inputSchema", async () => {
     const tools = [
-      { name: "reviews_a" },
-      { name: "reviews_b", description: "B.", inputSchema: { type: "object" } },
+      { name: "reviews_a", inputSchema: { type: "object" } },
+      {
+        name: "remote_tool",
+        description: "ok",
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "reviews_c",
+        inputSchema: { type: "object", additionalProperties: { type: "number" } },
+      },
     ];
     const api = await startFakeApi({
       "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
