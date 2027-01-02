@@ -82,6 +82,13 @@ for (const [name, page] of [
       { reviews: [{ id: "r", rating: 1 }], summary: { count: 1, average: 5 } },
       { reviews: [{ id: "r", rating: 1 }], summary: { count: 2, average: 5 } },
       { reviews: one.reviews, summary: { count: 2, average: 1 } },
+      // No whole-star total gives these averages, exactly or rounded to 1 or 2 decimals.
+      ...[
+        { count: 2, average: 2.2 },
+        { count: 1, average: 1.04 },
+        { count: 3, average: 3.66 },
+        { count: 3, average: 3.667 },
+      ].map((summary) => ({ reviews: [{ id: "r", rating: 1 }], summary })),
       ...[
         false,
         null,
@@ -133,6 +140,32 @@ for (const [name, page] of [
         "application/json",
         { reviews: [{ id: "rev-1", rating: 4 }], summary: { count: 2, average: 4.5 } },
         "2 reviews",
+      ],
+      ...(
+        [
+          [2, 2.5],
+          [3, 3.67],
+          [3, 3.7],
+          [1, 1],
+        ] as const
+      ).map(
+        ([count, average]) =>
+          [
+            "application/json",
+            { reviews: [{ id: "r", rating: 1 }], summary: { count, average } },
+            `${count} review`,
+          ] as const,
+      ),
+      [
+        "application/json",
+        {
+          reviews: [
+            { id: "r1", rating: 4 },
+            { id: "r2", rating: 5 },
+          ],
+          summary: { count: 100, average: 4.5 },
+        },
+        "100 reviews",
       ],
       ["Application/Vnd.Reviews+JSON ; charset=utf-8", one, "1 review "],
     ] as const)("accepts %s with %j", async (type, body, count) => {
