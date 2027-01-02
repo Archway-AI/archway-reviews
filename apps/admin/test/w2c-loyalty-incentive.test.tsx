@@ -93,7 +93,8 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
       rewardValue: 100,
       currencyCode: null,
       minOrderCents: null,
-      disclosureText: safeIncentiveDisclosureForReward("loyalty_points"),
+      disclosureText:
+        "Reviewer received 100 loyalty points after submitting an honest review (equal reward for all ratings).",
     });
 
     view.rerender(<IncentiveForm draft={POINTS} onChange={onChange} errors={{}} />);
@@ -339,9 +340,59 @@ function shopifyProviders(currencyCode: string) {
   };
 }
 
+function disclosurePreview(root: HTMLElement) {
+  return root.querySelector("[data-incentive-disclosure] figure p")?.textContent;
+}
+
+it("recognizes value-free Standard and keeps both coupon terms through edits and preset changes", () => {
+  let draft: AdminIncentiveProgramInput = {
+    ...FIXED_USD,
+    rewardValue: 10000,
+    minOrderCents: 20000,
+    disclosureText:
+      "Reviewer received a thank-you coupon on orders of $200.00 or more after submitting an honest review (equal reward for all ratings).",
+  };
+  const view = mount(<StatefulForm initial={draft} onDraft={(next) => (draft = next)} />);
+  mounted.push(view);
+  const root = view.container;
+  expect(
+    root.querySelector('[aria-label="Disclosure style"] [aria-pressed="true"]')?.textContent,
+  ).toBe("Standard");
+  setValue(inputByLabel(root, "Amount off"), "90");
+  expect(disclosurePreview(root)).toContain("$90.00 off on orders of $200.00 or more");
+  setValue(inputByLabel(root, "Minimum order"), "150");
+  expect(disclosurePreview(root)).toContain("$90.00 off on orders of $150.00 or more");
+  setValue(inputByLabel(root, "Amount off"), "100");
+  setValue(inputByLabel(root, "Minimum order"), "200");
+  for (const style of ["Concise", "Photo/video required", "Standard"]) {
+    click(byText(root, "button", style));
+    expect(draft).toMatchObject({
+      rewardValue: 10000,
+      minOrderCents: 20000,
+      requireMedia: style === "Photo/video required",
+    });
+    expect(disclosurePreview(root)).toContain("$100.00 off on orders of $200.00 or more");
+  }
+  expect(disclosurePreview(root)).toBe(
+    "Reviewer received a thank-you coupon for $100.00 off on orders of $200.00 or more after submitting an honest review (equal reward for all ratings).",
+  );
+});
+
 describe("an amount off in the currency's own minor units, from Studio to Shopify", () => {
   it.each([
     // currency, typed amount, stored, label, typed minimum, stored minimum, emailed minimum, Shopify amount, Shopify minimum
+    [
+      "IQD",
+      "10.000",
+      10000,
+      "IQD\u00a010.000 off",
+      "20.123",
+      20123,
+      "IQD\u00a020.123",
+      "10.000",
+      "20.123",
+    ],
+    ["HUF", "10.00", 1000, "HUF\u00a010.00 off", "20.12", 2012, "HUF\u00a020.12", "10.00", "20.12"],
     ["JPY", "100", 100, "¥100 off", "1000", 1000, "¥1,000", "100", "1000"],
     ["KRW", "100", 100, "₩100 off", "5000", 5000, "₩5,000", "100", "5000"],
     ["USD", "5.00", 500, "$5.00 off", "25.00", 2500, "$25.00", "5.00", "25.00"],
@@ -391,6 +442,7 @@ describe("an amount off in the currency's own minor units, from Studio to Shopif
         currencyCode,
       });
       expect(rewardLabel(payload)).toBe(label);
+      expect(disclosurePreview(root)).toBe(payload.disclosureText);
       expect(payload.disclosureText).toBe(
         `Reviewer received a thank-you coupon for ${label} on orders of ${emailMin} or more after submitting an honest review (equal reward for all ratings).`,
       );
@@ -528,12 +580,27 @@ const legacy = (currencyCode: string): AdminIncentiveProgram => ({
 
 describe("a program saved before amounts used the currency's own decimals", () => {
   it.each([
-    ["JPY", "¥100.00", "100", 100, "5000", 5000],
-    ["KWD", "KWD\u00a0100.00", "100.000", 100_000, "5000.000", 5_000_000],
+    ["JPY", "¥100.00", "100", 100, "200", 200, "¥100", "¥200"],
+    [
+      "KWD",
+      "KWD\u00a0100.00",
+      "100.000",
+      100_000,
+      "200.000",
+      200_000,
+      "KWD\u00a0100.000",
+      "KWD\u00a0200.000",
+    ],
   ] as const)(
     "%s: warns, shows the amount as Studio showed it then, and saves it in minor units",
-    async (currencyCode, shownThen, amountText, stored, minText, minStored) => {
-      const { root, save } = await mountEditor(legacy(currencyCode));
+    async (currencyCode, shownThen, amountText, stored, minText, minStored, reward, minimum) => {
+      const program = { ...legacy(currencyCode), minOrderCents: 20000 };
+      const { root, save } = await mountEditor({
+        ...program,
+        disclosureText: renderStructuredIncentiveDisclosure({ ...program, presetId: "standard" }),
+      });
+      const disclosureText = `Reviewer received a thank-you coupon for ${reward} off on orders of ${minimum} or more after submitting an honest review (equal reward for all ratings).`;
+      expect(disclosurePreview(root)).toBe(disclosureText);
       const banner = root.querySelector<HTMLElement>("[data-legacy-amount]")!;
       expect(banner.textContent).toContain(`Confirm the amount in ${currencyCode}.`);
       expect(banner.textContent).toContain(`when it showed as ${shownThen} off`);
@@ -551,13 +618,31 @@ describe("a program saved before amounts used the currency's own decimals", () =
       );
       await settle();
       expect(save).toHaveBeenCalledWith(
-        expect.objectContaining({ currencyCode, rewardValue: stored, minOrderCents: minStored }),
+        expect.objectContaining({
+          currencyCode,
+          rewardValue: stored,
+          minOrderCents: minStored,
+          disclosureText,
+        }),
       );
       expect(validateIncentiveProgramInput(save.mock.calls[0]![0])).toMatchObject({
         rewardValue: stored,
+        minOrderCents: minStored,
+        disclosureText,
       });
     },
   );
+
+  it("matches Concise against saved terms before converting both amounts", async () => {
+    const program = { ...legacy("JPY"), minOrderCents: 20000 };
+    const { root } = await mountEditor({
+      ...program,
+      disclosureText: renderStructuredIncentiveDisclosure({ ...program, presetId: "concise" }),
+    });
+    expect(disclosurePreview(root)).toBe(
+      "Reviewer received a thank-you coupon for ¥100 off on orders of ¥200 or more (same reward for every rating).",
+    );
+  });
 
   it("shows no warning for a 2-decimal currency or a program saved in minor units", async () => {
     for (const program of [
@@ -686,6 +771,8 @@ describe("turning off a program whose legacy amount has no reading in minor unit
 
   it("saves the switch-off from the editor with the stored yen amounts", async () => {
     const { root, save } = await mountEditor(fractional);
+    expect(disclosurePreview(root)).toBe(DEFAULT_INCENTIVE_DISCLOSURE_TEXT);
+    expect(inputByLabel(root, "Minimum order").value).toBe("");
     expect(inputByLabel(root, "Amount off").value).toBe("");
     click(root.querySelector<HTMLElement>('[aria-label="Enable the reward"]')!);
     await settle();
