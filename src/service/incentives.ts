@@ -10,8 +10,13 @@ import {
 } from "../domain/email-template.ts";
 import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { currencyMinorUnitDigits } from "../domain/incentive-disclosure.ts";
-import { couponEmail } from "../domain/incentive-program.ts";
+import {
+  capStoredRewardOnDisable,
+  couponEmail,
+  formatMinorUnitAmount,
+  needsAmountReconciliation,
+  type AmountUnitScale,
+} from "../domain/incentive-program.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
@@ -44,10 +49,25 @@ import { archwayContextHeaders } from "./mail-providers.ts";
 import { UNCONFIGURED_SENDER_DOMAIN } from "./requests.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
 
-/** A minor-unit amount as the decimal string Shopify expects ("5.00" USD, "1" JPY, "1.000" KWD). */
-function majorUnitAmount(minorUnits: number, currencyCode: string | null): string {
-  const digits = currencyCode ? currencyMinorUnitDigits(currencyCode) : 2;
-  return (minorUnits / 10 ** digits).toFixed(digits);
+/**
+ * Refuses a coupon whose amounts were saved in hundredths for a currency with other than 2
+ * decimals: JPY 10000 meant ¥100.00 when it was saved and would issue as ¥10,000. It throws before
+ * any reservation or provider call. Saving the program again confirms the amount in minor units.
+ */
+function requireReconciledAmounts(
+  ...rows: readonly {
+    readonly amountUnitScale?: AmountUnitScale;
+    readonly currencyCode: string | null;
+  }[]
+): void {
+  for (const { amountUnitScale, currencyCode } of rows) {
+    if (needsAmountReconciliation(amountUnitScale, currencyCode)) {
+      throw new ReviewError("command_conflict", {
+        reason: "legacy_currency_amount_reconciliation_required",
+        currencyCode,
+      });
+    }
+  }
 }
 
 interface CouponInput {
@@ -171,7 +191,7 @@ export function createShopifyDiscountCouponProvider(deps: {
           ? {
               minimumRequirement: {
                 subtotal: {
-                  greaterThanOrEqualToSubtotal: majorUnitAmount(
+                  greaterThanOrEqualToSubtotal: formatMinorUnitAmount(
                     input.minOrderCents,
                     input.currencyCode,
                   ),
@@ -195,7 +215,7 @@ export function createShopifyDiscountCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: majorUnitAmount(input.rewardValue, input.currencyCode),
+                amount: formatMinorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };
@@ -308,7 +328,7 @@ export function createSessionShopifyCouponProvider(deps: {
           ? {
               minimumRequirement: {
                 subtotal: {
-                  greaterThanOrEqualToSubtotal: majorUnitAmount(
+                  greaterThanOrEqualToSubtotal: formatMinorUnitAmount(
                     input.minOrderCents,
                     input.currencyCode,
                   ),
@@ -334,7 +354,7 @@ export function createSessionShopifyCouponProvider(deps: {
           ? { percentage: input.rewardValue / 100 }
           : {
               discountAmount: {
-                amount: majorUnitAmount(input.rewardValue, input.currencyCode),
+                amount: formatMinorUnitAmount(input.rewardValue, input.currencyCode),
                 appliesOnEachItem: false,
               },
             };
@@ -538,7 +558,15 @@ export function createIncentiveService(deps: {
     },
     async upsertProgram(tenantId: string, rawInput: unknown, actor: Actor) {
       requireLead(actor);
-      const program = validateIncentiveProgramInput(rawInput);
+      // Turning off a program saved under an older, higher cap sends back its stored value.
+      const input =
+        isRecord(rawInput) && rawInput.enabled === false
+          ? capStoredRewardOnDisable(
+              rawInput,
+              await withTenantTransaction(pool, tenantId, (db) => store.getProgram(db, tenantId)),
+            )
+          : rawInput;
+      const program = validateIncentiveProgramInput(input);
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
@@ -713,6 +741,7 @@ export function createIncentiveService(deps: {
               throw new ReviewError("command_conflict", { reason: "reservation_changed" });
             if (existing.externalDiscountId !== null)
               throw new ReviewError("command_conflict", { reason: "coupon_expired" });
+            requireReconciledAmounts(program, existing);
             return {
               done: false,
               reservation: {
@@ -738,6 +767,7 @@ export function createIncentiveService(deps: {
               result: await awardPoints(db, tenantId, reviewId, review, program),
             };
           }
+          requireReconciledAmounts(program);
           const startsAt = clock.now();
           const expiresAt = new Date(startsAt.getTime() + program.expiresInDays * 86_400_000);
           const code = generateCouponCode(program.codePrefix);
@@ -746,6 +776,7 @@ export function createIncentiveService(deps: {
             rewardType: program.rewardType,
             rewardValue: program.rewardValue,
             currencyCode: program.currencyCode,
+            amountUnitScale: program.amountUnitScale ?? "iso4217_minor",
             couponCode: code,
             provider: provider.name,
             issuedAt: startsAt,

@@ -722,4 +722,101 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       await w.close();
     }
   });
+  it.each([
+    ["100% off", "percentage_off", 100, null, 95],
+    ["an amount off of 100001", "fixed_amount_off", 100_001, "USD", 100_000],
+  ] as const)(
+    "exports, diffs and turns off %s saved under an older cap (R38 P2-04)",
+    async (_label, rewardType, rewardValue, currencyCode, capped) => {
+      const w = await createWorld();
+      try {
+        const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock, {
+          confirmOrderOwnership: async () => true,
+          couponProvider: createMemoryCouponProvider(),
+        });
+        const app = createReviewsAppHandler(deps);
+        const configV1 = deps.configV1!;
+        const path = "/v1/admin/incentives/program";
+        for (const enabled of [true, false]) {
+          const tenant = await deps.core.createTenant({
+            host: "shopify",
+            shopKey: `w5-cap-${rewardType}-${enabled}.myshopify.com`,
+          });
+          const facts = { rewardType, rewardValue, currencyCode, requireMedia: false };
+          const stated = renderStructuredIncentiveDisclosure({ ...facts, presetId: "standard" });
+          // The database accepts these values. Today's caps (95%, 100000) refuse them on save.
+          await w.pool.query(
+            `insert into incentive_program
+               (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+                code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+             values ($1, $2, $3, $4, $5, null, 'LEGACY', 30, false, $6, now())`,
+            [tenant.id, enabled, rewardType, rewardValue, currencyCode, stated],
+          );
+
+          const exported = await configV1.exportConfigV1(tenant.id);
+          expect(exported.config.resources.incentive_program).toMatchObject({
+            enabled,
+            reward_value: capped,
+            disclosure_text: renderStructuredIncentiveDisclosure({
+              ...facts,
+              rewardValue: capped,
+              presetId: "standard",
+            }),
+          });
+          expect(validateReviewsConfigV1(exported.config)).toMatchObject({
+            valid: true,
+            issues: [],
+          });
+          expect((await configV1.diffConfigV1(tenant.id, exported.config)).has_changes).toBe(false);
+          // A new document still may not ask for the old value.
+          const section = {
+            ...exported.config.resources.incentive_program,
+            reward_value: rewardValue,
+          };
+          const asked = {
+            ...exported.config,
+            resources: { ...exported.config.resources, incentive_program: section },
+          };
+          expect(validateReviewsConfigV1(asked).valid).toBe(false);
+
+          const stored = await deps.incentives.getProgram(tenant.id);
+          const body = JSON.stringify({
+            enabled: false,
+            rewardType: stored.rewardType,
+            rewardValue: stored.rewardValue,
+            currencyCode: stored.currencyCode,
+            minOrderCents: stored.minOrderCents,
+            codePrefix: stored.codePrefix,
+            expiresInDays: stored.expiresInDays,
+            requireMedia: stored.requireMedia,
+            disclosureText: stored.disclosureText,
+          });
+          const res = await app(
+            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+              method: "PUT",
+              headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), body),
+              body,
+            }),
+          );
+          expect(res.status, await res.clone().text()).toBe(200);
+          expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
+            enabled: false,
+            rewardValue: capped,
+          });
+          // Only turning it off is allowed: an enabled save of the old value is still refused.
+          const enable = JSON.stringify({ ...JSON.parse(body), enabled: true, rewardValue });
+          const refused = await app(
+            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+              method: "PUT",
+              headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), enable),
+              body: enable,
+            }),
+          );
+          expect(refused.status).toBe(400);
+        }
+      } finally {
+        await w.close();
+      }
+    },
+  );
 });

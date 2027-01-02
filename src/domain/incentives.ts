@@ -7,6 +7,7 @@ import {
   MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
+  type AmountUnitScale,
   type IncentiveProgramInput,
   type RewardType,
 } from "./incentive-program.ts";
@@ -17,6 +18,7 @@ export {
   MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
+  type AmountUnitScale,
   type IncentiveProgramInput,
   type RewardType,
 };
@@ -27,6 +29,8 @@ export type IncentiveDisclosureKind = "coupon" | "points";
 export interface IncentiveProgram extends IncentiveProgramInput {
   readonly tenantId: string;
   readonly updatedAt: Date;
+  /** Absent on a program that was never stored, which is `iso4217_minor`. */
+  readonly amountUnitScale?: AmountUnitScale;
 }
 
 export interface InvitationOffer {
@@ -61,6 +65,8 @@ export interface IncentiveIssuance {
   readonly rewardType: RewardType;
   readonly rewardValue: number;
   readonly currencyCode: string | null;
+  /** The unit of `rewardValue`, copied from the program when the coupon was reserved. */
+  readonly amountUnitScale?: AmountUnitScale;
   readonly couponCode: string | null;
   readonly externalDiscountId: string | null;
   readonly provider: string;

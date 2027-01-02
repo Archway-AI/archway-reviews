@@ -14,11 +14,13 @@ const PROGRAM_COLUMNS = `
   tenant_id as "tenantId", enabled, reward_type as "rewardType", reward_value as "rewardValue",
   currency_code as "currencyCode", min_order_cents as "minOrderCents", code_prefix as "codePrefix",
   expires_in_days as "expiresInDays", require_media as "requireMedia",
-  disclosure_text as "disclosureText", updated_at as "updatedAt"`;
+  disclosure_text as "disclosureText", updated_at as "updatedAt",
+  amount_unit_scale as "amountUnitScale"`;
 
 const ISSUANCE_COLUMNS = `
   id, tenant_id as "tenantId", review_id as "reviewId", reward_type as "rewardType",
-  reward_value as "rewardValue", currency_code as "currencyCode", coupon_code as "couponCode",
+  reward_value as "rewardValue", currency_code as "currencyCode",
+  amount_unit_scale as "amountUnitScale", coupon_code as "couponCode",
   external_discount_id as "externalDiscountId", provider, state, issued_at as "issuedAt",
   expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
   revocation_pending as "revocationPending"`;
@@ -71,14 +73,16 @@ export async function upsertProgram(
   const { rows } = await db.query<IncentiveProgram>(
     `insert into incentive_program
        (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
-        code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        code_prefix, expires_in_days, require_media, disclosure_text, updated_at,
+        amount_unit_scale)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'iso4217_minor')
      on conflict (tenant_id) do update set
        enabled = excluded.enabled, reward_type = excluded.reward_type,
        reward_value = excluded.reward_value, currency_code = excluded.currency_code,
        min_order_cents = excluded.min_order_cents, code_prefix = excluded.code_prefix,
        expires_in_days = excluded.expires_in_days, require_media = excluded.require_media,
-       disclosure_text = excluded.disclosure_text, updated_at = excluded.updated_at
+       disclosure_text = excluded.disclosure_text, updated_at = excluded.updated_at,
+       amount_unit_scale = excluded.amount_unit_scale
      returning ${PROGRAM_COLUMNS}`,
     [
       tenantId,
@@ -500,8 +504,9 @@ export async function reserveIssuance(
   const { rows } = await db.query<IncentiveIssuance>(
     `insert into incentive_issuance
        (tenant_id, review_id, reward_type, reward_value, currency_code, coupon_code,
-        external_discount_id, provider, state, issued_at, expires_at, revocation_pending)
-     values ($1, $2, $3, $4, $5, $6, null, $7, 'pending', $8, $9, false)
+        external_discount_id, provider, state, issued_at, expires_at, revocation_pending,
+        amount_unit_scale)
+     values ($1, $2, $3, $4, $5, $6, null, $7, 'pending', $8, $9, false, $10)
      on conflict (tenant_id, review_id) do update set review_id = incentive_issuance.review_id
      returning ${ISSUANCE_COLUMNS}`,
     [
@@ -514,6 +519,7 @@ export async function reserveIssuance(
       input.provider,
       input.issuedAt,
       input.expiresAt,
+      input.amountUnitScale ?? "iso4217_minor",
     ],
   );
   if (!rows[0]) throw new Error("Failed to reserve incentive issuance");
@@ -594,8 +600,9 @@ export async function finalizeIssuance(
      where i.tenant_id = d.r_tenant_id and i.review_id = d.r_id and i.state = 'pending'
      returning i.id, i.tenant_id as "tenantId", i.review_id as "reviewId",
        i.reward_type as "rewardType", i.reward_value as "rewardValue",
-       i.currency_code as "currencyCode", i.coupon_code as "couponCode",
-       i.external_discount_id as "externalDiscountId", i.provider, i.state,
+       i.currency_code as "currencyCode", i.amount_unit_scale as "amountUnitScale",
+       i.coupon_code as "couponCode", i.external_discount_id as "externalDiscountId",
+       i.provider, i.state,
        i.issued_at as "issuedAt", i.expires_at as "expiresAt",
        i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
        i.revocation_pending as "revocationPending"`,

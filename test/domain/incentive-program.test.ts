@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
+  incentiveProgramFromDomain,
   validateReviewsConfigV1,
 } from "../../src/domain/config-v1.ts";
 import {
@@ -24,8 +25,17 @@ import {
   type IncentiveDisclosureFacts,
 } from "../../src/domain/incentive-disclosure.ts";
 import {
+  capStoredRewardOnDisable,
+  formatMinorUnitAmount,
+  fromMinorUnits,
+  minorUnitDigits,
+  needsAmountReconciliation,
+  parseMinorUnitAmount,
   rewardSummary,
+  toMinorUnits,
   validateIncentiveProgramInput,
+  withinRewardCap,
+  type IncentiveProgramInput,
 } from "../../src/domain/incentive-program.ts";
 import {
   DEFAULT_SMS_SETTINGS,
@@ -640,5 +650,127 @@ describe("currency minor units (R37-13)", () => {
     expect(rewardSummary("fixed_amount_off", 1, "JPY")).toBe("¥1 off");
     expect(rewardSummary("fixed_amount_off", 1, "KWD")).toBe("KWD\u00a00.001 off");
     expect(rewardSummary("fixed_amount_off", 500, "USD")).toBe("$5.00 off");
+  });
+});
+
+describe("amounts in the currency's own minor units (R38 P1-01)", () => {
+  it.each([
+    ["JPY", "100", 100, "100"],
+    ["KRW", "100", 100, "100"],
+    ["USD", "5.00", 500, "5.00"],
+    ["USD", "5", 500, "5.00"],
+    ["KWD", "100", 100_000, "100.000"],
+    ["KWD", "10.5", 10_500, "10.500"],
+    ["BHD", "10.000", 10_000, "10.000"],
+    ["USD", ".5", 50, "0.50"],
+    ["USD", "100.", 10_000, "100.00"],
+  ] as const)("reads %s %s as %s minor units and writes it as %s", (code, text, minor, shown) => {
+    expect(parseMinorUnitAmount(text, code)).toBe(minor);
+    expect(formatMinorUnitAmount(minor, code)).toBe(shown);
+    expect(toMinorUnits(fromMinorUnits(minor, code), code)).toBe(minor);
+  });
+
+  it("refuses more decimals than the currency has and anything that is not a plain decimal", () => {
+    for (const [text, code] of [
+      ["100.5", "JPY"],
+      ["5.001", "USD"],
+      ["10.5001", "KWD"],
+      ["1,000", "USD"],
+      ["-5", "USD"],
+      ["1e3", "USD"],
+      [".", "USD"],
+      ["99999999999999999999", "USD"],
+    ] as const) {
+      expect(parseMinorUnitAmount(text, code), `${text} ${code}`).toBeNaN();
+    }
+    expect(parseMinorUnitAmount("  ", "USD")).toBeNull();
+  });
+
+  it("counts 2 decimals while the currency is empty or not yet a known code", () => {
+    for (const code of [null, undefined, "", "JP", "XYZ"]) {
+      expect(minorUnitDigits(code), String(code)).toBe(2);
+    }
+    expect(parseMinorUnitAmount("100", "JP")).toBe(10_000);
+    expect(parseMinorUnitAmount("100", "JPY")).toBe(100);
+  });
+
+  it("asks for reconciliation only for a legacy amount in a currency with other than 2 decimals", () => {
+    expect(needsAmountReconciliation("legacy_hundredths", "JPY")).toBe(true);
+    expect(needsAmountReconciliation("legacy_hundredths", "KWD")).toBe(true);
+    expect(needsAmountReconciliation("legacy_hundredths", "USD")).toBe(false);
+    expect(needsAmountReconciliation("legacy_hundredths", null)).toBe(false);
+    expect(needsAmountReconciliation("iso4217_minor", "JPY")).toBe(false);
+    expect(needsAmountReconciliation(undefined, "JPY")).toBe(false);
+  });
+});
+
+const stored = (over: Partial<IncentiveProgramInput>): IncentiveProgramInput => ({
+  ...program,
+  enabled: true,
+  requireMedia: false,
+  ...over,
+});
+
+describe("rewards saved under older, higher caps (R38 P2-04)", () => {
+  it("brings 100% off and an amount off above 100000 within today's cap, restating the disclosure", () => {
+    const percent = stored({
+      rewardValue: 100,
+      disclosureText: renderStructuredIncentiveDisclosure({
+        rewardType: "percentage_off",
+        rewardValue: 100,
+        presetId: "concise",
+      }),
+    });
+    expect(withinRewardCap(percent)).toEqual({
+      ...percent,
+      rewardValue: 95,
+      disclosureText:
+        "Reviewer received a thank-you coupon for 95% off (same reward for every rating).",
+    });
+    const fixed = stored({
+      rewardType: "fixed_amount_off",
+      rewardValue: 10_000_000,
+      currencyCode: "USD",
+      disclosureText: DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+    });
+    expect(withinRewardCap(fixed)).toEqual({ ...fixed, rewardValue: 100_000 });
+    const valid = stored({ rewardValue: 95 });
+    expect(withinRewardCap(valid)).toBe(valid);
+  });
+
+  it("caps only a disabled save that sends back the stored over-cap value", () => {
+    const legacy = stored({ rewardValue: 100 });
+    const off = { ...legacy, enabled: false };
+    expect(capStoredRewardOnDisable(off, legacy)).toEqual({ ...off, rewardValue: 95 });
+    expect(validateIncentiveProgramInput(capStoredRewardOnDisable(off, legacy))).toMatchObject({
+      enabled: false,
+      rewardValue: 95,
+    });
+    for (const [raw, row] of [
+      [{ ...legacy }, legacy],
+      [{ ...off, rewardValue: 99 }, legacy],
+      [{ ...off, rewardType: "loyalty_points" }, legacy],
+      [off, stored({ rewardValue: 90 })],
+      [off, null],
+    ] as const) {
+      expect(capStoredRewardOnDisable(raw, row)).toBe(raw);
+    }
+  });
+
+  it("exports a stored over-cap program that validates and diffs clean, and still refuses the old value", () => {
+    const exported = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { incentive_program: incentiveProgramFromDomain(stored({ rewardValue: 100 })) },
+    };
+    expect(exported.resources.incentive_program.reward_value).toBe(95);
+    expect(validateReviewsConfigV1(exported)).toMatchObject({ valid: true });
+    const asked = {
+      ...exported,
+      resources: {
+        incentive_program: { ...exported.resources.incentive_program, reward_value: 100 },
+      },
+    };
+    expect(validateReviewsConfigV1(asked).valid).toBe(false);
   });
 });

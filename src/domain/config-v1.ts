@@ -30,6 +30,7 @@ import {
   vettedIncentiveDisclosures,
   type IncentiveRewardType,
 } from "./incentive-disclosure.ts";
+import { withinRewardCap } from "./incentive-program.ts";
 import { assembledSmsCopyIsRatingGated } from "./sms-settings.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
@@ -1009,7 +1010,14 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
   };
 }
 
-export function incentiveProgramFromDomain(input: IncentiveProgramInput): IncentiveProgramConfigV1 {
+/**
+ * The config section for a program. A stored reward above today's cap (100% off from an older
+ * release) is exported at the cap, so the export validates and diffs clean against itself.
+ */
+export function incentiveProgramFromDomain(
+  stored: IncentiveProgramInput,
+): IncentiveProgramConfigV1 {
+  const input = withinRewardCap(stored);
   return {
     enabled: input.enabled,
     reward_type: input.rewardType,

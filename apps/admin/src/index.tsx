@@ -1,4 +1,3 @@
-import { fromHundredths } from "./hundredths.ts";
 import { variantName } from "./studio/views/cro/model.ts";
 import { MetricStrip, Disclosure } from "@archwayai/ui";
 import {
@@ -20,6 +19,7 @@ import {
 } from "@archwayai/ui";
 import { type ComponentProps, type ReactNode, useId, useState } from "react";
 import { formatMoney } from "./studio/money.ts";
+import { rewardLabel } from "./studio/views/reward.ts";
 import type { CheckoutLiftReport } from "../../../src/domain/cro-stats.ts";
 import type { ModerationAlertKind } from "../../../src/domain/moderation-alerts.ts";
 import type { ProductGroupScope } from "../../../src/domain/product-groups.ts";
@@ -1181,21 +1181,6 @@ export function AiGovernancePanel({
       </Card>
     </div>
   );
-}
-
-function rewardLabel(
-  reward: Pick<AdminIncentiveProgram, "rewardType" | "rewardValue" | "currencyCode">,
-) {
-  switch (reward.rewardType) {
-    case "percentage_off":
-      return `${reward.rewardValue}% off`;
-    case "fixed_amount_off":
-      return `${reward.currencyCode} ${fromHundredths(reward.rewardValue).toFixed(2)} off`;
-    case "free_shipping":
-      return "Free shipping";
-    case "loyalty_points":
-      return `${reward.rewardValue.toLocaleString("en-US")} ${reward.rewardValue === 1 ? "point" : "points"}`;
-  }
 }
 
 export function IncentivesPanel({

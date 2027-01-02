@@ -54,6 +54,7 @@ import type {
   DecisionRecord,
 } from "../../../src/domain/decision.ts";
 import type {
+  AmountUnitScale,
   IncentiveIssuance,
   IssuedCouponResult,
   RewardType,
@@ -477,6 +478,8 @@ export interface AdminIncentiveProgramInput {
 export interface AdminIncentiveProgram extends AdminIncentiveProgramInput {
   readonly tenantId: string;
   readonly updatedAt: Date;
+  /** `legacy_hundredths` until the program is saved again after migration 0077. */
+  readonly amountUnitScale?: AmountUnitScale;
 }
 
 export interface AdminIncentiveIssuance {
@@ -486,6 +489,7 @@ export interface AdminIncentiveIssuance {
   readonly rewardType: AdminIncentiveProgramInput["rewardType"];
   readonly rewardValue: number;
   readonly currencyCode: string | null;
+  readonly amountUnitScale?: AmountUnitScale;
   readonly couponCode: string | null;
   readonly externalDiscountId: string | null;
   readonly provider: string;
@@ -1923,6 +1927,10 @@ const isBulkResult = shape<AdminBulkDecideResult>({
     }),
   ),
 });
+const isAmountUnitScale = memberOf<AmountUnitScale>({
+  legacy_hundredths: true,
+  iso4217_minor: true,
+});
 const isIssuanceBase = {
   id: isId,
   tenantId: isId,
@@ -1938,6 +1946,7 @@ const isIssuanceBase = {
   revokedAt: nullable(isDate),
   erasedAt: nullable(isDate),
   revocationPending: optional(isBoolean),
+  amountUnitScale: optional(isAmountUnitScale),
 } as const;
 const isIssuance = shape<IncentiveIssuance>({
   ...isIssuanceBase,
@@ -1990,6 +1999,7 @@ const isIncentiveProgram = shape<AdminIncentiveProgram>({
   disclosureText: isString,
   tenantId: isId,
   updatedAt: isDate,
+  amountUnitScale: optional(isAmountUnitScale),
 });
 const isSamplingCampaign = shape<AdminSamplingCampaign>({
   id: isId,

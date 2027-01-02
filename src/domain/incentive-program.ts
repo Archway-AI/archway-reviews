@@ -104,14 +104,64 @@ export function isSupportedCurrencyCode(code: string): boolean {
   return currencies.has(code);
 }
 
+/**
+ * Decimal places in one major unit of `currencyCode` (JPY 0, USD 2, KWD 3). An empty or unknown
+ * code, such as one a merchant is still typing, counts as 2.
+ */
+export function minorUnitDigits(currencyCode: string | null | undefined): number {
+  return currencyCode && currencies.has(currencyCode) ? currencyMinorUnitDigits(currencyCode) : 2;
+}
+
+/** 500 USD minor units is 5, 100 JPY is 100, 100000 KWD is 100. */
+export function fromMinorUnits(
+  minorUnits: number,
+  currencyCode: string | null | undefined,
+): number {
+  return minorUnits / 10 ** minorUnitDigits(currencyCode);
+}
+
+/** 5 USD is 500 minor units, 100 JPY is 100, 100 KWD is 100000. */
+export function toMinorUnits(majorAmount: number, currencyCode: string | null | undefined): number {
+  return Math.round(majorAmount * 10 ** minorUnitDigits(currencyCode));
+}
+
+/** Minor units as the plain decimal a discount provider takes: "5.00" USD, "100" JPY, "100.000" KWD. */
+export function formatMinorUnitAmount(
+  minorUnits: number,
+  currencyCode: string | null | undefined,
+): string {
+  const digits = minorUnitDigits(currencyCode);
+  return (minorUnits / 10 ** digits).toFixed(digits);
+}
+
+/**
+ * A typed major-unit amount in minor units: "5.00" USD is 500, "100" JPY is 100, "10.5" KWD is
+ * 10500. Empty text is null. Anything else that is not a plain decimal with at most the currency's
+ * decimals, such as "100.5" JPY or "1,000", is NaN.
+ */
+export function parseMinorUnitAmount(
+  text: string,
+  currencyCode: string | null | undefined,
+): number | null {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  const digits = minorUnitDigits(currencyCode);
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(trimmed);
+  const whole = match?.[1] ?? "";
+  const fraction = match?.[2] ?? "";
+  if (!match || (whole === "" && fraction === "") || fraction.length > digits) return Number.NaN;
+  const value = Number(whole || "0") * 10 ** digits + Number(fraction.padEnd(digits, "0") || "0");
+  return Number.isSafeInteger(value) ? value : Number.NaN;
+}
+
 /** An amount in the currency's minor units (cents, yen, fils), formatted in its major unit. */
 function money(minorUnits: number, currencyCode: string | null): string {
   if (currencyCode && currencies.has(currencyCode)) {
     return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
-      minorUnits / 10 ** currencyMinorUnitDigits(currencyCode),
+      fromMinorUnits(minorUnits, currencyCode),
     );
   }
-  return (minorUnits / 100).toFixed(2);
+  return formatMinorUnitAmount(minorUnits, currencyCode);
 }
 
 /** "10% off", "$10.00 off", "Free shipping" or "1,500 points". */
@@ -130,6 +180,87 @@ export function rewardSummary(
     case "loyalty_points":
       return `${new Intl.NumberFormat("en-US").format(rewardValue)} ${rewardValue === 1 ? "point" : "points"}`;
   }
+}
+
+/**
+ * The unit a stored amount off and minimum order are in. `iso4217_minor` is the currency's minor
+ * unit (JPY 0 decimals, USD 2, KWD 3). `legacy_hundredths` is hundredths of the major unit, which
+ * Studio saved for every currency before migration 0077.
+ */
+export type AmountUnitScale = "legacy_hundredths" | "iso4217_minor";
+
+/**
+ * Whether amounts saved at `scale` in `currencyCode` read differently in minor units, so no coupon
+ * may be made from them until the merchant saves the program again. Hundredths and minor units
+ * agree for a 2-decimal currency. A missing scale is `iso4217_minor`.
+ */
+export function needsAmountReconciliation(
+  scale: AmountUnitScale | undefined,
+  currencyCode: string | null,
+): boolean {
+  return (
+    scale === "legacy_hundredths" && currencyCode !== null && minorUnitDigits(currencyCode) !== 2
+  );
+}
+
+/** The largest reward value a program may be saved with today. */
+export function maxRewardValue(rewardType: RewardType): number {
+  switch (rewardType) {
+    case "percentage_off":
+      return MAX_PERCENTAGE_OFF;
+    case "fixed_amount_off":
+      return MAX_FIXED_AMOUNT_OFF_CENTS;
+    case "loyalty_points":
+      return MAX_LOYALTY_POINTS;
+    case "free_shipping":
+      return 0;
+  }
+}
+
+type RewardTerms = IncentiveDisclosureFacts & {
+  readonly rewardValue: number;
+  readonly disclosureText: string;
+};
+
+/** `program` with a new reward value. A disclosure that states the value is restated in its preset. */
+export function withRewardValue<P extends RewardTerms>(program: P, rewardValue: number): P {
+  if (rewardValue === program.rewardValue) return program;
+  const vetted = vettedIncentiveDisclosureFor(program.disclosureText, program);
+  const next = { ...program, rewardValue };
+  if (!vetted?.statesValue) return next;
+  return {
+    ...next,
+    disclosureText: renderStructuredIncentiveDisclosure({ ...next, presetId: vetted.presetId }),
+  };
+}
+
+/**
+ * A stored program with its reward value within today's cap. The database still accepts values
+ * saved under older caps (100% off, an amount off up to 10,000,000 minor units) that no save
+ * accepts now, so a stored program is capped before it is exported or sent back disabled.
+ */
+export function withinRewardCap<P extends RewardTerms>(program: P): P {
+  const max = maxRewardValue(program.rewardType);
+  return program.rewardValue > max ? withRewardValue(program, max) : program;
+}
+
+/**
+ * A disabled save that sends back a stored reward above today's cap carries the capped value, so
+ * turning a legacy program off always succeeds. Any other input is returned unchanged.
+ */
+export function capStoredRewardOnDisable(
+  raw: unknown,
+  stored: IncentiveProgramInput | null,
+): unknown {
+  if (!stored || !isRecord(raw) || raw.enabled !== false) return raw;
+  const capped = withinRewardCap(stored);
+  if (
+    capped.rewardValue === stored.rewardValue ||
+    raw.rewardType !== stored.rewardType ||
+    raw.rewardValue !== stored.rewardValue
+  )
+    return raw;
+  return { ...raw, rewardValue: capped.rewardValue };
 }
 
 export interface CouponEmailInput {
