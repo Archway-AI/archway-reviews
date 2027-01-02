@@ -78,7 +78,7 @@ services:
       DATABASE_URL: postgres://reviews_app:${REVIEWS_APP_PASSWORD}@postgres:5432/reviews
       # Refuse to start unless reviews_app is NOSUPERUSER NOBYPASSRLS and holds every grant.
       REQUIRE_STRICT_DB_ROLE: "true"
-      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:${PORT:-3000}}
       KEYRING_JSON: '{"k1":"${KEYRING_MASTER_KEY:?set KEYRING_MASTER_KEY in .env}"}'
       KEYRING_PRIMARY_KEY_ID: k1
       CHECKOUT_SIGNING_SECRET: ${CHECKOUT_SIGNING_SECRET:?set CHECKOUT_SIGNING_SECRET in .env}

@@ -41,6 +41,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 import {
   CONFIG_SCHEMA_RESOURCE_URI,
+  incentiveRewardValueDescription,
   MCP_PROTOCOL_VERSION,
   REVIEWS_MCP_TOOLS,
   type McpResourceDefinition,
@@ -1061,7 +1062,23 @@ async function handleJsonRpc(
         return jsonRpcResult(id, toolCallResult(result));
       } catch (error) {
         if (error instanceof ReviewError) {
-          return jsonRpcError(id, reviewErrorCode(error), error.code, { detail: error.detail });
+          let detail = error.detail;
+          if (
+            tool.name === "reviews_incentive_program_set" &&
+            error.code === "invalid_command" &&
+            isRecord(detail) &&
+            detail.reason === undefined &&
+            (detail.field === "rewardValue" ||
+              detail.field === "currencyCode" ||
+              detail.field === "minOrderCents")
+          ) {
+            const reason =
+              detail.field === "rewardValue"
+                ? incentiveRewardValueDescription(args.rewardType)
+                : tool.inputSchema.properties[detail.field]!.description;
+            detail = { ...detail, reason };
+          }
+          return jsonRpcError(id, reviewErrorCode(error), error.code, { detail });
         }
         if (error instanceof ConfigV1Error) {
           const code =

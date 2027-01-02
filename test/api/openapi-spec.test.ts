@@ -9,6 +9,7 @@ import { createWorld, lead } from "../support/world.ts";
 
 interface Schema {
   $ref?: string;
+  description?: string;
   type?: string | string[];
   const?: unknown;
   enum?: unknown[];
@@ -102,8 +103,8 @@ it("allows prune only for diff in the schema and HTTP handlers", async () => {
     });
     const config = { schema: "archway.reviews.config.v1", schema_version: "1", resources: {} };
     const body = { config, prune: false };
-    const validate = "/v1/config/validate",
-      diff = "/v1/config/diff";
+    const validate = "/v1/config/validate";
+    const diff = "/v1/config/diff";
     const rejected = await handler(post(validate, body));
     expect(rejected.status).toBe(400);
     expect(await rejected.json()).toMatchObject({ error: { code: "UNKNOWN_KEY" } });
@@ -174,6 +175,17 @@ it.each([
   expect(accepts({ ...valid, currencyCode: currencyCode ? null : "USD" })).toBe(false);
   expect(accepts({ ...valid, minOrderCents: 1 })).toBe(rewardType !== "loyalty_points");
 });
+
+it("explains fixed rewards and order minimums in currency minor units", () => {
+  const fields = components.schemas.IncentiveProgramRequest!.properties!;
+  expect(fields.rewardValue!.description).toContain(
+    "minor units of currencyCode for fixed_amount_off (1-100000; 100 per USD, 1 per JPY, 1000 per KWD)",
+  );
+  expect(fields.minOrderCents!.description).toContain(
+    "minor units of currencyCode (or hundredths when currencyCode is null)",
+  );
+});
+
 it("enforces fixed currency and disclosure requirements", () => {
   expect(accepts({ rewardValue: 99 })).toBe(false);
   expect(accepts({ rewardType: "fixed_amount_off" })).toBe(false);

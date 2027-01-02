@@ -17,6 +17,11 @@ import {
   INCENTIVE_DISCLOSURE_PRESET_IDS,
   INCENTIVE_REWARD_TYPES,
 } from "../src/domain/incentive-disclosure.ts";
+import {
+  MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_LOYALTY_POINTS,
+  MAX_PERCENTAGE_OFF,
+} from "../src/domain/incentive-program.ts";
 import { CONFIG_SCHEMA_RESOURCE_URI, REVIEWS_MCP_TOOLS } from "../src/domain/mcp-catalog.ts";
 import {
   CAMPAIGN_ACTIONS,
@@ -1232,7 +1237,7 @@ const ROUTES: readonly Route[] = [
     tag: "Config",
     auth: "admin",
     summary: "Validate a config document",
-    body: { schema: "ConfigRequest" },
+    body: { schema: "ConfigValidateRequest" },
     ok: { "200": "OpenObject" },
     errors: ["400", "401", "429", "503"],
   },
@@ -1243,7 +1248,7 @@ const ROUTES: readonly Route[] = [
     tag: "Config",
     auth: "admin",
     summary: "Plan the changes a config document would make",
-    body: { schema: "ConfigRequest" },
+    body: { schema: "ConfigDiffRequest" },
     ok: { "200": "OpenObject" },
     errors: ["400", "401", "429", "503"],
   },
@@ -1474,6 +1479,46 @@ const EXAMPLE_CONFIG_DOCUMENT: JsonObject = {
   schema: "archway.reviews.config.v1",
   schema_version: "1",
   resources: {},
+};
+
+function configRequest(operation: "validate" | "diff"): JsonObject {
+  const diff = operation === "diff";
+  return {
+    description: "A bare `archway.reviews.config.v1` document, or a wrapper.",
+    oneOf: [
+      {
+        type: "object",
+        required: ["schema", "schema_version", "resources"],
+        not: { required: ["config"] },
+        additionalProperties: true,
+        description: "The document; its JSON Schema is `GET /v1/config/schema.json`.",
+        examples: [EXAMPLE_CONFIG_DOCUMENT],
+      },
+      obj(
+        {
+          config: { type: "object", additionalProperties: true },
+          overlay: { type: ["object", "null"], additionalProperties: true },
+          ...(diff ? { prune: { type: "boolean" } } : {}),
+        },
+        ["config"],
+        {
+          additionalProperties: false,
+          examples: [{ config: EXAMPLE_CONFIG_DOCUMENT, ...(diff ? { prune: false } : {}) }],
+        },
+      ),
+    ],
+  };
+}
+
+function when(condition: Record<string, JsonObject>, constraints: JsonObject): JsonObject {
+  // JSON Schema's "then" is a subschema and cannot be a callable Promise method.
+  // oxlint-disable-next-line unicorn/no-thenable
+  return { if: obj(condition), then: constraints };
+}
+
+const rpcFields = {
+  jsonrpc: { const: "2.0" },
+  id: { type: ["string", "number", "null"] },
 };
 
 const SCHEMAS: Record<string, JsonObject> = {
@@ -1908,31 +1953,8 @@ const SCHEMAS: Record<string, JsonObject> = {
     "to",
     "productId",
   ]),
-  ConfigRequest: {
-    description: "A bare `archway.reviews.config.v1` document, or a wrapper.",
-    oneOf: [
-      {
-        type: "object",
-        required: ["schema", "schema_version", "resources"],
-        additionalProperties: true,
-        description: "The document; its JSON Schema is `GET /v1/config/schema.json`.",
-        examples: [EXAMPLE_CONFIG_DOCUMENT],
-      },
-      obj(
-        {
-          config: { type: "object", additionalProperties: true },
-          overlay: { type: "object", additionalProperties: true },
-          prune: { type: "boolean" },
-        },
-        ["config"],
-        {
-          not: { required: ["resources"] },
-          additionalProperties: false,
-          examples: [{ config: EXAMPLE_CONFIG_DOCUMENT, prune: false }],
-        },
-      ),
-    ],
-  },
+  ConfigValidateRequest: configRequest("validate"),
+  ConfigDiffRequest: configRequest("diff"),
   ConfigApplyRequest: obj(
     {
       config: { type: "object", additionalProperties: true },
@@ -1950,46 +1972,48 @@ const SCHEMAS: Record<string, JsonObject> = {
     description: "The tools in `src/domain/mcp-catalog.ts`.",
     enum: REVIEWS_MCP_TOOLS.map((tool) => tool.name),
   },
-  JsonRpcRequest: obj(
-    {
-      jsonrpc: { const: "2.0" },
-      id: { type: ["string", "number", "null"] },
-      method: {
-        enum: [
-          "initialize",
-          "ping",
-          "tools/list",
-          "tools/call",
-          "resources/list",
-          "resources/read",
-        ],
-        description: "Methods under `notifications/` are accepted as notifications.",
-      },
-      params: {
-        oneOf: [
-          ref("McpToolCallParams"),
-          {
-            type: "object",
-            description: "The params of every other method.",
-            not: { required: ["name"] },
-            additionalProperties: true,
-            examples: [{}, { uri: CONFIG_SCHEMA_RESOURCE_URI }],
-          },
-        ],
-      },
-    },
-    ["jsonrpc", "method"],
-    {
-      examples: [
+  JsonRpcRequest: {
+    oneOf: [
+      obj(
         {
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "reviews_moderation_queue", arguments: {} },
+          ...rpcFields,
+          method: { const: "tools/call" },
+          params: ref("McpToolCallParams"),
         },
-      ],
-    },
-  ),
+        ["jsonrpc", "method", "params"],
+        {
+          examples: [
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "reviews_moderation_queue", arguments: {} },
+            },
+          ],
+        },
+      ),
+      obj(
+        {
+          ...rpcFields,
+          method: {
+            enum: ["initialize", "ping", "tools/list", "resources/list", "resources/read"],
+          },
+          params: { type: "object", additionalProperties: true },
+        },
+        ["jsonrpc", "method"],
+        {
+          examples: [
+            {
+              jsonrpc: "2.0",
+              id: 2,
+              method: "resources/read",
+              params: { uri: CONFIG_SCHEMA_RESOURCE_URI },
+            },
+          ],
+        },
+      ),
+    ],
+  },
   McpToolCallParams: obj(
     {
       name: ref("McpToolName"),
@@ -2115,13 +2139,19 @@ const SCHEMAS: Record<string, JsonObject> = {
         type: "integer",
         minimum: 0,
         description:
-          "Percent for `percentage_off`, cents for `fixed_amount_off`, points for `loyalty_points`, 0 for `free_shipping`.",
+          "Percent for percentage_off (1-95), minor units of currencyCode for fixed_amount_off (1-100000; 100 per USD, 1 per JPY, 1000 per KWD), points for loyalty_points (1-1000000), 0 for free_shipping.",
       },
       currencyCode: {
         type: ["string", "null"],
         description: "ISO 4217; required for `fixed_amount_off`, null otherwise.",
       },
-      minOrderCents: { type: ["integer", "null"], minimum: 0 },
+      minOrderCents: {
+        type: ["integer", "null"],
+        minimum: 0,
+        maximum: 2_147_483_647,
+        description:
+          "Minimum order in minor units of currencyCode (or hundredths when currencyCode is null). Not allowed for loyalty_points.",
+      },
       codePrefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
       expiresInDays: { type: "integer", minimum: 1, maximum: 365 },
       requireMedia: { type: "boolean" },
@@ -2135,6 +2165,45 @@ const SCHEMAS: Record<string, JsonObject> = {
     {
       additionalProperties: false,
       anyOf: [{ required: ["disclosurePresetId"] }, { required: ["disclosureText"] }],
+      allOf: [
+        when(
+          { rewardType: { const: "percentage_off" } },
+          obj({
+            rewardValue: { minimum: 1, maximum: MAX_PERCENTAGE_OFF },
+            currencyCode: { type: "null" },
+          }),
+        ),
+        when(
+          { rewardType: { const: "fixed_amount_off" } },
+          obj(
+            {
+              rewardValue: { minimum: 1, maximum: MAX_FIXED_AMOUNT_OFF_CENTS },
+              currencyCode: { type: "string", pattern: "^[A-Z]{3}$" },
+            },
+            ["currencyCode"],
+          ),
+        ),
+        when(
+          { rewardType: { const: "loyalty_points" } },
+          obj({
+            rewardValue: { minimum: 1, maximum: MAX_LOYALTY_POINTS },
+            currencyCode: { type: "null" },
+            minOrderCents: { type: "null" },
+          }),
+        ),
+        when(
+          { rewardType: { const: "free_shipping" } },
+          obj({ rewardValue: { const: 0 }, currencyCode: { type: "null" } }),
+        ),
+        when(
+          { requireMedia: { const: true } },
+          obj({ disclosurePresetId: { const: "media_required" } }),
+        ),
+        when(
+          { requireMedia: { const: false } },
+          obj({ disclosurePresetId: { enum: ["standard", "concise"] } }),
+        ),
+      ],
       examples: [
         {
           enabled: true,

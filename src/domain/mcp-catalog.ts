@@ -1,6 +1,14 @@
 import { PLAN_HASH_PATTERN, REVISION_PATTERN } from "./config-preconditions.ts";
-import { INCENTIVE_DISCLOSURE_PRESET_IDS } from "./incentive-disclosure.ts";
-import { INCENTIVE_PREFIX_PATTERN, MAX_LOYALTY_POINTS } from "./incentive-program.ts";
+import {
+  INCENTIVE_DISCLOSURE_PRESET_IDS,
+  type IncentiveRewardType,
+} from "./incentive-disclosure.ts";
+import {
+  INCENTIVE_PREFIX_PATTERN,
+  MAX_LOYALTY_POINTS,
+  MAX_PERCENTAGE_OFF,
+  MAX_FIXED_AMOUNT_OFF_CENTS,
+} from "./incentive-program.ts";
 import { SAMPLING_DISCLOSURE_PRESET_IDS } from "./sampling.ts";
 import {
   MAX_GROUP_MEMBERS_PER_CALL,
@@ -44,6 +52,20 @@ export interface McpResourceDefinition {
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
 export const CONFIG_SCHEMA_RESOURCE_URI = "archway://reviews/config/schema" as const;
+
+const rewardValueRules: Record<IncentiveRewardType, string> = {
+  percentage_off: `For percentage_off, use an integer percent from 1-${MAX_PERCENTAGE_OFF}.`,
+  fixed_amount_off: `For fixed_amount_off, use an integer from 1-${MAX_FIXED_AMOUNT_OFF_CENTS}. Minor units of currencyCode for fixed_amount_off (1 per JPY, 100 per USD, 1000 per KWD).`,
+  loyalty_points: `For loyalty_points, use an integer from 1-${MAX_LOYALTY_POINTS} points.`,
+  free_shipping: "For free_shipping, use exactly 0.",
+};
+
+export function incentiveRewardValueDescription(rewardType?: unknown): string {
+  return (
+    Object.entries(rewardValueRules).find(([type]) => type === rewardType)?.[1] ??
+    Object.values(rewardValueRules).join(" ")
+  );
+}
 
 function closed(
   properties: Readonly<Record<string, McpPropertySchema>>,
@@ -758,7 +780,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "reviews_incentive_program_set",
     description:
-      "Configure the tenant's FTC-safe non-conditional incentive coupon program (lead-only; rejects any rating or sentiment gate).",
+      "Leads can configure a rating-neutral incentive program. Rating and sentiment gates are forbidden. Match rewardValue, currencyCode and minOrderCents to rewardType. Match the disclosure to requireMedia or omit both disclosure fields for the vetted default.",
     readOnly: false,
     personOnly: true,
     inputSchema: closed(
@@ -773,19 +795,20 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "integer",
           minimum: 0,
           maximum: MAX_LOYALTY_POINTS,
-          description:
-            "percentage_off 1-95, fixed_amount_off 1-100000 minor units, loyalty_points 1-1000000, free_shipping 0.",
+          description: incentiveRewardValueDescription(),
         },
         currencyCode: {
           type: ["string", "null"],
           pattern: "^[A-Z]{3}$",
-          description: "ISO 4217 code. Required for fixed_amount_off, otherwise null or omitted.",
+          description:
+            "For fixed_amount_off, supply a supported three-letter uppercase ISO 4217 currency code. For all other rewards, use null or omit currencyCode.",
         },
         minOrderCents: {
           type: ["integer", "null"],
           minimum: 0,
           maximum: 2_147_483_647,
-          description: "Order minimum in minor units. Not allowed for loyalty_points.",
+          description:
+            "Minimum order in minor units of currencyCode (or hundredths when currencyCode is null). For loyalty_points, use null or omit minOrderCents.",
         },
         codePrefix: {
           type: "string",
@@ -800,20 +823,21 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         requireMedia: {
           type: "boolean",
-          description: "Only reviews with a photo or video earn.",
+          description:
+            "If true, a photo or video is required to earn the reward and the disclosure must say so. If false, the disclosure must not require media.",
         },
         disclosurePresetId: {
           type: "string",
           enum: [...INCENTIVE_DISCLOSURE_PRESET_IDS],
           description:
-            "Vetted FTC 16 CFR 465 disclosure preset rendered from the reward facts. Omit both disclosure fields for the default preset (standard, or media_required when requireMedia is true).",
+            "When requireMedia is true, disclosurePresetId must be media_required (or omit both disclosure fields). When requireMedia is false, use standard or concise. The default is media_required for true and standard for false.",
         },
         disclosureText: {
           type: "string",
           minLength: 8,
           maxLength: 240,
           description:
-            "Canonical vetted FTC 16 CFR 465 disclosure matching the reward facts. Omit both disclosure fields for the default preset.",
+            "Use vetted FTC 16 CFR 465 wording matching the reward and media requirement. If disclosurePresetId is set, the text must match that preset. Omit both disclosure fields for the default preset.",
         },
       },
       ["enabled", "rewardType", "rewardValue", "codePrefix", "expiresInDays", "requireMedia"],

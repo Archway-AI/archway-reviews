@@ -2637,7 +2637,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfigRequest"
+                "$ref": "#/components/schemas/ConfigDiffRequest"
               }
             }
           }
@@ -2749,7 +2749,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfigRequest"
+                "$ref": "#/components/schemas/ConfigValidateRequest"
               }
             }
           }
@@ -6469,31 +6469,15 @@
           }
         }
       },
-      "ConfigError": {
-        "type": "object",
-        "required": ["error"],
-        "properties": {
-          "error": {
-            "type": "object",
-            "required": ["code", "message"],
-            "properties": {
-              "code": {
-                "type": "string"
-              },
-              "message": {
-                "type": "string"
-              },
-              "details": {}
-            }
-          }
-        }
-      },
-      "ConfigRequest": {
+      "ConfigDiffRequest": {
         "description": "A bare `archway.reviews.config.v1` document, or a wrapper.",
         "oneOf": [
           {
             "type": "object",
             "required": ["schema", "schema_version", "resources"],
+            "not": {
+              "required": ["config"]
+            },
             "additionalProperties": true,
             "description": "The document; its JSON Schema is `GET /v1/config/schema.json`.",
             "examples": [
@@ -6513,15 +6497,12 @@
                 "additionalProperties": true
               },
               "overlay": {
-                "type": "object",
+                "type": ["object", "null"],
                 "additionalProperties": true
               },
               "prune": {
                 "type": "boolean"
               }
-            },
-            "not": {
-              "required": ["resources"]
             },
             "additionalProperties": false,
             "examples": [
@@ -6532,6 +6513,70 @@
                   "resources": {}
                 },
                 "prune": false
+              }
+            ]
+          }
+        ]
+      },
+      "ConfigError": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {}
+            }
+          }
+        }
+      },
+      "ConfigValidateRequest": {
+        "description": "A bare `archway.reviews.config.v1` document, or a wrapper.",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["schema", "schema_version", "resources"],
+            "not": {
+              "required": ["config"]
+            },
+            "additionalProperties": true,
+            "description": "The document; its JSON Schema is `GET /v1/config/schema.json`.",
+            "examples": [
+              {
+                "schema": "archway.reviews.config.v1",
+                "schema_version": "1",
+                "resources": {}
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "required": ["config"],
+            "properties": {
+              "config": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "overlay": {
+                "type": ["object", "null"],
+                "additionalProperties": true
+              }
+            },
+            "additionalProperties": false,
+            "examples": [
+              {
+                "config": {
+                  "schema": "archway.reviews.config.v1",
+                  "schema_version": "1",
+                  "resources": {}
+                }
               }
             ]
           }
@@ -6787,7 +6832,7 @@
           "rewardValue": {
             "type": "integer",
             "minimum": 0,
-            "description": "Percent for `percentage_off`, cents for `fixed_amount_off`, points for `loyalty_points`, 0 for `free_shipping`."
+            "description": "Percent for percentage_off (1-95), minor units of currencyCode for fixed_amount_off (1-100000; 100 per USD, 1 per JPY, 1000 per KWD), points for loyalty_points (1-1000000), 0 for free_shipping."
           },
           "currencyCode": {
             "type": ["string", "null"],
@@ -6795,7 +6840,9 @@
           },
           "minOrderCents": {
             "type": ["integer", "null"],
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "Minimum order in minor units of currencyCode (or hundredths when currencyCode is null). Not allowed for loyalty_points."
           },
           "codePrefix": {
             "type": "string",
@@ -6826,6 +6873,136 @@
             "required": ["disclosureText"]
           }
         ],
+        "allOf": [
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "rewardType": {
+                  "const": "percentage_off"
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "properties": {
+                "rewardValue": {
+                  "minimum": 1,
+                  "maximum": 95
+                },
+                "currencyCode": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "rewardType": {
+                  "const": "fixed_amount_off"
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "required": ["currencyCode"],
+              "properties": {
+                "rewardValue": {
+                  "minimum": 1,
+                  "maximum": 100000
+                },
+                "currencyCode": {
+                  "type": "string",
+                  "pattern": "^[A-Z]{3}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "rewardType": {
+                  "const": "loyalty_points"
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "properties": {
+                "rewardValue": {
+                  "minimum": 1,
+                  "maximum": 1000000
+                },
+                "currencyCode": {
+                  "type": "null"
+                },
+                "minOrderCents": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "rewardType": {
+                  "const": "free_shipping"
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "properties": {
+                "rewardValue": {
+                  "const": 0
+                },
+                "currencyCode": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "requireMedia": {
+                  "const": true
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "properties": {
+                "disclosurePresetId": {
+                  "const": "media_required"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "type": "object",
+              "properties": {
+                "requireMedia": {
+                  "const": false
+                }
+              }
+            },
+            "then": {
+              "type": "object",
+              "properties": {
+                "disclosurePresetId": {
+                  "enum": ["standard", "concise"]
+                }
+              }
+            }
+          }
+        ],
         "examples": [
           {
             "enabled": true,
@@ -6844,57 +7021,64 @@
         "enum": ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"]
       },
       "JsonRpcRequest": {
-        "type": "object",
-        "required": ["jsonrpc", "method"],
-        "properties": {
-          "jsonrpc": {
-            "const": "2.0"
-          },
-          "id": {
-            "type": ["string", "number", "null"]
-          },
-          "method": {
-            "enum": [
-              "initialize",
-              "ping",
-              "tools/list",
-              "tools/call",
-              "resources/list",
-              "resources/read"
-            ],
-            "description": "Methods under `notifications/` are accepted as notifications."
-          },
-          "params": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/McpToolCallParams"
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["jsonrpc", "method", "params"],
+            "properties": {
+              "jsonrpc": {
+                "const": "2.0"
               },
+              "id": {
+                "type": ["string", "number", "null"]
+              },
+              "method": {
+                "const": "tools/call"
+              },
+              "params": {
+                "$ref": "#/components/schemas/McpToolCallParams"
+              }
+            },
+            "examples": [
               {
-                "type": "object",
-                "description": "The params of every other method.",
-                "not": {
-                  "required": ["name"]
-                },
-                "additionalProperties": true,
-                "examples": [
-                  {},
-                  {
-                    "uri": "archway://reviews/config/schema"
-                  }
-                ]
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                  "name": "reviews_moderation_queue",
+                  "arguments": {}
+                }
               }
             ]
-          }
-        },
-        "examples": [
+          },
           {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-              "name": "reviews_moderation_queue",
-              "arguments": {}
-            }
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+              "jsonrpc": {
+                "const": "2.0"
+              },
+              "id": {
+                "type": ["string", "number", "null"]
+              },
+              "method": {
+                "enum": ["initialize", "ping", "tools/list", "resources/list", "resources/read"]
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            },
+            "examples": [
+              {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {
+                  "uri": "archway://reviews/config/schema"
+                }
+              }
+            ]
           }
         ]
       },

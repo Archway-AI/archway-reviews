@@ -1373,18 +1373,29 @@
           ]);
           return;
         }
+        const isObject = (value) =>
+          value !== null && typeof value === "object" && !Array.isArray(value);
+        const isReview = (review) =>
+          isObject(review) &&
+          typeof review.id === "string" &&
+          review.id.length > 0 &&
+          Number.isFinite(review.rating) &&
+          review.rating >= 1 &&
+          review.rating <= 5;
         let body;
         try {
-          const type = (res.headers.get("content-type") || "").toLowerCase();
-          if (!type.includes("application/json")) throw new Error("Expected JSON");
+          const mime = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+          if (mime !== "application/json" && !mime.endsWith("+json"))
+            throw new Error("Expected JSON");
           body = await res.json();
           if (
-            !body ||
-            typeof body !== "object" ||
+            !isObject(body) ||
             !Array.isArray(body.reviews) ||
-            !body.summary ||
-            typeof body.summary !== "object" ||
-            Array.isArray(body.summary)
+            !body.reviews.every(isReview) ||
+            !isObject(body.summary) ||
+            !Number.isSafeInteger(body.summary.count) ||
+            body.summary.count < 0 ||
+            (body.summary.average != null && !Number.isFinite(body.summary.average))
           )
             throw new Error("Expected reviews and summary");
         } catch {
@@ -1393,15 +1404,11 @@
           notice("Check that the API URL points to the Reviews API", [stackHint]);
           return;
         }
-        const count = Number(body.summary.count ?? 0);
+        const { count } = body.summary;
         setStatus(
           "live",
           "Connected to live API",
-          state.api +
-            " · " +
-            (count === 0
-              ? "no published reviews for " + p.id + " yet"
-              : count + (count === 1 ? " review" : " reviews") + " for " + p.id),
+          state.api + " · " + count + (count === 1 ? " review" : " reviews") + " for " + p.id,
         );
       }
 
