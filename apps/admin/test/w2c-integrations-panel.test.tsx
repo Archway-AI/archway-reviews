@@ -290,6 +290,48 @@ describe("W2-C Integrations panel", () => {
     });
   });
 
+  it.each([
+    ["Smile", "fixture", "apiKey"],
+    ["Smile", "archway-native:v1:{", "apiKey"],
+    ["Smile", 'archway-native:v1:{"apiKey":" "}', "apiKey"],
+    ["LoyaltyLion", "fixture", "token"],
+    ["LoyaltyLion", 'archway-native:v1:{"token":"tok"}', "secret"],
+    ["LoyaltyLion", 'archway-native:v1:{"secret":"key"}', "token"],
+  ])(
+    "blocks invalid native %s credentials without an address (case %#)",
+    async (label, value, required) => {
+      const { root, spies } = await open();
+      const loyalty = card(root, "Loyalty points hook", "form");
+      if (label === "Smile") chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), label);
+      const input = loyalty.querySelector<HTMLInputElement>('input[type="password"]')!;
+      setValue(input, value);
+      submit(loyalty);
+      await settle();
+      expect(spies.save).not.toHaveBeenCalled();
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      expect(loyalty.textContent).toContain("archway-native:v1:");
+      expect(loyalty.textContent).toContain(required);
+      expect(loyalty.textContent).toContain("https://");
+    },
+  );
+
+  it.each([
+    ["smile", 'archway-native:v1:{"apiKey":"sk_live"}'],
+    ["loyaltylion", 'archway-native:v1:{"token":"tok","secret":"key"}'],
+  ])("saves native %s credentials without an address", async (provider, credential) => {
+    const { root, spies } = await open();
+    const loyalty = card(root, "Loyalty points hook", "form");
+    if (provider === "smile") chooseOption(field<HTMLButtonElement>(loyalty, "Provider"), "Smile");
+    setValue(loyalty.querySelector<HTMLInputElement>('input[type="password"]')!, credential);
+    submit(loyalty);
+    await settle();
+    expect(spies.save).toHaveBeenCalledWith("loyalty", {
+      enabled: true,
+      settings: { provider, endpointUrl: null },
+      credential,
+    });
+  });
+
   it("refuses an http loyalty endpoint and saves a good one", async () => {
     const { root, spies } = await open();
     const loyalty = card(root, "Loyalty points hook", "form");
@@ -297,7 +339,7 @@ describe("W2-C Integrations panel", () => {
     setValue(field<HTMLInputElement>(loyalty, "Delivery address"), "http://points.example.com/a");
     expect(field(loyalty, "Signing key").closest("details")).toBeNull();
     expect(loyalty.textContent).toContain("For developers");
-    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec-1");
+    setValue(field<HTMLInputElement>(loyalty, "Signing key"), "whsec_fixture");
     submit(loyalty);
     await settle();
     expect(spies.save).not.toHaveBeenCalled();
@@ -308,7 +350,7 @@ describe("W2-C Integrations panel", () => {
     expect(spies.save).toHaveBeenCalledWith("loyalty", {
       enabled: true,
       settings: { provider: "smile", endpointUrl: "https://points.example.com/a" },
-      credential: "whsec-1",
+      credential: "whsec_fixture",
     });
   });
 
