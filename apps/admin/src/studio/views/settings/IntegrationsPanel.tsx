@@ -425,13 +425,34 @@ export const FLOW_ACTIONS: Readonly<
   },
 };
 
+function loyaltyErrorMessage(reason: unknown): string | null {
+  switch (reason) {
+    case "endpoint_missing":
+      return "Enter an https:// delivery address for a signed webhook or use native API credentials.";
+    case "native_credential_invalid":
+      return "Check the native API credentials for your loyalty provider.";
+    case "credential_invalid":
+      return "Replace the invalid credential and try again.";
+    default:
+      return null;
+  }
+}
+
+function loyaltySaveError(error: unknown): string | null {
+  if (!(error instanceof ReviewsAdminApiError)) return null;
+  const { detail } = error;
+  return loyaltyErrorMessage(
+    detail && typeof detail === "object" && "reason" in detail ? detail.reason : error.code,
+  );
+}
+
 function ServiceDetail({ reason, raw = false }: { reason: string; raw?: boolean }) {
   const words = reason.replaceAll("_", " ");
   return (
     <>
       {reason === "review_not_published"
         ? "The review has not been published."
-        : words.charAt(0).toUpperCase() + words.slice(1)}
+        : (loyaltyErrorMessage(reason) ?? words.charAt(0).toUpperCase() + words.slice(1))}
       {raw ? (
         <TechnicalDetails label="Service details">
           <Mono>{reason}</Mono>
@@ -797,7 +818,11 @@ function useConnectorActions(kind: IntegrationKind) {
   const [credential, setCredential] = useState("");
   const save = useAction(
     (input: AdminSaveIntegrationInput) => client.saveIntegration(kind, input),
-    { success: `${name} saved`, onSuccess: () => setCredential("") },
+    {
+      success: `${name} saved`,
+      onSuccess: () => setCredential(""),
+      errorShownInline: (error) => kind === "loyalty" && loyaltySaveError(error) !== null,
+    },
   );
   const test = useAction(() => client.testIntegration(kind), {
     invalidate: false,
@@ -848,6 +873,7 @@ function TestResultNotice(props: { readonly result: AdminIntegrationTestResult }
 
 function CredentialField(props: {
   readonly kind: IntegrationKind;
+  readonly nativeApi?: boolean;
   readonly saved: boolean;
   readonly value: string;
   readonly error: string | null;
@@ -860,7 +886,9 @@ function CredentialField(props: {
           props.kind === "gorgias"
             ? "Key"
             : props.kind === "loyalty"
-              ? "Signing key"
+              ? props.nativeApi
+                ? "Native API credential"
+                : "Signing key"
               : props.kind === "klaviyo"
                 ? "Private API key"
                 : props.kind === "zendesk"
@@ -1327,6 +1355,30 @@ function HelpdeskCard({
   );
 }
 
+// Browser-safe mirror of parseNativeCredential in src/service/loyalty-incentives.ts.
+const NATIVE_CREDENTIAL_PREFIX = "archway-native:v1:";
+const NATIVE_CREDENTIAL_EXAMPLES = {
+  smile: { apiKey: "YOUR_API_KEY" },
+  loyaltylion: { token: "YOUR_TOKEN", secret: "YOUR_SECRET" },
+};
+
+function validNativeCredential(secret: string, example: object): boolean {
+  if (!secret.startsWith(NATIVE_CREDENTIAL_PREFIX)) return false;
+  let fields: unknown;
+  try {
+    fields = JSON.parse(secret.slice(NATIVE_CREDENTIAL_PREFIX.length));
+  } catch {
+    return false;
+  }
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return false;
+  return (
+    Object.keys(example).every((key) => Object.hasOwn(fields, key)) &&
+    Object.values(fields).every(
+      (value) => typeof value === "string" && /^[\x21-\x7e]{1,512}$/.test(value),
+    )
+  );
+}
+
 function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | undefined }) {
   const { connector } = props;
   const actions = useConnectorActions("loyalty");
@@ -1340,8 +1392,26 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
   const secret = credential.trim();
   const checked = validateIntegrationSettings("loyalty", { provider, endpointUrl });
   const errors = touched && !checked.ok ? checked.errors : {};
-  const secretError = touched ? credentialError(secret) : null;
-  const needsKey = connector?.credentialSet !== true && secret === "";
+  const nativeProvider = NATIVE_API_LOYALTY_PROVIDERS.find((value) => value === provider);
+  const example =
+    nativeProvider && !endpointUrl ? NATIVE_CREDENTIAL_EXAMPLES[nativeProvider] : null;
+  const savedNativeProvider = saved?.endpointUrl === null ? saved.provider : undefined;
+  const canReuse =
+    connector?.credentialSet === true && savedNativeProvider === (example ? provider : undefined);
+  const nativeFormat = NATIVE_CREDENTIAL_PREFIX + JSON.stringify(example);
+  const saveError = loyaltySaveError(actions.save.error);
+  function validateCredential(): string | null {
+    if (!secret && canReuse) return null;
+    if (example && !validNativeCredential(secret, example)) {
+      return `With Delivery address empty, enter native API credentials in the format ${nativeFormat} or add an https:// delivery address for a signed webhook.`;
+    }
+    if (!secret) return "Paste your loyalty webhook signing secret.";
+    if (!example && secret.startsWith(NATIVE_CREDENTIAL_PREFIX)) {
+      return "Use a signing key for a signed webhook. Native API credentials require an empty Delivery address.";
+    }
+    return credentialError(secret);
+  }
+  const secretError = touched ? validateCredential() : null;
   return (
     <form
       className="flex min-w-0 flex-1 flex-col gap-3"
@@ -1349,8 +1419,7 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
-        if (needsKey) return;
-        if (!checked.ok || credentialError(secret) !== null) return;
+        if (!checked.ok || validateCredential() !== null) return;
         void actions.save.run(saveInput(enabled, checked.settings, secret));
       }}
     >
@@ -1373,9 +1442,9 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       <Field
         label="Delivery address"
         hint={
-          (NATIVE_API_LOYALTY_PROVIDERS as readonly string[]).includes(provider)
-            ? "Point awards are sent here as signed HTTPS requests. Leave it empty when the credential holds your provider's API keys."
-            : "Point awards are sent here as signed HTTPS requests."
+          nativeProvider
+            ? `Signed webhook delivery requires an https:// address and a signing key. Leave this address empty to use the native ${LOYALTY_PROVIDER_LABELS[nativeProvider]} API.`
+            : "Signed webhook delivery requires an https:// address and a signing key."
         }
         error={errors.endpointUrl ?? null}
       >
@@ -1393,16 +1462,24 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
         )}
       </Field>
       <SectionCard title="For developers">
+        {example ? (
+          <p className="text-sm text-ds-muted [overflow-wrap:anywhere]">
+            Replace the placeholders with your provider credentials. <Mono>{nativeFormat}</Mono>
+          </p>
+        ) : null}
         <CredentialField
           kind="loyalty"
-          saved={connector?.credentialSet === true}
+          nativeApi={example !== null}
+          saved={canReuse}
           value={credential}
-          error={
-            secretError ??
-            (touched && needsKey ? "Paste your loyalty webhook signing secret." : null)
-          }
+          error={secretError}
           onChange={setCredential}
         />
+        {saveError ? (
+          <p role="alert" className="text-sm text-ds-danger">
+            {saveError}
+          </p>
+        ) : null}
       </SectionCard>
       <p className="text-[13px] leading-[18px] text-ds-muted">
         Choose Loyalty points under Requests, then Thank-you codes, to offer points.
