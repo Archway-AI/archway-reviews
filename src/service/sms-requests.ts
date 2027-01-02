@@ -425,6 +425,14 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         link: `${appBaseUrl}/v1/collect/${token}`,
         incentiveDisclosure: offered?.disclosureText ?? null,
         incentiveRewardType: offered?.rewardType ?? null,
+        incentiveFacts: offered
+          ? {
+              rewardType: offered.rewardType,
+              rewardValue: offered.rewardValue,
+              currencyCode: offered.currencyCode,
+              requireMedia: offered.requireMedia,
+            }
+          : null,
       });
       const delivery = startDelivery(current.transport, {
         tenantId,

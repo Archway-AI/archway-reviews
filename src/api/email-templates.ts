@@ -18,6 +18,7 @@ import {
   type RenderedEmail,
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
+import type { IncentiveDisclosureFacts } from "../domain/incentive-disclosure.ts";
 import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -177,6 +178,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
 
     let incentiveDisclosure: string | null = null;
     let incentiveRewardType: string | null = null;
+    let incentiveFacts: IncentiveDisclosureFacts | null = null;
     if (allowsCapability(await deps.getEntitlements?.(tenantId), "incentiveCoupons")) {
       const program = await withTenantTransaction(deps.pool, tenantId, (db) =>
         getProgram(db, tenantId),
@@ -184,6 +186,12 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (program?.enabled) {
         incentiveDisclosure = program.disclosureText;
         incentiveRewardType = program.rewardType;
+        incentiveFacts = {
+          rewardType: program.rewardType,
+          rewardValue: program.rewardValue,
+          currencyCode: program.currencyCode,
+          requireMedia: program.requireMedia,
+        };
       }
     }
     if (
@@ -211,6 +219,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       items: items ?? SAMPLE_EMAIL_ITEMS,
       incentiveDisclosure,
       incentiveRewardType,
+      incentiveFacts,
       postalAddress: policy.postalAddress,
       unsubscribeUrl: null,
       ...(locale ? { locale } : {}),
