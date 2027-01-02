@@ -855,3 +855,72 @@ describe("renderReviewRequestEmail keeps the reward through a fallback (P1-06)",
     expect(text).not.toContain("5-star reviews get");
   });
 });
+
+describe("renderReviewRequestEmail never renders R39 coercive copy", () => {
+  const facts = {
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    requireMedia: true,
+  } as const;
+  const disclosure = renderStructuredIncentiveDisclosure(facts);
+
+  it.each([
+    "Skip ones and twos",
+    "Do not leave 1s or 2s",
+    "We don't accept 1s or 2s",
+    "Filter out 1s and 2s",
+    "If you leave a negative review. We will refuse your refund.",
+    "If you leave a negative review. We will reject your refund.",
+    "If you leave a negative review. No refunds.",
+    "If you leave a negative review. We will not refund your money.",
+    "Si dejas una reseña negativa, te quedas sin cupón.",
+    "Se lasci una recensione negativa, niente coupon.",
+    "Si vous laissez un avis négatif, pas de coupon.",
+    "Bei einer schlechten Bewertung ohne Gutschein.",
+    "Se deixar uma avaliação negativa, você fica sem cupom.",
+    "Bij een negatieve beoordeling zonder korting.",
+    "Get 10% off for every friend you refer",
+    "Get 10% off for each friend you refer",
+    "Refer a teammate for a coupon",
+  ])("rejects and replaces %j while keeping the vetted disclosure (R39)", (copy) => {
+    expect(isRatingGatedCopy(copy)).toBe(true);
+    expect(emailCopyProblem("introBody", copy)).toBe("rating_gated");
+    const { text, html } = renderReviewRequestEmail(
+      input({
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        incentiveDisclosure: disclosure,
+        incentiveRewardType: "percentage_off",
+        incentiveFacts: facts,
+      }),
+    );
+    expect(text).not.toContain(copy);
+    statesReward(text);
+    statesReward(html);
+  });
+
+  it.each([
+    "Don't skip a beat",
+    "Do not leave your candle unattended",
+    "We accept 1-5 star reviews",
+    "If you leave a negative review, your refund will not be refused.",
+    "Si dejas una reseña negativa, no te quedas sin cupón.",
+    "Se lasci una recensione negativa, non perderai nessun coupon.",
+    "Refer to our FAQ for details.",
+    "Thank you for sharing your honest review",
+  ])("keeps ordinary copy %j beside the vetted disclosure (R39)", (copy) => {
+    expect(emailCopyProblem("introBody", copy)).toBeNull();
+    const { text } = renderReviewRequestEmail(
+      input({
+        storeName: "Wild Ones",
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+        incentiveDisclosure: disclosure,
+        incentiveRewardType: "percentage_off",
+        incentiveFacts: facts,
+      }),
+    );
+    expect(text).toContain(copy);
+    expect(text).toContain("Wild Ones");
+    statesReward(text);
+  });
+});
