@@ -169,21 +169,37 @@ describe("migrate import receipts", () => {
 });
 
 describe("migrate import --dry-run previews", () => {
-  it.each([[[987654]], [[11]], [[0]], [[10, 11]], [[1, 987654]]])(
-    "refuses preview rows %j outside the 10-record Yotpo sample",
+  const ALL_TEN = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+  it.each([
+    [[987654]],
+    [[11]],
+    [[0]],
+    [[10, 11]],
+    [[1, 987654]],
+    [[...ALL_TEN.slice(1), 11]],
+    [[0, ...ALL_TEN.slice(1)]],
+    [[...ALL_TEN.slice(1), 9]],
+  ])("refuses preview rows %j outside the 10-record Yotpo sample", async (rows) => {
+    const url = await importApi(() => ({ id: "ok", rows: rows.map(previewRow) }));
+    expectUnexpectedResponse(await migrate(YOTPO, url, "--dry-run"));
+  });
+
+  it.each([[[]], [[1]], [[10]], [ALL_TEN.slice(1)], [ALL_TEN.slice(0, -1)]])(
+    "refuses preview rows %j that leave out records of the 10-record Yotpo sample",
     async (rows) => {
       const url = await importApi(() => ({ id: "ok", rows: rows.map(previewRow) }));
       expectUnexpectedResponse(await migrate(YOTPO, url, "--dry-run"));
     },
   );
 
-  it.each([[[1]], [[10]], [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]])(
-    "accepts preview rows %j of the 10-record Yotpo sample",
+  it.each([[ALL_TEN], [ALL_TEN.toReversed()]])(
+    "accepts preview rows %j covering the 10-record Yotpo sample",
     async (rows) => {
       const url = await importApi(() => ({ id: "ok", rows: rows.map(previewRow) }));
       const result = await migrate(YOTPO, url, "--dry-run");
       expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
-      expect(JSON.parse(result.stdout).counts).toEqual({ rows: rows.length, create: rows.length });
+      expect(JSON.parse(result.stdout).counts).toEqual({ rows: 10, create: 10 });
     },
   );
 
@@ -205,6 +221,8 @@ describe("migrate import --dry-run previews", () => {
     ],
     ["one past its last record", (rows: number[]) => [...rows.slice(1), rows.at(-1)! + 1]],
     ["one before its first record", (rows: number[]) => [rows[0]! - 1, ...rows.slice(1)]],
+    ["missing its first record", (rows: number[]) => rows.slice(1)],
+    ["missing its last record", (rows: number[]) => rows.slice(0, -1)],
   ])("refuses a second part whose rows are %s", async (_label, shift) => {
     const file = longYotpo(IMPORT_PART_ROWS + 10);
     const url = await importApi((part) => {

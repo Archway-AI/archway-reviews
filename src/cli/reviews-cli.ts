@@ -1009,8 +1009,10 @@ interface SentRecords {
 }
 
 /**
- * `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview): at most one row per
- * record sent, each under that record's own number, and at least one row when any record was sent.
+ * `POST /v1/admin/imports/preview` answers `{ id, rows }` (ImportPreview): one row per record
+ * sent, each under that record's own number. Numbers in range, none repeated, and as many rows as
+ * records means every record from `offset + 1` to `offset + records` has its row, so a preview
+ * cannot leave a record out of what the operator sees.
  */
 const isImportPreview = (
   body: unknown,
@@ -1019,10 +1021,10 @@ const isImportPreview = (
   isPlainObject(body) &&
   isNonBlankString(body.id) &&
   Array.isArray(body.rows) &&
+  body.rows.length === records &&
   body.rows.every(isPreviewRow) &&
   body.rows.every(({ row }) => row > offset && row <= offset + records) &&
-  new Set(body.rows.map(({ row }) => row)).size === body.rows.length &&
-  (records === 0 || body.rows.length > 0);
+  new Set(body.rows.map(({ row }) => row)).size === records;
 
 /**
  * Whether a receipt's counts nest as `importCsvStream` in `src/service/importers.ts` counts them
