@@ -95,9 +95,10 @@ pnpm quickstart
 4. It writes the store's UUID to `STUDIO_DEFAULT_TENANT_ID` in `apps/admin/.env` and restarts
    Studio.
 
-At the end it prints <http://localhost:3000/readyz>, <http://localhost:4420>, the store UUID and
+By default it prints <http://localhost:3000/readyz>, <http://localhost:4420>, the store UUID and
 its public widget key. It never prints a secret. Sign in to Studio with the `STUDIO_ADMIN_PASSWORD`
-value from `apps/admin/.env`.
+value from `apps/admin/.env`. Set `PORT` and `STUDIO_PORT` in `.env` to change the API and Studio
+ports. Shell variables take precedence.
 
 - Pass `--pull` to pull prebuilt GHCR images (`compose.prod.yaml`) instead of building from source
   once a release is published.
@@ -271,6 +272,13 @@ That command needs no server. The CLI includes these commands.
 | `tenant create`                                     | Create a store (add `--seed-demo` for sample reviews).                         |
 | `mcp`                                               | Run a stdio MCP server. Proxies all 42 tools when `REVIEWS_URL` is set.        |
 
+For incentives, `config.v1` uses canonical `disclosure_text` in `incentive_program`. The admin HTTP
+and MCP APIs also accept `disclosurePresetId` to generate the wording from the reward settings.
+
+From a local clone, run `node src/cli/reviews-cli-main.ts mcp` or `pnpm cli mcp` to start stdio MCP.
+With the agent identity update, standalone HMAC stdio MCP defaults to `agent`. Earlier builds
+sign as `person`, so check the CLI version before connecting an agent.
+
 `/v1/mcp` serves 42 MCP tools over HTTP, every tool with a strict JSON Schema `inputSchema`. 26 are
 read-only, and 19 refuse any caller that is not a person. When `REVIEWS_URL` is set,
 `archway-reviews mcp` proxies all 42 tools over stdio using `REVIEWS_ADMIN_TOKEN` (Bearer) or
@@ -318,11 +326,12 @@ The `config.v1` document and the MCP tools are the same in every mode.
 
 1. Create an app in the Shopify Partner Dashboard. Put its client ID and secret in
    `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Generate your app manifest with
-   `pnpm shopify:init -- --client-id YOUR_ID --url https://reviews.example.com` (pass `--dry-run`
+   `pnpm shopify:init --client-id YOUR_ID --url https://reviews.example.com` (pass `--dry-run`
    to preview first, and `--read-all-orders` for orders older than 60 days), then deploy the
    extensions with the Shopify CLI.
-2. Serve both services on one HTTPS origin. Send `/v1/*` to the API on port 3000 and `/` to Studio
-   on port 4420. Set `TRUST_PROXY_HOPS` on the API and `STUDIO_TRUST_PROXY=true` on Studio.
+2. Serve both services on one HTTPS origin. Send `/v1/*` and `/mcp/manifest` to the API on port 3000
+   and `/` to Studio on port 4420. Set `TRUST_PROXY_HOPS` on the API and `STUDIO_TRUST_PROXY=true`
+   on Studio.
 3. Request protected customer data access in the Partner Dashboard. Review requests need the
    buyer's name and email, so a live store cannot install the app without Level 2 access.
 4. The core scopes are `read_orders`, `read_customers`, `read_fulfillments`, `write_products` and

@@ -9,6 +9,9 @@ import { reviewsAppPool } from "../support/db.ts";
 import { seedDecidedReviews } from "../support/decided-reviews-fixture.ts";
 import { createWorld } from "../support/world.ts";
 
+const skipDbMutation =
+  Boolean(process.env.TEST_DATABASE_URL) && process.env.REVIEWS_ALLOW_DISPOSABLE_TEST_DB !== "1";
+
 function importService(pool: pg.Pool, clock: Clock) {
   const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
   const core = createReviewCore({ pool, clock, keyring });
@@ -21,7 +24,7 @@ function importService(pool: pg.Pool, clock: Clock) {
   });
 }
 
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyzed"] as const)(
+it.skipIf(skipDbMutation).each(["fresh", "alternating", "analyzed"] as const)(
   "bounds parent visits for the %s import fixture",
   async (mode) => {
     const w = await createWorld();
@@ -142,7 +145,7 @@ it.skipIf(!!process.env.TEST_DATABASE_URL).each(["fresh", "alternating", "analyz
   90000,
 );
 
-it.skipIf(!!process.env.TEST_DATABASE_URL)(
+it.skipIf(skipDbMutation)(
   "honors an operator's plan setting and restores pooled sessions on rollback",
   async () => {
     const w = await createWorld();

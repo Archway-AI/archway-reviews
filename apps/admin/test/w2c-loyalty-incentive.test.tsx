@@ -65,7 +65,12 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
     const media = view.container.querySelector<HTMLElement>('[role="checkbox"]')!;
     expect(view.container.textContent).toContain("Ask for a photo or video first");
     click(media);
-    expect(onChange).toHaveBeenCalledWith({ ...PERCENT, requireMedia: true });
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...PERCENT,
+      requireMedia: true,
+      disclosureText:
+        "Reviewer received a thank-you coupon for 10% off after submitting an honest review with a photo or video (equal reward for all ratings).",
+    });
 
     chooseOption(reward, "Loyalty points");
     expect(onChange).toHaveBeenCalledWith({

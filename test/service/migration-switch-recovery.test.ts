@@ -15,6 +15,9 @@ import { reviewsAppPool } from "../support/db.ts";
 import { createQueryCounter } from "../support/query-counter.ts";
 import { createWorld, DAY, lead } from "../support/world.ts";
 
+const skipDbMutation =
+  Boolean(process.env.TEST_DATABASE_URL) && process.env.REVIEWS_ALLOW_DISPOSABLE_TEST_DB !== "1";
+
 // Unset TEST_DATABASE_URL and run with REVIEWS_SWITCH_REHEARSAL=1, --maxWorkers=1
 // and --silent=false for 100,001 identities per vendor and host and per-phase measurements.
 // This tests a local pause. Real prior-provider restoration remains unverified.
@@ -176,8 +179,8 @@ async function inspect(
   });
 }
 
-// This fault alters a disposable fixture table. Never accept an existing database.
-it.skipIf(!!process.env.TEST_DATABASE_URL).each(scenarios)(
+// This fault alters a fixture table, so an external server requires explicit opt-in.
+it.skipIf(skipDbMutation).each(scenarios)(
   "recovers a $source overlap and pauses rating writes again on $host",
   async (scenario) => {
     const { host, source, expectedSource } = scenario;

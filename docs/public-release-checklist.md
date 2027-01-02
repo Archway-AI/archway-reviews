@@ -113,7 +113,7 @@ Publish in this order. Each step depends on the one before it.
        `packages/reviews-widgets` and check the file list that `npm pack --dry-run` prints.
 
    ```sh
-   pnpm build:widgets --check
+   pnpm build --check
    npm pack --dry-run
    npm publish --access public
    npm view @archwayai/reviews-widgets version dist.integrity

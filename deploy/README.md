@@ -3,17 +3,18 @@
 ## Local demo
 
 From the repository root with Node 24.11+ and Docker Compose supporting `!reset`, run
-`pnpm quickstart -- --pull` (`node scripts/quickstart.mjs --pull`) once the release images are on
+`pnpm quickstart --pull` (`node scripts/quickstart.mjs --pull`) once the release images are on
 GHCR. For a source build, run `pnpm quickstart`. The command waits for the database, seeds a store,
-writes `REVIEWS_PUBLIC_KEY` and `REVIEWS_PUBLIC_API_URL=http://localhost:3000` into
-`apps/admin/.env`, and prints the Studio login instructions and live playground command. Startup
-time depends on the image download. Studio uses `http://localhost:3000` in its storefront install
-snippets locally; checkout and customer account guides still require HTTPS.
+writes `REVIEWS_PUBLIC_KEY` into `apps/admin/.env`, and prints the Studio login instructions and
+live playground command. Set `PORT` and `STUDIO_PORT` in `.env` or the shell to override the default
+ports of 3000 and 4420. Quickstart sets `REVIEWS_PUBLIC_API_URL` to the local API address when
+the setting is empty or uses HTTP on localhost. It preserves custom HTTPS addresses. Checkout and
+customer account guides require HTTPS.
 
 For hot reload, open the Codespace (`.devcontainer/devcontainer.json`) and run `pnpm dev`
-(`node scripts/dev.mjs`). Outside Codespaces, see `pnpm dev -- --help` for database setup. For
+(`node scripts/dev.mjs`). Outside Codespaces, see `pnpm dev --help` for database setup. For
 Shopify, preview the manifest before writing it with
-`pnpm shopify:init -- --client-id YOURID --url https://reviews.example.com --dry-run`.
+`pnpm shopify:init --client-id YOURID --url https://reviews.example.com --dry-run`.
 
 ## One host with automatic HTTPS
 
@@ -39,7 +40,8 @@ and `/api/ready`. Use `grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env` privately.
 Keep both Compose exports in the service shell for future commands.
 
 Caddy owns the public ports and forwards HTTPS requests to the private API
-and Studio. The overlay sets `TRUST_PROXY_HOPS=1` and `STUDIO_TRUST_PROXY=true`.
+and Studio. It routes `/mcp/manifest` to the API alongside `/v1/*`.
+The overlay sets `TRUST_PROXY_HOPS=1` and `STUDIO_TRUST_PROXY=true`.
 If you add another proxy, review which hops replace client headers before
 changing the count. Keep the upstream ports private. Without Caddy, set
 `APP_BASE_URL` in `.env` and the Studio public origins in `apps/admin/.env`

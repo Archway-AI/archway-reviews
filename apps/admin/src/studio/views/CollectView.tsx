@@ -44,6 +44,7 @@ import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain
 import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
 import {
   disclosureProblem,
+  INCENTIVIZED_REVIEW_LABEL,
   isDefaultIncentiveDisclosure,
   renderStructuredIncentiveDisclosure,
   safeIncentiveDisclosureForReward,
@@ -1484,19 +1485,20 @@ export function validateIncentive(
     input.expiresInDays > 365
   )
     errors.expiresInDays = "Enter a number of days from 1 to 365.";
+  const entry = incentiveDisclosureEntryOf(input.disclosureText, input);
   const problem = disclosureProblem(input.disclosureText);
-  if (problem === "length") errors.disclosureText = "Write 8 to 240 characters.";
+  if (input.requireMedia && !entry)
+    errors.disclosureText =
+      "Use the Photo/video required disclosure while Ask for a photo or video first is turned on.";
+  else if (problem === "length") errors.disclosureText = "Write 8 to 240 characters.";
   else if (problem === "markup") errors.disclosureText = "Use plain text without HTML.";
   else if (problem === "rating_gated")
     errors.disclosureText =
       "The disclosure cannot tie the reward to a rating. Every reviewer gets the same reward.";
-  else if (
-    !isDefaultIncentiveDisclosure(input.disclosureText) &&
-    vettedIncentiveDisclosureFor(input.disclosureText, input) === null
-  ) {
+  else if (!entry && !isDefaultIncentiveDisclosure(input.disclosureText)) {
     errors.disclosureText =
-      !input.requireMedia &&
-      vettedIncentiveDisclosureFor(input.disclosureText, { ...input, requireMedia: true }) !== null
+      vettedIncentiveDisclosureFor(input.disclosureText, { ...input, requireMedia: true })
+        ?.presetId === "media_required"
         ? "Turn on Ask for a photo or video first to use the photo/video disclosure."
         : "Choose one of the vetted FTC 16 CFR 465 disclosure presets for this reward.";
   }
@@ -1535,12 +1537,16 @@ export function IncentiveForm(props: {
   const style: IncentiveDisclosureStyle | null = matched?.presetId ?? null;
   // A preset follows the reward, so a new value, currency or media rule rewrites the disclosure.
   const emit = (next: AdminIncentiveProgramInput) => {
+    if (next.requireMedia) {
+      onChange({ ...next, disclosureText: incentiveDisclosureText("media_required", next) });
+      return;
+    }
     if (!matched) {
       onChange(next);
       return;
     }
     const nextPreset: IncentiveDisclosureStyle =
-      matched.presetId === "media_required" && !next.requireMedia ? "standard" : matched.presetId;
+      matched.presetId === "media_required" ? "standard" : matched.presetId;
     const nextText =
       nextPreset === "standard" && !matched.statesValue
         ? safeIncentiveDisclosureForReward(next.rewardType)
@@ -1552,12 +1558,8 @@ export function IncentiveForm(props: {
     value: AdminIncentiveProgramInput[K],
   ) => emit({ ...draft, [key]: value });
   const pickStyle = (next: IncentiveDisclosureStyle) => {
-    if (next === "media_required") {
-      const updated = { ...draft, requireMedia: true };
-      onChange({ ...updated, disclosureText: incentiveDisclosureText("media_required", updated) });
-      return;
-    }
-    onChange({ ...draft, disclosureText: incentiveDisclosureText(next, draft) });
+    const updated = { ...draft, requireMedia: next === "media_required" };
+    onChange({ ...updated, disclosureText: incentiveDisclosureText(next, updated) });
   };
   const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) =>
     emit({
@@ -1719,8 +1721,12 @@ export function IncentiveForm(props: {
           }}
         />
         <DisclosurePreview
-          title="Shoppers see this in review requests and beside the review"
+          title="Review requests and collection form"
           text={draft.disclosureText}
+        />
+        <DisclosurePreview
+          title="Badge shown beside incentivized reviews"
+          text={INCENTIVIZED_REVIEW_LABEL}
         />
         {errors.disclosureText ? (
           <p role="alert" className="text-xs text-ds-danger">
@@ -1760,8 +1766,11 @@ export function incentiveSubmission(
 } {
   const errors = validateIncentive(draft);
   if (draft.enabled) return { blocking: errors, payload: draft };
-  if (saved.enabled) return { blocking: {}, payload: { ...saved, enabled: false } };
-  return { blocking: {}, payload: hasErrors(errors) ? { ...saved, enabled: false } : draft };
+  if (!saved.enabled && !hasErrors(errors)) return { blocking: {}, payload: draft };
+  const disclosureText =
+    incentiveDisclosureEntryOf(saved.disclosureText, saved)?.text ??
+    incentiveDisclosureText(saved.requireMedia ? "media_required" : "standard", saved);
+  return { blocking: {}, payload: { ...saved, enabled: false, disclosureText } };
 }
 
 function IncentiveEditor(props: {

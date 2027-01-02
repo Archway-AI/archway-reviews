@@ -1358,7 +1358,7 @@
           return;
         }
         if (!res.ok) {
-          setStatus("error", "Live API answered " + res.status, state.api);
+          setStatus("error", "Could not connect: HTTP " + res.status, state.api);
           openConnect(true, false);
           notice("The live API refused this request (HTTP " + res.status + ")", [
             [
@@ -1375,8 +1375,27 @@
           ]);
           return;
         }
-        const body = await res.json().catch(() => null);
-        const count = Number(body?.summary?.count ?? 0);
+        let body;
+        try {
+          const type = (res.headers.get("content-type") || "").toLowerCase();
+          if (!type.includes("application/json")) throw new Error("Expected JSON");
+          body = await res.json();
+          if (
+            !body ||
+            typeof body !== "object" ||
+            !Array.isArray(body.reviews) ||
+            !body.summary ||
+            typeof body.summary !== "object" ||
+            Array.isArray(body.summary)
+          )
+            throw new Error("Expected reviews and summary");
+        } catch {
+          setStatus("error", "Could not connect: expected JSON reviews payload", state.api);
+          openConnect(true, false);
+          notice("Check that the API URL points to the Reviews API", [stackHint]);
+          return;
+        }
+        const count = Number(body.summary.count ?? 0);
         setStatus(
           "live",
           "Connected to live API",

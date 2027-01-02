@@ -212,6 +212,10 @@ describe("incentive disclosure presets", () => {
         expect(disclosureProblem(text), text).toBeNull();
         const candidate = { ...PERCENT, ...reward, requireMedia, disclosureText: text };
         expect(validateIncentive(candidate).disclosureText, text).toBeUndefined();
+        if (!requireMedia)
+          expect(validateIncentive({ ...candidate, requireMedia: true }).disclosureText).toBe(
+            "Use the Photo/video required disclosure while Ask for a photo or video first is turned on.",
+          );
         if (
           Number.isInteger(reward.rewardValue) &&
           (reward.rewardType !== "fixed_amount_off" || reward.currencyCode?.length === 3)
@@ -243,9 +247,16 @@ describe("incentive disclosure presets", () => {
         ?.textContent;
     expect(pressed()).toBe("Standard");
     expect(view.container.querySelector("textarea")).toBeNull();
-    expect(view.container.querySelector("[data-disclosure-preview]")?.textContent).toContain(
-      PERCENT.disclosureText,
+    const previews = view.container.querySelectorAll("figure[data-disclosure-preview]");
+    expect(previews).toHaveLength(2);
+    expect(previews[0]?.querySelector("figcaption")?.textContent).toBe(
+      "Review requests and collection form",
     );
+    expect(previews[0]?.querySelector("p")?.textContent).toBe(PERCENT.disclosureText);
+    expect(previews[1]?.querySelector("figcaption")?.textContent).toBe(
+      "Badge shown beside incentivized reviews",
+    );
+    expect(previews[1]?.querySelector("p")?.textContent).toBe("Incentivized review");
 
     click(byText(view.container, "button", "Concise"));
     const concise =
@@ -289,6 +300,11 @@ describe("incentive disclosure presets", () => {
         errors={{}}
       />,
     );
+    expect(pressed()).toBe("Photo/video required");
+    click(byText(view.container, "button", "Concise"));
+    expect(onChange).toHaveBeenLastCalledWith({ ...PERCENT, disclosureText: concise });
+    click(byText(view.container, "button", "Standard"));
+    expect(onChange).toHaveBeenLastCalledWith(PERCENT);
     click(view.container.querySelector<HTMLElement>('[role="checkbox"]')!);
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({

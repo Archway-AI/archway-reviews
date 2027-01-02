@@ -186,6 +186,27 @@ describe("incentive disclosure validation (P2 #17)", () => {
     expect(blocking).toEqual({});
     expect(payload).toEqual({ ...saved, enabled: false });
     expect(() => validateIncentiveProgramInput(payload)).not.toThrow();
+
+    for (const enabled of [true, false]) {
+      for (const requireMedia of [true, false]) {
+        const legacy = {
+          ...PROGRAM,
+          enabled,
+          requireMedia,
+          disclosureText: "Reviewer received a coupon for sharing an honest review.",
+        };
+        const disabled = incentiveSubmission(draft, legacy);
+        expect(disabled.blocking).toEqual({});
+        expect(disabled.payload).toEqual({
+          ...legacy,
+          enabled: false,
+          disclosureText: requireMedia
+            ? "Reviewer received a thank-you coupon for 10% off after submitting an honest review with a photo or video (equal reward for all ratings)."
+            : DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+        });
+        expect(() => validateIncentiveProgramInput(disabled.payload)).not.toThrow();
+      }
+    }
   });
 
   it("keeps blocking an invalid draft while the program is on", () => {

@@ -1,4 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import {
+  DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+  validateIncentiveProgramInput,
+} from "../../../src/domain/incentive-program.ts";
 import type { RetailSyndicationPartner } from "../../../src/domain/retail-syndication-delivery.ts";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -137,11 +141,16 @@ describe("P2 #10 disabling coupons ignores a half-edited draft", () => {
     disclosureText: "Reviewer received a thank-you coupon (equal reward for 1-5 star reviews).",
   };
 
-  it("submits the saved program switched off, even when the draft looks valid", () => {
+  it("submits the saved program switched off with a vetted disclosure, even when the draft or saved text is legacy", () => {
     const draft = { ...SAVED, enabled: false, rewardValue: 900, minOrderCents: 5_000_000_000 };
     const { blocking, payload } = incentiveSubmission(draft, SAVED);
     expect(blocking).toEqual({});
-    expect(payload).toEqual({ ...SAVED, enabled: false });
+    expect(payload).toEqual({
+      ...SAVED,
+      enabled: false,
+      disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+    });
+    expect(() => validateIncentiveProgramInput(payload)).not.toThrow();
   });
 
   it("rejects a minimum order the API would refuse", () => {

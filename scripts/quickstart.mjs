@@ -13,12 +13,17 @@
 // cannot open an existing database volume or its encrypted data, so --force first stops if the
 // compose PostgreSQL volume still exists, and init-env.mjs refuses to replace env files that
 // already name an installation unless --confirm-reset-secrets is also given.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { writeAtomic } from "./init-env.mjs";
-import { parseArgs } from "node:util";
+import { parseArgs, parseEnv } from "node:util";
+import {
+  ADMIN_DEFAULT_PORT,
+  API_DEFAULT_PORT,
+  API_READY_PATH,
+} from "../apps/admin/src/studio/build-contract.ts";
 
 const INIT_ENV = join(dirname(fileURLToPath(import.meta.url)), "init-env.mjs");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -46,15 +51,38 @@ class Failure extends Error {
   }
 }
 
-function configureStudio(dir, { tenantId, publicKey }) {
+function localUrls(dir) {
+  const env = parseEnv(readFileSync(join(dir, ".env"), "utf8"));
+  function port(key, fallback) {
+    // Compose uses ${VAR:-default}, so an empty override selects the default.
+    const raw = process.env[key] ?? env[key];
+    if (!raw) return fallback;
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || value < 1 || value > 65535)
+      throw new Failure(`${key} must be an integer from 1 to 65535.`);
+    return value;
+  }
+  return {
+    apiUrl: `http://localhost:${port("PORT", API_DEFAULT_PORT)}`,
+    studioUrl: `http://localhost:${port("STUDIO_PORT", ADMIN_DEFAULT_PORT)}`,
+  };
+}
+
+function customPublicUrl(content) {
+  const url = parseEnv(content).REVIEWS_PUBLIC_API_URL;
+  return url && !/^http:\/\/localhost(?::\d+)?(?:[/?#]|$)/i.test(url);
+}
+
+function configureStudio(dir, { tenantId, publicKey, apiUrl }) {
   const path = join(dir, "apps", "admin", ".env");
   const settings = new Map([
     ["STUDIO_DEFAULT_TENANT_ID", tenantId],
     ["REVIEWS_PUBLIC_KEY", publicKey],
-    ["REVIEWS_PUBLIC_API_URL", "http://localhost:3000"],
   ]);
   try {
-    const lines = readFileSync(path, "utf8")
+    const content = readFileSync(path, "utf8");
+    if (!customPublicUrl(content)) settings.set("REVIEWS_PUBLIC_API_URL", apiUrl);
+    const lines = content
       .split(/\r?\n/)
       .filter((line) => !settings.has(/^\s*#?\s*(?:export\s+)?(\w+)\s*=/.exec(line)?.[1]));
     if (lines.at(-1) === "") lines.pop();
@@ -273,13 +301,22 @@ function buildSteps({ dir, force, confirmReset, pull }) {
             describe:
               "docker volume inspect <volume named by docker compose config --format json> " +
               "(stop if it exists, or if Compose cannot name it)",
-            action: () => {
+            action: (state) => {
               // Explicit -f skips local overrides. Protect both projects' secrets.
               const volume = resolvePostgresVolume(dir, compose);
               refuseExistingVolume(volume);
               if (pull) {
                 const local = resolvePostgresVolume(dir, ["compose"]);
                 if (local !== volume) refuseExistingVolume(local);
+              }
+              // init-env replaces all three files on a reset. Keep the operator's URL assignment.
+              const path = join(dir, "apps", "admin", ".env");
+              if (existsSync(path)) {
+                const content = readFileSync(path, "utf8");
+                if (customPublicUrl(content))
+                  state.publicUrlLine = content
+                    .split(/\r?\n/)
+                    .findLast((line) => /^\s*(?:export\s+)?REVIEWS_PUBLIC_API_URL\s*=/.test(line));
               }
             },
           },
@@ -290,6 +327,11 @@ function buildSteps({ dir, force, confirmReset, pull }) {
       argv: [process.execPath, INIT_ENV, "--dir", dir, ...resetFlags],
       capture: true,
       onSuccess: (out, state) => {
+        if (state.publicUrlLine) {
+          const path = join(dir, "apps", "admin", ".env");
+          writeAtomic(path, readFileSync(path, "utf8") + "\n" + state.publicUrlLine + "\n");
+        }
+        Object.assign(state, localUrls(dir));
         state.envSummary = out.stdout.split("\n")[0];
       },
     },
@@ -355,9 +397,9 @@ function describe(step) {
 function finish(state) {
   console.log(`
 Archway Reviews is running.
-  API ready check: http://localhost:3000/readyz
-  OpenAPI explorer: http://localhost:3000/docs (when provided by the API build)
-  Studio:          http://localhost:4420
+  API ready check: ${state.apiUrl}${API_READY_PATH}
+  OpenAPI explorer: ${state.apiUrl}/docs (when provided by the API build)
+  Studio:          ${state.studioUrl}
   Store id:        ${state.tenantId}
   Public widget key: ${state.publicKey}
 
@@ -366,7 +408,7 @@ Archway Reviews is running.
 Inspect your Studio password locally:
   grep ^STUDIO_ADMIN_PASSWORD= apps/admin/.env
 Launch the live playground (run pnpm install and pnpm build:widgets first):
-  pnpm demo:playground --api http://localhost:3000 --public-key ${state.publicKey} --product nw-mug`);
+  pnpm demo:playground --api ${state.apiUrl} --public-key ${state.publicKey} --product nw-mug`);
 }
 
 function main() {

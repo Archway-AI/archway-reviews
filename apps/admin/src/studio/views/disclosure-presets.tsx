@@ -44,12 +44,13 @@ export function incentiveDisclosureText(
   return renderStructuredIncentiveDisclosure({ ...reward, presetId: style });
 }
 
-/** The vetted catalog entry `text` matches for this reward, or null for legacy pre-catalog wording. */
+/** Only select a vetted entry that discloses the reward and any media requirement. */
 export function incentiveDisclosureEntryOf(
   text: string,
   reward: IncentiveDisclosureFacts,
 ): VettedIncentiveDisclosure | null {
-  return vettedIncentiveDisclosureFor(text, reward);
+  const entry = vettedIncentiveDisclosureFor(text, reward);
+  return reward.requireMedia && entry?.presetId !== "media_required" ? null : entry;
 }
 
 /** The preset id `text` matches for this reward, or null for legacy pre-catalog wording. */
@@ -57,7 +58,7 @@ export function incentiveDisclosureStyleOf(
   text: string,
   reward: IncentiveDisclosureFacts,
 ): IncentiveDisclosureStyle | null {
-  return vettedIncentiveDisclosureFor(text, reward)?.presetId ?? null;
+  return incentiveDisclosureEntryOf(text, reward)?.presetId ?? null;
 }
 
 /** FTC 16 CFR 465.5 free-product disclosures for sampling campaigns. */

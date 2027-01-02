@@ -167,7 +167,7 @@ node -e 'const s=require("fs").readFileSync("migrations/schema.sql","utf8");cons
 
 ## Test suite size
 
-`vitest list` collects every test without running it, so parameterized tests count once per case.
+`vitest list` reports tests without running them. It can omit cases that use `it.skipIf`.
 
 ```sh
 pnpm exec vitest list --json=/tmp/root-tests.json
@@ -182,7 +182,16 @@ The root suite has 482 `*.test.ts` files on disk, and 475 of them list tests. Th
 is the type test `test/domain/decision-types.test-d.ts`. Five of the 7 unlisted files run only when
 an opt-in variable such as `REVIEWS_TEST_NATIVE_RATINGS=1` or `REVIEWS_INBOX_BASELINE` is set.
 `test/service/import-fk-plan.test.ts` and `test/service/migration-switch-recovery.test.ts` also list
-no tests. This page did not find out why.
+no tests in that count. Run them directly to check all 10 cases.
+
+```sh
+pnpm vitest run test/service/migration-switch-recovery.test.ts test/service/import-fk-plan.test.ts
+```
+
+Both suites run on the disposable PostgreSQL server that the test runner starts locally. If you
+supply `TEST_DATABASE_URL`, they skip unless you also set `REVIEWS_ALLOW_DISPOSABLE_TEST_DB=1`.
+Only opt in for a disposable database. The CI job `verify-test` opts in for its temporary
+PostgreSQL 18 service.
 
 This page did not run the full `pnpm test` and `pnpm test:admin` suites. CI runs both on every pull
 request.

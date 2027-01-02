@@ -1,4 +1,5 @@
 // Runs under both `node --test` and vitest: each runner supplies the same `test(name, fn)` shape.
+import { Window } from "happy-dom";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -299,8 +300,49 @@ test("the README screenshots are 1440x900 PNGs between 10 KB and 500 KB", () => 
 
 const DEMO = fileURLToPath(new URL("../../docs/demo/", import.meta.url));
 
+const demoPage = readFileSync(join(DEMO, "index.html"), "utf8");
+
+test("the playground reports a live connection only for JSON reviews payloads", async () => {
+  const valid = JSON.stringify({ reviews: [], summary: { count: 0 } });
+  for (const [status, type, body, expected] of [
+    [200, "text/html", "<html>Proxy</html>", "error"],
+    [200, "text/plain", valid, "error"],
+    [200, "application/json", "{", "error"],
+    [200, "application/json", '{"reviews":[]}', "error"],
+    [200, "application/json", '{"summary":{}}', "error"],
+    [500, "application/json", valid, "error"],
+    [200, "Application/JSON; charset=utf-8", valid, "live"],
+  ] as const) {
+    const win = new Window({
+      url: "http://localhost/?mode=live&pk=pk_test",
+      settings: {
+        enableJavaScriptEvaluation: true,
+        disableJavaScriptFileLoading: true,
+        suppressInsecureJavaScriptEnvironmentWarning: true,
+      },
+    });
+    try {
+      // Happy DOM does not provide the browser's Option constructor.
+      Object.assign(win, {
+        Option: function (text: string, value: string) {
+          return Object.assign(win.document.createElement("option"), { text, value });
+        },
+      });
+      win.fetch = async () => new win.Response(body, { status, headers: { "content-type": type } });
+      win.document.write(demoPage);
+      await win.happyDOM.waitUntilComplete();
+      const result = win.document.getElementById("status")!;
+      assert.equal(result.getAttribute("data-mode"), expected, result.textContent);
+      if (expected === "live") assert.match(result.textContent, /Connected to live API/);
+      else assert.doesNotMatch(result.textContent, /Connected to live API/);
+    } finally {
+      win.close();
+    }
+  }
+});
+
 test("the static demo loads only files that sit beside it", () => {
-  const page = readFileSync(join(DEMO, "index.html"), "utf8");
+  const page = demoPage;
   assert.ok(!page.includes("archwayai.com"));
   const lowerPage = page.toLowerCase();
   for (const marker of FORBIDDEN_SAMPLE_MARKERS) {

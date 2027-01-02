@@ -7,7 +7,7 @@
 }
 
 {$REVIEWS_DOMAIN} {
-	@api path /v1/* /healthz /readyz /.well-known/*
+	@api path /v1/* /mcp/manifest /healthz /readyz /.well-known/*
 	handle @api {
 		reverse_proxy api:3000 {
 			import forwarded

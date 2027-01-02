@@ -53,7 +53,7 @@ Use these steps to run the API and Studio against your own PostgreSQL. Do them i
    ```
 
 4. Set `DATABASE_URL` in `.env.api` to the `reviews_app` role. Start the API and Studio with hot
-   reload via `pnpm dev` (run `pnpm dev -- --check` first to validate settings and probe PostgreSQL),
+   reload via `pnpm dev` (run `pnpm dev --check` first to validate settings and probe PostgreSQL),
    or start them individually.
 
    ```sh
@@ -79,7 +79,7 @@ pnpm db:contracts:check
 pnpm verify:bare-metal
 pnpm lint                      # pnpm format fixes formatting
 pnpm build:admin && pnpm verify:admin-build
-pnpm build:widgets -- --check  # committed widget bundles match the source
+pnpm build:widgets --check  # committed widget bundles match the source
 pnpm openapi:check             # committed OpenAPI 3.1 spec matches the route table
 pnpm test:source-grep-ratchet
 node --test scripts/check-source-grep-tests.test.mjs

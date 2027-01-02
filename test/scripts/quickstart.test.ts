@@ -105,6 +105,8 @@ function run(f: Fixture, args: string[], env: Record<string, string> = {}) {
     encoding: "utf8",
     env: {
       ...process.env,
+      PORT: undefined,
+      STUDIO_PORT: undefined,
       PATH: `${join(f.work, "bin")}:${process.env.PATH}`,
       FAKE_DOCKER_LOG: f.log,
       FAKE_TENANT_ID: UUID_A,
@@ -352,6 +354,9 @@ test("--force --confirm-reset-secrets after a wipe backs up and replaces the env
   const f = fixture();
   try {
     assert.equal(run(f, []).status, 0);
+    const studio = studioEnvPath(f);
+    const custom = "REVIEWS_PUBLIC_API_URL=https://reviews.example.com";
+    writeFileSync(studio, cat(studio).replace(/^REVIEWS_PUBLIC_API_URL=.*$/m, custom));
     const before = envSnapshot(f);
     writeFileSync(join(f.work, "docker.log"), "");
     const { status, output } = run(f, ["--force", "--confirm-reset-secrets"], {
@@ -359,6 +364,7 @@ test("--force --confirm-reset-secrets after a wipe backs up and replaces the env
     });
     assert.equal(status, 0, output);
     assert.deepEqual(dockerCalls(f), [CONFIG_CALL, VOLUME_CHECK, ...EXPECTED_CALLS]);
+    assert.ok(cat(studio).split("\n").includes(custom));
     const saved = backups(f);
     assert.equal(saved.length, ENV_FILES.length);
     for (const backup of saved) assert.equal(statSync(backup).mode & 0o777, 0o600, backup);
@@ -760,6 +766,66 @@ test("scripts/quickstart.sh works with zero args under /bin/bash (Bash 3.2 set -
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("quickstart follows Compose ports and preserves a custom public API URL", () => {
+  const f = fixture();
+  try {
+    assert.equal(run(f, []).status, 0);
+    const root = join(f.dir, ".env");
+    writeFileSync(root, cat(root) + 'PORT="3100"\nSTUDIO_PORT=4520\n');
+    const studio = studioEnvPath(f);
+    const local = run(f, []);
+    assert.equal(local.status, 0, local.output);
+    for (const expected of [
+      "http://localhost:3100/readyz",
+      "http://localhost:3100/docs",
+      "http://localhost:4520",
+      "pnpm demo:playground --api http://localhost:3100 ",
+    ])
+      assert.ok(local.output.includes(expected), `output lacks ${expected}`);
+    assert.match(cat(studio), /^REVIEWS_PUBLIC_API_URL=http:\/\/localhost:3100$/m);
+
+    const custom = 'export REVIEWS_PUBLIC_API_URL="https://reviews.example.com"';
+    writeFileSync(studio, cat(studio).replace(/^REVIEWS_PUBLIC_API_URL=.*$/m, custom));
+    const override = run(f, [], { PORT: "3200", STUDIO_PORT: "4620" });
+    assert.equal(override.status, 0, override.output);
+    assert.ok(override.output.includes("http://localhost:3200/readyz"));
+    assert.ok(override.output.includes("http://localhost:4620"));
+    assert.deepEqual(
+      cat(studio)
+        .split("\n")
+        .filter((line) => line.includes("REVIEWS_PUBLIC_API_URL")),
+      [custom],
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("invalid ports stop quickstart before Compose starts", () => {
+  const f = fixture();
+  try {
+    for (const [key, value] of [
+      ["PORT", "65536"],
+      ["PORT", "0"],
+      ["STUDIO_PORT", "1.5"],
+    ] as const) {
+      const result = run(f, [], { [key]: value });
+      assert.notEqual(result.status, 0);
+      assert.ok(result.output.includes(key));
+      assert.deepEqual(dockerCalls(f), []);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Caddy routes /mcp/manifest to the API", () => {
+  const config = cat(join(ROOT, "deploy/caddy/Caddyfile"));
+  const paths = /^\s*@api\s+path\s+(.+)$/m.exec(config)?.[1]?.split(/\s+/);
+  assert.ok(paths?.includes("/mcp/manifest"));
+  assert.match(config, /handle\s+@api\s*\{\s*reverse_proxy\s+api:3000\s/);
 });
 
 test("reruns normalize duplicate widget settings without changing other Studio options", () => {
