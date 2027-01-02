@@ -348,7 +348,7 @@ Thank you page and Order status page blocks for the Basic plan or higher.
 
 [docs/benchmarks.md](docs/benchmarks.md) lists each measured number with the command that
 reproduces it. It covers bundle size, the one-statement product page, the Rust and WebAssembly
-kernels, the row level security gate and the size of the test suite (6,576 tests).
+kernels, the row level security gate and the size of the test suite (6,612 tests).
 
 `pnpm loadtest --database-url=postgres://<superuser>@<host>:<port>/postgres` runs four suites against
 a throwaway database: a mixed-traffic soak, tenant isolation and race checks, black-box security
@@ -363,7 +363,8 @@ CI (`.github/workflows/ci.yml`) runs on every pull request. It checks these thin
   table lacks `FORCE ROW LEVEL SECURITY` or a comment, or when a `SECURITY DEFINER` function does
   not pin its `search_path`.
 - `pnpm migrate` stops when an applied migration file changed, went missing or was renamed.
-- A populated database at migration 0070 upgrades through 0076 with its rows unchanged.
+- A populated database at migration 0070 upgrades through 0078 with its rows unchanged, including
+  0077 legacy currency reconciliation guards and 0078 issuance minimum-order snapshots.
 - Row level security holds on all 104 `FORCE ROW LEVEL SECURITY` tables in a live PostgreSQL 18
   server. The `pg-compat` job applies every migration on PostgreSQL 16 and 17.
 - The Compose job starts the stack from an empty database, creates a demo store and signs in to

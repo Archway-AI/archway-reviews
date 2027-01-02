@@ -11,8 +11,9 @@ order numbers and run IDs.
 
 - [ ] The `verify` job in `.github/workflows/ci.yml` passed on the release commit. Record the
       commit SHA and the run URL.
-- [ ] `package.json` reads `1.0.0-rc.1`, and `CHANGELOG.md` has a `1.0.0-rc.1` section with the
-      release date in place of `Unreleased`. Today `package.json` reads `0.1.0`.
+- [ ] `package.json`, `src/cli/reviews-cli.ts`, `src/api/mcp.ts` and `src/api/config-v1.ts` read
+      `1.0.0-rc.1`, and `CHANGELOG.md` has a `1.0.0-rc.1` section with the release date in place
+      of `Unreleased`. Today those files read `0.1.0`.
 - [ ] The Partner Dashboard approved protected customer data access at Level 2. Record the approval
       date. Without it, a live store cannot install the app.
 
