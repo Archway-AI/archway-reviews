@@ -684,8 +684,16 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           case "reviews_incentive_program_get":
             return incentives().getProgram(auth.tenantId);
 
-          case "reviews_incentive_program_set":
-            return incentives().upsertProgram(auth.tenantId, args, auth.actor);
+          case "reviews_incentive_program_set": {
+            const input =
+              args.disclosurePresetId === undefined && args.disclosureText === undefined
+                ? {
+                    ...args,
+                    disclosurePresetId: args.requireMedia === true ? "media_required" : "standard",
+                  }
+                : args;
+            return incentives().upsertProgram(auth.tenantId, input, auth.actor);
+          }
 
           case "reviews_incentive_issue": {
             if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");

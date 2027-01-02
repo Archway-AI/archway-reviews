@@ -262,30 +262,31 @@ pnpm cli config validate agent-pack/reviews/config.example.json --json
 
 That command needs no server. The CLI includes these commands.
 
-| Command                                             | What it does                                                                   |
-| --------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `config schema`, `config export`, `config validate` | Print the schema, read a store's config, check a file.                         |
-| `config diff`, `config drift`, `config apply`       | Compare a file with a store, then apply it with a plan hash.                   |
-| `doctor`                                            | Check API health, readiness, OpenAPI, MCP manifest and optional admin auth.    |
-| `migrate preview`, `migrate import`                 | Preview a vendor CSV offline, or run a chunked idempotent import into a store. |
-| `permissions audit`, `pack verify`                  | Check an agent's permissions and the MCP agent pack.                           |
-| `tenant create`                                     | Create a store (add `--seed-demo` for sample reviews).                         |
-| `mcp`                                               | Run a stdio MCP server. Proxies all 42 tools when `REVIEWS_URL` is set.        |
+| Command                                             | What it does                                                                                       |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `config schema`, `config export`, `config validate` | Print the schema, read a store's config, check a file.                                             |
+| `config diff`, `config drift`, `config apply`       | Compare a file with a store, then apply it with a plan hash.                                       |
+| `doctor`                                            | Check API health, readiness, OpenAPI, MCP manifest and optional admin auth.                        |
+| `migrate preview`, `migrate import`                 | Preview a vendor CSV offline, or run a chunked idempotent import into a store.                     |
+| `permissions audit`, `pack verify`                  | Check an agent's permissions and the MCP agent pack.                                               |
+| `tenant create`                                     | Create a store (add `--seed-demo` for sample reviews).                                             |
+| `mcp`                                               | Run a stdio MCP server. Queries and proxies the remote `/v1/mcp` server when `REVIEWS_URL` is set. |
 
 For incentives, `config.v1` uses canonical `disclosure_text` in `incentive_program`. The admin HTTP
 and MCP APIs also accept `disclosurePresetId` to generate the wording from the reward settings.
 
 From a local clone, run `node src/cli/reviews-cli-main.ts mcp` or `pnpm cli mcp` to start stdio MCP.
-With the agent identity update, standalone HMAC stdio MCP defaults to `agent`. Earlier builds
-sign as `person`, so check the CLI version before connecting an agent.
+Standalone HMAC stdio MCP signs as `agent` (`mcp-agent`) by default, so person-only tools stay
+refused unless `REVIEWS_ADMIN_ACTOR_KIND=person` and `REVIEWS_ADMIN_ROLE` (`lead` or `moderator`)
+are both set.
 
 `/v1/mcp` serves 42 MCP tools over HTTP, every tool with a strict JSON Schema `inputSchema`. 26 are
 read-only, and 19 refuse any caller that is not a person. When `REVIEWS_URL` is set,
-`archway-reviews mcp` proxies all 42 tools over stdio using `REVIEWS_ADMIN_TOKEN` (Bearer) or
-standalone HMAC (`REVIEWS_TENANT_ID` and `REVIEWS_ADMIN_HMAC_SECRET`). Without `REVIEWS_URL`, stdio
-serves the 4 offline config tools. [agent-pack/AGENTS.md](agent-pack/AGENTS.md) tells an agent how
-to use them. Custom review questions and reply templates are not part of `config.v1`. Manage them
-in Studio.
+`archway-reviews mcp` queries and proxies the remote server's tools over stdio using
+`REVIEWS_ADMIN_TOKEN` (Bearer) or standalone HMAC (`REVIEWS_TENANT_ID` and
+`REVIEWS_ADMIN_HMAC_SECRET`). Without `REVIEWS_URL`, stdio serves the 4 offline config tools.
+[agent-pack/AGENTS.md](agent-pack/AGENTS.md) tells an agent how to use them. Custom review
+questions and reply templates are not part of `config.v1`. Manage them in Studio.
 
 ## Standalone, Shopify or Archway Estate
 

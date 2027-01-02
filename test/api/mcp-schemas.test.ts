@@ -453,6 +453,10 @@ describe("MCP tool input schemas", () => {
         }
       }
       expect(tool.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
+      // Anthropic Messages API and strict MCP hosts reject top-level combinators in input_schema.
+      expect(tool.inputSchema.anyOf, `${tool.name} top-level anyOf`).toBeUndefined();
+      expect(tool.inputSchema.oneOf, `${tool.name} top-level oneOf`).toBeUndefined();
+      expect(tool.inputSchema.allOf, `${tool.name} top-level allOf`).toBeUndefined();
     }
   });
 
@@ -556,8 +560,8 @@ describe("MCP tool input schemas", () => {
     expect(samplingRes.error).toBeUndefined();
   });
 
-  it("needs a disclosure preset, a disclosure text, or both on reviews_incentive_program_set", async () => {
-    const { call, listTools } = harness();
+  it("defaults to the vetted disclosure preset when neither disclosure field is passed on reviews_incentive_program_set", async () => {
+    const { call, calls, listTools } = harness();
     const schema = (await listTools()).find(
       (tool) => tool.name === "reviews_incentive_program_set",
     )!.inputSchema;
@@ -572,21 +576,43 @@ describe("MCP tool input schemas", () => {
       requireMedia: false,
     } as const;
     const presetText = renderStructuredIncentiveDisclosure({ ...facts, presetId: "concise" });
-    const cases = [
-      ["neither", facts, false],
-      ["preset only", { ...facts, disclosurePresetId: "concise" }, true],
-      ["text only", { ...facts, disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT }, true],
+    const standardText = renderStructuredIncentiveDisclosure({ ...facts, presetId: "standard" });
+    const mediaFacts = { ...facts, requireMedia: true } as const;
+    const mediaText = renderStructuredIncentiveDisclosure({
+      ...mediaFacts,
+      presetId: "media_required",
+    });
+
+    const acceptedCases = [
+      ["neither (standard default)", facts, standardText],
+      ["neither (media_required default)", mediaFacts, mediaText],
+      ["preset only", { ...facts, disclosurePresetId: "concise" }, presetText],
+      [
+        "text only",
+        { ...facts, disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT },
+        DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+      ],
       [
         "matching preset and text",
         { ...facts, disclosurePresetId: "concise", disclosureText: presetText },
-        true,
+        presetText,
       ],
     ] as const;
-    for (const [label, args, accepted] of cases) {
-      expect(errors(schema, args).length === 0, `schema: ${label}`).toBe(accepted);
+
+    for (const [label, args, expectedDisclosure] of acceptedCases) {
+      expect(errors(schema, args), `schema: ${label}`).toEqual([]);
       const response = await call("reviews_incentive_program_set", args);
-      expect(response.error === undefined, `runtime: ${label}`).toBe(accepted);
+      expect(response.error, `runtime: ${label}`).toBeUndefined();
+      const lastUpsert = calls.findLast((c) => c.method === "upsertProgram")!;
+      expect(
+        validateIncentiveProgramInput(lastUpsert.args[1]).disclosureText,
+        `stored: ${label}`,
+      ).toBe(expectedDisclosure);
     }
+
+    const emptyTextArgs = { ...facts, disclosureText: "" };
+    expect(errors(schema, emptyTextArgs).length).toBeGreaterThan(0);
+    expect((await call("reviews_incentive_program_set", emptyTextArgs)).error).toBeDefined();
   });
 
   it.each(INVALID_ARGS)("refuses schema-invalid %s calls at runtime too", async (name, args) => {
