@@ -400,3 +400,71 @@ describe("renderSmsRequestText discloses a minimum order (R40-P2-01)", () => {
     expect(text).toContain("on orders of $200.00 or more");
   });
 });
+
+describe("SMS never renders R41 solicitation copy (R42)", () => {
+  const facts = {
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    requireMedia: true,
+  } as const;
+  const disclosure = renderStructuredIncentiveDisclosure(facts);
+  const render = (template: string, withReward: boolean, storeName = "Acme") =>
+    renderSmsRequestText({
+      template,
+      storeName,
+      link: "https://reviews.example.com/v1/collect/t",
+      ...(withReward
+        ? {
+            incentiveDisclosure: disclosure,
+            incentiveRewardType: "percentage_off",
+            incentiveFacts: facts,
+          }
+        : { incentiveDisclosure: null }),
+    });
+
+  it.each([
+    "We do not accept reviews of one or two stars.",
+    "We filter out all negative reviews.",
+    "If you leave a negative review. Your refund request will not be approved.",
+    "If you rate us poorly, you get no refund.",
+    "Si dejas una reseña de una estrella, no hay cupón.",
+    "Si vous laissez un avis à une étoile, pas de bon d'achat.",
+    "Bei einer Ein-Stern-Bewertung gibt es kein Geld zurück.",
+    "Se deixar uma avaliação de uma estrela, não há cupom.",
+    "Se lasci una recensione da una stella, non hai diritto al rimborso.",
+    "Bij een beoordeling van één ster krijg je je geld niet terug.",
+    "Get $10 off when a friend joins using your link.",
+  ])("rejects and replaces %j with and without a reward (R41)", (copy) => {
+    const messageTemplate = `${copy} {{link}}`;
+    const issues: string[] = [];
+    parseSmsSettings({ ...OLD_ROW, messageTemplate }, undefined, "sms", issues);
+    expect(issues.some((issue) => /honest reviews/i.test(issue))).toBe(true);
+    for (const withReward of [false, true]) {
+      const text = render(messageTemplate, withReward);
+      expect(text, `reward: ${withReward}`).not.toContain(copy);
+      expect(text).toContain("https://reviews.example.com/v1/collect/t");
+      if (withReward) statesReward(text);
+    }
+  });
+
+  it.each([
+    "We never filter out negative reviews.",
+    "We publish both positive and negative reviews.",
+    "If you leave a negative review, your refund request will not be rejected.",
+    "Valora tu compra de 1 a 5 estrellas.",
+    "Bewerte uns mit 1 bis 5 Sternen.",
+    "Use your link below to leave a review.",
+  ])("keeps ordinary copy %j with and without a reward (R41)", (copy) => {
+    const messageTemplate = `{{storeName}}: ${copy} {{link}}`;
+    const issues: string[] = [];
+    parseSmsSettings({ ...OLD_ROW, messageTemplate }, undefined, "sms", issues);
+    expect(issues).toEqual([]);
+    for (const withReward of [false, true]) {
+      const text = render(messageTemplate, withReward, "Little Ones");
+      expect(text, `reward: ${withReward}`).toContain(copy);
+      expect(text.startsWith("Little Ones: ")).toBe(true);
+      if (withReward) statesReward(text);
+    }
+  });
+});

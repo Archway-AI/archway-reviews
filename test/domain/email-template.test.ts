@@ -10,8 +10,17 @@ import {
 } from "../../src/domain/config-v1.ts";
 import {
   DEFAULT_EMAIL_TEMPLATE,
+  EMAIL_TEXT_FIELDS,
+  VETTED_SOLICITATION_LOCALES,
+  VETTED_SOLICITATION_PRESET_IDS,
+  VETTED_SOLICITATION_TEMPLATES,
+  assembledEmailCopyIsRatingGated,
   emailCopyProblem,
   isRatingGatedCopy,
+  isVettedSolicitationLocale,
+  isVettedSolicitationPresetId,
+  renderVettedSolicitationTemplate,
+  type EmailTextField,
   itemReviewUrl,
   renderReviewRequestEmail,
   resolveEmailTemplate,
@@ -26,7 +35,15 @@ import {
   profileSha256,
 } from "../../src/domain/reviews-profile.ts";
 import { EMAIL_STRINGS, SUPPORTED_LOCALES } from "../../src/domain/locales.ts";
-import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import {
+  assembledSmsCopyIsRatingGated,
+  renderSmsRequestText,
+  smsCopyProblem,
+} from "../../src/domain/sms-settings.ts";
+import {
+  renderStructuredIncentiveDisclosure,
+  type IncentiveDisclosureFacts,
+} from "../../src/domain/incentive-disclosure.ts";
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const COLLECT = "https://reviews.example.com/v1/collect/tok_abc";
@@ -978,5 +995,138 @@ describe("renderReviewRequestEmail discloses a minimum order (R40-P2-01)", () =>
     );
     expect(text).not.toContain(copy);
     expect(text).toContain(withMinimum);
+  });
+});
+
+/** Every reward shape a program can offer, plus no incentive at all. */
+const VETTED_REWARD_FACTS: readonly (readonly [
+  label: string,
+  facts: IncentiveDisclosureFacts | null,
+])[] = [
+  ["no incentive", null],
+  ["percentage", { rewardType: "percentage_off", rewardValue: 10 }],
+  [
+    "percentage with minimum",
+    { rewardType: "percentage_off", rewardValue: 15, currencyCode: "USD", minOrderCents: 20000 },
+  ],
+  ["percentage with media", { rewardType: "percentage_off", rewardValue: 10, requireMedia: true }],
+  ["fixed amount", { rewardType: "fixed_amount_off", rewardValue: 500, currencyCode: "USD" }],
+  [
+    "fixed amount in EUR with minimum",
+    { rewardType: "fixed_amount_off", rewardValue: 1000, currencyCode: "EUR", minOrderCents: 5000 },
+  ],
+  [
+    "fixed amount in JPY",
+    { rewardType: "fixed_amount_off", rewardValue: 500, currencyCode: "JPY" },
+  ],
+  ["free shipping", { rewardType: "free_shipping" }],
+  [
+    "free shipping with minimum",
+    { rewardType: "free_shipping", currencyCode: "GBP", minOrderCents: 3000 },
+  ],
+  ["loyalty points", { rewardType: "loyalty_points", rewardValue: 250 }],
+  [
+    "loyalty points with media",
+    { rewardType: "loyalty_points", rewardValue: 1, requireMedia: true },
+  ],
+];
+
+const VETTED_CASES = VETTED_SOLICITATION_LOCALES.flatMap((locale) =>
+  VETTED_SOLICITATION_PRESET_IDS.map((presetId) => [locale, presetId] as const),
+);
+
+describe("vetted solicitation templates (R42)", () => {
+  it("covers every vetted locale with every preset", () => {
+    expect(VETTED_SOLICITATION_LOCALES).toEqual(["en", "es", "fr", "de", "pt", "it", "nl"]);
+    for (const locale of VETTED_SOLICITATION_LOCALES) {
+      expect(SUPPORTED_LOCALES).toContain(locale);
+      expect(Object.keys(VETTED_SOLICITATION_TEMPLATES[locale]).toSorted()).toEqual(
+        VETTED_SOLICITATION_PRESET_IDS.toSorted(),
+      );
+    }
+    expect(isVettedSolicitationLocale("de")).toBe(true);
+    expect(isVettedSolicitationLocale("ja")).toBe(false);
+    expect(isVettedSolicitationPresetId("thank_you")).toBe(true);
+    expect(isVettedSolicitationPresetId("five_star_thanks")).toBe(false);
+  });
+
+  it.each(VETTED_CASES)("%s/%s passes every email and SMS field check", (locale, presetId) => {
+    const copy = VETTED_SOLICITATION_TEMPLATES[locale][presetId];
+    for (const field of Object.keys(EMAIL_TEXT_FIELDS) as EmailTextField[]) {
+      expect(emailCopyProblem(field, copy[field]), `${locale}/${presetId}/${field}`).toBeNull();
+    }
+    expect(smsCopyProblem(copy.smsTemplate), `${locale}/${presetId}/sms`).toBeNull();
+  });
+
+  it.each(VETTED_CASES)(
+    "%s/%s stays rating-neutral with and without every reward type",
+    (locale, presetId) => {
+      for (const [label, facts] of VETTED_REWARD_FACTS) {
+        const rendered = renderVettedSolicitationTemplate(locale, presetId, facts);
+        const context = `${locale}/${presetId}/${label}`;
+        expect(rendered.incentiveDisclosure, context).toBe(
+          facts ? renderStructuredIncentiveDisclosure(facts) : null,
+        );
+        for (const text of [...Object.values(rendered.email), rendered.smsTemplate]) {
+          expect(isRatingGatedCopy(text), `${context}: ${text}`).toBe(false);
+          if (rendered.incentiveDisclosure) {
+            expect(
+              isRatingGatedCopy(`${text}\n\n${rendered.incentiveDisclosure}`),
+              `${context} with disclosure: ${text}`,
+            ).toBe(false);
+          }
+        }
+        expect(
+          assembledEmailCopyIsRatingGated(
+            rendered.email,
+            "Fieldwork Goods",
+            "Stoneware Mug",
+            rendered.incentiveDisclosure,
+            "100 Sample Way, Austin, TX 78701",
+            ["Stoneware Mug", "Walnut Tray"],
+          ),
+          `${context}: assembled email`,
+        ).toBe(false);
+        expect(
+          assembledSmsCopyIsRatingGated(
+            rendered.smsTemplate,
+            "Fieldwork Goods",
+            rendered.incentiveDisclosure,
+          ),
+          `${context}: assembled sms`,
+        ).toBe(false);
+      }
+    },
+  );
+
+  it.each(VETTED_CASES)("%s/%s renders as written in its own language", (locale, presetId) => {
+    const rendered = renderVettedSolicitationTemplate(locale, presetId, {
+      rewardType: "percentage_off",
+      rewardValue: 10,
+    });
+    const email = renderReviewRequestEmail(
+      input({
+        locale,
+        template: { ...DEFAULT_EMAIL_TEMPLATE, ...rendered.email },
+        incentiveDisclosure: rendered.incentiveDisclosure,
+      }),
+    );
+    const intro = rendered.email.introBody
+      .replaceAll("{{storeName}}", "Fieldwork Goods")
+      .replaceAll("{{productTitle}}", "Stoneware Mug");
+    expect(email.text).toContain(intro);
+    expect(email.text).toContain(rendered.incentiveDisclosure!);
+    const sms = renderSmsRequestText({
+      template: rendered.smsTemplate,
+      storeName: "Fieldwork Goods",
+      link: COLLECT,
+      incentiveDisclosure: rendered.incentiveDisclosure,
+    });
+    expect(sms).toContain(
+      rendered.smsTemplate
+        .replaceAll("{{storeName}}", "Fieldwork Goods")
+        .replaceAll("{{link}}", COLLECT),
+    );
+    expect(sms).toContain(rendered.incentiveDisclosure!);
   });
 });

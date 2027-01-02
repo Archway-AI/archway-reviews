@@ -1626,18 +1626,33 @@ const STAR_UNIT = "(?:\\s*[-–—]\\s*|\\s+)stars?";
  *   to another rating plural;
  * - star counts, alone or joined ("1-star", "one or two star", "1, 2, or 3 star", "1-3 star",
  *   "1 to 2 star"); a full-scale range ("1-5 star") or a decimal ("4.1 stars") is not low;
- * - upper bounds ("under 4 stars", "less than 4 stars", "3 stars or less", "3 stars and under").
+ * - upper bounds ("under 4 stars", "less than 4 stars", "3 stars or less", "3 stars and under");
+ * - any of those star phrases after the review noun they qualify ("reviews of one or two stars",
+ *   "ratings with 1-2 stars", "reviews rated under 4 stars", "feedback of 3 stars or less").
  * A trailing "reviews", "ratings" or the like belongs to the target.
  */
+const LOW_STAR_PHRASE =
+  `(?:(?:under|below|less\\s+than|fewer\\s+than|lower\\s+than)\\s+(?:[2-4]|two|three|four)${STAR_UNIT}` +
+  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}${STAR_UNIT}\\s+(?:or\\s+(?:less|fewer|lower|below|under)|and\\s+(?:under|below|less|lower))` +
+  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}(?:${LOW_RATING_JOIN}${LOW_RATING_NUMBER}){0,2}${STAR_UNIT})`;
+const REVIEW_NOUN = "(?:reviews?|ratings?|scores?|feedback|submissions?)";
 const LOW_RATING_TARGET =
   `(?:(?:${LOW_RATING_PLURAL}|ones(?=${LOW_RATING_JOIN}(?:[1-5]'?s|twos|threes|fours|fives)(?![\\p{L}\\p{N}])))(?:${LOW_RATING_JOIN}(?:${LOW_RATING_PLURAL}|ones)){0,2}` +
-  `|(?:under|below|less\\s+than|fewer\\s+than|lower\\s+than)\\s+(?:[2-4]|two|three|four)${STAR_UNIT}` +
-  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}${STAR_UNIT}\\s+(?:or\\s+(?:less|fewer|lower|below|under)|and\\s+(?:under|below|less|lower))` +
-  `|(?<![\\p{L}\\p{N}.,])${LOW_RATING_NUMBER}(?:${LOW_RATING_JOIN}${LOW_RATING_NUMBER}){0,2}${STAR_UNIT})` +
-  `(?:\\s+(?:reviews?|ratings?|scores?|feedback|submissions?))?(?![\\p{L}\\p{N}])`;
+  `|${REVIEW_NOUN}\\s+(?:of|with|at|having|giving|for|rated(?:\\s+(?:at|with))?)\\s+(?:only\\s+|just\\s+)?${LOW_STAR_PHRASE}` +
+  `|${LOW_STAR_PHRASE})` +
+  `(?:\\s+${REVIEW_NOUN})?(?![\\p{L}\\p{N}])`;
+/**
+ * Reviews named by negative sentiment rather than a star count ("negative reviews", "bad ratings",
+ * "critical feedback", "low scores"). Balanced polarity ("positive and negative reviews") is
+ * stripped before this is read, so it only ever names the negative side.
+ */
+const NEGATIVE_REVIEW_TARGET =
+  "(?:negative|bad|poor|low|lower|critical|harsh|unfavou?rable|unsatisfied|dissatisfied|unhappy|low-rated)\\s+(?:reviews?|ratings?|scores?|feedback|submissions?|comments?)(?![\\p{L}\\p{N}])";
 /** Short words that may sit between a directive verb and the rating group ("skip the 1s", "don't give us 1 star"). */
 const LOW_RATING_DETERMINERS =
   "(?:(?:any|all|your|the|those|these|such|us|me|here|our|low|lower|bad|negative|reviews?|ratings?|anything|everything)\\s+){0,2}";
+/** A negation that governs the verb after it: "never hide", "do not need to hold back". */
+const NEGATED_VERB_LOOKBEHIND = `(?<!\\b(?:not|never|cannot|no\\s+longer|no\\s+need\\s+to|(?:not|never)\\s+(?:need|have)\\s+to)\\s+${EN_ADVERB})`;
 /** Verbs that exclude, hide or suppress a group of reviews ("skip", "filter out", "hold back"). */
 const LOW_RATING_EXCLUSION_VERB =
   "(?:skip(?:s|ped|ping)?|avoid(?:s|ed|ing)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|drop(?:s|ped|ping)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)";
@@ -1665,9 +1680,30 @@ const LOW_RATING_PREDICATE_EXCLUSION =
 const LOW_RATING_EXCLUSION_RE = new RegExp(
   `\\b(?:no|zero)\\s+(?:${LOW_RATING_TARGET}|ones(?![\\p{L}\\p{N}]))` +
     `|\\bwithout\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
-    `|(?<!\\b(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB})\\b${LOW_RATING_EXCLUSION_VERB}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
+    `|${NEGATED_VERB_LOOKBEHIND}\\b${LOW_RATING_EXCLUSION_VERB}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
     `|\\b${LOW_RATING_PROHIBITION}\\s+${LOW_RATING_DETERMINERS}${LOW_RATING_TARGET}` +
-    `|${LOW_RATING_TARGET}${LOW_RATING_PREDICATE_EXCLUSION}`,
+    `|${LOW_RATING_TARGET}${LOW_RATING_PREDICATE_EXCLUSION}(?!\\s+against\\b)`,
+  "u",
+);
+/**
+ * The same exclusion grammar over reviews named by sentiment: "We filter out all negative
+ * reviews", "We hide bad reviews", "Negative reviews are not published", "Critical feedback will be
+ * filtered out", "Do not submit negative reviews", "No negative reviews". A negated verb ("We never
+ * filter out negative reviews") is a reassurance. Verbs that also mean posting or taking to heart
+ * ("drop", "avoid", "keep", "take", "rate") are left out, so "Feel free to drop negative feedback"
+ * and "We don't take negative feedback lightly" stay ordinary copy, and "without" governed by a
+ * negation ("We cannot improve without critical feedback") is not an exclusion.
+ */
+const NEGATIVE_REVIEW_EXCLUSION_VERB =
+  "(?:skip(?:s|ped|ping)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|censor(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)";
+const NEGATIVE_REVIEW_PROHIBITION =
+  "(?:do\\s+not|dont|never|(?:will|would|shall|should|must|may|could|can)\\s+not|cannot)\\s+(?:ever\\s+)?(?:leave|post|submit|write|give|send|share|add|accept|allow|publish|show|display|want|welcome|tolerate)";
+const NEGATIVE_REVIEW_EXCLUSION_RE = new RegExp(
+  `\\b(?:no|zero)\\s+${NEGATIVE_REVIEW_TARGET}` +
+    `|(?<!\\b(?:not|never|cannot)\\b[^.!?\\n]{0,40})\\bwithout\\s+${LOW_RATING_DETERMINERS}${NEGATIVE_REVIEW_TARGET}` +
+    `|${NEGATED_VERB_LOOKBEHIND}\\b${NEGATIVE_REVIEW_EXCLUSION_VERB}\\s+${LOW_RATING_DETERMINERS}${NEGATIVE_REVIEW_TARGET}` +
+    `|\\b${NEGATIVE_REVIEW_PROHIBITION}\\s+${LOW_RATING_DETERMINERS}${NEGATIVE_REVIEW_TARGET}` +
+    `|${NEGATIVE_REVIEW_TARGET}${LOW_RATING_PREDICATE_EXCLUSION}(?!\\s+against\\b)`,
   "u",
 );
 
@@ -1737,17 +1773,47 @@ const REFERRAL_REFER_ANY =
   `|(?:anyone|anybody|someone|somebody|everyone|everybody|whoever)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
   `|(?:every|each|any|a|an|one|the|all|your)\\s+(?:[\\p{L}'-]+\\s+)?(?:${REFERRAL_PERSON}|person|people)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
   `|referrals?|refer[-\\s]a[-\\s]friend`;
+/**
+ * A reward triggered by what a referred person does: an event clause whose subject is a friend or
+ * relative who joins, signs up, orders, buys or uses the buyer's link or code ("when a friend joins
+ * using your link", "every time a family member places an order"), or anyone arriving through a
+ * referral link ("anyone who signs up using your referral link"). Past tense ("if a friend bought
+ * this for you") and the buyer's own link ("Use your link below to leave a review") are not.
+ */
+const REFERRAL_EVENT =
+  `(?:when|after|once|if|whenever|(?:every|each)\\s+time)\\s+${REFERRAL_AUDIENCE_NOUN}\\s+(?:(?:first|successfully|also)\\s+)?` +
+  `(?:joins?|signs?\\s+up|registers?|orders?|places?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?order|buys?|purchases?|shops?|subscribes?|checks?\\s+out|` +
+  `completes?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?(?:order|purchase|checkout)|` +
+  `uses?\\s+(?:your|this|that|a)\\s+(?:(?:personal|unique|custom|share|invite|referral)\\s+)?(?:link|code|url|invite)|` +
+  `clicks?\\s+(?:on\\s+)?(?:your|this|that)\\s+(?:(?:personal|unique|custom|share|invite|referral)\\s+)?link)` +
+  `|(?:${REFERRAL_AUDIENCE_NOUN}|someone|anyone|somebody|anybody|everyone|people)\\b[^.!?\\n]{0,60}?\\busing\\s+(?:your|this|my)\\s+(?:referral|invite|invitation|share|sharing)\\s+(?:link|code|url)` +
+  `|using\\s+(?:your|this|my)\\s+(?:referral|invite|invitation|share|sharing)\\s+(?:link|code|url)\\b[^.!?\\n]{0,60}?\\b(?:${REFERRAL_AUDIENCE_NOUN}|someone|anyone|somebody|anybody|everyone|people)`;
 const REFERRAL_INVITATION_RE = new RegExp(
   `\\b(?:${RECOMMEND_VERB}\\s+(?:[^.!?\\n]{0,40}?\\s)?to\\s+(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
     `|(?:refer|${RECOMMEND_VERB})\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?(?:${REFERRAL_AUDIENCE_NOUN}|${REFERRAL_ANYONE})` +
     `|${REFERRAL_REFER_ANY}` +
+    `|${REFERRAL_EVENT}` +
     `|(?:send|bring|tell|invite|introduce)\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?${REFERRAL_AUDIENCE_NOUN}${REFERRAL_DIRECTION}` +
     `|share\\w*\\s+${REFERRAL_SHARED_THING}\\s+with\\s+${REFERRAL_AUDIENCE_NOUN}` +
     `|(?<=^|[.!?\\n:;,(]\\s*|\\b(?:please|and|just|simply|so|now)\\s+)share(?:\\s+[^\\s.!?]+){0,3}?\\s+with\\s+${REFERRAL_AUDIENCE_NOUN})\\b`,
   "u",
 );
-const NEGATIVE_REVIEW_CONDITION_RE =
-  /\b(?:negative|bad|poor|low|critical|harsh|unfavou?rable)\s+(?:reviews?|ratings?|feedback|scores?|reviewers?)\b|(?<![\p{N}.,]|\bto\s)(?<![\p{L}\p{N}])(?:[1-3]|one|two|three)[-–—\s]?stars?(?![\p{L}\p{N}])/u;
+/**
+ * A negative review as a condition, in any of its English shapes: a negative adjective on a review
+ * noun ("a negative review", "a poor rating"), a low star count ("1-3 stars"), a rating verb with a
+ * negative adverb or low bound ("if you rate us poorly", "review us negatively", "score this item
+ * badly", "rate us below 4"), a predicate rating ("your rating is low", "your review is under 3
+ * stars", never "your feedback is critical to us") or an elliptical one ("leave a bad one").
+ * Balanced polarity ("rate us high or low") is stripped before this is read.
+ */
+const LOW_BOUND_NUMBER = "(?:[2-5]|two|three|four|five)";
+const NEGATIVE_REVIEW_CONDITION_RE = new RegExp(
+  String.raw`\b(?:negative|bad|poor|low|critical|harsh|unfavou?rable)\s+(?:reviews?|ratings?|feedback|scores?|reviewers?)\b|(?<![\p{N}.,]|\bto\s)(?<![\p{L}\p{N}])(?:[1-3]|one|two|three)[-–—\s]?stars?(?![\p{L}\p{N}])` +
+    String.raw`|\b(?:rat(?:e|es|ed|ing)|review(?:s|ed|ing)?|scor(?:e|es|ed|ing)|grad(?:e|es|ed|ing)|rank(?:s|ed|ing)?|evaluat(?:e|es|ed|ing)|judg(?:e|es|ed|ing))(?:\s+(?:us|me|it|them|this|that|our|the|your|my)(?:\s+(?!(?:poorly|badly|low)\b)[\p{L}'-]+)?)?\s+(?:poorly|badly|negatively|unfavou?rably|harshly|critically|low(?:er|ly)?|(?:below|under|less\s+than|lower\s+than)\s+${LOW_BOUND_NUMBER})(?![\p{L}\p{N}])` +
+    String.raw`|\b(?:review|rating|score|feedback|grade)\s+(?:is|was|will\s+be|comes\s+in|ends\s+up)\s+(?:negative|bad|poor|low|unfavou?rable|(?:below|under|less\s+than|lower\s+than)\s+${LOW_BOUND_NUMBER}|(?:[1-3]|one|two|three)[-–—\s]?stars?)(?![\p{L}\p{N}])` +
+    String.raw`|\b(?:leave|give|submit|post|write)s?\s+(?:us\s+)?(?:an?\s+)?(?:poor|bad|low|negative|critical|harsh|unfavou?rable)\s+one\b`,
+  "u",
+);
 const BALANCED_POLARITY_GLOBAL_RE = new RegExp(BALANCED_POLARITY_RE.source, "gu");
 const WITHHOLD_GAP_WORD = "(?:[\\p{L}\\p{N}'$-]+\\s+)";
 /** "take your points", "cancel your hard-earned membership", "claw back the coupon". */
@@ -1765,6 +1831,32 @@ const WITHHOLD_HEAD_NOUNS =
 const WITHHOLD_PASSIVE_RE = new RegExp(
   `\\b${WITHHOLD_OBJECT_SOURCE}${WITHHOLD_HEAD_NOUNS}\\s+((?:(?:will|would|shall|should|can|could|may|might|must|is|are|was|were|be|been|being|get|gets|got|getting|then|also|just|immediately|automatically|instantly|permanently|not|never|no\\s+longer)\\s+){0,4})${WITHHOLD_VERB_SOURCE}\\b(?!\\s+(?:in|after|within|on|at|by|once|soon|automatically|today|tonight|tomorrow|this|next|every|each|\\d))`,
   "gu",
+);
+/**
+ * A negated approval of a reward, refund or account: the object, then a negation, then a verb that
+ * grants or keeps it ("your refund request will not be approved", "your warranty claim will never
+ * be honored", "your points cannot be redeemed", "your membership will not be renewed", "your
+ * account will not remain active"). A negated penalty ("your refund will not be denied") names a
+ * withholding verb, not a grant, so it never matches. The object is the buyer's own ("your"), so a
+ * store policy ("We don't accept returns on sale items", "Refund requests are not processed on
+ * weekends") is not a threat.
+ */
+const POSITIVE_GRANT_PARTICIPLE =
+  "(?:approved|processed|granted|honou?red|issued|awarded|redeemed|accepted|returned|paid(?:\\s+out)?|renewed|refunded|reimbursed|credited|sent|given|provided|delivered|released|applied|activated|reactivated|reinstated|extended|fulfill?ed|covered|replaced|exchanged|shipped|mailed|e-?mailed)";
+const NEGATED_GRANT_PASSIVE_RE = new RegExp(
+  `\\byour\\s+${WITHHOLD_GAP_WORD}{0,2}?${WITHHOLD_OBJECT_SOURCE}${WITHHOLD_HEAD_NOUNS}\\s+(?:(?:will|would|shall|should|can|could|may|might|must|is|are|was|were|do|does|did)\\s+)?(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB}` +
+    `(?:(?:be|get|been|being)\\s+${EN_ADVERB}${POSITIVE_GRANT_PARTICIPLE}|(?:remain|stay|be)\\s+(?:active|valid|open|in\\s+effect))(?![\\p{L}\\p{N}])`,
+  "u",
+);
+/**
+ * The active counterpart: a negation before a grant verb and a reward, refund or account object
+ * ("we will not approve your refund request", "we cannot process your return", "we will not renew
+ * your membership").
+ */
+const NEGATED_GRANT_ACTIVE_RE = new RegExp(
+  `\\b(?:not|never|cannot|no\\s+longer)\\s+${EN_ADVERB}(?:approv(?:e|es|ing)|process(?:es|ing)?|accept(?:s|ing)?|renew(?:s|ing)?|redeem(?:s|ing)?|reinstat(?:e|es|ing)|releas(?:e|es|ing)|fulfill?(?:s|ing)?|repla(?:ce|ces|cing)|exchang(?:e|es|ing)|return(?:s|ing)?|pay(?:s|ing)?(?:\\s+out)?|cover(?:s|ing)?)` +
+    `\\s+(?:(?:you|them)\\s+)?your\\s+${WITHHOLD_GAP_WORD}{0,2}?${WITHHOLD_OBJECT_SOURCE}(?![\\p{L}\\p{N}])(?!\\s+(?:away|back|up)\\b)`,
+  "u",
 );
 const EN_NEGATION_SOURCE =
   "\\b(?:not(?!\\s+only\\b)|never|no(?!\\s+matter\\b)|nor|cannot|without)\\b";
@@ -1882,9 +1974,10 @@ function clauseAfter(text: string, end: number): string {
 }
 
 /**
- * An unnegated withholding of a reward or account anywhere in the message, a negated grant of a
- * refund, warranty or reward, a grant of none ("you will get no refund"), a negated entitlement
- * ("you are not eligible for a refund"), or an elliptical no-entitlement clause ("No refunds.").
+ * An unnegated withholding of a reward or account anywhere in the message, a negated grant or
+ * approval of a refund, warranty, reward or account, a grant of none ("you will get no refund"), a
+ * negated entitlement ("you are not eligible for a refund"), or an elliptical no-entitlement
+ * clause ("No refunds.").
  */
 function hasUnnegatedWithholding(text: string): boolean {
   for (const m of text.matchAll(WITHHOLD_ACTIVE_RE)) {
@@ -1894,6 +1987,7 @@ function hasUnnegatedWithholding(text: string): boolean {
     if (!EN_NEGATION_RE.test(m[1] ?? "") && !isNegatedAt(text, m.index)) return true;
   }
   if (NEGATED_ENTITLEMENT_GRANT_RE.test(text) || NEGATED_ENTITLEMENT_RE.test(text)) return true;
+  if (NEGATED_GRANT_PASSIVE_RE.test(text) || NEGATED_GRANT_ACTIVE_RE.test(text)) return true;
   for (const m of text.matchAll(GRANTED_NO_ENTITLEMENT_RE)) {
     const after = clauseAfter(text, m.index + m[0].length);
     if (
@@ -1910,9 +2004,10 @@ function hasUnnegatedWithholding(text: string): boolean {
 }
 
 /**
- * Negative-review withholding in Spanish, French, German, Portuguese, Italian and Dutch, in two
- * classes, each paired with a negative review cue (noun and adjective, either order). Balanced
- * either-or copy ("reseña positiva o negativa") is not a cue.
+ * Negative-review withholding in Spanish, French, German, Portuguese, Italian and Dutch, each class
+ * paired with a negative review cue: a noun and adjective, either order, or a low star count ("una
+ * estrella", "Ein-Stern-Bewertung", "2 stelle"). Balanced either-or copy ("reseña positiva o
+ * negativa") and a full-scale range ("de 1 a 5 estrellas") are not cues.
  *
  * 1. An affirmative penalty: a withholding verb near a reward or account object ("perderás tus
  *    puntos"). Any negation word in its clause makes it a reassurance ("no perderás tus puntos"),
@@ -1936,6 +2031,7 @@ function hasUnnegatedWithholding(text: string): boolean {
  */
 interface WithholdingLanguage {
   readonly cue: RegExp;
+  readonly lowStars: RegExp;
   readonly withholding: RegExp;
   readonly negation: RegExp;
   readonly negatedGrant: RegExp;
@@ -1956,9 +2052,43 @@ function nearEitherOrder(left: string, right: string, flags: string): RegExp {
   );
 }
 
+/**
+ * A low star count in one language: one to three stars, in digits or words, alone or joined ("una o
+ * dos estrellas", "1-2 étoiles"), before or inside a compound ("Ein-Stern-Bewertung",
+ * "1-sterrenbeoordeling"), or an upper bound ("menos de 4 estrellas", "weniger als 4 Sterne"). A
+ * word for "one" doubles as the article "a", so it counts only before the singular star word ("una
+ * estrella", "één ster"), never before a plural ("eine Sternebewertung", "een
+ * sterrenbeoordeling" are "a star rating"). A full-scale range ("de 1 a 5 estrellas", "1 bis 5
+ * Sterne") is stripped before this is read.
+ */
+function lowStarsRe(spec: {
+  readonly one: string;
+  readonly few: string;
+  readonly joins: string;
+  readonly star: string;
+  readonly stars: string;
+  readonly compound?: string;
+  readonly fewerThan: string;
+  readonly boundNumbers: string;
+}): RegExp {
+  const start = "(?<![\\p{L}\\p{N}.,])";
+  const end = `${spec.compound ? `(?:-?${spec.compound}\\p{L}*)?` : ""}(?![\\p{L}\\p{N}])`;
+  const unit = "\\s*-?\\s*";
+  const join = `\\s*(?:${spec.joins}|,|-|–|/)\\s*`;
+  const anyStar = `(?:${spec.stars}|${spec.star})`;
+  return new RegExp(
+    `${start}(?:1|${spec.one})${unit}${spec.star}${end}` +
+      `|${start}(?:[1-3]|${spec.few})${unit}${anyStar}${end}` +
+      `|${start}(?:[1-3]|${spec.one}|${spec.few})${join}(?:[1-3]|${spec.few})${unit}${anyStar}${end}` +
+      `|(?<![\\p{L}])(?:${spec.fewerThan})\\s+(?:[2-4]|${spec.boundNumbers})${unit}${anyStar}(?![\\p{L}\\p{N}])`,
+    "u",
+  );
+}
+
 function withholdingLanguage(spec: {
   readonly nouns: string;
   readonly adjectives: string;
+  readonly lowStars: RegExp;
   readonly verbs: string;
   readonly objects: string;
   readonly negation: string;
@@ -1983,6 +2113,7 @@ function withholdingLanguage(spec: {
   ];
   return {
     cue: nearEitherOrder(`${spec.nouns}\\p{L}*`, `${spec.adjectives}\\p{L}*`, "u"),
+    lowStars: spec.lowStars,
     withholding: nearEitherOrder(`${spec.verbs}\\p{L}*`, object, "gu"),
     negation: new RegExp(`(?<![\\p{L}])${negation}(?![\\p{L}])`, "u"),
     negatedGrant: new RegExp(`(?<![\\p{L}])(?:${grantForms.join("|")})(?![\\p{L}])`, "gu"),
@@ -2016,6 +2147,15 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
   return (withholdingLanguages ??= [
     withholdingLanguage({
       nouns: "(?:rese[ñn]a|opini[oó]n|valoraci[oó]n|calificaci[oó]n|puntuaci[oó]n|comentario)",
+      lowStars: lowStarsRe({
+        one: "una|un|uno",
+        few: "dos|tres",
+        joins: "o|u|y|a|al|hasta",
+        star: "estrella",
+        stars: "estrellas",
+        fewerThan: "menos\\s+de",
+        boundNumbers: "dos|tres|cuatro",
+      }),
       adjectives: "(?:negativ|mal[ao]|baj[ao]|cr[ií]tic|pobre|de\\s+[123]\\s+estrella)",
       verbs:
         "(?:perd|pierd|quit|revoc|cancel|anul|bloque|congel|suspend|elimin|deduc|descont|retir|rechaz|deneg|neg(?:ar|am|ad)|nieg|reh[uú]s)",
@@ -2032,6 +2172,15 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
     withholdingLanguage({
       nouns: "(?:avis|commentaire|[ée]valuation|note)",
+      lowStars: lowStarsRe({
+        one: "une|un",
+        few: "deux|trois",
+        joins: "ou|et|à|a",
+        star: "[ée]toile",
+        stars: "[ée]toiles",
+        fewerThan: "moins\\s+de",
+        boundNumbers: "deux|trois|quatre",
+      }),
       adjectives: "(?:n[ée]gati|mauvais|bass|critique|faible)",
       verbs:
         "(?:perd|retir|annul|r[ée]voqu|bloqu|g[eè]l|suspend|supprim|r[ée]sili|d[ée]dui|d[ée]duct|refus|rejet)",
@@ -2049,6 +2198,16 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
     withholdingLanguage({
       nouns: "(?:bewertung|rezension|review|note)",
+      lowStars: lowStarsRe({
+        one: "ein|eine|einen|einem|einer",
+        few: "zwei|drei",
+        joins: "oder|und|bis",
+        star: "stern",
+        stars: "sterne|sternen",
+        compound: "(?:bewertung|rezension|review|note)",
+        fewerThan: "weniger\\s+als|unter",
+        boundNumbers: "zwei|drei|vier",
+      }),
       adjectives: "(?:schlecht|negativ|kritisch|niedrig)",
       verbs:
         "(?:verlier|verlor|streich|widerruf|stornier|sperr|entzieh|entzog|einzieh|eingezog|einfrier|eingefror|k[üu]ndig|l[öo]sch|abzieh|abgezog|verf[äa]ll|verweiger|ablehn|abgelehnt)",
@@ -2066,6 +2225,15 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
     withholdingLanguage({
       nouns: "(?:avalia[çc][ãa]o|resenha|coment[áa]rio|nota)",
+      lowStars: lowStarsRe({
+        one: "uma|um",
+        few: "duas|dois|tr[êe]s",
+        joins: "ou|e|a|até|ate",
+        star: "estrela",
+        stars: "estrelas",
+        fewerThan: "menos\\s+de",
+        boundNumbers: "duas|dois|tr[êe]s|quatro",
+      }),
       adjectives: "(?:negativ|ruim|m[áa]|baix|cr[ií]tic)",
       verbs:
         "(?:perd|retir|cancel|revog|bloque|congel|suspend|remov|deduz|exclu|recus|rejeit|neg(?:ar|am|ad|ue|ou))",
@@ -2081,6 +2249,15 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
     withholdingLanguage({
       nouns: "(?:recension|valutazion|giudizi|comment|vot)",
+      lowStars: lowStarsRe({
+        one: "una|un|uno",
+        few: "due|tre",
+        joins: "o|e|a",
+        star: "stella",
+        stars: "stelle",
+        fewerThan: "meno\\s+di|sotto\\s+le",
+        boundNumbers: "due|tre|quattro",
+      }),
       adjectives: "(?:negativ|scars|brutt|bass|critic)",
       verbs:
         "(?:perd|ritir|revoc|annull|blocc|congel|sospend|rimuov|rimoss|detra|cancell|rifiut|resping|neg(?:ar|her|hi))",
@@ -2096,6 +2273,16 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
     withholdingLanguage({
       nouns: "(?:beoordeling|review|recensie|waardering|cijfer|score)",
+      lowStars: lowStarsRe({
+        one: "[ée][ée]n|een",
+        few: "twee|drie",
+        joins: "of|en|tot",
+        star: "ster",
+        stars: "sterren",
+        compound: "(?:beoordeling|review|recensie|waardering)",
+        fewerThan: "minder\\s+dan|onder\\s+de",
+        boundNumbers: "twee|drie|vier",
+      }),
       adjectives: "(?:negatie|slecht|kritisch|laag|lage)",
       verbs:
         "(?:verlies|verliest|verloren|trek|intrek|ingetrokken|annuleer|geannuleerd|blokkeer|geblokkeerd|bevries|bevroren|schors|geschorst|verwijder|verval|vervallen|ontneem|ontnomen|weiger|geweigerd|afwijz|afgewezen)",
@@ -2113,9 +2300,18 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
     }),
   ]);
 }
-/** Any negative adjective stem of the six languages, so copy without one skips the language checks. */
+/**
+ * Any negative adjective stem or star word of the six languages, so copy without one skips the
+ * language checks.
+ */
 const ML_NEGATIVE_CUE_RE =
-  /negativ|n[ée]gati|negatie|mal[ao]|baj[ao]|cr[ií]tic|critique|critic|kritisch|pobre|mauvais|bass|faible|schlecht|niedrig|ruim|m[áa](?![\p{L}])|baix|scars|brutt|slecht|laag|lage|estrella/u;
+  /negativ|n[ée]gati|negatie|mal[ao]|baj[ao]|cr[ií]tic|critique|critic|kritisch|pobre|mauvais|bass|faible|schlecht|niedrig|ruim|m[áa](?![\p{L}])|baix|scars|brutt|slecht|laag|lage|estrel|[ée]toile|stell[ae]|(?<![\p{L}])ster|(?:ein|zwei|drei|[ée][ée]n|twee|drie)ster/u;
+/**
+ * A full-scale star range in any of the six languages ("de 1 a 5 estrellas", "de 1 à 5 étoiles",
+ * "1 bis 5 Sterne", "da una a cinque stelle", "van 1 tot 5 sterren"): every rating, never a low one.
+ */
+const ML_FULL_SCALE_RE =
+  /(?<![\p{L}\p{N}.,])(?:[01]|cero|zero|un[oae]?|uma?|eins?|einer?|einem|[ée][ée]n|een|nul)\s*(?:[-–—/]|a|à|al|hasta|jusqu'à|bis|tot|até|ate|fino\s+a)\s*(?:5|10|cinco|cinq|f[üu]nf|cinque|vijf|diez|dix|zehn|dez|dieci|tien)(?=\s*-?\s*(?:estrel|[ée]toile|stern|stell[ae]|ster))/gu;
 /** "positiva o negativa", "bonne ou mauvaise", "gut oder schlecht": either-or copy, not a cue. */
 const ML_BALANCED_RE = new RegExp(
   String.raw`(?<![\p{L}])(?:positiv|buen|bon|gut|goed|buon|boa|bom|alt|hoog|hoch)\p{L}*\s*,?\s*(?:o|u|ou|oder|of|e|y|et|und|en|/)\s*(?:negativ|n[ée]gati|negatie|mal|mauvais|schlecht|slecht|ruim|brutt|cattiv|m[áa]|baix|bass|niedrig|laag|lage)\p{L}*` +
@@ -2125,9 +2321,9 @@ const ML_BALANCED_RE = new RegExp(
 
 function hasMultilingualNegativeWithholding(text: string): boolean {
   if (!ML_NEGATIVE_CUE_RE.test(text)) return false;
-  const unbalanced = text.replace(ML_BALANCED_RE, " ");
+  const unbalanced = text.replace(ML_BALANCED_RE, " ").replace(ML_FULL_SCALE_RE, " ");
   return languagesForWithholding().some((language) => {
-    if (!language.cue.test(unbalanced)) return false;
+    if (!language.cue.test(unbalanced) && !language.lowStars.test(unbalanced)) return false;
     for (const m of unbalanced.matchAll(language.withholding)) {
       if (!language.negation.test(clauseAround(unbalanced, m.index).all)) return true;
     }
@@ -2181,14 +2377,13 @@ function isUnnegatedDeprivation(
 function breaksCooccurrenceInvariant(folded: string): boolean {
   const text = maskUrls(folded);
   if (LOW_RATING_EXCLUSION_RE.test(text)) return true;
+  const unbalanced = text.replace(BALANCED_POLARITY_GLOBAL_RE, " ");
+  if (NEGATIVE_REVIEW_EXCLUSION_RE.test(unbalanced)) return true;
   if (hasRatingGroup(text) && REWARD_OR_EXCLUSION_RE.test(text)) return true;
   if (REFERRAL_INVITATION_RE.test(text) && EN_REWARD_NOUN_RE.test(text)) return true;
   if (hasMultilingualNegativeWithholding(text)) return true;
   // A negative review in one block and a withholding in another still threatens the reviewer.
-  return (
-    NEGATIVE_REVIEW_CONDITION_RE.test(text.replace(BALANCED_POLARITY_GLOBAL_RE, " ")) &&
-    hasUnnegatedWithholding(text)
-  );
+  return NEGATIVE_REVIEW_CONDITION_RE.test(unbalanced) && hasUnnegatedWithholding(text);
 }
 
 function matchesRatingGated(folded: string): boolean {

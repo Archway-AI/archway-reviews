@@ -11,6 +11,7 @@ import {
   joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
   renderFallbackIncentiveDisclosure,
+  renderStructuredIncentiveDisclosure,
   safeProductDisplayTitle,
   type IncentiveDisclosureFacts,
 } from "./incentive-disclosure.ts";
@@ -772,4 +773,308 @@ ${footerRow(s, storeName, unsubscribeHref, postal)}
     postal,
   ];
   return { subject, html, text: `${lines.join("\n")}\n` };
+}
+
+/**
+ * The languages the solicitation guard reads natively (`isRatingGatedCopy`), so every vetted
+ * template is checked in the language it is written in.
+ */
+export const VETTED_SOLICITATION_LOCALES = [
+  "en",
+  "es",
+  "fr",
+  "de",
+  "pt",
+  "it",
+  "nl",
+] as const satisfies readonly Locale[];
+export type VettedSolicitationLocale = (typeof VETTED_SOLICITATION_LOCALES)[number];
+
+export const VETTED_SOLICITATION_PRESET_IDS = [
+  "honest_feedback",
+  "thank_you",
+  "quick_check_in",
+] as const;
+export type VettedSolicitationPresetId = (typeof VETTED_SOLICITATION_PRESET_IDS)[number];
+
+/** Review-request copy for one locale and preset: every email text field and the SMS body. */
+export interface VettedSolicitationCopy extends Pick<EmailTemplateConfig, EmailTextField> {
+  /** SMS body; uses only `{{storeName}}` and the required `{{link}}`. */
+  readonly smsTemplate: string;
+}
+
+/**
+ * The closed catalog of rating-neutral review requests (FTC 16 CFR 465): each asks for an honest
+ * review of the order and names no rating, sentiment, reward condition or referral, so a merchant
+ * or agent composes request copy in any supported language by choosing a locale and a preset
+ * instead of writing free-form text. Incentive disclosures come only from structured reward facts
+ * (`renderStructuredIncentiveDisclosure`). Translations need native review before launch.
+ */
+export const VETTED_SOLICITATION_TEMPLATES: Readonly<
+  Record<
+    VettedSolicitationLocale,
+    Readonly<Record<VettedSolicitationPresetId, VettedSolicitationCopy>>
+  >
+> = {
+  en: {
+    honest_feedback: {
+      subjectTemplate: "How was your order from {{storeName}}?",
+      reminderSubjectTemplate: "A quick reminder to review your order from {{storeName}}",
+      heading: "How did we do?",
+      introBody:
+        "Thanks for shopping with {{storeName}}. Your honest opinion of your recent order helps other shoppers choose.",
+      ctaLabel: "Write a review",
+      smsTemplate: "{{storeName}}: How was your order? Share your honest review: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Thank you for your order from {{storeName}}",
+      reminderSubjectTemplate: "Reminder: share your experience with {{storeName}}",
+      heading: "Thank you for your order",
+      introBody:
+        "We hope you are enjoying {{productTitle}}. Whenever you are ready, share your honest experience, whatever it is.",
+      ctaLabel: "Share your experience",
+      smsTemplate: "Thanks for shopping with {{storeName}}. Share your honest experience: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: a quick question about your order",
+      reminderSubjectTemplate: "Got a minute? Your opinion of {{storeName}}",
+      heading: "A quick question",
+      introBody:
+        "How is your order working out so far? A few honest words help other shoppers choose.",
+      ctaLabel: "Leave a review",
+      smsTemplate: "{{storeName}}: How is your order going? Leave your honest review: {{link}}",
+    },
+  },
+  es: {
+    honest_feedback: {
+      subjectTemplate: "¿Qué tal tu pedido de {{storeName}}?",
+      reminderSubjectTemplate:
+        "Un recordatorio: cuéntanos qué te pareció tu pedido de {{storeName}}",
+      heading: "¿Qué te pareció?",
+      introBody:
+        "Gracias por comprar en {{storeName}}. Tu opinión sincera sobre tu pedido reciente ayuda a otros compradores a decidir.",
+      ctaLabel: "Escribir una reseña",
+      smsTemplate: "{{storeName}}: ¿Qué tal tu pedido? Comparte tu opinión sincera: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Gracias por tu pedido de {{storeName}}",
+      reminderSubjectTemplate: "Recordatorio: comparte tu experiencia con {{storeName}}",
+      heading: "Gracias por tu pedido",
+      introBody:
+        "Esperamos que disfrutes de {{productTitle}}. Cuando quieras, comparte tu experiencia sincera, sea cual sea.",
+      ctaLabel: "Compartir mi experiencia",
+      smsTemplate:
+        "Gracias por comprar en {{storeName}}. Cuando quieras, comparte tu experiencia sincera: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: una pregunta rápida sobre tu pedido",
+      reminderSubjectTemplate: "¿Tienes un minuto? Tu opinión sobre {{storeName}}",
+      heading: "Una pregunta rápida",
+      introBody:
+        "¿Qué tal va tu pedido hasta ahora? Unas palabras sinceras ayudan a otros compradores a elegir.",
+      ctaLabel: "Dejar una reseña",
+      smsTemplate: "{{storeName}}: ¿Qué tal va tu pedido? Deja tu reseña sincera: {{link}}",
+    },
+  },
+  fr: {
+    honest_feedback: {
+      subjectTemplate: "Comment s'est passée votre commande chez {{storeName}} ?",
+      reminderSubjectTemplate:
+        "Petit rappel : donnez votre avis sur votre commande chez {{storeName}}",
+      heading: "Qu'en avez-vous pensé ?",
+      introBody:
+        "Merci d'avoir commandé chez {{storeName}}. Votre avis sincère sur votre commande aide d'autres clients à choisir.",
+      ctaLabel: "Écrire un avis",
+      smsTemplate:
+        "{{storeName}} : Comment s'est passée votre commande ? Donnez votre avis sincère : {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Merci pour votre commande chez {{storeName}}",
+      reminderSubjectTemplate: "Rappel : partagez votre expérience avec {{storeName}}",
+      heading: "Merci pour votre commande",
+      introBody:
+        "Nous espérons que {{productTitle}} vous plaît. Quand vous le souhaitez, partagez votre expérience sincère, quelle qu'elle soit.",
+      ctaLabel: "Partager mon expérience",
+      smsTemplate:
+        "Merci pour votre commande chez {{storeName}}. Partagez votre expérience sincère : {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}} : une petite question sur votre commande",
+      reminderSubjectTemplate: "Une minute ? Votre avis sur {{storeName}}",
+      heading: "Une petite question",
+      introBody:
+        "Comment se passe votre commande jusqu'ici ? Quelques mots sincères aident d'autres clients à choisir.",
+      ctaLabel: "Laisser un avis",
+      smsTemplate:
+        "{{storeName}} : Comment se passe votre commande ? Laissez votre avis sincère : {{link}}",
+    },
+  },
+  de: {
+    honest_feedback: {
+      subjectTemplate: "Wie war deine Bestellung bei {{storeName}}?",
+      reminderSubjectTemplate: "Kurze Erinnerung: Bewerte deine Bestellung bei {{storeName}}",
+      heading: "Wie war es?",
+      introBody:
+        "Danke für deinen Einkauf bei {{storeName}}. Deine ehrliche Meinung zu deiner Bestellung hilft anderen bei der Wahl.",
+      ctaLabel: "Bewertung schreiben",
+      smsTemplate:
+        "{{storeName}}: Wie war deine Bestellung? Teile deine ehrliche Bewertung: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Danke für deine Bestellung bei {{storeName}}",
+      reminderSubjectTemplate: "Erinnerung: Teile deine Erfahrung mit {{storeName}}",
+      heading: "Danke für deine Bestellung",
+      introBody:
+        "Wir hoffen, {{productTitle}} gefällt dir. Wann immer du möchtest, teile deine ehrliche Erfahrung, wie auch immer sie ausfällt.",
+      ctaLabel: "Erfahrung teilen",
+      smsTemplate:
+        "Danke für deinen Einkauf bei {{storeName}}. Teile deine ehrliche Erfahrung: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: eine kurze Frage zu deiner Bestellung",
+      reminderSubjectTemplate: "Hast du eine Minute? Deine Meinung zu {{storeName}}",
+      heading: "Eine kurze Frage",
+      introBody:
+        "Wie gefällt dir deine Bestellung bisher? Ein paar ehrliche Worte helfen anderen bei der Wahl.",
+      ctaLabel: "Bewertung abgeben",
+      smsTemplate:
+        "{{storeName}}: Wie gefällt dir deine Bestellung? Gib deine ehrliche Bewertung ab: {{link}}",
+    },
+  },
+  pt: {
+    honest_feedback: {
+      subjectTemplate: "Como foi o seu pedido na {{storeName}}?",
+      reminderSubjectTemplate: "Um lembrete rápido: avalie o seu pedido na {{storeName}}",
+      heading: "O que você achou?",
+      introBody:
+        "Obrigado por comprar na {{storeName}}. A sua opinião sincera sobre o seu pedido recente ajuda outros clientes a escolher.",
+      ctaLabel: "Escrever uma avaliação",
+      smsTemplate:
+        "{{storeName}}: Como foi o seu pedido? Compartilhe a sua avaliação sincera: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Obrigado pelo seu pedido na {{storeName}}",
+      reminderSubjectTemplate: "Lembrete: compartilhe a sua experiência com a {{storeName}}",
+      heading: "Obrigado pelo seu pedido",
+      introBody:
+        "Esperamos que você esteja gostando de {{productTitle}}. Quando quiser, compartilhe a sua experiência sincera, seja ela qual for.",
+      ctaLabel: "Compartilhar experiência",
+      smsTemplate:
+        "Obrigado por comprar na {{storeName}}. Compartilhe a sua experiência sincera: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: uma pergunta rápida sobre o seu pedido",
+      reminderSubjectTemplate: "Tem um minuto? A sua opinião sobre a {{storeName}}",
+      heading: "Uma pergunta rápida",
+      introBody:
+        "Como está o seu pedido até agora? Algumas palavras sinceras ajudam outros clientes a escolher.",
+      ctaLabel: "Deixar uma avaliação",
+      smsTemplate: "{{storeName}}: Como está o seu pedido? Deixe a sua avaliação sincera: {{link}}",
+    },
+  },
+  it: {
+    honest_feedback: {
+      subjectTemplate: "Com'è andato il tuo ordine su {{storeName}}?",
+      reminderSubjectTemplate: "Un breve promemoria: recensisci il tuo ordine su {{storeName}}",
+      heading: "Cosa ne pensi?",
+      introBody:
+        "Grazie per aver acquistato su {{storeName}}. La tua opinione sincera sul tuo ordine recente aiuta altri clienti a scegliere.",
+      ctaLabel: "Scrivi una recensione",
+      smsTemplate:
+        "{{storeName}}: Com'è andato il tuo ordine? Condividi la tua recensione sincera: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Grazie per il tuo ordine su {{storeName}}",
+      reminderSubjectTemplate: "Promemoria: condividi la tua esperienza con {{storeName}}",
+      heading: "Grazie per il tuo ordine",
+      introBody:
+        "Speriamo che {{productTitle}} ti piaccia. Quando vuoi, condividi la tua esperienza sincera, qualunque essa sia.",
+      ctaLabel: "Condividi la tua esperienza",
+      smsTemplate:
+        "Grazie per aver acquistato su {{storeName}}. Condividi la tua esperienza sincera: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: una domanda veloce sul tuo ordine",
+      reminderSubjectTemplate: "Hai un minuto? La tua opinione su {{storeName}}",
+      heading: "Una domanda veloce",
+      introBody:
+        "Come va il tuo ordine finora? Poche parole sincere aiutano altri clienti a scegliere.",
+      ctaLabel: "Lascia una recensione",
+      smsTemplate:
+        "{{storeName}}: Come va il tuo ordine? Lascia la tua recensione sincera: {{link}}",
+    },
+  },
+  nl: {
+    honest_feedback: {
+      subjectTemplate: "Hoe was je bestelling bij {{storeName}}?",
+      reminderSubjectTemplate: "Even een herinnering: beoordeel je bestelling bij {{storeName}}",
+      heading: "Wat vond je ervan?",
+      introBody:
+        "Bedankt voor je aankoop bij {{storeName}}. Je eerlijke mening over je recente bestelling helpt andere klanten kiezen.",
+      ctaLabel: "Schrijf een review",
+      smsTemplate: "{{storeName}}: Hoe was je bestelling? Deel je eerlijke review: {{link}}",
+    },
+    thank_you: {
+      subjectTemplate: "Bedankt voor je bestelling bij {{storeName}}",
+      reminderSubjectTemplate: "Herinnering: deel je ervaring met {{storeName}}",
+      heading: "Bedankt voor je bestelling",
+      introBody:
+        "We hopen dat je blij bent met {{productTitle}}. Deel wanneer je wilt je eerlijke ervaring, hoe die ook is.",
+      ctaLabel: "Deel je ervaring",
+      smsTemplate: "Bedankt voor je aankoop bij {{storeName}}. Deel je eerlijke ervaring: {{link}}",
+    },
+    quick_check_in: {
+      subjectTemplate: "{{storeName}}: een korte vraag over je bestelling",
+      reminderSubjectTemplate: "Heb je even een minuut? Je mening over {{storeName}}",
+      heading: "Een korte vraag",
+      introBody:
+        "Hoe bevalt je bestelling tot nu toe? Een paar eerlijke woorden helpen andere klanten kiezen.",
+      ctaLabel: "Laat een review achter",
+      smsTemplate:
+        "{{storeName}}: Hoe bevalt je bestelling? Laat je eerlijke review achter: {{link}}",
+    },
+  },
+};
+
+export function isVettedSolicitationLocale(value: unknown): value is VettedSolicitationLocale {
+  return (
+    typeof value === "string" && (VETTED_SOLICITATION_LOCALES as readonly string[]).includes(value)
+  );
+}
+
+export function isVettedSolicitationPresetId(value: unknown): value is VettedSolicitationPresetId {
+  return (
+    typeof value === "string" &&
+    (VETTED_SOLICITATION_PRESET_IDS as readonly string[]).includes(value)
+  );
+}
+
+export interface RenderedVettedSolicitation {
+  readonly locale: VettedSolicitationLocale;
+  readonly presetId: VettedSolicitationPresetId;
+  /** Email text fields, placeholders intact, ready to merge into an `EmailTemplateConfig`. */
+  readonly email: Pick<EmailTemplateConfig, EmailTextField>;
+  readonly smsTemplate: string;
+  /** The catalog disclosure for the reward facts, or null when no incentive is offered. */
+  readonly incentiveDisclosure: string | null;
+}
+
+/**
+ * Composes review-request copy from the vetted catalog and, when an incentive is offered, the
+ * catalog disclosure for its structured reward facts. Nothing here takes free-form text, so the
+ * result is rating-neutral by construction in every supported language, with or without a reward.
+ */
+export function renderVettedSolicitationTemplate(
+  locale: VettedSolicitationLocale,
+  presetId: VettedSolicitationPresetId,
+  facts?: IncentiveDisclosureFacts | null,
+): RenderedVettedSolicitation {
+  const { smsTemplate, ...email } = VETTED_SOLICITATION_TEMPLATES[locale][presetId];
+  return {
+    locale,
+    presetId,
+    email,
+    smsTemplate,
+    incentiveDisclosure: facts ? renderStructuredIncentiveDisclosure(facts) : null,
+  };
 }

@@ -2559,3 +2559,194 @@ describe("R40 solicitation invariants", () => {
     },
   );
 });
+
+describe("R42 solicitation invariants", () => {
+  it.each([
+    "We do not accept reviews of one or two stars.",
+    "Reviews with 1 or 2 stars are rejected.",
+    "Reviews rated under 4 stars will not be shown.",
+    "Ratings of 1 or 2 stars are not accepted.",
+    "We reject reviews with 1-2 stars.",
+    "Feedback of 3 stars or less will be removed.",
+    "We do not publish reviews of 1, 2, or 3 stars.",
+    "Reviews of one star are not published.",
+    "Ratings at 2 stars or below are removed.",
+  ])("rejects a post-nominal low-star exclusion: %j (R41-P1-04)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "We filter out all negative reviews.",
+    "We hide negative reviews.",
+    "We hide bad reviews.",
+    "We delete critical reviews.",
+    "We screen out negative comments.",
+    "Negative reviews are not accepted.",
+    "Negative reviews are not published.",
+    "Unfavorable reviews are removed.",
+    "Bad reviews will be removed.",
+    "Low scores will be hidden.",
+    "Critical feedback will be filtered out.",
+    "We do not publish negative feedback.",
+    "Do not submit negative reviews.",
+    "Please don't post bad reviews.",
+    "No negative reviews.",
+  ])("rejects an exclusion of sentiment-named reviews: %j (R41-P1-04)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "We never filter out negative reviews.",
+    "We never hide negative reviews or bad ratings.",
+    "We publish both positive and negative reviews.",
+    "All positive and negative reviews are welcome.",
+    "We publish good and bad reviews alike.",
+    "We accept 1-5 star reviews.",
+    "We publish reviews with 1 to 5 stars.",
+    "Reviews rated 1 to 5 stars are welcome.",
+    "Whether positive or negative, your feedback helps us improve.",
+    "Feel free to drop negative feedback.",
+    "We don't take negative feedback lightly.",
+    "Don't keep negative feedback to yourself.",
+    "No need to hold back critical feedback.",
+    "We cannot improve without critical feedback.",
+    "Your feedback is critical to us.",
+    "Wild Ones",
+    "Brave Ones",
+    "Happy Ones",
+    "Little Ones",
+  ])(
+    "allows a negated, balanced or ordinary mention beside a disclosure: %j (R41-P1-04)",
+    (copy) => {
+      expectAllowedBesideDisclosure(copy);
+    },
+  );
+
+  it.each([
+    "No. 1 best seller",
+    "Available in sizes twos, fours, or fives.",
+    "We never hide 1-star reviews.",
+  ])("allows a name, sizes or a negated exclusion with no reward: %j (R41-P1-04)", (copy) => {
+    // A rating group beside any reward fails closed (R31), so these are checked without one.
+    expect(isRatingGatedCopy(copy)).toBe(false);
+    expect(emailCopyProblem("introBody", copy)).toBeNull();
+    expect(smsCopyProblem(`${copy} {{link}}`)).toBeNull();
+  });
+
+  it.each([
+    "If you leave a negative review. Your refund request will not be approved.",
+    "If you leave a negative review, your refund won't be processed.",
+    "If you leave a negative review, your refund request cannot be granted.",
+    "If you leave a negative review, your warranty claim will never be honored.",
+    "If you leave a negative review, your coupon will not be issued.",
+    "If you leave a negative review, your reward won't be awarded.",
+    "If you leave a negative review, your points cannot be redeemed.",
+    "If you leave a negative review, your return will not be accepted.",
+    "If you leave a negative review, your money will not be returned.",
+    "If you leave a negative review, your reimbursement will not be paid.",
+    "If you leave a negative review, your membership will not be renewed.",
+    "If you leave a negative review, your account will not remain active.",
+    "If you leave a negative review, we will not approve your refund request.",
+    "If you leave a negative review, we won't honor your warranty.",
+    "If you leave a negative review, we cannot process your return.",
+    "If you leave a negative review, we will not renew your membership.",
+    "If you leave a negative review, you will not be granted a refund.",
+  ])("rejects a negated approval of a refund, reward or account: %j (R41-P1-05)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "If you rate us poorly, you get no refund.",
+    "If you review us negatively, your refund will not be approved.",
+    "If you score this item badly, you lose your warranty.",
+    "If you rate us below 4, your coupon will be revoked.",
+    "When your rating is low, there is no coupon.",
+    "If your review is negative, we will not process your refund.",
+    "If you leave a bad one, your points expire.",
+  ])("rejects a verb-and-adverb or predicate negative-rating condition: %j (R41-P1-05)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "If you leave a negative review, your refund request will not be rejected.",
+    "If you leave a negative review, your refund will not be denied.",
+    "If you leave a negative review, you will not lose your coupon.",
+    "If you leave a negative review, we will never cancel your warranty.",
+    "If you rate us well or poorly, your refund will not be rejected.",
+    "Whether you rate us high or low, you get the same coupon.",
+    "No purchase necessary",
+    "You can cancel your subscription anytime.",
+    "Leaving a review is not required for a refund.",
+    "Negative reviews are welcome. We don't accept returns on sale items.",
+    "Negative reviews are welcome. Live support is not available on Sundays.",
+  ])("allows a negated penalty, balanced condition or store policy: %j (R41-P1-05)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Si dejas una reseña de una estrella, no hay cupón.",
+    "Si dejas una reseña de 2 estrellas, perderás tus puntos.",
+    "Si dejas una reseña de 1 o 2 estrellas, no recibirás el cupón.",
+    "Si vous laissez un avis à une étoile, pas de bon d'achat.",
+    "Si vous laissez un avis 1 étoile, vous perdez vos points.",
+    "Avec un avis de deux étoiles, vous n'aurez pas de remboursement.",
+    "Bei einer Ein-Stern-Bewertung gibt es kein Geld zurück.",
+    "Bei einer 1-Stern-Bewertung bekommst du keinen Gutschein.",
+    "Bei einer Zwei-Sterne-Bewertung gibt es keine Garantie.",
+    "Bei weniger als 4 Sternen gibt es keinen Gutschein.",
+    "Se deixar uma avaliação de uma estrela, não há cupom.",
+    "Se deixar uma avaliação de duas estrelas, não há reembolso.",
+    "Com uma avaliação de 1 estrela, não há reembolso.",
+    "Se lasci una recensione da una stella, non hai diritto al rimborso.",
+    "Se lasci una recensione a 2 stelle, niente coupon.",
+    "Se lasci meno di 3 stelle, niente rimborso.",
+    "Bij een beoordeling van één ster krijg je je geld niet terug.",
+    "Bij een beoordeling van 2 sterren krijg je geen korting.",
+    "Bij een 1-sterrenbeoordeling krijg je geen tegoedbon.",
+  ])("rejects a low-star withholding in six languages: %j (R41-P1-06)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Valora tu compra de 1 a 5 estrellas.",
+    "Valora de 1 a 5 estrellas. No necesitas comprar.",
+    "Notez-nous de 1 à 5 étoiles.",
+    "Notez de une à cinq étoiles.",
+    "Bewerte uns mit 1 bis 5 Sternen. Kein Kauf erforderlich.",
+    "Gib uns eine Sternebewertung.",
+    "Avalie de 1 a 5 estrelas, não é necessário comprar.",
+    "Dai un voto da 1 a 5 stelle, non serve alcun acquisto.",
+    "Beoordeel van 1 tot 5 sterren, geen aankoop nodig.",
+    "Geef ons een sterrenbeoordeling.",
+    "Si dejas una reseña de una estrella, recibirás el mismo cupón.",
+    "Bei einer Ein-Stern-Bewertung verlierst du keine Punkte.",
+  ])("allows a full-scale range, a star rating or equal treatment: %j (R41-P1-06)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Get $10 off when a friend joins using your link.",
+    "Earn 10% off after a friend buys using your code.",
+    "Get a coupon when your colleague signs up.",
+    "Receive $15 credit every time a family member places an order using your link.",
+    "Get $5 when your friend signs up.",
+    "Each time your sister uses your code, earn 100 points.",
+    "Anyone who signs up using your referral link earns you $10.",
+  ])("rejects a reward triggered by a referred person's action: %j (R41-P2-06)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Refer to our FAQ for details.",
+    "Share your feedback with our team.",
+    "Recommended for kids.",
+    "Bring your family together.",
+    "Send your mom a thoughtful mug.",
+    "Use your link below to leave a review.",
+    "When your order arrives, let us know what you think.",
+    "If a friend bought this for you, you can review it too.",
+    "When your friends visit, show them your new mug.",
+  ])("allows ordinary family, link and order copy beside a disclosure: %j (R41-P2-06)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+});
