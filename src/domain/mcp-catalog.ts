@@ -24,6 +24,8 @@ export interface McpInputSchema {
   readonly additionalProperties: false;
   readonly properties: Readonly<Record<string, McpPropertySchema>>;
   readonly required?: readonly string[];
+  /** The input must name at least one of these groups in full. */
+  readonly anyOf?: readonly { readonly required: readonly string[] }[];
 }
 
 export interface McpToolDefinition {
@@ -761,60 +763,67 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
       "Configure the tenant's FTC-safe non-conditional incentive coupon program (lead-only; rejects any rating or sentiment gate).",
     readOnly: false,
     personOnly: true,
-    inputSchema: closed(
-      {
-        enabled: { type: "boolean", description: "Issue coupons for new reviews." },
-        rewardType: {
-          type: "string",
-          enum: ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"],
-          description: "Kind of reward. It is the same for every rating.",
+    inputSchema: {
+      ...closed(
+        {
+          enabled: { type: "boolean", description: "Issue coupons for new reviews." },
+          rewardType: {
+            type: "string",
+            enum: ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"],
+            description: "Kind of reward. It is the same for every rating.",
+          },
+          rewardValue: {
+            type: "integer",
+            minimum: 0,
+            maximum: MAX_LOYALTY_POINTS,
+            description:
+              "percentage_off 1-95, fixed_amount_off 1-100000 minor units, loyalty_points 1-1000000, free_shipping 0.",
+          },
+          currencyCode: {
+            type: ["string", "null"],
+            pattern: "^[A-Z]{3}$",
+            description: "ISO 4217 code. Required for fixed_amount_off, otherwise null or omitted.",
+          },
+          minOrderCents: {
+            type: ["integer", "null"],
+            minimum: 0,
+            maximum: 2_147_483_647,
+            description: "Order minimum in minor units. Not allowed for loyalty_points.",
+          },
+          codePrefix: {
+            type: "string",
+            pattern: INCENTIVE_PREFIX_PATTERN.source,
+            description: "Coupon code prefix, 2 to 12 upper-case letters or digits.",
+          },
+          expiresInDays: {
+            type: "integer",
+            minimum: 1,
+            maximum: 365,
+            description: "Days a coupon stays valid.",
+          },
+          requireMedia: {
+            type: "boolean",
+            description: "Only reviews with a photo or video earn.",
+          },
+          disclosurePresetId: {
+            type: "string",
+            enum: [...INCENTIVE_DISCLOSURE_PRESET_IDS],
+            description:
+              "Vetted FTC 16 CFR 465 disclosure preset rendered from the reward facts. Omit disclosureText when setting this.",
+          },
+          disclosureText: {
+            type: "string",
+            minLength: 8,
+            maxLength: 240,
+            description:
+              "Canonical vetted FTC 16 CFR 465 disclosure matching the reward facts. Optional when disclosurePresetId is set.",
+          },
         },
-        rewardValue: {
-          type: "integer",
-          minimum: 0,
-          maximum: MAX_LOYALTY_POINTS,
-          description:
-            "percentage_off 1-95, fixed_amount_off 1-100000 minor units, loyalty_points 1-1000000, free_shipping 0.",
-        },
-        currencyCode: {
-          type: ["string", "null"],
-          pattern: "^[A-Z]{3}$",
-          description: "ISO 4217 code. Required for fixed_amount_off, otherwise null or omitted.",
-        },
-        minOrderCents: {
-          type: ["integer", "null"],
-          minimum: 0,
-          maximum: 2_147_483_647,
-          description: "Order minimum in minor units. Not allowed for loyalty_points.",
-        },
-        codePrefix: {
-          type: "string",
-          pattern: INCENTIVE_PREFIX_PATTERN.source,
-          description: "Coupon code prefix, 2 to 12 upper-case letters or digits.",
-        },
-        expiresInDays: {
-          type: "integer",
-          minimum: 1,
-          maximum: 365,
-          description: "Days a coupon stays valid.",
-        },
-        requireMedia: { type: "boolean", description: "Only reviews with a photo or video earn." },
-        disclosurePresetId: {
-          type: "string",
-          enum: [...INCENTIVE_DISCLOSURE_PRESET_IDS],
-          description:
-            "Vetted FTC 16 CFR 465 disclosure preset rendered from the reward facts. Omit disclosureText when setting this.",
-        },
-        disclosureText: {
-          type: "string",
-          minLength: 8,
-          maxLength: 240,
-          description:
-            "Canonical vetted FTC 16 CFR 465 disclosure matching the reward facts. Optional when disclosurePresetId is set.",
-        },
-      },
-      ["enabled", "rewardType", "rewardValue", "codePrefix", "expiresInDays", "requireMedia"],
-    ),
+        ["enabled", "rewardType", "rewardValue", "codePrefix", "expiresInDays", "requireMedia"],
+      ),
+      // validateIncentiveProgramInput needs a preset, a text, or both (when the text matches).
+      anyOf: [{ required: ["disclosurePresetId"] }, { required: ["disclosureText"] }],
+    },
   },
   {
     name: "reviews_incentive_issue",

@@ -7,6 +7,7 @@ import {
 import type { Actor } from "../../src/domain/actor.ts";
 import { parseDecisionCommand } from "../../src/domain/decision.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   validateIncentiveProgramInput,
@@ -53,6 +54,7 @@ const CHECKED = new Set([
   "maxItems",
   "uniqueItems",
   "oneOf",
+  "anyOf",
 ]);
 const ANNOTATIONS = new Set(["description", "default", "deprecated"]);
 const FORMATS: Readonly<Record<string, RegExp>> = {
@@ -81,6 +83,10 @@ function errors(schema: Schema, value: unknown, at = "$"): string[] {
   if (schema.oneOf !== undefined) {
     const matches = (schema.oneOf as Schema[]).filter((b) => errors(b, value, at).length === 0);
     if (matches.length !== 1) out.push(`${at}: oneOf matched ${matches.length}`);
+  }
+  if (schema.anyOf !== undefined) {
+    const matches = (schema.anyOf as Schema[]).filter((b) => errors(b, value, at).length === 0);
+    if (matches.length === 0) out.push(`${at}: anyOf matched 0`);
   }
   if (typeof value === "string") {
     if (typeof schema.minLength === "number" && value.length < schema.minLength)
@@ -131,6 +137,7 @@ function nodes(schema: Schema, at = "$", property = false): [string, Schema, boo
     out.push(...nodes(child, `${at}.${key}`, true));
   if (schema.items !== undefined) out.push(...nodes(schema.items as Schema, `${at}[]`));
   ((schema.oneOf ?? []) as Schema[]).forEach((b, i) => out.push(...nodes(b, `${at}|${i}`)));
+  ((schema.anyOf ?? []) as Schema[]).forEach((b, i) => out.push(...nodes(b, `${at}&${i}`)));
   return out;
 }
 
@@ -440,7 +447,8 @@ describe("MCP tool input schemas", () => {
         }
         if (node.properties === undefined) continue;
         expect(node.additionalProperties, where).toBe(false);
-        for (const key of (node.required ?? []) as string[]) {
+        const branches = [...((node.oneOf ?? []) as Schema[]), ...((node.anyOf ?? []) as Schema[])];
+        for (const key of [node, ...branches].flatMap((n) => (n.required ?? []) as string[])) {
           expect(Object.keys(node.properties as object), where).toContain(key);
         }
       }
@@ -546,6 +554,39 @@ describe("MCP tool input schemas", () => {
     expect(errors(schemaOf("reviews_sampling_campaign_create"), samplingArgs)).toEqual([]);
     const samplingRes = await call("reviews_sampling_campaign_create", samplingArgs);
     expect(samplingRes.error).toBeUndefined();
+  });
+
+  it("needs a disclosure preset, a disclosure text, or both on reviews_incentive_program_set", async () => {
+    const { call, listTools } = harness();
+    const schema = (await listTools()).find(
+      (tool) => tool.name === "reviews_incentive_program_set",
+    )!.inputSchema;
+    const facts = {
+      enabled: true,
+      rewardType: "percentage_off",
+      rewardValue: 10,
+      currencyCode: null,
+      minOrderCents: null,
+      codePrefix: "THANKS",
+      expiresInDays: 30,
+      requireMedia: false,
+    } as const;
+    const presetText = renderStructuredIncentiveDisclosure({ ...facts, presetId: "concise" });
+    const cases = [
+      ["neither", facts, false],
+      ["preset only", { ...facts, disclosurePresetId: "concise" }, true],
+      ["text only", { ...facts, disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT }, true],
+      [
+        "matching preset and text",
+        { ...facts, disclosurePresetId: "concise", disclosureText: presetText },
+        true,
+      ],
+    ] as const;
+    for (const [label, args, accepted] of cases) {
+      expect(errors(schema, args).length === 0, `schema: ${label}`).toBe(accepted);
+      const response = await call("reviews_incentive_program_set", args);
+      expect(response.error === undefined, `runtime: ${label}`).toBe(accepted);
+    }
   });
 
   it.each(INVALID_ARGS)("refuses schema-invalid %s calls at runtime too", async (name, args) => {
