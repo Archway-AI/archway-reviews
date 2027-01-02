@@ -261,6 +261,26 @@ export interface KeyedEmailHmac {
   readonly keyId: string | null;
 }
 
+/** The keyed email HMACs stored on a customer redaction job, skipping malformed entries. */
+function extractHmacs(raw: unknown): KeyedEmailHmac[] {
+  const out: KeyedEmailHmac[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const entry of raw) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      typeof (entry as { hmac?: unknown }).hmac === "string"
+    ) {
+      const rawKey = (entry as { keyId?: unknown }).keyId;
+      out.push({
+        hmac: (entry as { hmac: string }).hmac,
+        keyId: typeof rawKey === "string" ? rawKey : null,
+      });
+    }
+  }
+  return out;
+}
+
 export interface CustomerRedactionJobScope {
   readonly jobId: string;
   readonly revision: number;
@@ -1144,6 +1164,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           items,
           incentiveDisclosure: offered?.disclosureText ?? null,
           incentiveRewardType: offered?.rewardType ?? null,
+          incentiveFacts: offered
+            ? {
+                rewardType: offered.rewardType,
+                rewardValue: offered.rewardValue,
+                currencyCode: offered.currencyCode,
+                requireMedia: offered.requireMedia,
+              }
+            : null,
           postalAddress: policy.postalAddress,
           unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
           ...(locale ? { locale } : {}),
@@ -2356,7 +2384,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                   .map((job) => job.customerId)
                   .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
               ),
-            ].sort();
+            ].toSorted();
             for (const advisoryCustomerId of advisoryCustomers) {
               await db.query(
                 "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
@@ -2882,25 +2910,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         // Level 5:   customer_redaction_job (FOR UPDATE)
         await lockTenantState(db, tenantId);
         await lockTenantRedactionGateExclusive(db, tenantId);
-
-        const extractHmacs = (raw: unknown): KeyedEmailHmac[] => {
-          const out: KeyedEmailHmac[] = [];
-          if (!Array.isArray(raw)) return out;
-          for (const entry of raw) {
-            if (
-              entry &&
-              typeof entry === "object" &&
-              typeof (entry as { hmac?: unknown }).hmac === "string"
-            ) {
-              const rawKey = (entry as { keyId?: unknown }).keyId;
-              out.push({
-                hmac: (entry as { hmac: string }).hmac,
-                keyId: typeof rawKey === "string" ? rawKey : null,
-              });
-            }
-          }
-          return out;
-        };
 
         // Non-locking snapshot first so Level 1-2 checks run strictly BEFORE Level 4-5.
         const { rows: snapRows } = await db.query<{

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentive-program.ts";
 import {
   DEFAULT_SMS_SETTINGS,
@@ -220,5 +221,60 @@ describe("parseSmsSettings rating-gated copy guard", () => {
     expect(composed).not.toContain("thank-you coupon");
     expect(composed).toContain("loyalty points");
     expect(composed).toContain("https://reviews.example.com/v1/collect/t");
+  });
+});
+
+const statesReward = (text: string) => {
+  expect(text).toContain("10% off");
+  expect(text).toContain("with a photo or video");
+};
+
+describe("renderSmsRequestText keeps the reward through a fallback (P1-06)", () => {
+  const facts = {
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    requireMedia: true,
+  } as const;
+  const disclosure = renderStructuredIncentiveDisclosure(facts);
+  const render = (storeName: string, overrides: { template?: string; disclosure?: string } = {}) =>
+    renderSmsRequestText({
+      template: overrides.template ?? DEFAULT_SMS_SETTINGS.messageTemplate,
+      storeName,
+      link: "https://reviews.example.com/v1/collect/t",
+      incentiveDisclosure: overrides.disclosure ?? disclosure,
+      incentiveRewardType: "percentage_off",
+      incentiveFacts: facts,
+    });
+
+  it.each(["Wild Ones", "Brave Ones"])(
+    "keeps the ordinary store name %j and the reward",
+    (store) => {
+      const text = render(store);
+      statesReward(text);
+      expect(text.startsWith(`${store}: `)).toBe(true);
+    },
+  );
+
+  it.each(["Fives Club", "Twos & Threes Outlet"])(
+    "replaces the colliding store name %j before the vetted disclosure",
+    (store) => {
+      const text = render(store);
+      statesReward(text);
+      expect(text).not.toContain(store);
+      expect(text.startsWith("our store: ")).toBe(true);
+    },
+  );
+
+  it("replaces a rating-gated template and keeps the vetted disclosure", () => {
+    const text = render("Wild Ones", { template: "Leave 5 stars for a coupon: {{link}}" });
+    statesReward(text);
+    expect(text).not.toContain("Leave 5 stars");
+  });
+
+  it("upgrades unsafe legacy prose to the program's vetted disclosure", () => {
+    const text = render("Wild Ones", { disclosure: "5-star reviews get 10% off." });
+    statesReward(text);
+    expect(text).not.toContain("5-star reviews get");
   });
 });

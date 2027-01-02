@@ -5,12 +5,14 @@
  * FTC 16 CFR 465: every star links to the same hosted form. Nothing here branches on a rating.
  */
 import {
+  isCatalogIncentiveDisclosure,
   isRatingGatedCopy,
   joinDisclosureBlock,
   joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
-  safeIncentiveDisclosureForReward,
+  renderFallbackIncentiveDisclosure,
   safeProductDisplayTitle,
+  type IncentiveDisclosureFacts,
 } from "./incentive-disclosure.ts";
 export { isRatingGatedCopy } from "./incentive-disclosure.ts";
 import {
@@ -470,6 +472,11 @@ export interface ReviewRequestEmailInput {
   readonly incentiveDisclosure: string | null;
   /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
   readonly incentiveRewardType?: string | null;
+  /**
+   * The offered program's reward facts. When present they normalize the disclosure and shape any
+   * fallback, so the reward value and the photo or video requirement survive it.
+   */
+  readonly incentiveFacts?: IncentiveDisclosureFacts | null;
   readonly postalAddress: string | null;
   /** A page where the recipient can unsubscribe. Null renders an inert link (previews). */
   readonly unsubscribeUrl: string | null;
@@ -661,9 +668,10 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
     fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values),
     s.cta,
   );
+  const facts = input.incentiveFacts ?? null;
   const rawDisclosure = input.incentiveDisclosure?.trim() || null;
   let disclosure = rawDisclosure
-    ? normalizeIncentiveDisclosureForReward(rawDisclosure, input.incentiveRewardType)
+    ? normalizeIncentiveDisclosureForReward(rawDisclosure, facts ?? input.incentiveRewardType)
     : null;
   const rawPostal = input.postalAddress?.trim() || "";
   const postal = rawPostal && !isRatingGatedCopy(rawPostal) ? rawPostal : s.postalMissing;
@@ -683,22 +691,35 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
       const rendered = fillPlaceholders(tpl, values);
       return isRatingGatedCopy(rendered) ? fillPlaceholders(tpl, safeValues) : rendered;
     };
-    subject = oneLine(fallbackWith(defaultSubjectTemplate)).slice(0, 200);
-    heading = fallbackWith(s.heading);
-    intro = fallbackWith(s.intro);
-    cta = fallbackWith(s.cta);
-    if (disclosure && checkVisible()) {
-      disclosure = safeIncentiveDisclosureForReward(input.incentiveRewardType);
-    }
-    if (checkVisible()) {
+    const replaceTemplates = () => {
+      subject = oneLine(fallbackWith(defaultSubjectTemplate)).slice(0, 200);
+      heading = fallbackWith(s.heading);
+      intro = fallbackWith(s.intro);
+      cta = fallbackWith(s.cta);
+    };
+    const replaceItems = () => {
       safeItems = safeItems.map((item) => ({ ...item, title: s.fallbackProduct }));
-    }
-    if (checkVisible()) {
+    };
+    const replaceStore = () => {
       storeName = s.fallbackStore;
       subject = oneLine(fillPlaceholders(defaultSubjectTemplate, safeValues)).slice(0, 200);
       heading = fillPlaceholders(s.heading, safeValues);
       intro = fillPlaceholders(s.intro, safeValues);
       cta = fillPlaceholders(s.cta, safeValues);
+    };
+    const replaceDisclosure = () => {
+      if (disclosure)
+        disclosure = renderFallbackIncentiveDisclosure(facts, input.incentiveRewardType);
+    };
+    // A catalog disclosure states the reward and any media requirement, so a store or product name
+    // that collides with it is replaced first; only legacy prose is replaced before them.
+    const steps =
+      disclosure && isCatalogIncentiveDisclosure(disclosure)
+        ? [replaceTemplates, replaceItems, replaceStore, replaceDisclosure]
+        : [replaceTemplates, replaceDisclosure, replaceItems, replaceStore];
+    for (const step of steps) {
+      if (!checkVisible()) break;
+      step();
     }
   }
   const filled: EmailTemplateConfig = { ...t, ctaLabel: cta };

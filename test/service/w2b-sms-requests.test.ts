@@ -1,6 +1,11 @@
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import {
+  CaptureMailProvider,
+  type MailProviderDispatch,
+  type MailProviderSendPayload,
+} from "@archwayai/sender-port";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../src/domain/incentive-program.ts";
 import { invitationOffer } from "../../src/domain/incentives.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -101,13 +106,14 @@ describe("SMS requests (W2-B)", () => {
   function requestService(
     smsProvider: SmsProvider,
     bindings?: ReadonlyMap<string, ReadonlySet<string>>,
+    mailProvider: MailProviderDispatch = new CaptureMailProvider(),
   ) {
     return createRequestService({
       pool: w.pool,
       clock: w.clock,
       keyring,
       core: w.core,
-      mailProvider: new CaptureMailProvider(),
+      mailProvider,
       smsProvider,
       senderHmacSecret: SENDER_SECRET,
       appBaseUrl: "https://reviews.example.com",
@@ -305,5 +311,49 @@ describe("SMS requests (W2-B)", () => {
 
     expect(body(plain).split("\n").slice(1)).toEqual([SMS_OPT_OUT_LINE]);
     expect(claims(plain)).toMatchObject({ ok: true, offer: null });
+  });
+
+  it("keeps the reward value and media requirement in the email when the store name collides", async () => {
+    const mails: MailProviderSendPayload[] = [];
+    const mail: MailProviderDispatch = {
+      provider: "capture",
+      async sendRaw(payload) {
+        mails.push(payload);
+        return { providerMessageId: `m-${mails.length}` };
+      },
+    };
+    const requests = requestService(new CaptureSmsProvider(), undefined, mail);
+    const policy = smsPolicy();
+    const tenantId = await tenantWith({
+      ...policy,
+      requestPolicy: { ...policy.requestPolicy, senderName: "Fives Club" },
+    });
+    const facts = { rewardType: "percentage_off", rewardValue: 10, requireMedia: true } as const;
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      upsertProgram(
+        db,
+        tenantId,
+        {
+          ...facts,
+          enabled: true,
+          currencyCode: null,
+          minOrderCents: null,
+          codePrefix: "THANKS",
+          expiresInDays: 30,
+          disclosureText: renderStructuredIncentiveDisclosure(facts),
+        },
+        w.clock.now(),
+      ),
+    );
+    await deliver(requests, tenantId, "o-collide", "buyer@example.org");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+
+    expect(mails).toHaveLength(1);
+    for (const part of [mails[0]!.text, mails[0]!.html]) {
+      expect(part).toContain("10% off");
+      expect(part).toContain("with a photo or video");
+      expect(part).not.toContain("Fives Club");
+    }
   });
 });

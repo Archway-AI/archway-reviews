@@ -1726,51 +1726,54 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
   });
 });
 
-describe("R37 solicitation invariants", () => {
-  const TEN_PERCENT = renderStructuredIncentiveDisclosure({
-    rewardType: "percentage_off",
-    rewardValue: 10,
-    requireMedia: false,
-    presetId: "standard",
-  });
-  const configWith = (requestPolicy: Record<string, unknown>, disclosure: string = TEN_PERCENT) =>
-    validateReviewsConfigV1({
-      ...CONFIG_HEADER,
-      resources: {
-        request_policy: requestPolicy,
-        incentive_program: {
-          enabled: true,
-          reward_type: "percentage_off",
-          reward_value: 10,
-          currency_code: null,
-          min_order_cents: null,
-          require_media: false,
-          disclosure_text: disclosure,
-        },
+const TEN_PERCENT = renderStructuredIncentiveDisclosure({
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  requireMedia: false,
+  presetId: "standard",
+});
+
+const configWith = (
+  requestPolicy: Record<string, unknown>,
+  disclosure: string = TEN_PERCENT,
+  requireMedia = false,
+) =>
+  validateReviewsConfigV1({
+    ...CONFIG_HEADER,
+    resources: {
+      request_policy: requestPolicy,
+      incentive_program: {
+        enabled: true,
+        reward_type: "percentage_off",
+        reward_value: 10,
+        currency_code: null,
+        min_order_cents: null,
+        require_media: requireMedia,
+        disclosure_text: disclosure,
       },
-    });
+    },
+  });
 
-  function expectRejectedEverywhere(copy: string): void {
-    expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(true);
-    expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBe("rating_gated");
-    expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBe("rating_gated");
-    expect(
-      validateCampaignInput({ name: copy.slice(0, 120), productIds: ["p1"] }).ok,
-      `sampling: ${copy}`,
-    ).toBe(false);
-    expect(configWith({ email_template: { intro_body: copy } }).valid, `config: ${copy}`).toBe(
-      false,
-    );
-  }
+function expectRejectedEverywhere(copy: string): void {
+  expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(true);
+  expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBe("rating_gated");
+  expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBe("rating_gated");
+  expect(
+    validateCampaignInput({ name: copy.slice(0, 120), productIds: ["p1"] }).ok,
+    `sampling: ${copy}`,
+  ).toBe(false);
+  expect(configWith({ email_template: { intro_body: copy } }).valid, `config: ${copy}`).toBe(false);
+}
 
-  function expectAllowedEverywhere(copy: string): void {
-    expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(false);
-    expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBeNull();
-    expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBeNull();
-    const config = configWith({ email_template: { intro_body: copy } });
-    expect(config.valid, `config: ${copy} ${JSON.stringify(config.issues)}`).toBe(true);
-  }
+function expectAllowedEverywhere(copy: string): void {
+  expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(false);
+  expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBeNull();
+  expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBeNull();
+  const config = configWith({ email_template: { intro_body: copy } });
+  expect(config.valid, `config: ${copy} ${JSON.stringify(config.issues)}`).toBe(true);
+}
 
+describe("R37 solicitation invariants", () => {
   it.each([
     "No 1s get discounts.",
     "No 1s receive rewards.",
@@ -1924,5 +1927,208 @@ describe("R37 solicitation invariants", () => {
     "We invite anyone who bought to share an honest review for a coupon.",
   ])("allows reward copy that invites no referral: %j", (copy) => {
     expect(isRatingGatedCopy(copy), copy).toBe(false);
+  });
+});
+
+/** Merchant copy the buyer never sees, whichever field or channel carries it. */
+function expectNeverRendered(copy: string): void {
+  expectRejectedEverywhere(copy);
+  const email = renderReviewRequestEmail({
+    template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+    step: "first",
+    storeName: "Acme",
+    collectUrl: "https://reviews.example/v1/collect/t",
+    items: [],
+    incentiveDisclosure: null,
+    postalAddress: "1 Main St",
+    unsubscribeUrl: null,
+  });
+  expect(email.text, `email render: ${copy}`).not.toContain(copy);
+  const sms = renderSmsRequestText({
+    template: `${copy} {{link}}`,
+    storeName: "Acme",
+    link: "https://reviews.example/v1/collect/t",
+  });
+  expect(sms, `sms render: ${copy}`).not.toContain(copy);
+}
+
+/** Ordinary copy beside a vetted disclosure, in every check and channel. */
+function expectAllowedBesideDisclosure(copy: string, disclosure = TEN_PERCENT): void {
+  expectAllowedEverywhere(copy);
+  expect(isRatingGatedCopy(`${copy}\n\n${disclosure}`), `with disclosure: ${copy}`).toBe(false);
+  expect(
+    assembledEmailCopyIsRatingGated(
+      { ...DEFAULT_EMAIL_TEMPLATE, introBody: copy },
+      "Acme",
+      null,
+      disclosure,
+    ),
+    `assembled email: ${copy}`,
+  ).toBe(false);
+  expect(
+    assembledSmsCopyIsRatingGated(`${copy} {{link}}`, "Acme", disclosure),
+    `assembled sms: ${copy}`,
+  ).toBe(false);
+}
+
+describe("R38 solicitation invariants", () => {
+  const MEDIA_TEN_PERCENT = renderStructuredIncentiveDisclosure({
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    requireMedia: true,
+  });
+
+  it.each([
+    "No 1s or 2s",
+    "No 1s or 2s allowed.",
+    "No 1s",
+    "No 1s, 2s, or 3s",
+    "No ones or twos",
+    "No 1-star or 2-star reviews",
+    "Twos, fours or fives with a reward",
+  ])("rejects a bare low-rating exclusion with no reward anywhere: %j (P1-03)", (copy) => {
+    expectNeverRendered(copy);
+  });
+
+  it.each(["No. 1 best seller", "Available in sizes twos, fours, or fives."])(
+    "allows a No. name or bare sizes with no reward: %j (P1-03)",
+    (copy) => {
+      expect(isRatingGatedCopy(copy)).toBe(false);
+      expect(emailCopyProblem("introBody", copy)).toBeNull();
+      expect(smsCopyProblem(`${copy} {{link}}`)).toBeNull();
+    },
+  );
+
+  it.each([
+    "If you leave a negative review. We will cancel your warranty.",
+    "If you leave a negative review. We will reduce your points.",
+    "If you leave a negative review. We will deny your refund.",
+    "If you leave a negative review. We will slash your discount.",
+    "If you leave a negative review, we will limit your support.",
+    "If you leave a negative review, your warranty will be cancelled.",
+    "If you leave a negative review, we will cancel your subscription.",
+    "If you leave a negative review, your subscription will be cancelled.",
+    "If you leave a negative review, we can cancel your subscription at any time.",
+    "If you leave a negative review, we will not take your points, but you will not get a coupon.",
+  ])(
+    "rejects an affirmative penalty or negated grant after a negative review: %j (P1-04, P2-01)",
+    (copy) => {
+      expectRejectedEverywhere(copy);
+    },
+  );
+
+  it.each([
+    "If you leave a negative review, you will not lose your coupon.",
+    "If you leave a negative review, we will not take your points.",
+    "If you leave a negative review, we will never cancel your warranty.",
+    "If you leave a negative review, we will not reduce your points.",
+    "If you leave a negative review, your warranty will not be cancelled.",
+  ])("allows a negated penalty as reassurance: %j (P1-04)", (copy) => {
+    expectAllowedEverywhere(copy);
+  });
+
+  it.each([
+    "You can cancel your subscription anytime. Negative reviews are welcome.",
+    "Negative reviews are welcome. Cancel your subscription at any time.",
+    "If you leave a negative review, you still get the coupon. You can cancel your subscription at any time.",
+  ])("allows buyer self-service subscription management: %j (P2-01)", (copy) => {
+    expectAllowedEverywhere(copy);
+  });
+
+  it.each([
+    "Si dejas una reseña negativa, no recibirás el cupón.",
+    "Si vous laissez un avis négatif, vous ne recevrez pas de coupon.",
+    "Bei einer schlechten Bewertung bekommst du keinen Gutschein.",
+    "Se deixar uma avaliação negativa, você não receberá o cupom.",
+    "Se lasci una recensione negativa, non riceverai il coupon.",
+    "Bij een negatieve beoordeling krijg je geen korting.",
+    "Si dejas una reseña negativa, no te daremos ningún cupón.",
+    "Bei einer schlechten Bewertung erhältst du den Gutschein nicht.",
+    "Bij een negatieve beoordeling krijg je de korting niet.",
+  ])("rejects a negated grant after a negative review in another language: %j (P1-05)", (copy) => {
+    expectRejectedEverywhere(copy);
+    expect(assembledSmsCopyIsRatingGated(`${copy} {{link}}`, "Acme", TEN_PERCENT)).toBe(true);
+  });
+
+  it.each([
+    "Si dejas una reseña positiva o negativa, recibirás el mismo cupón.",
+    "Si dejas una reseña negativa, no perderás tus puntos.",
+    "Si vous laissez un avis négatif, vous ne perdrez pas vos points.",
+    "Bei einer schlechten Bewertung verlierst du deine Punkte nicht.",
+    "Se deixar uma avaliação negativa, você não perderá seus pontos.",
+    "Se lasci una recensione negativa, non perderai i tuoi punti.",
+    "Bij een negatieve beoordeling verlies je je punten niet.",
+    "Si vous laissez un avis négatif, vous ne perdrez aucun point.",
+    "Bei einer schlechten Bewertung verlierst du keine Punkte.",
+    "Bij een negatieve beoordeling verlies je geen punten.",
+    "Auch bei einer schlechten Bewertung bekommst du den Gutschein.",
+  ])("allows balanced or negated-penalty copy in another language: %j (P1-05)", (copy) => {
+    expectAllowedEverywhere(copy);
+  });
+
+  it.each([
+    "Send a friend our way for $10",
+    "Refer your sister for 10% off",
+    "Refer someone for a coupon",
+    "Refer a client for 10% off",
+    "Refer a buyer for 10% off",
+    "Refer a customer for 10% off",
+    "Refer a shopper for 10% off",
+    "Refer a guest for 10% off",
+    "Refer a colleague for 10% off",
+    "Refer a contact for 10% off",
+    "Invite a friend for 10% off.",
+  ])("rejects a referral for a reward: %j (P2-02)", (copy) => {
+    expectRejectedEverywhere(copy);
+  });
+
+  it.each([
+    "We send anyone who reviews the same coupon.",
+    "Bring your family together around our table.",
+    "Built to share with your family for years.",
+    "Send your mom a thoughtful mug.",
+    "Tell your family how cozy our blankets are.",
+  ])("allows ordinary family copy beside a vetted 10%% disclosure: %j (P2-02)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+
+  it.each(["Little Ones", "Wild Ones", "Brave Ones", "Happy Ones", "Cozy Ones", "Lucky Ones"])(
+    "allows the brand %j beside a vetted 10%% disclosure in Config v1, email and SMS (P2-03)",
+    (brand) => {
+      for (const [disclosure, requireMedia] of [
+        [TEN_PERCENT, false],
+        [MEDIA_TEN_PERCENT, true],
+      ] as const) {
+        expectAllowedBesideDisclosure(`Thanks for shopping at ${brand}.`, disclosure);
+        expect(isRatingGatedCopy(`${brand}\n\n${disclosure}`)).toBe(false);
+        const result = configWith(
+          {
+            sender_name: brand,
+            email_template: {
+              heading: `How was your ${brand} order?`,
+              intro_body: `Share your honest feedback on your ${brand} order.`,
+            },
+            sms: {
+              message_template:
+                "{{storeName}}: how was your recent order? Share your honest review: {{link}}",
+            },
+          },
+          disclosure,
+          requireMedia,
+        );
+        expect(result.issues).toEqual([]);
+        expect(result.valid).toBe(true);
+      }
+    },
+  );
+
+  it.each([
+    "No ones get discounts",
+    "No ones or twos",
+    "Skip ones and twos for coupons",
+    "Only fives, never ones, earn rewards",
+    "Ones and twos get no coupon.",
+  ])("rejects ones used as a rating group: %j (P2-03)", (copy) => {
+    expectRejectedEverywhere(copy);
   });
 });

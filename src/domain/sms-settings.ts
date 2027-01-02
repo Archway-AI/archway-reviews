@@ -7,11 +7,13 @@
  * TCPA floor of no texts from 21:00 through 08:00 local time.
  */
 import {
+  isCatalogIncentiveDisclosure,
   isRatingGatedCopy,
   joinDisclosureBlock,
   joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
-  safeIncentiveDisclosureForReward,
+  renderFallbackIncentiveDisclosure,
+  type IncentiveDisclosureFacts,
 } from "./incentive-disclosure.ts";
 
 export const SMS_PROVIDERS = ["capture", "twilio", "campaigns", "shadow_sink"] as const;
@@ -333,12 +335,7 @@ export function assembledSmsCopyIsRatingGated(
   return candidates.some((candidate) => isRatingGatedCopy(candidate));
 }
 
-/**
- * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure as its own block
- * (after a blank line) when a reward is offered, and the opt-out line. Neither comes from the
- * template.
- */
-export function renderSmsRequestText(input: {
+export interface RenderSmsRequestInput {
   readonly template: string;
   readonly storeName: string;
   readonly link: string;
@@ -346,9 +343,21 @@ export function renderSmsRequestText(input: {
   readonly incentiveDisclosure?: string | null;
   /** Optional reward type so any fallback disclosure matches the offered reward accurately. */
   readonly incentiveRewardType?: string | null;
-}): string {
+  /**
+   * The offered program's reward facts. When present they normalize the disclosure and shape any
+   * fallback, so the reward value and the photo or video requirement survive it.
+   */
+  readonly incentiveFacts?: IncentiveDisclosureFacts | null;
+}
+
+/**
+ * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure as its own block
+ * (after a blank line) when a reward is offered, and the opt-out line. Neither comes from the
+ * template.
+ */
+export function renderSmsRequestText(input: RenderSmsRequestInput): string {
   const rawStoreName = oneLine(input.storeName);
-  const values: Readonly<Record<string, string>> = {
+  let values: Readonly<Record<string, string>> = {
     storeName: rawStoreName && !isRatingGatedCopy(rawStoreName) ? rawStoreName : "our store",
     link: input.link,
   };
@@ -365,19 +374,35 @@ export function renderSmsRequestText(input: {
       });
     }
   }
+  const facts = input.incentiveFacts ?? null;
   const rawDisclosure = oneLine(input.incentiveDisclosure ?? "");
   let disclosure = rawDisclosure
-    ? normalizeIncentiveDisclosureForReward(rawDisclosure, input.incentiveRewardType)
+    ? normalizeIncentiveDisclosureForReward(rawDisclosure, facts ?? input.incentiveRewardType)
     : "";
-  if (disclosure && assembledSmsCopyIsRatingGated(body, values.storeName, disclosure)) {
+  const replaceBody = () => {
     body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, values);
-    if (isRatingGatedCopy(body)) {
-      body = fillSmsPlaceholders(DEFAULT_SMS_SETTINGS.messageTemplate, {
-        storeName: "our store",
-        link: input.link,
-      });
-    }
-    disclosure = safeIncentiveDisclosureForReward(input.incentiveRewardType);
+  };
+  const replaceStore = () => {
+    values = { storeName: "our store", link: input.link };
+    replaceBody();
+  };
+  const replaceDisclosure = () => {
+    disclosure = renderFallbackIncentiveDisclosure(facts, input.incentiveRewardType);
+  };
+  // A catalog disclosure states the reward and any media requirement, so a store name that
+  // collides with it is replaced first; legacy prose is replaced together with the body.
+  const steps = isCatalogIncentiveDisclosure(disclosure)
+    ? [replaceBody, replaceStore, replaceDisclosure]
+    : [
+        () => {
+          replaceBody();
+          replaceDisclosure();
+        },
+        replaceStore,
+      ];
+  for (const step of disclosure ? steps : []) {
+    if (!assembledSmsCopyIsRatingGated(body, values.storeName, disclosure)) break;
+    step();
   }
   return `${body.trim()}\n${disclosure ? `\n${disclosure}\n` : ""}${SMS_OPT_OUT_LINE}`;
 }

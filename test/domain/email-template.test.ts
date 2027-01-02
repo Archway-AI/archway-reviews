@@ -26,6 +26,7 @@ import {
   profileSha256,
 } from "../../src/domain/reviews-profile.ts";
 import { EMAIL_STRINGS, SUPPORTED_LOCALES } from "../../src/domain/locales.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
 const COLLECT = "https://reviews.example.com/v1/collect/tok_abc";
@@ -784,5 +785,73 @@ describe("emailTemplate in the profile and config v1", () => {
     );
     expect(camel.toSorted()).toEqual(Object.keys(DEFAULT_EMAIL_TEMPLATE).toSorted());
     expect(snake).toEqual(camel.map((key) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)));
+  });
+});
+
+const statesReward = (text: string) => {
+  expect(text).toContain("10% off");
+  expect(text).toContain("with a photo or video");
+};
+
+describe("renderReviewRequestEmail keeps the reward through a fallback (P1-06)", () => {
+  const facts = {
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    requireMedia: true,
+  } as const;
+  const disclosure = renderStructuredIncentiveDisclosure(facts);
+  const rewarded = (overrides: Partial<ReviewRequestEmailInput>) =>
+    renderReviewRequestEmail(
+      input({
+        incentiveDisclosure: disclosure,
+        incentiveRewardType: "percentage_off",
+        incentiveFacts: facts,
+        ...overrides,
+      }),
+    );
+
+  it.each(["Wild Ones", "Brave Ones"])(
+    "keeps the ordinary store name %j and the reward",
+    (store) => {
+      const { text, html } = rewarded({
+        storeName: store,
+        items: [{ productId: "p1", title: `${store} Blanket`, imageUrl: null }],
+      });
+      statesReward(text);
+      statesReward(html);
+      expect(text).toContain(store);
+      expect(text).toContain(`${store} Blanket`);
+    },
+  );
+
+  it.each(["Fives Club", "Twos & Threes Outlet"])(
+    "replaces the colliding store name %j before the vetted disclosure",
+    (store) => {
+      const { text, html } = rewarded({
+        storeName: store,
+        items: [{ productId: "p1", title: "Fours and Fives Mug", imageUrl: null }],
+      });
+      statesReward(text);
+      statesReward(html);
+      expect(text).not.toContain(store);
+      expect(text).toContain(EMAIL_STRINGS.en.fallbackStore);
+    },
+  );
+
+  it("replaces a rating-gated intro and keeps the vetted disclosure", () => {
+    const { text } = rewarded({
+      storeName: "Wild Ones",
+      template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: "Leave 5 stars for a coupon." },
+    });
+    statesReward(text);
+    expect(text).not.toContain("Leave 5 stars");
+    expect(text).toContain("Wild Ones");
+  });
+
+  it("upgrades unsafe legacy prose to the program's vetted disclosure", () => {
+    const { text } = rewarded({ incentiveDisclosure: "5-star reviews get 10% off." });
+    statesReward(text);
+    expect(text).not.toContain("5-star reviews get");
   });
 });
