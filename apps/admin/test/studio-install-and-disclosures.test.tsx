@@ -228,10 +228,21 @@ describe("incentive disclosure presets", () => {
   });
 
   it("writes the vetted standard text for each reward type", () => {
-    expect(standard("percentage_off")).toBe(PERCENT.disclosureText);
+    expect(standard("percentage_off")).toBe(
+      "Reviewer received a thank-you coupon for 10% off after submitting an honest review (equal reward for all ratings).",
+    );
+    expect(
+      incentiveDisclosureText("standard", {
+        rewardType: "fixed_amount_off",
+        rewardValue: 1000,
+        currencyCode: "USD",
+      }),
+    ).toBe(
+      "Reviewer received a thank-you coupon for $10.00 off after submitting an honest review (equal reward for all ratings).",
+    );
     expect(standard("fixed_amount_off")).toBe(PERCENT.disclosureText);
     expect(standard("loyalty_points")).toBe(
-      "Reviewer received loyalty points after submitting an honest review (equal reward for all ratings).",
+      "Reviewer received 10 loyalty points after submitting an honest review (equal reward for all ratings).",
     );
     expect(standard("free_shipping")).toBe(
       "Reviewer received a free-shipping reward after submitting an honest review (equal reward for all ratings).",
@@ -304,7 +315,11 @@ describe("incentive disclosure presets", () => {
     click(byText(view.container, "button", "Concise"));
     expect(onChange).toHaveBeenLastCalledWith({ ...PERCENT, disclosureText: concise });
     click(byText(view.container, "button", "Standard"));
-    expect(onChange).toHaveBeenLastCalledWith(PERCENT);
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...PERCENT,
+      disclosureText:
+        "Reviewer received a thank-you coupon for 10% off after submitting an honest review (equal reward for all ratings).",
+    });
     click(view.container.querySelector<HTMLElement>('[role="checkbox"]')!);
     expect(onChange).toHaveBeenLastCalledWith(
       expect.objectContaining({
