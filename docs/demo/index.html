@@ -1390,10 +1390,26 @@
           if (!Number.isFinite(average) || average < 1 || average > 5) return false;
           const pageSum = reviews.reduce((sum, review) => sum + review.rating, 0);
           const remaining = count - reviews.length;
-          const minAvg = (pageSum + remaining) / count;
-          const maxAvg = (pageSum + remaining * 5) / count;
-          // Allow the overall average to be rounded to one decimal place.
-          return average >= minAvg - 0.05 && average <= maxAvg + 0.05;
+          const minSum = pageSum + remaining;
+          const maxSum = pageSum + remaining * 5;
+          // Ratings are whole stars, so the overall average is some whole total in
+          // [minSum, maxSum] over count: exact, or rounded to 2 decimals (as the API does) or 1.
+          // Rounding never decreases as the total grows, so if any total matches, one of the
+          // totals nearest average * count (clamped to the range) does.
+          const same = (a, b) => Math.abs(a - b) <= 1e-9;
+          const oneDecimal = same(Math.round(average * 10) / 10, average);
+          const gives = (total) => {
+            const mean = total / count;
+            return (
+              same(mean, average) ||
+              same(Math.round(mean * 100) / 100, average) ||
+              (oneDecimal && same(Math.round(mean * 10) / 10, average))
+            );
+          };
+          const nearest = Math.min(maxSum, Math.max(minSum, Math.round(average * count)));
+          return [nearest - 1, nearest, nearest + 1].some(
+            (total) => total >= minSum && total <= maxSum && gives(total),
+          );
         };
         let body;
         try {
