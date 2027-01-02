@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { disclosureProblem } from "../../../src/domain/incentive-disclosure.ts";
+import { validateIncentiveProgramInput } from "../../../src/domain/incentive-program.ts";
 import { samplingDisclosureProblem } from "../../../src/domain/sampling.ts";
 import type { AdminIncentiveProgramInput } from "../src/client.ts";
 import { buildStudioSession } from "../src/studio/server.ts";
@@ -14,7 +15,7 @@ import {
 import { buildEmbedSnippets, EMBED_FRAMEWORKS } from "../src/studio/views/install.tsx";
 import { QuickLinksCard } from "../src/studio/views/QuickLinksCard.tsx";
 import { HeadlessEmbedCard } from "../src/studio/views/WidgetsView.tsx";
-import { byText, click, mount, runtimeFor, setValue, textareaByLabel } from "./dom-harness.tsx";
+import { byText, click, mount, runtimeFor, setValue } from "./dom-harness.tsx";
 import { setupStatus } from "./setup-fixture.ts";
 
 const mounted: { unmount: () => void }[] = [];
@@ -206,11 +207,17 @@ describe("incentive disclosure presets", () => {
     ];
     for (const reward of rewards)
       for (const { id } of INCENTIVE_DISCLOSURE_STYLES) {
-        const text = incentiveDisclosureText(id, reward);
+        const requireMedia = id === "media_required";
+        const text = incentiveDisclosureText(id, { ...reward, requireMedia });
         expect(disclosureProblem(text), text).toBeNull();
-        expect(
-          validateIncentive({ ...PERCENT, ...reward, disclosureText: text }).disclosureText,
-        ).toBeUndefined();
+        const candidate = { ...PERCENT, ...reward, requireMedia, disclosureText: text };
+        expect(validateIncentive(candidate).disclosureText, text).toBeUndefined();
+        if (
+          Number.isInteger(reward.rewardValue) &&
+          (reward.rewardType !== "fixed_amount_off" || reward.currencyCode?.length === 3)
+        ) {
+          expect(() => validateIncentiveProgramInput(candidate), text).not.toThrow();
+        }
       }
     for (const { text } of SAMPLING_DISCLOSURE_PRESETS)
       expect(samplingDisclosureProblem(text), text).toBeNull();
@@ -235,13 +242,14 @@ describe("incentive disclosure presets", () => {
       view.container.querySelector('[aria-label="Disclosure style"] [aria-pressed="true"]')
         ?.textContent;
     expect(pressed()).toBe("Standard");
-    expect(() => textareaByLabel(view.container, "Shown beside the review")).toThrow();
+    expect(view.container.querySelector("textarea")).toBeNull();
     expect(view.container.querySelector("[data-disclosure-preview]")?.textContent).toContain(
       PERCENT.disclosureText,
     );
 
     click(byText(view.container, "button", "Concise"));
-    const concise = "Received a 10% off coupon for an honest review (same reward for any rating).";
+    const concise =
+      "Reviewer received a thank-you coupon for 10% off (same reward for every rating).";
     expect(onChange).toHaveBeenLastCalledWith({ ...PERCENT, disclosureText: concise });
 
     view.rerender(
@@ -259,24 +267,61 @@ describe("incentive disclosure presets", () => {
       expect.objectContaining({
         rewardValue: 15,
         disclosureText:
-          "Received a 15% off coupon for an honest review (same reward for any rating).",
+          "Reviewer received a thank-you coupon for 15% off (same reward for every rating).",
+      }),
+    );
+
+    // Picking Photo/video required turns on requireMedia so the saved program stays API-valid.
+    click(byText(view.container, "button", "Photo/video required"));
+    const mediaText =
+      "Reviewer received a thank-you coupon for 10% off after submitting an honest review with a photo or video (equal reward for all ratings).";
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...PERCENT,
+      requireMedia: true,
+      disclosureText: mediaText,
+    });
+
+    // Unchecking requireMedia steps the disclosure back to Standard so it never becomes invalid.
+    view.rerender(
+      <IncentiveForm
+        draft={{ ...PERCENT, requireMedia: true, disclosureText: mediaText }}
+        onChange={onChange}
+        errors={{}}
+      />,
+    );
+    click(view.container.querySelector<HTMLElement>('[role="checkbox"]')!);
+    expect(onChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        requireMedia: false,
+        disclosureText:
+          "Reviewer received a thank-you coupon for 10% off after submitting an honest review (equal reward for all ratings).",
       }),
     );
   });
 
-  it("opens the text box for Custom and keeps a merchant's own wording", () => {
-    const own = { ...PERCENT, disclosureText: "Every reviewer gets a thank-you code, any rating." };
+  it("shows legacy non-catalog wording read-only with an error until a vetted preset is chosen", () => {
+    const legacy = {
+      ...PERCENT,
+      disclosureText: "Every reviewer gets a thank-you code, any rating.",
+    };
+    const errors = validateIncentive(legacy);
+    expect(errors.disclosureText).toMatch(/vetted FTC 16 CFR 465/);
     const onChange = vi.fn();
-    const view = mount(<IncentiveForm draft={own} onChange={onChange} errors={{}} />);
+    const view = mount(<IncentiveForm draft={legacy} onChange={onChange} errors={errors} />);
     mounted.push(view);
-    expect(textareaByLabel(view.container, "Shown beside the review").value).toBe(
-      own.disclosureText,
+    expect(view.container.querySelector("textarea")).toBeNull();
+    expect(view.container.querySelector("[data-disclosure-preview]")?.textContent).toContain(
+      legacy.disclosureText,
+    );
+    expect(view.container.querySelector('[role="alert"]')?.textContent).toMatch(
+      /vetted FTC 16 CFR 465/,
     );
     click(byText(view.container, "button", "Photo/video required"));
     expect(onChange).toHaveBeenLastCalledWith({
-      ...own,
+      ...legacy,
+      requireMedia: true,
       disclosureText:
-        "Reviewer received a thank-you coupon after submitting an honest review with a photo or video (equal reward for all ratings).",
+        "Reviewer received a thank-you coupon for 10% off after submitting an honest review with a photo or video (equal reward for all ratings).",
     });
   });
 });

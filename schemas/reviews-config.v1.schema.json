@@ -545,7 +545,8 @@
             "disclosure_text": {
               "type": "string",
               "minLength": 8,
-              "maxLength": 240
+              "maxLength": 240,
+              "description": "Vetted FTC 16 CFR 465 catalog disclosure matching the configured reward facts (INCENTIVE_DISCLOSURE_PRESETS)."
             }
           },
           "allOf": [

@@ -408,8 +408,16 @@ const INVALID_ARGS: readonly [string, Record<string, unknown>][] = [
     { ...VALID_ARGS.reviews_incentive_program_set, codePrefix: "thanks" },
   ],
   [
+    "reviews_incentive_program_set",
+    { ...VALID_ARGS.reviews_incentive_program_set, disclosurePresetId: "custom_free_text" },
+  ],
+  [
     "reviews_sampling_campaign_create",
     { ...VALID_ARGS.reviews_sampling_campaign_create, inviteDelayDays: 61 },
+  ],
+  [
+    "reviews_sampling_campaign_create",
+    { ...VALID_ARGS.reviews_sampling_campaign_create, disclosurePreset: "unapproved" },
   ],
   ["reviews_custom_questions_list", { productId: "p-1" }],
   ["reviews_config_apply", { config: {}, expected_revision: "rev-1" }],
@@ -507,6 +515,37 @@ describe("MCP tool input schemas", () => {
       const response = await call("reviews_syndication_token_rotate", { channel });
       expect(response.error, channel).toBeUndefined();
     }
+  });
+
+  it("accepts structured disclosure presets on incentive and sampling MCP tools", async () => {
+    const { call, listTools } = harness();
+    const tools = await listTools();
+    const schemaOf = (name: string) => tools.find((tool) => tool.name === name)!.inputSchema;
+
+    const incentiveArgs = {
+      enabled: true,
+      rewardType: "percentage_off",
+      rewardValue: 10,
+      currencyCode: null,
+      minOrderCents: null,
+      codePrefix: "THANKS",
+      expiresInDays: 30,
+      requireMedia: false,
+      disclosurePresetId: "concise",
+    };
+    expect(errors(schemaOf("reviews_incentive_program_set"), incentiveArgs)).toEqual([]);
+    const incentiveRes = await call("reviews_incentive_program_set", incentiveArgs);
+    expect(incentiveRes.error).toBeUndefined();
+
+    const samplingArgs = {
+      name: "Seeding",
+      productIds: ["p-1"],
+      disclosurePreset: "free_product_shipping_paid",
+      shippingPaidByReviewer: true,
+    };
+    expect(errors(schemaOf("reviews_sampling_campaign_create"), samplingArgs)).toEqual([]);
+    const samplingRes = await call("reviews_sampling_campaign_create", samplingArgs);
+    expect(samplingRes.error).toBeUndefined();
   });
 
   it.each(INVALID_ARGS)("refuses schema-invalid %s calls at runtime too", async (name, args) => {

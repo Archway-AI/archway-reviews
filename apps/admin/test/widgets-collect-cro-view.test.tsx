@@ -317,7 +317,8 @@ describe("CollectView", () => {
     codePrefix: "THANKS",
     expiresInDays: 30,
     requireMedia: false,
-    disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+    disclosureText:
+      "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).",
     updatedAt: new Date("2026-12-01T12:00:00Z"),
   };
 

@@ -1,5 +1,7 @@
 import { PLAN_HASH_PATTERN, REVISION_PATTERN } from "./config-preconditions.ts";
+import { INCENTIVE_DISCLOSURE_PRESET_IDS } from "./incentive-disclosure.ts";
 import { INCENTIVE_PREFIX_PATTERN, MAX_LOYALTY_POINTS } from "./incentive-program.ts";
+import { SAMPLING_DISCLOSURE_PRESET_IDS } from "./sampling.ts";
 import {
   MAX_GROUP_MEMBERS_PER_CALL,
   MAX_GROUP_TITLE_CHARS,
@@ -797,22 +799,21 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
           description: "Days a coupon stays valid.",
         },
         requireMedia: { type: "boolean", description: "Only reviews with a photo or video earn." },
+        disclosurePresetId: {
+          type: "string",
+          enum: [...INCENTIVE_DISCLOSURE_PRESET_IDS],
+          description:
+            "Vetted FTC 16 CFR 465 disclosure preset rendered from the reward facts. Omit disclosureText when setting this.",
+        },
         disclosureText: {
           type: "string",
           minLength: 8,
           maxLength: 240,
-          description: "Material-connection disclosure shown on the review. No rating condition.",
+          description:
+            "Canonical vetted FTC 16 CFR 465 disclosure matching the reward facts. Optional when disclosurePresetId is set.",
         },
       },
-      [
-        "enabled",
-        "rewardType",
-        "rewardValue",
-        "codePrefix",
-        "expiresInDays",
-        "requireMedia",
-        "disclosureText",
-      ],
+      ["enabled", "rewardType", "rewardValue", "codePrefix", "expiresInDays", "requireMedia"],
     ),
   },
   {
@@ -834,7 +835,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "reviews_sampling_campaign_create",
     description:
-      "Create a draft sampling campaign for target products (lead-only). Takes name, productIds, optional disclosureText and inviteDelayDays. A rating or sentiment field is refused.",
+      "Create a draft sampling campaign for target products (lead-only). Takes name, productIds, optional disclosurePreset, disclosureText, shippingPaidByReviewer and inviteDelayDays. A rating or sentiment field is refused.",
     readOnly: false,
     personOnly: true,
     inputSchema: closed(
@@ -848,11 +849,22 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
           items: { type: "string", minLength: 1, maxLength: 255 },
           description: "Products to send as free samples.",
         },
+        disclosurePreset: {
+          type: "string",
+          enum: [...SAMPLING_DISCLOSURE_PRESET_IDS],
+          description: "Vetted FTC 16 CFR 465.5 free-product disclosure preset id.",
+        },
         disclosureText: {
           type: "string",
           minLength: 8,
           maxLength: 240,
-          description: "Free-product disclosure. Omit for the default text.",
+          description:
+            "Canonical vetted free-product disclosure text. Omit for the default preset.",
+        },
+        shippingPaidByReviewer: {
+          type: "boolean",
+          description:
+            "True selects the shipping-paid free-product preset when no preset is named, and must agree if one is.",
         },
         inviteDelayDays: {
           type: "integer",

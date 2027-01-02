@@ -15,9 +15,28 @@ reads `0.1.0`.
 ### Added
 
 - One-command local quickstart without a Shopify store. `pnpm quickstart` writes the settings
-  files, starts Compose, creates a demo store with sample reviews, saves its UUID in
-  `apps/admin/.env` and restarts Studio. It prints the API and Studio URLs, the store UUID and its
-  public widget key. It prints no secret. `--dry-run` prints the steps and changes nothing.
+  files, starts Compose, creates a demo store with sample reviews (`nw-mug`, `nw-blanket`,
+  `nw-organizer`), saves its UUID, `REVIEWS_PUBLIC_KEY` and `REVIEWS_PUBLIC_API_URL=http://localhost:3000`
+  in `apps/admin/.env` and restarts Studio. It prints the API and Studio URLs, the store UUID, its
+  public widget key and the live playground command. It prints no secret. `--pull` uses prebuilt
+  images (`compose.prod.yaml`) once published, and `--dry-run` prints the steps and changes nothing.
+- Production deployment templates in [`deploy/`](deploy/README.md) (`compose.prod.yaml`, single-host
+  Caddy automatic HTTPS, Fly.io, Render and Railway), a GitHub Codespaces devcontainer
+  (`.devcontainer/devcontainer.json`), local hot reload (`pnpm dev`), and a Shopify app manifest
+  generator (`pnpm shopify:init`).
+- OpenAPI 3.1 specification (`schemas/openapi.v1.json`) generated deterministically by
+  `pnpm openapi:generate` and verified in CI (`pnpm openapi:check`), served at `GET /v1/openapi.json`
+  with a CSP-hashed self-contained explorer at `GET /docs` in non-production.
+- Complete JSON Schema `inputSchema` definitions on all 42 MCP tools, full 42-tool stdio proxying in
+  `archway-reviews mcp` when `REVIEWS_URL` is set (Bearer or standalone HMAC), and `doctor` and
+  `migrate import` CLI subcommands with deterministic idempotency keys.
+- Modern storefront install snippets in Studio (`Widgets -> Add to your store`) covering HTML, React
+  and Hydrogen, Next.js App Router and Shopify Liquid with `<archway-reviews>` and
+  `<archway-star-badge>` Web Components, local `http://localhost:3000` preview support, interactive
+  playground links and a Quick links card for standalone stores.
+- Publish-ready `@archwayai/reviews-widgets` package metadata (`README.md`, `LICENSE`, `NOTICE`,
+  `publishConfig.access = "public"`), plus 4-tab framework snippets (HTML, React/Hydrogen, Next.js,
+  cURL) and inline live API connection in the playground and static demo.
 - Built-in password sign-in for standalone Studio (`STUDIO_ADMIN_PASSWORD`,
   `STUDIO_SESSION_SECRET`, `STUDIO_DEFAULT_TENANT_ID` and the API's `ADMIN_HMAC_SECRET`). OIDC
   sign-in with any OAuth 2.1 or OIDC issuer still works.
@@ -31,10 +50,12 @@ reads `0.1.0`.
   (migrations 0074 and 0075). A lead chooses **Keep existing**, **Accept incoming** or **Hold
   offline** for one item or up to 100 at a time. A concurrent edit returns `409`. The list hides
   star ratings. A completed import offers a JSON reconciliation report to download.
-- Neutral incentive disclosure templates for each reward type: coupon, loyalty points and free
-  shipping. Each template says the reward is equal for all ratings. When a stored disclosure ties
-  the reward to a rating, the API replaces it with the template for the configured reward type.
-  Studio checks disclosures with the same rules. Custom neutral copy stays as written.
+- Closed vetted FTC 16 CFR 465 disclosure preset catalogs (`INCENTIVE_DISCLOSURE_PRESETS` and
+  `SAMPLING_DISCLOSURE_PRESETS`) replace free-text disclosures across the API, config v1, MCP and
+  Studio. Incentive programs accept `disclosurePresetId` (`standard`, `concise`, `media_required`),
+  and sampling campaigns accept `disclosurePreset` and `shippingPaidByReviewer`. Unvetted free text
+  is rejected with `unapproved_disclosure_template`, while pre-existing stored copy still reads
+  back safely through normalization.
 - A durable `widget_refresh_job` queue. It refreshes widget settings for stores with more than 500
   products, and the background worker drains it page by page.
 - A durable `shopify_flow_delivery` outbox for Shopify Flow triggers, with worker retries,
@@ -80,8 +101,17 @@ reads `0.1.0`.
     person.
   - A yes or no column such as `deleted`, `spam`, `hidden`, `archived` or `rejected` outranks a
     published status.
+- Public storefront read and Q&A routes accept both `/v1/:publicKey/*` and `/v1/public/:publicKey/*`
+  aliases consistently.
+- Startup configuration parsing (`src/runtime/config.ts`) collects and reports every invalid or
+  missing environment setting in one pass without echoing secret values.
+- Cold solicitation validation splits the multi-language positive-review pattern into cue-gated
+  branches and replaces the Shopify GID check with a char-code scan, cutting cold incentive
+  validation from ~229 ms to ~0.8 ms.
 - The copy guard for review requests checks English and six European languages. It rejects
-  rating-gated and sentiment-conditioned reward language in merchant-edited templates.
+  rating-gated, referral-reward, withholding and sentiment-conditioned language in merchant-edited
+  templates without a blanket equal-reward exemption, and separates vetted disclosures so trailing
+  `{{link}}` SMS templates validate cleanly.
 - Token exchange requests expiring offline tokens and upgrades legacy non-expiring grants.
 - Checkout CRO respects `verifiedOnly` and rejects post-purchase experiment slots.
 - Studio imports CSV files up to 150 MB and streams files over 20 MB. Only a store lead can run an

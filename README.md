@@ -99,6 +99,8 @@ At the end it prints <http://localhost:3000/readyz>, <http://localhost:4420>, th
 its public widget key. It never prints a secret. Sign in to Studio with the `STUDIO_ADMIN_PASSWORD`
 value from `apps/admin/.env`.
 
+- Pass `--pull` to pull prebuilt GHCR images (`compose.prod.yaml`) instead of building from source
+  once a release is published.
 - Pass `--dry-run` to print the steps and change nothing.
 - Run it again at any time. It keeps the existing settings files and their secrets.
 - `pnpm init:env --rotate-studio-password` replaces only the Studio sign-in secrets.
@@ -108,21 +110,22 @@ value from `apps/admin/.env`.
 > volume or the secrets sealed under the old keyring key. `--force` refuses unless you also pass
 > `--confirm-reset-secrets`, and it still refuses while the database volume exists.
 
-For production, the [cutover runbook](docs/pilot-cutover-runbook.md) covers the database, TLS,
-secrets, backups and rollback.
+For production deployment templates (single-host Caddy automatic HTTPS, Fly.io, Render and
+Railway), see [deploy/README.md](deploy/README.md). The [cutover runbook](docs/pilot-cutover-runbook.md)
+covers database roles, TLS, secrets, backups and rollback.
 
 ## Why teams switch
 
-| What you get                             | How it works                                                                                                                                                                                                                 | Evidence                                                                      |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| Apache-2.0, $0 per order                 | You self-host it. You pay for your own servers and providers, and nothing per order.                                                                                                                                         | [LICENSE](LICENSE)                                                            |
-| Your data in your PostgreSQL             | Reviews, media metadata and moderation history are rows in your database. 104 of 105 tables use `FORCE ROW LEVEL SECURITY` under a `NOSUPERUSER NOBYPASSRLS` app role. The exception is the `tenant` registry.               | [Contract gate](docs/benchmarks.md#row-level-security-contract-gate)          |
-| A 24.5 kB gzip storefront script         | Custom elements in Shadow DOM, so theme CSS cannot break them. Review forms load on first use (13.3 kB gzip).                                                                                                                | [Bundle size](docs/benchmarks.md#storefront-bundle-size)                      |
-| One SQL statement per warm product page  | A warm, unfiltered product page is one call to `fetch_product_page_bundle`.                                                                                                                                                  | [Test](docs/benchmarks.md#one-sql-statement-per-warm-unfiltered-product-page) |
-| Rating-blind moderation (FTC 16 CFR 465) | The moderation queue hides the star rating. Request templates and incentives never depend on it. Disclosure templates for each reward type replace rating-gated copy. A copy guard checks merchant templates in 7 languages. | [Parity checklist](docs/reviews-parity.md)                                    |
-| Migration from 9 apps                    | CSV imports from Yotpo, Judge.me, Okendo, Loox, Junip, Klaviyo Reviews, REVIEWS.io, Trustpilot and PowerReviews. A later overlapping export opens a reconciliation item and never changes the live review.                   | [Compatibility matrix](docs/migration-compatibility-matrix.md)                |
-| Config as code and 42 MCP tools          | One JSON document holds a store's settings. Export, diff, validate and apply it from the CLI or from an agent.                                                                                                               | [Config as code](#config-as-code-and-mcp)                                     |
-| Standalone, Shopify or Archway Estate    | Password or OIDC sign-in on its own. Managed install inside Shopify Admin. Archway Console sign-in, config and MCP alongside other Archway apps.                                                                             | [Interoperability](#standalone-shopify-or-archway-estate)                     |
+| What you get                             | How it works                                                                                                                                                                                                                                                                                        | Evidence                                                                      |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Apache-2.0, $0 per order                 | You self-host it. You pay for your own servers and providers, and nothing per order.                                                                                                                                                                                                                | [LICENSE](LICENSE)                                                            |
+| Your data in your PostgreSQL             | Reviews, media metadata and moderation history are rows in your database. 104 of 105 tables use `FORCE ROW LEVEL SECURITY` under a `NOSUPERUSER NOBYPASSRLS` app role. The exception is the `tenant` registry.                                                                                      | [Contract gate](docs/benchmarks.md#row-level-security-contract-gate)          |
+| A 24.5 kB gzip storefront script         | Custom elements in Shadow DOM, so theme CSS cannot break them. Review forms load on first use (13.3 kB gzip).                                                                                                                                                                                       | [Bundle size](docs/benchmarks.md#storefront-bundle-size)                      |
+| One SQL statement per warm product page  | A warm, unfiltered product page is one call to `fetch_product_page_bundle`.                                                                                                                                                                                                                         | [Test](docs/benchmarks.md#one-sql-statement-per-warm-unfiltered-product-page) |
+| Rating-blind moderation (FTC 16 CFR 465) | The moderation queue hides the star rating. Request templates and incentives never depend on it. Closed vetted FTC disclosure preset catalogs (`INCENTIVE_DISCLOSURE_PRESETS`, `SAMPLING_DISCLOSURE_PRESETS`) replace free-text disclosures. A copy guard checks merchant templates in 7 languages. | [Parity checklist](docs/reviews-parity.md)                                    |
+| Migration from 9 apps                    | CSV imports from Yotpo, Judge.me, Okendo, Loox, Junip, Klaviyo Reviews, REVIEWS.io, Trustpilot and PowerReviews. A later overlapping export opens a reconciliation item and never changes the live review.                                                                                          | [Compatibility matrix](docs/migration-compatibility-matrix.md)                |
+| Config as code and 42 MCP tools          | One JSON document holds a store's settings. Export, diff, validate and apply it from the CLI or from an agent.                                                                                                                                                                                      | [Config as code](#config-as-code-and-mcp)                                     |
+| Standalone, Shopify or Archway Estate    | Password or OIDC sign-in on its own. Managed install inside Shopify Admin. Archway Console sign-in, config and MCP alongside other Archway apps.                                                                                                                                                    | [Interoperability](#standalone-shopify-or-archway-estate)                     |
 
 These controls support your compliance work. The software does not make a store compliant by
 itself, and merchants remain responsible for their own copy. Yotpo, Judge.me and Okendo are hosted,
@@ -230,40 +233,51 @@ frameworks ignore that line.
 
 ## API
 
-The HTTP API listens on port 3000. Its route groups are:
+The HTTP API listens on port 3000. Its route groups are listed below.
 
-- `/v1/:publicKey/*` for storefront reads and review collection. The key is public.
-- `/v1/admin/*` for Studio and server-to-server admin calls, signed with HMAC, an OIDC token or a Shopify session token.
+- `/v1/:publicKey/*` (with `/v1/public/:publicKey/*` accepted as an alias) for storefront reads and
+  review collection. The key is public.
+- `/v1/admin/*` for Studio and server-to-server admin calls, signed with HMAC, an OIDC token or a
+  Shopify session token.
 - `/v1/config/*` for config as code, and `/v1/mcp` for MCP over HTTP.
 - `/v1/webhooks/shopify` and `/v1/auth/shopify/*` for Shopify.
-- `/healthz` and `/readyz` for health checks.
+- `/v1/openapi.json` for the OpenAPI 3.1 document, `/docs` for the self-contained interactive
+  explorer in non-production, and `/healthz` and `/readyz` for health checks.
 
-The repository has no OpenAPI document yet. The route handlers live in `src/api/`.
+The checked-in OpenAPI 3.1 specification lives at [schemas/openapi.v1.json](schemas/openapi.v1.json)
+and is generated deterministically by `pnpm openapi:generate` (`pnpm openapi:check` verifies it in
+CI).
 
 ## Config as code and MCP
 
 `archway.reviews.config.v1` holds a store's settings in one JSON document
-([schema](schemas/reviews-config.v1.schema.json)). It has 10 resources: `host`, `publish_policy`,
+([schema](schemas/reviews-config.v1.schema.json)). It has 10 resources (`host`, `publish_policy`,
 `request_policy`, `widgets`, `checkout_cro`, `incentive_program`, `product_review_groups`,
-`outbound_webhooks`, `retail_syndication_targets` and `ecosystem_integrations`.
+`outbound_webhooks`, `retail_syndication_targets` and `ecosystem_integrations`).
 
 ```sh
 pnpm cli config validate agent-pack/reviews/config.example.json --json
 ```
 
-That command needs no server. The CLI has these commands:
+That command needs no server. The CLI includes these commands.
 
-| Command                                             | What it does                                                   |
-| --------------------------------------------------- | -------------------------------------------------------------- |
-| `config schema`, `config export`, `config validate` | Print the schema, read a store's config, check a file.         |
-| `config diff`, `config drift`, `config apply`       | Compare a file with a store, then apply it with a plan hash.   |
-| `permissions audit`, `pack verify`                  | Check an agent's permissions and the MCP agent pack.           |
-| `tenant create`, `migrate preview`                  | Create a store. Preview an import file offline.                |
-| `mcp`                                               | Run a stdio MCP server with the four `reviews_config_*` tools. |
+| Command                                             | What it does                                                                   |
+| --------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `config schema`, `config export`, `config validate` | Print the schema, read a store's config, check a file.                         |
+| `config diff`, `config drift`, `config apply`       | Compare a file with a store, then apply it with a plan hash.                   |
+| `doctor`                                            | Check API health, readiness, OpenAPI, MCP manifest and optional admin auth.    |
+| `migrate preview`, `migrate import`                 | Preview a vendor CSV offline, or run a chunked idempotent import into a store. |
+| `permissions audit`, `pack verify`                  | Check an agent's permissions and the MCP agent pack.                           |
+| `tenant create`                                     | Create a store (add `--seed-demo` for sample reviews).                         |
+| `mcp`                                               | Run a stdio MCP server. Proxies all 42 tools when `REVIEWS_URL` is set.        |
 
-`/v1/mcp` serves 42 MCP tools over HTTP. 26 are read-only, and 19 refuse any caller that is not a
-person. [agent-pack/AGENTS.md](agent-pack/AGENTS.md) tells an agent how to use them. Custom
-review questions and reply templates are not part of `config.v1`. Manage them in Studio.
+`/v1/mcp` serves 42 MCP tools over HTTP, every tool with a strict JSON Schema `inputSchema`. 26 are
+read-only, and 19 refuse any caller that is not a person. When `REVIEWS_URL` is set,
+`archway-reviews mcp` proxies all 42 tools over stdio using `REVIEWS_ADMIN_TOKEN` (Bearer) or
+standalone HMAC (`REVIEWS_TENANT_ID` and `REVIEWS_ADMIN_HMAC_SECRET`). Without `REVIEWS_URL`, stdio
+serves the 4 offline config tools. [agent-pack/AGENTS.md](agent-pack/AGENTS.md) tells an agent how
+to use them. Custom review questions and reply templates are not part of `config.v1`. Manage them
+in Studio.
 
 ## Standalone, Shopify or Archway Estate
 
@@ -303,8 +317,10 @@ The `config.v1` document and the MCP tools are the same in every mode.
 ## Shopify app setup
 
 1. Create an app in the Shopify Partner Dashboard. Put its client ID and secret in
-   `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Fill in [shopify.app.toml](shopify.app.toml) and
-   deploy the extensions with the Shopify CLI.
+   `SHOPIFY_CLIENT_ID` and `SHOPIFY_CLIENT_SECRET`. Generate your app manifest with
+   `pnpm shopify:init -- --client-id YOUR_ID --url https://reviews.example.com` (pass `--dry-run`
+   to preview first, and `--read-all-orders` for orders older than 60 days), then deploy the
+   extensions with the Shopify CLI.
 2. Serve both services on one HTTPS origin. Send `/v1/*` to the API on port 3000 and `/` to Studio
    on port 4420. Set `TRUST_PROXY_HOPS` on the API and `STUDIO_TRUST_PROXY=true` on Studio.
 3. Request protected customer data access in the Partner Dashboard. Review requests need the
@@ -322,7 +338,7 @@ Thank you page and Order status page blocks for the Basic plan or higher.
 
 [docs/benchmarks.md](docs/benchmarks.md) lists each measured number with the command that
 reproduces it. It covers bundle size, the one-statement product page, the Rust and WebAssembly
-kernels, the row level security gate and the size of the test suite (6,357 tests).
+kernels, the row level security gate and the size of the test suite (6,452 tests).
 
 `pnpm loadtest --database-url=postgres://<superuser>@<host>:<port>/postgres` runs four suites against
 a throwaway database: a mixed-traffic soak, tenant isolation and race checks, black-box security

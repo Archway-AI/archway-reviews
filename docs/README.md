@@ -13,8 +13,10 @@ This page lists every guide and reference document in the repository. Start with
   server.
 - [Local development](../CONTRIBUTING.md#run-without-docker). Run the API and Studio against your
   own PostgreSQL, and run the checks CI runs.
-- [Shopify app setup](../README.md#shopify-app-setup). Create the app, proxy both services on one
-  origin and request the scopes.
+- [Shopify app setup](../README.md#shopify-app-setup). Generate `shopify.app.local.toml` with
+  `pnpm shopify:init`, proxy both services on one origin and request the scopes.
+- [Deployment templates](../deploy/README.md). Run on one host with automatic Caddy HTTPS, or on
+  Fly.io, Render or Railway.
 - [Production cutover](pilot-cutover-runbook.md). Set up the database, secrets, TLS, backups and
   rollback for a live store.
 
@@ -37,6 +39,10 @@ This page lists every guide and reference document in the repository. Start with
   result.
 - [Parity checklist](reviews-parity.md). The tasks of a switch, marked candidate, partial, open or
   external.
+- [OpenAPI 3.1 specification](../schemas/openapi.v1.json). Every public, admin, config, webhook and
+  MCP HTTP route, also served at `GET /v1/openapi.json` and `GET /docs` in non-production.
+- [Storefront widget SDK](../packages/reviews-widgets/README.md). Install, plain HTML, React 19,
+  Shopify Hydrogen, Next.js App Router, SSR with Product JSON-LD, attributes and CSS theming tokens.
 - [Config schema](../schemas/reviews-config.v1.schema.json). The JSON Schema for
   `archway.reviews.config.v1`.
 - [Store profile schema](../schemas/reviews-profile.v1.schema.json). The JSON Schema for a

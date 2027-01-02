@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_INCENTIVE_DISCLOSURE_TEXT } from "../../../src/domain/incentive-program.ts";
+import { safeIncentiveDisclosureForReward } from "../../../src/domain/incentive-disclosure.ts";
 import type { AdminIncentiveProgramInput } from "../src/client.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import {
@@ -33,13 +35,14 @@ const PERCENT: AdminIncentiveProgramInput = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Reviewer received a thank-you reward after submitting an honest review.",
+  disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
 };
 const POINTS: AdminIncentiveProgramInput = {
   ...PERCENT,
   rewardType: "loyalty_points",
   rewardValue: 250,
   minOrderCents: null,
+  disclosureText: safeIncentiveDisclosureForReward("loyalty_points"),
 };
 
 function labels(root: HTMLElement): string[] {
@@ -56,13 +59,9 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
     ) as HTMLButtonElement;
     expect(optionLabels(reward)).toContain("Loyalty points");
     expect(labels(view.container)).toContain("Minimum order");
-    for (const label of [
-      "Percent",
-      "Code starts with",
-      "Days until it ends",
-      "Shown beside the review",
-    ])
+    for (const label of ["Percent", "Code starts with", "Days until it ends"])
       expect(labels(view.container)).toContain(label);
+    expect(view.container.querySelector('[aria-label="Disclosure style"]')).toBeTruthy();
     const media = view.container.querySelector<HTMLElement>('[role="checkbox"]')!;
     expect(view.container.textContent).toContain("Ask for a photo or video first");
     click(media);
@@ -75,6 +74,7 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
       rewardValue: 100,
       currencyCode: null,
       minOrderCents: null,
+      disclosureText: safeIncentiveDisclosureForReward("loyalty_points"),
     });
 
     view.rerender(<IncentiveForm draft={POINTS} onChange={onChange} errors={{}} />);

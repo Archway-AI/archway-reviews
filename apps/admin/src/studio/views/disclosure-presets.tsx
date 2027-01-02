@@ -1,99 +1,92 @@
 import {
-  FREE_PRODUCT_DISCLOSURE_TEXT,
+  INCENTIVE_DISCLOSURE_PRESET_IDS,
+  renderStructuredIncentiveDisclosure,
   safeIncentiveDisclosureForReward,
+  vettedIncentiveDisclosureFor,
+  type IncentiveDisclosureFacts,
+  type IncentiveDisclosurePresetId,
+  type VettedIncentiveDisclosure,
 } from "../../../../../src/domain/incentive-disclosure.ts";
-import type { AdminIncentiveProgramInput } from "../../client.ts";
-import { fromHundredths } from "../../hundredths.ts";
+import {
+  SAMPLING_DISCLOSURE_PRESETS as DOMAIN_SAMPLING_PRESETS,
+  type SamplingDisclosurePresetId,
+} from "../../../../../src/domain/sampling.ts";
 
 /**
- * Vetted FTC 16 CFR 465 disclosures. Each preset states the material connection and that the
- * reward is the same for every rating, and passes the API's copy checks for every reward value.
+ * Vetted FTC 16 CFR 465 disclosures from the domain catalog. Each preset states the material
+ * connection and that every rating earns the same reward, and matches the exact API rules.
  */
-export type IncentiveDisclosureStyle = "standard" | "concise" | "media";
+export type IncentiveDisclosureStyle = IncentiveDisclosurePresetId;
+
+const INCENTIVE_STYLE_LABELS: Readonly<Record<IncentiveDisclosureStyle, string>> = {
+  standard: "Standard",
+  concise: "Concise",
+  media_required: "Photo/video required",
+};
 
 export const INCENTIVE_DISCLOSURE_STYLES: readonly {
   readonly id: IncentiveDisclosureStyle;
   readonly label: string;
-}[] = [
-  { id: "standard", label: "Standard" },
-  { id: "concise", label: "Concise" },
-  { id: "media", label: "Photo/video required" },
-];
+}[] = INCENTIVE_DISCLOSURE_PRESET_IDS.map((id) => ({ id, label: INCENTIVE_STYLE_LABELS[id] }));
 
-type Reward = Pick<AdminIncentiveProgramInput, "rewardType" | "rewardValue" | "currencyCode">;
-
-const REWARD_NOUN: Readonly<Record<Reward["rewardType"], string>> = {
-  percentage_off: "a thank-you coupon",
-  fixed_amount_off: "a thank-you coupon",
-  free_shipping: "a free-shipping reward",
-  loyalty_points: "loyalty points",
-};
-
-function money(cents: number, currency: string | null): string | null {
-  if (!currency) return null;
-  try {
-    return new Intl.NumberFormat("en-US", { style: "currency", currency }).format(
-      fromHundredths(cents),
-    );
-  } catch {
-    return null;
-  }
-}
-
-/** The reward with its value, or the plain noun while the value is not a valid amount yet. */
-function rewardWithValue({ rewardType, rewardValue, currencyCode }: Reward): string {
-  const valid = Number.isInteger(rewardValue) && rewardValue > 0;
-  if (rewardType === "free_shipping") return "free shipping";
-  if (!valid) return REWARD_NOUN[rewardType];
-  if (rewardType === "percentage_off") return `a ${rewardValue}% off coupon`;
-  if (rewardType === "loyalty_points")
-    return `${rewardValue.toLocaleString("en-US")} loyalty ${rewardValue === 1 ? "point" : "points"}`;
-  const amount = money(rewardValue, currencyCode);
-  return amount ? `a ${amount} off coupon` : REWARD_NOUN[rewardType];
-}
-
-export function incentiveDisclosureText(style: IncentiveDisclosureStyle, reward: Reward): string {
+export function incentiveDisclosureText(
+  style: IncentiveDisclosureStyle,
+  reward: IncentiveDisclosureFacts,
+): string {
   if (style === "standard") return safeIncentiveDisclosureForReward(reward.rewardType);
-  if (style === "concise")
-    return `Received ${rewardWithValue(reward)} for an honest review (same reward for any rating).`;
-  return `Reviewer received ${REWARD_NOUN[reward.rewardType]} after submitting an honest review with a photo or video (equal reward for all ratings).`;
+  if (style === "media_required") {
+    return renderStructuredIncentiveDisclosure({
+      ...reward,
+      requireMedia: true,
+      presetId: "media_required",
+    });
+  }
+  return renderStructuredIncentiveDisclosure({ ...reward, presetId: style });
 }
 
-/** The preset `text` is for this reward, or null when it is the merchant's own wording. */
+/** The vetted catalog entry `text` matches for this reward, or null for legacy pre-catalog wording. */
+export function incentiveDisclosureEntryOf(
+  text: string,
+  reward: IncentiveDisclosureFacts,
+): VettedIncentiveDisclosure | null {
+  return vettedIncentiveDisclosureFor(text, reward);
+}
+
+/** The preset id `text` matches for this reward, or null for legacy pre-catalog wording. */
 export function incentiveDisclosureStyleOf(
   text: string,
-  reward: Reward,
+  reward: IncentiveDisclosureFacts,
 ): IncentiveDisclosureStyle | null {
-  const trimmed = text.trim();
-  return (
-    INCENTIVE_DISCLOSURE_STYLES.find(({ id }) => incentiveDisclosureText(id, reward) === trimmed)
-      ?.id ?? null
-  );
+  return vettedIncentiveDisclosureFor(text, reward)?.presetId ?? null;
 }
 
 /** FTC 16 CFR 465.5 free-product disclosures for sampling campaigns. */
-export const SAMPLING_DISCLOSURE_PRESETS = [
-  { id: "standard", label: "Standard", text: FREE_PRODUCT_DISCLOSURE_TEXT },
+export const SAMPLING_DISCLOSURE_PRESETS: readonly {
+  readonly id: SamplingDisclosurePresetId;
+  readonly label: string;
+  readonly text: string;
+}[] = [
+  { id: "standard", label: "Standard", text: DOMAIN_SAMPLING_PRESETS.standard },
   {
-    id: "complimentary",
+    id: "complimentary_sample",
     label: "Complimentary sample",
-    text: "Reviewer received a complimentary product sample in exchange for an honest review.",
+    text: DOMAIN_SAMPLING_PRESETS.complimentary_sample,
   },
   {
-    id: "free_explicit",
+    id: "free_product_honest_review",
     label: "Free product (explicit)",
-    text: "Reviewer received this product for free in exchange for an honest review.",
+    text: DOMAIN_SAMPLING_PRESETS.free_product_honest_review,
   },
   {
-    id: "shipping_paid",
+    id: "free_product_shipping_paid",
     label: "Free product, shipping paid separately",
-    text: "Reviewer received a free product in exchange for an honest review (reviewer paid shipping only).",
+    text: DOMAIN_SAMPLING_PRESETS.free_product_shipping_paid,
   },
-] as const;
+];
 
-export type SamplingDisclosurePreset = (typeof SAMPLING_DISCLOSURE_PRESETS)[number]["id"];
+export type SamplingDisclosurePreset = SamplingDisclosurePresetId;
 
-/** Why Studio offers fixed wording instead of a free-text box first. */
+/** Why Studio offers vetted presets instead of a free-text box. */
 export const MATERIAL_CONNECTION_NOTE =
   "Archway uses vetted FTC 16 CFR 465 wording for material connections, so the disclosure is always clear, neutral and the same for every rating.";
 

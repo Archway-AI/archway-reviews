@@ -21,7 +21,9 @@ pnpm install
 ## Run the stack
 
 With Docker, `pnpm quickstart` starts PostgreSQL, the API and Studio, and creates a demo store.
-The [README](README.md#run-it-locally-with-one-command) explains each step.
+The [README](README.md#run-it-locally-with-one-command) explains each step. You can also open the
+repository in GitHub Codespaces (`.devcontainer/devcontainer.json`) and run `pnpm dev` for live
+hot reload across the API and Studio.
 
 ### Run without Docker
 
@@ -50,15 +52,18 @@ Use these steps to run the API and Studio against your own PostgreSQL. Do them i
    psql postgres://<owner>@localhost:5432/reviews -f scripts/grant-app-role.sql
    ```
 
-4. Set `DATABASE_URL` in `.env.api` to the `reviews_app` role. Start the API, then Studio.
+4. Set `DATABASE_URL` in `.env.api` to the `reviews_app` role. Start the API and Studio with hot
+   reload via `pnpm dev` (run `pnpm dev -- --check` first to validate settings and probe PostgreSQL),
+   or start them individually.
 
    ```sh
    node --env-file=.env.api src/runtime/server.ts                               # API on :3000
    pnpm build:admin && REVIEWS_API_URL=http://localhost:3000 pnpm start:admin   # Studio on :4420
    ```
 
-The API refuses a superuser or `BYPASSRLS` role in production. `src/runtime/config.ts` names the
-first invalid setting at startup.
+The API refuses a superuser or `BYPASSRLS` role in production. `src/runtime/config.ts` collects
+every invalid or missing setting at startup and reports them together without printing secret
+values.
 
 To work on the storefront widgets, run `pnpm build:widgets` and then `pnpm demo:playground`. The
 playground runs at <http://localhost:4430>.
@@ -75,9 +80,10 @@ pnpm verify:bare-metal
 pnpm lint                      # pnpm format fixes formatting
 pnpm build:admin && pnpm verify:admin-build
 pnpm build:widgets -- --check  # committed widget bundles match the source
+pnpm openapi:check             # committed OpenAPI 3.1 spec matches the route table
 pnpm test:source-grep-ratchet
 node --test scripts/check-source-grep-tests.test.mjs
-node --test test/scripts/init-env.test.ts test/scripts/playground-and-samples.test.ts test/scripts/quickstart.test.ts
+node --test test/scripts/init-env.test.ts test/scripts/playground-and-samples.test.ts test/scripts/quickstart.test.ts test/scripts/dev-runner.test.ts test/scripts/shopify-init.test.ts
 pnpm test:admin
 pnpm test
 ```

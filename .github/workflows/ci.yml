@@ -117,6 +117,8 @@ jobs:
         run: cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml
       - name: Check the committed widget bundles are up to date
         run: pnpm build:widgets -- --check
+      - name: Check the committed OpenAPI 3.1 specification is up to date
+        run: pnpm openapi:check
       - name: Keep theme app extension Liquid under Shopify's 100 KB limit
         run: |
           bytes="$(find extensions/theme-app-extension -name '*.liquid' -print0 | xargs -0 cat | wc -c)"
@@ -133,7 +135,7 @@ jobs:
       - name: Run the setup script tests
         env:
           FORBIDDEN_BRAND_PATTERNS: ${{ vars.FORBIDDEN_BRAND_PATTERNS }}
-        run: node --test test/scripts/init-env.test.ts test/scripts/playground-and-samples.test.ts test/scripts/quickstart.test.ts
+        run: node --test test/scripts/init-env.test.ts test/scripts/playground-and-samples.test.ts test/scripts/quickstart.test.ts test/scripts/dev-runner.test.ts test/scripts/shopify-init.test.ts
       - run: pnpm test:admin
 
   verify-test:

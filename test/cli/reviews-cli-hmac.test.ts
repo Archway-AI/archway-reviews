@@ -62,7 +62,9 @@ async function startApi(seen: Seen[], now: () => Date = () => new Date()) {
 }
 
 async function cli(args: string[], env: Record<string, string>, stdin?: string) {
-  const child = run("node", [CLI_MAIN, ...args], { env: { PATH: process.env.PATH ?? "", ...env } });
+  const child = run(process.execPath, [CLI_MAIN, ...args], {
+    env: { PATH: process.env.PATH ?? "", ...env },
+  });
   if (stdin !== undefined) child.child.stdin?.end(stdin);
   try {
     const out = await child;

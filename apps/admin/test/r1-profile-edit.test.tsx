@@ -2,7 +2,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { MAX_DECISION_SLA_HOURS, parsePublishPolicy } from "../../../src/domain/policy.ts";
 import { disclosureProblem } from "../../../src/domain/incentive-disclosure.ts";
-import { validateIncentiveProgramInput } from "../../../src/domain/incentives.ts";
+import {
+  DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+  validateIncentiveProgramInput,
+} from "../../../src/domain/incentives.ts";
 import {
   DEFAULT_REVIEWS_PROFILE,
   diffProfile,
@@ -153,14 +156,21 @@ const PROGRAM: AdminIncentiveProgramInput = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Reviewer received a thank-you coupon (equal reward for 1-5 star reviews).",
+  disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
 };
 
 describe("incentive disclosure validation (P2 #17)", () => {
-  it("accepts a range such as 1-5 star, the same as the API", () => {
+  it("accepts vetted catalog disclosures and rejects unvetted free text, the same as the API", () => {
     expect(disclosureProblem(PROGRAM.disclosureText)).toBeNull();
     expect(() => validateIncentiveProgramInput(PROGRAM)).not.toThrow();
     expect(validateIncentive(PROGRAM).disclosureText).toBeUndefined();
+
+    const freeText = {
+      ...PROGRAM,
+      disclosureText: "Reviewer received a thank-you coupon (equal reward for 1-5 star reviews).",
+    };
+    expect(validateIncentive(freeText).disclosureText).toMatch(/vetted FTC 16 CFR 465/);
+    expect(() => validateIncentiveProgramInput(freeText)).toThrow();
   });
 
   it("still rejects a reward tied to a rating", () => {

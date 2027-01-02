@@ -54,6 +54,8 @@ const DISCLOSURE_PROBLEM_COPY: Readonly<Record<string, string>> = {
   not_neutral:
     "The disclosure must not ask for, or promise anything for, a positive or filtered review.",
   missing_free_product: "The disclosure must say the reviewer received the product free.",
+  unapproved_disclosure_template:
+    "Choose one of the vetted FTC 16 CFR 465.5 free-product disclosure presets.",
 };
 
 /** The merchant-facing sentence for a disclosure lint result, or null when the text is fine. */
@@ -90,10 +92,10 @@ function CreateCampaignForm(props: {
   const catalog = useCatalogProducts();
   const [products, setProducts] = useState("");
   const [delay, setDelay] = useState("7");
-  const [preset, setPreset] = useState<SamplingDisclosurePreset | "custom">("standard");
-  const [customText, setCustomText] = useState<string>(FREE_PRODUCT_DISCLOSURE_TEXT);
+  const [preset, setPreset] = useState<SamplingDisclosurePreset>("standard");
   const disclosure =
-    SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === preset)?.text ?? customText;
+    SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === preset)?.text ??
+    FREE_PRODUCT_DISCLOSURE_TEXT;
   const create = useAction(client.createSamplingCampaign.bind(client), {
     success: "Sampling campaign created",
     onSuccess: () => {
@@ -219,32 +221,13 @@ function CreateCampaignForm(props: {
         <RadioGroup
           name="sampling-disclosure"
           legend="Free-product disclosure"
-          options={[
-            ...SAMPLING_DISCLOSURE_PRESETS.map(({ id, label }) => ({ value: id, label })),
-            { value: "custom", label: "Custom" },
-          ]}
+          options={SAMPLING_DISCLOSURE_PRESETS.map(({ id, label }) => ({ value: id, label }))}
           value={preset}
-          onValueChange={(value) =>
-            setPreset(SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === value)?.id ?? "custom")
-          }
+          onValueChange={(value) => {
+            const match = SAMPLING_DISCLOSURE_PRESETS.find(({ id }) => id === value)?.id;
+            if (match) setPreset(match);
+          }}
         />
-        {preset === "custom" ? (
-          <Field
-            label="Disclosure text"
-            error={disclosureError}
-            hint="Say the product was free. No rating is required and reviews are never filtered by rating."
-          >
-            {(id) => (
-              <textarea
-                id={id}
-                rows={3}
-                className={inputClass}
-                value={customText}
-                onChange={(e) => setCustomText(e.target.value)}
-              />
-            )}
-          </Field>
-        ) : null}
         <DisclosurePreview title="Invitation email and sample form" text={disclosure} />
         <DisclosurePreview
           title="Badge on every review from this campaign"

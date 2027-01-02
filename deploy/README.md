@@ -3,16 +3,17 @@
 ## Local demo
 
 From the repository root with Node 24.11+ and Docker Compose supporting `!reset`, run
-`node scripts/quickstart.mjs --pull` once the release images are on GHCR. For a
-source build, omit `--pull`. The command waits for the database, seeds a store
-and prints the Studio login instructions and live playground command. Startup
-time depends on the image download. Both paths use local HTTP. Studio requires
-HTTPS for install snippets, so use the playground to try widgets locally.
+`pnpm quickstart -- --pull` (`node scripts/quickstart.mjs --pull`) once the release images are on
+GHCR. For a source build, run `pnpm quickstart`. The command waits for the database, seeds a store,
+writes `REVIEWS_PUBLIC_KEY` and `REVIEWS_PUBLIC_API_URL=http://localhost:3000` into
+`apps/admin/.env`, and prints the Studio login instructions and live playground command. Startup
+time depends on the image download. Studio uses `http://localhost:3000` in its storefront install
+snippets locally; checkout and customer account guides still require HTTPS.
 
-For hot reload, open the Codespace and run `node scripts/dev.mjs`. Outside
-Codespaces, see `node scripts/dev.mjs --help` for database setup. For Shopify,
-preview the manifest before writing it with
-`node scripts/shopify-init.mjs --client-id YOURID --url https://reviews.example.com --dry-run`.
+For hot reload, open the Codespace (`.devcontainer/devcontainer.json`) and run `pnpm dev`
+(`node scripts/dev.mjs`). Outside Codespaces, see `pnpm dev -- --help` for database setup. For
+Shopify, preview the manifest before writing it with
+`pnpm shopify:init -- --client-id YOURID --url https://reviews.example.com --dry-run`.
 
 ## One host with automatic HTTPS
 

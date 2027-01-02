@@ -88,7 +88,7 @@ if (process.platform !== "win32")
           writeFileSync(join(cwd, path), fake);
         writeFileSync(
           join(cwd, "pnpm"),
-          "#!/usr/bin/env node\nconsole.log(process.argv.slice(2).join(' '));" + fake,
+          `#!${process.execPath}\nconsole.log(process.argv.slice(2).join(' '));` + fake,
           { mode: 0o755 },
         );
         const child = spawn(process.execPath, [script], { cwd, env, timeout: 3500 });

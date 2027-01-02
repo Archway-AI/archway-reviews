@@ -38,13 +38,11 @@
   "exports": {
     ".": {
       "types": "./dist/types/index.d.ts",
-      "source": "./src/index.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./elements": {
       "types": "./dist/types/elements/index.d.ts",
-      "source": "./src/elements/index.ts",
       "import": "./dist/elements.js",
       "default": "./dist/elements.js"
     },

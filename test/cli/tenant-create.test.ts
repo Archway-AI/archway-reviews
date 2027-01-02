@@ -41,7 +41,7 @@ afterAll(async () => {
 
 async function cli(args: string[]) {
   try {
-    const out = await run("node", [CLI_MAIN, ...args], {
+    const out = await run(process.execPath, [CLI_MAIN, ...args], {
       env: { PATH: process.env.PATH ?? "", ...env },
     });
     return { exitCode: 0, stdout: out.stdout, stderr: out.stderr };

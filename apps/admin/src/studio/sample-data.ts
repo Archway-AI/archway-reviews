@@ -770,7 +770,7 @@ function emptyState(now: Date): State {
       codePrefix: "FIELDWORK",
       expiresInDays: 30,
       requireMedia: false,
-      disclosureText: "Eligible reviews can earn a thank-you coupon, whatever the rating.",
+      disclosureText: DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
       updatedAt: new Date(now.getTime() - 20 * DAY_MS),
     },
     issuances: [],

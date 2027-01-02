@@ -38,9 +38,13 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/runtime/server.ts",
+    "dev": "node scripts/dev.mjs",
     "cli": "node src/cli/reviews-cli-main.ts",
     "init:env": "node scripts/init-env.mjs",
     "quickstart": "node scripts/quickstart.mjs",
+    "shopify:init": "node scripts/shopify-init.mjs",
+    "openapi:generate": "node scripts/generate-openapi.ts",
+    "openapi:check": "node scripts/generate-openapi.ts --check",
     "tenant:create": "docker compose exec api node src/cli/reviews-cli-main.ts tenant create",
     "demo:playground": "node examples/playground/serve.mjs",
     "migrate": "node scripts/migrate.ts",

@@ -42,11 +42,17 @@ import {
 } from "../../../../../src/domain/email-template.ts";
 import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
-import { disclosureProblem } from "../../../../../src/domain/incentive-disclosure.ts";
+import {
+  disclosureProblem,
+  isDefaultIncentiveDisclosure,
+  renderStructuredIncentiveDisclosure,
+  safeIncentiveDisclosureForReward,
+  vettedIncentiveDisclosureFor,
+} from "../../../../../src/domain/incentive-disclosure.ts";
 import {
   INCENTIVE_DISCLOSURE_STYLES,
   type IncentiveDisclosureStyle,
-  incentiveDisclosureStyleOf,
+  incentiveDisclosureEntryOf,
   DisclosurePreview,
   incentiveDisclosureText,
   MATERIAL_CONNECTION_NOTE,
@@ -1484,6 +1490,16 @@ export function validateIncentive(
   else if (problem === "rating_gated")
     errors.disclosureText =
       "The disclosure cannot tie the reward to a rating. Every reviewer gets the same reward.";
+  else if (
+    !isDefaultIncentiveDisclosure(input.disclosureText) &&
+    vettedIncentiveDisclosureFor(input.disclosureText, input) === null
+  ) {
+    errors.disclosureText =
+      !input.requireMedia &&
+      vettedIncentiveDisclosureFor(input.disclosureText, { ...input, requireMedia: true }) !== null
+        ? "Turn on Ask for a photo or video first to use the photo/video disclosure."
+        : "Choose one of the vetted FTC 16 CFR 465 disclosure presets for this reward.";
+  }
   return errors;
 }
 
@@ -1515,23 +1531,33 @@ export function IncentiveForm(props: {
   readonly errors: FieldErrors<AdminIncentiveProgramInput>;
 }) {
   const { draft, onChange, errors } = props;
-  const matched = incentiveDisclosureStyleOf(draft.disclosureText, draft);
-  const [custom, setCustom] = useState(matched === null);
-  const style: IncentiveDisclosureStyle | "custom" =
-    custom || matched === null ? "custom" : matched;
-  // A preset follows the reward, so a new value or currency rewrites the disclosure with it.
-  const emit = (next: AdminIncentiveProgramInput) =>
-    onChange(
-      style === "custom" ? next : { ...next, disclosureText: incentiveDisclosureText(style, next) },
-    );
+  const matched = incentiveDisclosureEntryOf(draft.disclosureText, draft);
+  const style: IncentiveDisclosureStyle | null = matched?.presetId ?? null;
+  // A preset follows the reward, so a new value, currency or media rule rewrites the disclosure.
+  const emit = (next: AdminIncentiveProgramInput) => {
+    if (!matched) {
+      onChange(next);
+      return;
+    }
+    const nextPreset: IncentiveDisclosureStyle =
+      matched.presetId === "media_required" && !next.requireMedia ? "standard" : matched.presetId;
+    const nextText =
+      nextPreset === "standard" && !matched.statesValue
+        ? safeIncentiveDisclosureForReward(next.rewardType)
+        : renderStructuredIncentiveDisclosure({ ...next, presetId: nextPreset });
+    onChange({ ...next, disclosureText: nextText });
+  };
   const set = <K extends keyof AdminIncentiveProgramInput>(
     key: K,
     value: AdminIncentiveProgramInput[K],
   ) => emit({ ...draft, [key]: value });
-  const pickStyle = (next: IncentiveDisclosureStyle | "custom") => {
-    setCustom(next === "custom");
-    if (next !== "custom")
-      onChange({ ...draft, disclosureText: incentiveDisclosureText(next, draft) });
+  const pickStyle = (next: IncentiveDisclosureStyle) => {
+    if (next === "media_required") {
+      const updated = { ...draft, requireMedia: true };
+      onChange({ ...updated, disclosureText: incentiveDisclosureText("media_required", updated) });
+      return;
+    }
+    onChange({ ...draft, disclosureText: incentiveDisclosureText(next, draft) });
   };
   const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) =>
     emit({
@@ -1686,34 +1712,19 @@ export function IncentiveForm(props: {
       <div className="min-w-0 space-y-3" data-incentive-disclosure="">
         <Segmented
           label="Disclosure style"
-          options={[...INCENTIVE_DISCLOSURE_STYLES, { id: "custom", label: "Custom" }]}
-          value={style}
-          onChange={pickStyle}
+          options={INCENTIVE_DISCLOSURE_STYLES}
+          value={style ?? ""}
+          onChange={(next) => {
+            if (next) pickStyle(next as IncentiveDisclosureStyle);
+          }}
         />
-        {style === "custom" ? (
-          <Field
-            label="Shown beside the review"
-            hint="Disclose the reward. Never require a positive review."
-            error={errors.disclosureText ?? null}
-          >
-            {(id) => (
-              <textarea
-                id={id}
-                rows={3}
-                className={inputClass}
-                value={draft.disclosureText}
-                onChange={(event) => set("disclosureText", event.currentTarget.value)}
-              />
-            )}
-          </Field>
-        ) : null}
         <DisclosurePreview
           title="Shoppers see this in review requests and beside the review"
           text={draft.disclosureText}
         />
-        {style === "media" && !draft.requireMedia ? (
-          <p className="text-xs text-ds-muted">
-            Turn on Ask for a photo or video first so the reward matches this disclosure.
+        {errors.disclosureText ? (
+          <p role="alert" className="text-xs text-ds-danger">
+            {errors.disclosureText}
           </p>
         ) : null}
         <p className="text-xs text-ds-muted">{MATERIAL_CONNECTION_NOTE}</p>
