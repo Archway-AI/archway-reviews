@@ -447,6 +447,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
               rewardType: offered.rewardType,
               rewardValue: offered.rewardValue,
               currencyCode: offered.currencyCode,
+              minOrderCents: offered.minOrderCents,
               requireMedia: offered.requireMedia,
             }
           : null,

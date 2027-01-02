@@ -43,6 +43,7 @@ function effectiveProgram<P extends IncentiveProgram>(row: P): P {
     rewardType: row.rewardType,
     rewardValue: row.rewardValue,
     currencyCode: row.currencyCode,
+    minOrderCents: row.minOrderCents,
     requireMedia: row.requireMedia,
   });
   const normalized = disclosureText === row.disclosureText ? row : { ...row, disclosureText };

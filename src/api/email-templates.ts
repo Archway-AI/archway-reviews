@@ -196,6 +196,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
           rewardType: program.rewardType,
           rewardValue: program.rewardValue,
           currencyCode: program.currencyCode,
+          minOrderCents: program.minOrderCents,
           requireMedia: program.requireMedia,
         };
       }

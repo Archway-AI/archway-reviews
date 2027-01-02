@@ -396,7 +396,7 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
   if (!integerInRange(expiresInDays, 1, 365)) invalid("expiresInDays");
   if (typeof requireMedia !== "boolean") invalid("requireMedia");
   const disclosure = resolveDisclosureText(
-    { rewardType, rewardValue, currencyCode, requireMedia },
+    { rewardType, rewardValue, currencyCode, minOrderCents, requireMedia },
     enabled,
     raw.disclosurePresetId,
     disclosureText,

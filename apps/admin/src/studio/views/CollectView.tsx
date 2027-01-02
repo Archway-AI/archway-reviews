@@ -46,7 +46,6 @@ import {
   INCENTIVIZED_REVIEW_LABEL,
   isDefaultIncentiveDisclosure,
   renderStructuredIncentiveDisclosure,
-  safeIncentiveDisclosureForReward,
   vettedIncentiveDisclosureFor,
 } from "../../../../../src/domain/incentive-disclosure.ts";
 import {
@@ -1602,7 +1601,7 @@ export function IncentiveForm(props: {
       matched.presetId === "media_required" ? "standard" : matched.presetId;
     const nextText =
       nextPreset === "standard" && !matched.statesValue
-        ? safeIncentiveDisclosureForReward(next.rewardType)
+        ? renderStructuredIncentiveDisclosure({ ...next, rewardValue: null, presetId: "standard" })
         : renderStructuredIncentiveDisclosure({ ...next, presetId: nextPreset });
     onChange({ ...next, disclosureText: nextText });
   };

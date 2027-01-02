@@ -12,6 +12,7 @@ import {
   verifyCollectionLinkToken,
 } from "../../src/domain/collection-link.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import type { IncentiveProgramInput } from "../../src/domain/incentive-program.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -86,7 +87,7 @@ const percent = {
   }),
 } as const;
 
-type Program = typeof usdFixed | typeof percent;
+type Program = IncentiveProgramInput;
 
 interface Rig {
   readonly app: ReturnType<typeof composeReviewsApp>;
@@ -303,6 +304,7 @@ describe("coupon offers follow what the store can issue (R41)", () => {
       smsOffered: offerOf(text.body) !== null,
       smsDisclosed: text.body.includes(p.disclosureText),
       formOffered: form.incentiveDisclosure !== null || form.incentiveVersion !== undefined,
+      formDisclosed: form.incentiveDisclosure === p.disclosureText,
       previewDisclosed: previewText.includes(p.disclosureText),
       accountOffered: incentiveOffered,
     };
@@ -314,6 +316,7 @@ describe("coupon offers follow what the store can issue (R41)", () => {
     smsOffered: false,
     smsDisclosed: false,
     formOffered: false,
+    formDisclosed: false,
     previewDisclosed: false,
     accountOffered: false,
   };
@@ -517,6 +520,28 @@ describe("coupon offers follow what the store can issue (R41)", () => {
         status: "active",
       });
       expect(await offered()).toBe(true);
+    });
+  });
+
+  describe("minimum-order spend disclosure across invitation surfaces (R40-P2-01)", () => {
+    it("discloses both the $100.00 reward and the $200.00 minimum in email, SMS, hosted form, and preview", async () => {
+      const r = rig(w, createMemoryCouponProvider());
+      const s = await shop(r);
+      const withMinimum = {
+        ...usdFixed,
+        rewardValue: 10_000,
+        minOrderCents: 20_000,
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: "fixed_amount_off",
+          rewardValue: 10_000,
+          currencyCode: "USD",
+          minOrderCents: 20_000,
+          requireMedia: false,
+        }),
+      };
+      expect(withMinimum.disclosureText).toContain("$100.00 off on orders of $200.00 or more");
+      await r.app.incentives.upsertProgram(s.tenantId, withMinimum, lead);
+      expect(await observe(r, s, withMinimum)).toEqual(everythingOffered);
     });
   });
 });

@@ -83,7 +83,7 @@ describe("W2-C loyalty points reward in the incentive editor", () => {
       ...PERCENT,
       requireMedia: true,
       disclosureText:
-        "Reviewer received a thank-you coupon for 10% off after submitting an honest review with a photo or video (equal reward for all ratings).",
+        "Reviewer received a thank-you coupon for 10% off on orders of 50.00 or more after submitting an honest review with a photo or video (equal reward for all ratings).",
     });
 
     chooseOption(reward, "Loyalty points");
@@ -392,7 +392,7 @@ describe("an amount off in the currency's own minor units, from Studio to Shopif
       });
       expect(rewardLabel(payload)).toBe(label);
       expect(payload.disclosureText).toBe(
-        `Reviewer received a thank-you coupon for ${label} after submitting an honest review (equal reward for all ratings).`,
+        `Reviewer received a thank-you coupon for ${label} on orders of ${emailMin} or more after submitting an honest review (equal reward for all ratings).`,
       );
       const email = couponEmail({
         storeName: "Shop",

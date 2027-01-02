@@ -933,9 +933,16 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const reward = items.some((item) => item.incentiveEligible !== false) ? incentive : null;
       const template = resolveEmailTemplate(policy.emailTemplate);
       const rawDisclosure = reward?.disclosureText?.trim() || null;
-      const safeDisclosure = rawDisclosure
-        ? normalizeIncentiveDisclosureForReward(rawDisclosure, reward?.rewardType)
-        : null;
+      const safeDisclosure =
+        rawDisclosure && reward
+          ? normalizeIncentiveDisclosureForReward(rawDisclosure, {
+              rewardType: reward.rewardType,
+              rewardValue: reward.rewardValue,
+              currencyCode: reward.currencyCode,
+              minOrderCents: reward.minOrderCents,
+              requireMedia: reward.requireMedia,
+            })
+          : null;
       const safeStoreName =
         policy.senderName && !isRatingGatedCopy(policy.senderName) ? policy.senderName : null;
       const view = {

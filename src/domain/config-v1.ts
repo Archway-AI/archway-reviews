@@ -1910,6 +1910,7 @@ function restatedIncentiveDisclosure(
     rewardType: base.reward_type,
     rewardValue: base.reward_value,
     currencyCode: base.currency_code,
+    minOrderCents: base.min_order_cents,
     requireMedia: base.require_media,
   });
   if (!stored) return base.disclosure_text;
@@ -1924,6 +1925,7 @@ function restatedIncentiveDisclosure(
         ? merged.reward_value
         : null,
     currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
+    minOrderCents: typeof merged.min_order_cents === "number" ? merged.min_order_cents : null,
     requireMedia,
   };
   return renderStructuredIncentiveDisclosure({ ...facts, presetId: stored.presetId });
@@ -1936,6 +1938,7 @@ function incentiveDisclosureExamples(merged: Readonly<Record<string, unknown>>):
     rewardType: merged.reward_type,
     rewardValue: typeof merged.reward_value === "number" ? merged.reward_value : null,
     currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
+    minOrderCents: typeof merged.min_order_cents === "number" ? merged.min_order_cents : null,
     requireMedia: merged.require_media === true,
   })
     .map((entry) => JSON.stringify(entry.text))

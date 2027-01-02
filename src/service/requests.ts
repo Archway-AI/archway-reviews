@@ -1171,6 +1171,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                 rewardType: offered.rewardType,
                 rewardValue: offered.rewardValue,
                 currencyCode: offered.currencyCode,
+                minOrderCents: offered.minOrderCents,
                 requireMedia: offered.requireMedia,
               }
             : null,

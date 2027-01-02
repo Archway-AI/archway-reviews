@@ -1,7 +1,6 @@
 import {
   INCENTIVE_DISCLOSURE_PRESET_IDS,
   renderStructuredIncentiveDisclosure,
-  safeIncentiveDisclosureForReward,
   vettedIncentiveDisclosureFor,
   type IncentiveDisclosureFacts,
   type IncentiveDisclosurePresetId,
@@ -33,7 +32,13 @@ export function incentiveDisclosureText(
   style: IncentiveDisclosureStyle,
   reward: IncentiveDisclosureFacts,
 ): string {
-  if (style === "standard") return safeIncentiveDisclosureForReward(reward.rewardType);
+  if (style === "standard") {
+    return renderStructuredIncentiveDisclosure({
+      ...reward,
+      rewardValue: null,
+      presetId: "standard",
+    });
+  }
   if (style === "media_required") {
     return renderStructuredIncentiveDisclosure({
       ...reward,
