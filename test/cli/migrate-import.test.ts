@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -75,7 +75,8 @@ const receipt = (part: SentPart | undefined, extra: number) => ({
 
 /** A Yotpo export of `rows` records. */
 function longYotpo(rows: number): string {
-  const header = readFileSync(YOTPO, "utf8").split("\n")[0]!;
+  const header =
+    "Review ID,Product ID,Product Title,Product Handle,Review Score,Review Title,Review Content,Review Creation Date,Reviewer Display Name,Reviewer Email,Reviewer Type,Review Status,Published,Published Image URL,Comment Content,Comment Date,Comment Public,cf_Age Range,cf_Skin Concern";
   const lines = Array.from(
     { length: rows },
     (_, i) =>

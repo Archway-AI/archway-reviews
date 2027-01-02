@@ -2290,11 +2290,11 @@ const JSON_SCHEMA_BOUNDS = [
  * nested schema: each subschema keyword holds a schema or a boolean (or a non-empty list or a map
  * of them), `patternProperties` keys and `pattern` compile as regular expressions, counts are whole
  * numbers of zero or more, numeric bounds are finite, `multipleOf` is above zero, paired bounds do
- * not cross, and names, strings and flags have their types. It checks structure only: it does not
- * resolve `$ref`, check `format` names, or prove a schema can be satisfied. Draft-04's boolean
- * `exclusiveMinimum` and `exclusiveMaximum` fail. A keyword this does not know passes, as JSON
- * Schema ignores it, and its contents are not read. Schemas may nest `MAX_JSON_SCHEMA_DEPTH` deep
- * and hold `MAX_JSON_SCHEMA_NODES` object schemas in all.
+ * not cross, and names, strings and flags have their types. Beyond crossed bounds it does not ask
+ * whether any value satisfies the schema, and it does not resolve `$ref` or check `format` names.
+ * Draft-04's boolean `exclusiveMinimum` and `exclusiveMaximum` fail. A keyword this does not know
+ * passes, as JSON Schema ignores it, and its contents are not read. Schemas may nest
+ * `MAX_JSON_SCHEMA_DEPTH` deep and hold `MAX_JSON_SCHEMA_NODES` object schemas in all.
  */
 function isValidJsonSchema(root: unknown): boolean {
   let nodes = 0;
