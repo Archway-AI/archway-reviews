@@ -2040,7 +2040,7 @@ describe("Node HTTP adapter", () => {
     await withServer("0", async (port) => {
       const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
       try {
-        const paths = [METADATA_PATH, "/v1/pk_adapter_test/summary", METADATA_PATH];
+        const paths = [METADATA_PATH, "/v1/pk_adapter_test/reviews", METADATA_PATH];
         const answers: Exchange[] = [];
         for (const path of paths) answers.push(await exchange(port, agent, { path }));
         expect(answers.map((answer) => answer.reusedSocket)).toEqual([false, true, true]);
