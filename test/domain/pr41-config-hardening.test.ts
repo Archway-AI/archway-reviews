@@ -9,10 +9,7 @@ import {
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
-import {
-  INCENTIVE_DISCLOSURE_PRESETS,
-  renderStructuredIncentiveDisclosure,
-} from "../../src/domain/incentive-disclosure.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { MAX_SIGNAL_FINDINGS, findForbiddenSignals } from "../../src/domain/policy.ts";
 import { canonicalJson, diffProfile } from "../../src/domain/reviews-profile.ts";
 
@@ -62,18 +59,22 @@ function alternateMediaDisclosure(
   current: ReviewsConfigDocumentV1,
   program: Pick<
     ReviewsConfigDocumentV1["resources"]["incentive_program"],
-    "reward_type" | "reward_value" | "currency_code" | "require_media"
+    "reward_type" | "reward_value" | "currency_code" | "min_order_cents" | "require_media"
   >,
 ) {
-  const specific = renderStructuredIncentiveDisclosure({
+  const facts = {
     rewardType: program.reward_type,
-    rewardValue: program.reward_value,
     currencyCode: program.currency_code,
+    minOrderCents: program.min_order_cents,
     requireMedia: program.require_media,
-    presetId: "media_required",
+    presetId: "media_required" as const,
+  };
+  const specific = renderStructuredIncentiveDisclosure({
+    ...facts,
+    rewardValue: program.reward_value,
   });
   return specific === current.resources.incentive_program.disclosure_text
-    ? INCENTIVE_DISCLOSURE_PRESETS.media_required("a thank-you coupon")
+    ? renderStructuredIncentiveDisclosure({ ...facts, rewardValue: null })
     : specific;
 }
 
