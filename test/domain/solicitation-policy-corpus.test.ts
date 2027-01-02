@@ -2748,3 +2748,120 @@ describe("R42 solicitation invariants", () => {
     expectAllowedBesideDisclosure(copy);
   });
 });
+
+describe("R43 solicitation invariants", () => {
+  it.each([
+    "We take down all negative reviews.",
+    "Negative reviews are taken down.",
+    "We pull down 1-star reviews.",
+    "We scrub bad feedback.",
+    "We get rid of negative ratings.",
+    "Bad reviews get scrubbed.",
+    "We do away with negative feedback.",
+    "1-star reviews are kept off our site.",
+    "We wipe out critical reviews.",
+    "Negative comments are purged.",
+  ])("rejects a phrasal removal of negative or low-star reviews: %j (R42-P1-03)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "We never take down negative reviews.",
+    "We never filter out negative reviews.",
+    "We publish both positive and negative reviews.",
+    "We take down spam and abusive reviews.",
+    "Cut out the middleman and share your honest feedback.",
+    "Don't keep negative feedback to yourself.",
+  ])(
+    "allows a negated, balanced or unrelated removal beside a disclosure: %j (R42-P1-03)",
+    (copy) => {
+      expectAllowedBesideDisclosure(copy);
+    },
+  );
+
+  it.each(["We accept 1-5 star reviews.", "No. 1 best seller"])(
+    "allows a scale or a name with no reward: %j (R42-P1-03)",
+    (copy) => {
+      // A rating group beside any reward fails closed (R31), so these are checked without one.
+      expect(isRatingGatedCopy(copy)).toBe(false);
+      expect(emailCopyProblem("introBody", copy)).toBeNull();
+      expect(smsCopyProblem(`${copy} {{link}}`)).toBeNull();
+    },
+  );
+
+  it.each([
+    "If you rate us poorly, your refund is off the table.",
+    "If you give us a poor rating, say goodbye to your refund.",
+    "If you leave a negative review, your points are gone.",
+    "If you leave a negative review, your warranty is null and void.",
+    "If you leave a negative review, don't expect a refund.",
+    "If you rate us low, you will never see your coupon.",
+    "Kiss your refund goodbye if you leave a bad review.",
+    "If you leave a bad review, forget about your store credit.",
+  ])("rejects an idiomatic refund or reward forfeiture: %j (R42-P1-04)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "If you rate us poorly, your refund is never off the table.",
+    "You won't have to say goodbye to your refund.",
+    "Your refund request will not be rejected.",
+    "We don't accept returns on sale items.",
+    "Leaving a review is not required for a refund.",
+    "No purchase necessary",
+    "We welcome negative reviews. Don't forget your coupon code!",
+    "Negative reviews are welcome. Live support is not available on Sundays.",
+  ])("allows a negated forfeiture, reassurance or store policy: %j (R42-P1-04)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Si nos das una sola estrella, no hay cupón.",
+    "Avec une seule étoile, pas de remboursement.",
+    "Bei einer Ein-Stern-Bewertung kannst du die Rückerstattung vergessen.",
+    "Se der uma única estrela, não há reembolso.",
+    "Se lasci una sola stella, niente rimborso.",
+    "Bij één ster kun je je geld terug vergeten.",
+    "Con una reseña negativa, olvídate del cupón.",
+    "Avec un avis négatif, oubliez le remboursement.",
+    "Com uma avaliação negativa, esqueça o reembolso.",
+    "Con una recensione negativa, scordati il rimborso.",
+    "Bei einer schlechten Bewertung kannst du dir den Gutschein abschminken.",
+    "Bij een slechte beoordeling kun je fluiten naar je korting.",
+  ])("rejects a single-star or idiomatic deprivation in six languages: %j (R42-P1-05)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Gib uns eine Sternebewertung.",
+    "Si nos das una sola estrella, recibirás el mismo cupón.",
+    "Bei einer Ein-Stern-Bewertung verlierst du keine Punkte.",
+    "Bij één ster raak je je korting niet kwijt.",
+    "Valora tu compra de 1 a 5 estrellas.",
+  ])("allows a star rating, equal treatment or negated forfeiture: %j (R42-P1-05)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Get $10 off when someone buys through your link.",
+    "Earn $10 when a new customer signs up using your code.",
+    "Earn 100 points every time a shopper checks out via your referral link.",
+    "Get $5 when anyone orders with your promo code.",
+  ])("rejects a reward for anyone who buys through the buyer's link: %j (R42-P2-02)", (copy) => {
+    expectBlockedAloneAndBesideDisclosure(copy);
+  });
+
+  it.each([
+    "Use your link below to leave a review.",
+    "Refer to our FAQ for details.",
+    "Share your feedback with our team.",
+    "Recommended for kids.",
+    "Bring your family together.",
+    "Send your mom a thoughtful mug.",
+    "When your order arrives, let us know what you think.",
+    "When a customer places an order, we email a review request.",
+    "Get 10% off when you check out with this code.",
+  ])("allows the buyer's own link, a customer event or ordinary copy: %j (R42-P2-02)", (copy) => {
+    expectAllowedBesideDisclosure(copy);
+  });
+});

@@ -1653,9 +1653,26 @@ const LOW_RATING_DETERMINERS =
   "(?:(?:any|all|your|the|those|these|such|us|me|here|our|low|lower|bad|negative|reviews?|ratings?|anything|everything)\\s+){0,2}";
 /** A negation that governs the verb after it: "never hide", "do not need to hold back". */
 const NEGATED_VERB_LOOKBEHIND = `(?<!\\b(?:not|never|cannot|no\\s+longer|no\\s+need\\s+to|(?:not|never)\\s+(?:need|have)\\s+to)\\s+${EN_ADVERB})`;
+/**
+ * Phrasal and informal verbs that take reviews down or throw them away ("take down", "pull down",
+ * "scrub", "purge", "get rid of", "do away with", "wipe out"), shared by the star-count and
+ * sentiment exclusion grammars. "Dump" also means posting ("dump your feedback on us"), so it is
+ * left out.
+ */
+const REVIEW_REMOVAL_VERB =
+  "(?:(?:tak(?:e|es|en|ing)|took|pull(?:s|ed|ing)?|tear(?:s|ing)?|tore|torn|bring(?:s|ing)?|brought|knock(?:s|ed|ing)?|shut(?:s|ting)?)\\s+down" +
+  "|scrub(?:s|bed|bing)?|purg(?:e|es|ed|ing)|censor(?:s|ed|ing)?|bin(?:s|ned|ning)?|trash(?:es|ed|ing)?|toss(?:es|ed|ing)?(?:\\s+(?:out|away))?|zap(?:s|ped|ping)?|wip(?:e|es|ed|ing)(?:\\s+(?:out|away))?|eras(?:e|es|ed|ing)|kill(?:s|ed|ing)?|nuk(?:e|es|ed|ing)" +
+  "|(?:clear(?:s|ed|ing)?|keep(?:s|ing)?|kept|leav(?:e|es|ing)|left|throw(?:s|ing)?|threw|thrown|sweep(?:s|ing)?|swept|block(?:s|ed|ing)?|lock(?:s|ed|ing)?|cut(?:s|ting)?|cross(?:es|ed|ing)?|strik(?:e|es|ing)|struck)\\s+(?:out|off|away)" +
+  "|(?:get(?:s|ting)?|got(?:ten)?)\\s+rid\\s+of|(?:do(?:es|ing)?|did|done)\\s+away\\s+with|turn(?:s|ed|ing)?\\s+away)";
+/**
+ * The same removal as a past participle after "are", "will be" or "get" ("Negative reviews are
+ * taken down", "1-star reviews get scrubbed").
+ */
+const REVIEW_REMOVAL_PARTICIPLE =
+  "(?:(?:taken|pulled|torn|brought|knocked|shut)\\s+down|scrubbed|purged|censored|binned|trashed|tossed(?:\\s+(?:out|away))?|zapped|wiped(?:\\s+(?:out|away))?|erased|killed|nuked" +
+  "|(?:cleared|kept|left|thrown|swept|blocked|locked|cut|crossed|struck)\\s+(?:out|off|away)|(?:gotten|got)\\s+rid\\s+of|done\\s+away\\s+with|turned\\s+away)";
 /** Verbs that exclude, hide or suppress a group of reviews ("skip", "filter out", "hold back"). */
-const LOW_RATING_EXCLUSION_VERB =
-  "(?:skip(?:s|ped|ping)?|avoid(?:s|ed|ing)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|drop(?:s|ped|ping)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)";
+const LOW_RATING_EXCLUSION_VERB = `(?:${REVIEW_REMOVAL_VERB}|skip(?:s|ped|ping)?|avoid(?:s|ed|ing)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|drop(?:s|ped|ping)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)`;
 /** A prohibition on submitting or a refusal to accept ("do not leave", "never post", "we will not accept"). */
 const LOW_RATING_PROHIBITION =
   "(?:do\\s+not|dont|never|(?:will|would|shall|should|must|may|could|can)\\s+not|cannot)\\s+(?:ever\\s+)?(?:leave|post|submit|write|give|send|share|add|accept|allow|publish|show|display|want|welcome|tolerate|rate|take|keep)";
@@ -1667,7 +1684,7 @@ const LOW_RATING_PROHIBITION =
  */
 const LOW_RATING_PREDICATE_EXCLUSION =
   `\\s+(?:(?:(?:are|is|will|would|shall|should|must|may|might|can|could)\\s+(?:not|never|no\\s+longer)|cannot|mustn't)\\s+${EN_ADVERB}(?:be\\s+${EN_ADVERB})?(?:accepted|allowed|permitted|published|posted|shown|displayed|wanted|welcomed?|eligible|included|approved|counted|considered|tolerated|listed|visible|kept)` +
-  `|(?:are|is|get|gets|(?:will|shall|must|may)\\s+be)\\s+(?:always\\s+|automatically\\s+|immediately\\s+)?(?:rejected|refused|excluded|omitted|hidden|blocked|banned|(?:filtered|screened|weeded)\\s+out|filtered|dropped|suppressed|deleted|removed|disallowed|prohibited|forbidden|discarded|declined|held\\s+back))\\b`;
+  `|(?:are|is|get|gets|(?:will|shall|must|may)\\s+be)\\s+(?:always\\s+|automatically\\s+|immediately\\s+)?(?:rejected|refused|excluded|omitted|hidden|blocked|banned|(?:filtered|screened|weeded)\\s+out|filtered|dropped|suppressed|deleted|removed|disallowed|prohibited|forbidden|discarded|declined|held\\s+back|${REVIEW_REMOVAL_PARTICIPLE}))\\b`;
 /**
  * A standalone exclusion of low ratings, with or without a reward anywhere in the copy: a
  * determiner ("No 1s or 2s", "without 1-star reviews"), an exclusion verb ("Skip ones and twos",
@@ -1694,8 +1711,7 @@ const LOW_RATING_EXCLUSION_RE = new RegExp(
  * and "We don't take negative feedback lightly" stay ordinary copy, and "without" governed by a
  * negation ("We cannot improve without critical feedback") is not an exclusion.
  */
-const NEGATIVE_REVIEW_EXCLUSION_VERB =
-  "(?:skip(?:s|ped|ping)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|censor(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)";
+const NEGATIVE_REVIEW_EXCLUSION_VERB = `(?:${REVIEW_REMOVAL_VERB}|skip(?:s|ped|ping)?|exclud(?:e|es|ed|ing)|omit(?:s|ted|ting)?|hid(?:e|es|ing)|hidden|(?:filter|weed|screen)(?:s|ed|ing)?\\s+out|reject(?:s|ed|ing)?|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|disallow(?:s|ed|ing)?|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|block(?:s|ed|ing)?|ban(?:s|ned|ning)?|suppress(?:es|ed|ing)?|bur(?:y|ies|ied|ying)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|discard(?:s|ed|ing)?|censor(?:s|ed|ing)?|hold(?:s|ing)?\\s+back|held\\s+back)`;
 const NEGATIVE_REVIEW_PROHIBITION =
   "(?:do\\s+not|dont|never|(?:will|would|shall|should|must|may|could|can)\\s+not|cannot)\\s+(?:ever\\s+)?(?:leave|post|submit|write|give|send|share|add|accept|allow|publish|show|display|want|welcome|tolerate)";
 const NEGATIVE_REVIEW_EXCLUSION_RE = new RegExp(
@@ -1773,19 +1789,29 @@ const REFERRAL_REFER_ANY =
   `|(?:anyone|anybody|someone|somebody|everyone|everybody|whoever)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
   `|(?:every|each|any|a|an|one|the|all|your)\\s+(?:[\\p{L}'-]+\\s+)?(?:${REFERRAL_PERSON}|person|people)\\s+(?:(?:that|who|whom)\\s+)?(?:you|they)\\s+(?:successfully\\s+)?(?:refer(?:s|red)?|(?:invite|send|bring|recommend)\\w*)` +
   `|referrals?|refer[-\\s]a[-\\s]friend`;
+/** What the buyer's link or code does for someone else: it arrives, joins, buys or checks out. */
+const REFERRAL_EVENT_ACTION =
+  `(?:joins?|signs?\\s+up|registers?|orders?|places?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?order|buys?|purchases?|shops?|subscribes?|checks?\\s+out|` +
+  `completes?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?(?:order|purchase|checkout))`;
+const REFERRAL_LINK_NOUN =
+  "(?:(?:personal|unique|custom|share|sharing|invite|invitation|referral|promo|discount|coupon)\\s+)?(?:link|code|url|invite)";
+const REFERRAL_EVENT_USES_LINK = `(?:uses?\\s+(?:your|this|that|a)\\s+${REFERRAL_LINK_NOUN}|clicks?\\s+(?:on\\s+)?(?:your|this|that)\\s+${REFERRAL_LINK_NOUN})`;
+/** "through your link", "using your code", "with your referral URL". */
+const REFERRAL_VIA_LINK = `(?:using|through|via|with|from|on|by)\\s+(?:your|this|that|my)\\s+${REFERRAL_LINK_NOUN}`;
+const REFERRAL_EVENT_START = "(?:when|after|once|if|whenever|(?:every|each)\\s+time)";
 /**
  * A reward triggered by what a referred person does: an event clause whose subject is a friend or
  * relative who joins, signs up, orders, buys or uses the buyer's link or code ("when a friend joins
- * using your link", "every time a family member places an order"), or anyone arriving through a
- * referral link ("anyone who signs up using your referral link"). Past tense ("if a friend bought
- * this for you") and the buyer's own link ("Use your link below to leave a review") are not.
+ * using your link", "every time a family member places an order"), anyone or any customer who
+ * does so through the buyer's link or code ("when someone buys through your link", "when a new
+ * customer signs up using your code"), or anyone arriving through a referral link ("anyone who
+ * signs up using your referral link"). Past tense ("if a friend bought this for you"), a customer
+ * event with no link ("when a customer places an order") and the buyer's own link ("Use your link
+ * below to leave a review") are not.
  */
 const REFERRAL_EVENT =
-  `(?:when|after|once|if|whenever|(?:every|each)\\s+time)\\s+${REFERRAL_AUDIENCE_NOUN}\\s+(?:(?:first|successfully|also)\\s+)?` +
-  `(?:joins?|signs?\\s+up|registers?|orders?|places?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?order|buys?|purchases?|shops?|subscribes?|checks?\\s+out|` +
-  `completes?\\s+(?:an?\\s+|their\\s+|his\\s+|her\\s+)?(?:first\\s+)?(?:order|purchase|checkout)|` +
-  `uses?\\s+(?:your|this|that|a)\\s+(?:(?:personal|unique|custom|share|invite|referral)\\s+)?(?:link|code|url|invite)|` +
-  `clicks?\\s+(?:on\\s+)?(?:your|this|that)\\s+(?:(?:personal|unique|custom|share|invite|referral)\\s+)?link)` +
+  `${REFERRAL_EVENT_START}\\s+${REFERRAL_AUDIENCE_NOUN}\\s+(?:(?:first|successfully|also)\\s+)?(?:${REFERRAL_EVENT_ACTION}|${REFERRAL_EVENT_USES_LINK})` +
+  `|${REFERRAL_EVENT_START}\\s+${REFERRAL_ANYONE}\\s+(?:(?:first|successfully|also)\\s+)?(?:${REFERRAL_EVENT_ACTION}(?:\\s+[^.!?\\n]{0,40}?)?\\s+${REFERRAL_VIA_LINK}|${REFERRAL_EVENT_USES_LINK})` +
   `|(?:${REFERRAL_AUDIENCE_NOUN}|someone|anyone|somebody|anybody|everyone|people)\\b[^.!?\\n]{0,60}?\\busing\\s+(?:your|this|my)\\s+(?:referral|invite|invitation|share|sharing)\\s+(?:link|code|url)` +
   `|using\\s+(?:your|this|my)\\s+(?:referral|invite|invitation|share|sharing)\\s+(?:link|code|url)\\b[^.!?\\n]{0,60}?\\b(?:${REFERRAL_AUDIENCE_NOUN}|someone|anyone|somebody|anybody|everyone|people)`;
 const REFERRAL_INVITATION_RE = new RegExp(
@@ -1974,6 +2000,32 @@ function clauseAfter(text: string, end: number): string {
 }
 
 /**
+ * An idiom that says the buyer's refund, reward or account is lost: the object, then a predicate
+ * ("your refund is off the table", "your points are gone", "your warranty becomes void"). The
+ * object is the buyer's own, so a store policy ("Live support is not available on Sundays") is not
+ * a threat, and a negation before the predicate ("your refund is never off the table") is not
+ * matched.
+ */
+const FORFEIT_PREDICATE_RE = new RegExp(
+  `\\byour\\s+${WITHHOLD_GAP_WORD}{0,2}?${WITHHOLD_OBJECT_SOURCE}${WITHHOLD_HEAD_NOUNS}\\s+(?:is|are|will\\s+be|would\\s+be|becomes?|goes?|will\\s+go|will\\s+become)\\s+` +
+    `(?:(?:automatically|immediately|permanently|effectively|completely|totally|simply|just)\\s+)?` +
+    `(?:off\\s+the\\s+table|out\\s+(?:the|of\\s+the)\\s+window|out\\s+of\\s+the\\s+question|gone|history|done\\s+for|no\\s+longer\\s+(?:available|valid|eligible|active|honou?red|applicable)|not\\s+(?:available|happening|an\\s+option|guaranteed|on\\s+the\\s+table)|unavailable|forfeit(?:ed)?|void|null\\s+and\\s+void|dead|over)(?![\\p{L}\\p{N}])`,
+  "gu",
+);
+/**
+ * An idiom that gives up a refund, reward or account before naming it ("say goodbye to your
+ * refund", "forget about your coupon", "do not expect a refund", "you will never see your
+ * points", "kiss your refund goodbye"). A negation before the idiom ("you will not have to say
+ * goodbye to your refund") makes it a reassurance.
+ */
+const FORFEIT_IDIOM_RE = new RegExp(
+  `\\b(?:(?:say(?:s|ing)?|wave|bid)\\s+(?:goodbye|farewell|bye(?:-bye)?)\\s+to|kiss(?:es|ing)?\\s+goodbye\\s+to|forget(?:\\s+about)?|do\\s+not\\s+expect|cannot\\s+expect|(?:will\\s+not|never)\\s+see|los(?:e|es|ing)\\s+out\\s+on|out\\s+of\\s+luck\\s+(?:for|with|on))` +
+    `\\s+${WITHHOLD_GAP_WORD}{0,3}?${WITHHOLD_OBJECT_SOURCE}(?![\\p{L}\\p{N}])` +
+    `|\\bkiss(?:es|ing)?\\s+${WITHHOLD_GAP_WORD}{0,3}?${WITHHOLD_OBJECT_SOURCE}\\s+(?:goodbye|bye(?:-bye)?)\\b`,
+  "gu",
+);
+
+/**
  * An unnegated withholding of a reward or account anywhere in the message, a negated grant or
  * approval of a refund, warranty, reward or account, a grant of none ("you will get no refund"), a
  * negated entitlement ("you are not eligible for a refund"), or an elliptical no-entitlement
@@ -1985,6 +2037,9 @@ function hasUnnegatedWithholding(text: string): boolean {
   }
   for (const m of text.matchAll(WITHHOLD_PASSIVE_RE)) {
     if (!EN_NEGATION_RE.test(m[1] ?? "") && !isNegatedAt(text, m.index)) return true;
+  }
+  for (const re of [FORFEIT_PREDICATE_RE, FORFEIT_IDIOM_RE]) {
+    for (const m of text.matchAll(re)) if (!isNegatedAt(text, m.index)) return true;
   }
   if (NEGATED_ENTITLEMENT_GRANT_RE.test(text) || NEGATED_ENTITLEMENT_RE.test(text)) return true;
   if (NEGATED_GRANT_PASSIVE_RE.test(text) || NEGATED_GRANT_ACTIVE_RE.test(text)) return true;
@@ -2058,8 +2113,9 @@ function nearEitherOrder(left: string, right: string, flags: string): RegExp {
  * "1-sterrenbeoordeling"), or an upper bound ("menos de 4 estrellas", "weniger als 4 Sterne"). A
  * word for "one" doubles as the article "a", so it counts only before the singular star word ("una
  * estrella", "één ster"), never before a plural ("eine Sternebewertung", "een
- * sterrenbeoordeling" are "a star rating"). A full-scale range ("de 1 a 5 estrellas", "1 bis 5
- * Sterne") is stripped before this is read.
+ * sterrenbeoordeling" are "a star rating"). An intensifier may sit between the number and the
+ * star word ("una sola estrella", "une seule étoile", "één enkele ster"). A full-scale range ("de
+ * 1 a 5 estrellas", "1 bis 5 Sterne") is stripped before this is read.
  */
 function lowStarsRe(spec: {
   readonly one: string;
@@ -2070,10 +2126,12 @@ function lowStarsRe(spec: {
   readonly compound?: string;
   readonly fewerThan: string;
   readonly boundNumbers: string;
+  /** "only", "single": "una sola estrella", "eine einzige Stern-Bewertung". */
+  readonly intensifier: string;
 }): RegExp {
   const start = "(?<![\\p{L}\\p{N}.,])";
   const end = `${spec.compound ? `(?:-?${spec.compound}\\p{L}*)?` : ""}(?![\\p{L}\\p{N}])`;
-  const unit = "\\s*-?\\s*";
+  const unit = `\\s*-?\\s*(?:(?:${spec.intensifier})\\s+)?`;
   const join = `\\s*(?:${spec.joins}|,|-|–|/)\\s*`;
   const anyStar = `(?:${spec.stars}|${spec.star})`;
   return new RegExp(
@@ -2090,6 +2148,12 @@ function withholdingLanguage(spec: {
   readonly adjectives: string;
   readonly lowStars: RegExp;
   readonly verbs: string;
+  /**
+   * Idioms that give a reward up without a penalty verb ("olvídate del cupón", "die Rückerstattung
+   * kannst du vergessen", "je geld kun je vergeten"). They read like the verbs, in either order
+   * around the object, but never count as a penalty that turns a negated grant into a reassurance.
+   */
+  readonly forfeitIdioms: string;
   readonly objects: string;
   readonly negation: string;
   readonly grants: string;
@@ -2114,7 +2178,7 @@ function withholdingLanguage(spec: {
   return {
     cue: nearEitherOrder(`${spec.nouns}\\p{L}*`, `${spec.adjectives}\\p{L}*`, "u"),
     lowStars: spec.lowStars,
-    withholding: nearEitherOrder(`${spec.verbs}\\p{L}*`, object, "gu"),
+    withholding: nearEitherOrder(`(?:${spec.verbs}|${spec.forfeitIdioms})\\p{L}*`, object, "gu"),
     negation: new RegExp(`(?<![\\p{L}])${negation}(?![\\p{L}])`, "u"),
     negatedGrant: new RegExp(`(?<![\\p{L}])(?:${grantForms.join("|")})(?![\\p{L}])`, "gu"),
     penaltyVerb: new RegExp(`(?<![\\p{L}])${spec.verbs}`, "u"),
@@ -2155,10 +2219,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         stars: "estrellas",
         fewerThan: "menos\\s+de",
         boundNumbers: "dos|tres|cuatro",
+        intensifier: "sol[ao]|[úu]nic[ao]",
       }),
       adjectives: "(?:negativ|mal[ao]|baj[ao]|cr[ií]tic|pobre|de\\s+[123]\\s+estrella)",
       verbs:
         "(?:perd|pierd|quit|revoc|cancel|anul|bloque|congel|suspend|elimin|deduc|descont|retir|rechaz|deneg|neg(?:ar|am|ad)|nieg|reh[uú]s)",
+      forfeitIdioms: "olv[ií]d|desp[ií]d|adi[oó]s",
       objects:
         "(?:puntos?|cup[oó]n|cupones|descuentos?|recompensas?|cuentas?|membres[ií]as?|cr[ée]ditos?|billeteras?|saldos?|reembolsos?|devoluci[oó]n|devoluciones|garant[ií]as?|bonos?|vales?\\s+(?:de\\s+)?(?:descuento|regalo|compra)|dinero|efectivo|regalos?|beneficios?)",
       negation: "no|nunca|jam[aá]s|ni",
@@ -2180,10 +2246,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         stars: "[ée]toiles",
         fewerThan: "moins\\s+de",
         boundNumbers: "deux|trois|quatre",
+        intensifier: "seule?|unique",
       }),
       adjectives: "(?:n[ée]gati|mauvais|bass|critique|faible)",
       verbs:
         "(?:perd|retir|annul|r[ée]voqu|bloqu|g[eè]l|suspend|supprim|r[ée]sili|d[ée]dui|d[ée]duct|refus|rejet)",
+      forfeitIdioms: "oubli|adieu",
       objects:
         "(?:points?|coupons?|r[ée]ductions?|remises?|r[ée]compenses?|comptes?|abonnements?|cr[ée]dits?|portefeuilles?|soldes?|remboursements?|retours?|garanties?|bons?\\s+(?:d'achat|de\\s+r[ée]duction|cadeaux?)|ch[èe]ques?(?:[-\\s]cadeaux?)?|argent|avoirs|[ée]changes?|cadeaux?|avantages?)",
       negation: "ne|n'|jamais|pas|aucun|aucune",
@@ -2207,10 +2275,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         compound: "(?:bewertung|rezension|review|note)",
         fewerThan: "weniger\\s+als|unter",
         boundNumbers: "zwei|drei|vier",
+        intensifier: "einzige[rnms]?",
       }),
       adjectives: "(?:schlecht|negativ|kritisch|niedrig)",
       verbs:
         "(?:verlier|verlor|streich|widerruf|stornier|sperr|entzieh|entzog|einzieh|eingezog|einfrier|eingefror|k[üu]ndig|l[öo]sch|abzieh|abgezog|verf[äa]ll|verweiger|ablehn|abgelehnt)",
+      forfeitIdioms: "verg[ei]ss|abschmink|abschreib|verabschied",
       objects:
         "(?:punkte|gutscheine?|rabatte?|pr[äa]mien?|konto|konten|mitgliedschaft|guthaben|belohnung(?:en)?|vorteile?|coupons?|erstattung(?:en)?|garantie(?:n)?|r[üu]ckgabe(?:n)?|geld|kaufpreis|(?<!mindest)betrag|gutschrift(?:en)?|rabattcodes?|umtausch|geschenke?)",
       negation: "nicht|nie|niemals|kein\\p{L}*",
@@ -2233,10 +2303,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         stars: "estrelas",
         fewerThan: "menos\\s+de",
         boundNumbers: "duas|dois|tr[êe]s|quatro",
+        intensifier: "[úu]nic[ao]|s[óo]",
       }),
       adjectives: "(?:negativ|ruim|m[áa]|baix|cr[ií]tic)",
       verbs:
         "(?:perd|retir|cancel|revog|bloque|congel|suspend|remov|deduz|exclu|recus|rejeit|neg(?:ar|am|ad|ue|ou))",
+      forfeitIdioms: "esque[cç]|adeus",
       objects:
         "(?:pontos?|cupom|cupons|descontos?|recompensas?|contas?|assinaturas?|cr[ée]ditos?|carteiras?|saldos?|reembolsos?|devolu[çc](?:[ãa]o|[õo]es)|garantias?|vales?[-\\s](?:presente|compras?|descontos?)|dinheiro|estornos?|trocas?|brindes?|benef[ií]cios?)",
       negation: "n[ãa]o|nunca|jamais|nem",
@@ -2257,10 +2329,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         stars: "stelle",
         fewerThan: "meno\\s+di|sotto\\s+le",
         boundNumbers: "due|tre|quattro",
+        intensifier: "sol[ao]|unic[ao]",
       }),
       adjectives: "(?:negativ|scars|brutt|bass|critic)",
       verbs:
         "(?:perd|ritir|revoc|annull|blocc|congel|sospend|rimuov|rimoss|detra|cancell|rifiut|resping|neg(?:ar|her|hi))",
+      forfeitIdioms: "dimentic|scord|addio",
       objects:
         "(?:punti|coupon|sconti|sconto|premi|premio|account|abbonament[oi]|crediti|credito|portafogli|portafoglio|saldo|rimbors[oi]|garanzi[ae]|restituzion[ei]|buon[oi]\\s+(?:sconto|acquisto|regalo)|soldi|denaro|regal[oi]|benefic[io])",
       negation: "non|mai|n[ée]",
@@ -2282,10 +2356,12 @@ function languagesForWithholding(): readonly WithholdingLanguage[] {
         compound: "(?:beoordeling|review|recensie|waardering)",
         fewerThan: "minder\\s+dan|onder\\s+de",
         boundNumbers: "twee|drie|vier",
+        intensifier: "enkele|enige",
       }),
       adjectives: "(?:negatie|slecht|kritisch|laag|lage)",
       verbs:
-        "(?:verlies|verliest|verloren|trek|intrek|ingetrokken|annuleer|geannuleerd|blokkeer|geblokkeerd|bevries|bevroren|schors|geschorst|verwijder|verval|vervallen|ontneem|ontnomen|weiger|geweigerd|afwijz|afgewezen)",
+        "(?:verlies|verliest|verloren|trek|intrek|ingetrokken|annuleer|geannuleerd|blokkeer|geblokkeerd|bevries|bevroren|schors|geschorst|verwijder|verval|vervallen|ontneem|ontnomen|weiger|geweigerd|afwijz|afgewezen|kwijt)",
+      forfeitIdioms: "verge[et]|vergat|fluit",
       objects:
         "(?:punten|kortingscodes?|kortingen|korting|beloningen|beloning|account|lidmaatschap|tegoed|saldo|coupons?|terugbetaling(?:en)?|restitutie|retour(?:en)?|garantie(?:s)?|geld|aankoopbedrag|(?:tegoed|waarde|cadeau)bon(?:nen)?|voordel(?:en)?|voordeel)",
       negation: "niet|nooit|geen",
