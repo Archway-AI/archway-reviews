@@ -1028,27 +1028,29 @@ const isImportPreview = (
  * Whether a receipt's counts nest as `importCsvStream` in `src/service/importers.ts` counts them
  * for a part of `records` records. Each record is one row of `total`. Each row lands in at most
  * one outcome (created, merged, tombstoneSkipped, unmapped), so those add up to at most `total`.
- * Each new review is either published or queued, so when a receipt gives `created` and both, they
- * add up to it. Conflicts and re-moderation items come from merged rows. An absent outcome bounds
- * its parts by `total`. Picture and video links are counted per link, and a row can carry several,
- * so they have no bound.
+ * A receipt may leave an outcome out, but its parts still need rows of their own: each published
+ * or queued review was created, and each conflict or re-moderation item came from a merged row.
+ * So each outcome counts at least what its parts show, and the outcomes add up with those
+ * minimums. When a receipt gives `created` and both of its parts, they add up to it. Picture and
+ * video links are counted per link, and a row can carry several, so they have no bound.
  */
 function countsAddUp(counts: Readonly<Record<string, number>>, records: number): boolean {
   const n = (key: string) => counts[key] ?? 0;
   const total = n("total");
-  const created = counts.created ?? total;
-  const merged = counts.merged ?? total;
   const landed = n("publishedOnImport") + n("queuedForModeration");
-  const partitioned = ["created", "publishedOnImport", "queuedForModeration"].every((key) =>
-    Object.hasOwn(counts, key),
-  );
+  const fromMerges = Math.max(n("remoderationOpened"), n("conflictsOpened"), n("conflicts"));
+  const created = Math.max(n("created"), landed);
+  const merged = Math.max(n("merged"), fromMerges);
+  const hasCreated = Object.hasOwn(counts, "created");
+  const partitioned =
+    hasCreated &&
+    Object.hasOwn(counts, "publishedOnImport") &&
+    Object.hasOwn(counts, "queuedForModeration");
   return (
     total <= records &&
-    n("created") + n("merged") + n("tombstoneSkipped") + n("unmapped") <= total &&
-    (partitioned ? landed === created : landed <= created) &&
-    n("remoderationOpened") <= merged &&
-    n("conflictsOpened") <= merged &&
-    n("conflicts") <= merged &&
+    created + merged + n("tombstoneSkipped") + n("unmapped") <= total &&
+    (!hasCreated || (partitioned ? landed === n("created") : landed <= n("created"))) &&
+    (!Object.hasOwn(counts, "merged") || fromMerges <= n("merged")) &&
     n("repliesDropped") <= total
   );
 }

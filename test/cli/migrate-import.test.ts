@@ -98,6 +98,13 @@ describe("migrate import receipts", () => {
     { total: 10, created: 10, publishedOnImport: 0, queuedForModeration: 0 },
     { total: 10, created: 10, publishedOnImport: 6, queuedForModeration: 3 },
     { total: 10, created: 5, merged: 5, publishedOnImport: 4, queuedForModeration: 0 },
+    // An omitted outcome still needs its own rows: published reviews were created and
+    // conflicts or re-moderation come from merged rows, so no row can count twice.
+    { total: 10, merged: 10, publishedOnImport: 10 },
+    { total: 10, created: 10, conflicts: 10 },
+    { total: 10, created: 6, merged: 5 },
+    { total: 10, tombstoneSkipped: 6, publishedOnImport: 5 },
+    { total: 10, unmapped: 6, remoderationOpened: 5 },
   ])("refuses a receipt the 10-record Yotpo sample cannot produce: %j", async (counts) => {
     const url = await importApi(() => ({ batchId: "ok", counts }));
     expectUnexpectedResponse(await migrate(YOTPO, url));
@@ -125,6 +132,15 @@ describe("migrate import receipts", () => {
         { total: 10, created: 10 },
         { total: 10, created: 10, publishedOnImport: 7 },
         { total: 9, queuedForModeration: 9 },
+        { total: 10, publishedOnImport: 10 },
+        {
+          total: 10,
+          created: 6,
+          merged: 4,
+          publishedOnImport: 5,
+          queuedForModeration: 1,
+          conflicts: 2,
+        },
       ].map((counts) => [file, counts] as const),
     ),
   )("accepts from %s a receipt whose counts add up: %j", async (file, counts) => {
