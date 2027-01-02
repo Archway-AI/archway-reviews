@@ -1,4 +1,5 @@
 import { isLead } from "../domain/actor.ts";
+import { APP_VERSION } from "../domain/app-version.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   getReviewsConfigJsonSchema,
@@ -100,7 +101,7 @@ export function buildMcpManifestDocument(
     schema: "archway.mcp.v1" as const,
     server: {
       name: "archway-reviews" as const,
-      version: "0.1.0" as const,
+      version: APP_VERSION,
       ...(configV1Enabled ? { configSchema: REVIEWS_CONFIG_SCHEMA_ID } : {}),
     },
     endpoints: configV1Enabled

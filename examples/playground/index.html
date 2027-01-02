@@ -1384,15 +1384,18 @@
           Number.isInteger(review.rating) &&
           review.rating >= 1 &&
           review.rating <= 5;
-        const isValidSummary = (summary, reviewCount) => {
+        const isValidSummary = (summary, reviews) => {
           if (!isObject(summary)) return false;
           const { count, average } = summary;
-          if (!Number.isSafeInteger(count) || count < reviewCount) return false;
-          return (
-            average == null ||
-            (Number.isFinite(average) &&
-              (count === 0 ? average === 0 : average >= 1 && average <= 5))
-          );
+          if (!Number.isSafeInteger(count) || count < reviews.length) return false;
+          if (count === 0) return average == null || average === 0;
+          if (!Number.isFinite(average) || average < 1 || average > 5) return false;
+          const pageSum = reviews.reduce((sum, review) => sum + review.rating, 0);
+          const remaining = count - reviews.length;
+          const minAvg = (pageSum + remaining) / count;
+          const maxAvg = (pageSum + remaining * 5) / count;
+          // Allow the overall average to be rounded to one decimal place.
+          return average >= minAvg - 0.05 && average <= maxAvg + 0.05;
         };
         let body;
         try {
@@ -1404,7 +1407,7 @@
             !isObject(body) ||
             !Array.isArray(body.reviews) ||
             !body.reviews.every(isReview) ||
-            !isValidSummary(body.summary, body.reviews.length)
+            !isValidSummary(body.summary, body.reviews)
           )
             throw new Error("Expected reviews and summary");
         } catch {

@@ -309,6 +309,34 @@ describe("OpenAPI document", () => {
     );
   });
 
+  it.each([
+    ["percentage_off", null, 95, 100],
+    ["fixed_amount_off", "USD", 100_000, 10_000_000],
+  ] as const)(
+    "allows historical %s rewards only on disable",
+    (rewardType, currencyCode, cap, historicalCap) => {
+      const accepts = (enabled: boolean, rewardValue: number) =>
+        matches(schemas.IncentiveProgramRequest!, {
+          enabled,
+          rewardType,
+          currencyCode,
+          rewardValue,
+          codePrefix: "THANKS",
+          expiresInDays: 30,
+          requireMedia: false,
+          disclosurePresetId: "standard",
+        });
+
+      expect(accepts(true, cap)).toBe(true);
+      expect(accepts(true, cap + 1)).toBe(false);
+      expect(accepts(true, historicalCap)).toBe(false);
+      expect(accepts(false, cap + 1)).toBe(true);
+      expect(accepts(false, historicalCap)).toBe(true);
+      expect(accepts(false, historicalCap + 1)).toBe(false);
+      expect(accepts(false, 0)).toBe(false);
+    },
+  );
+
   it("uses only JSON Schema keywords the checks below evaluate", () => {
     const unknown = new Set<string>();
     forEachSchema(doc, (schema) => {

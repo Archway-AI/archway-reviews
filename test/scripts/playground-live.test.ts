@@ -79,6 +79,9 @@ for (const [name, page] of [
       { reviews: [{ id: "rev-1", rating: 3.5 }], summary: { count: 1, average: 3.5 } },
       { reviews: [{ id: "   ", rating: 5 }], summary: { count: 1, average: 5 } },
       { reviews: one.reviews, summary: empty.summary },
+      { reviews: [{ id: "r", rating: 1 }], summary: { count: 1, average: 5 } },
+      { reviews: [{ id: "r", rating: 1 }], summary: { count: 2, average: 5 } },
+      { reviews: one.reviews, summary: { count: 2, average: 1 } },
       ...[
         false,
         null,
@@ -87,7 +90,7 @@ for (const [name, page] of [
         { id: "r2", rating: 0 },
         { id: "r2", rating: 6 },
         { id: "r2", rating: "5" },
-      ].map((review) => ({ reviews: [...one.reviews, review], summary: { count: 2 } })),
+      ].map((review) => ({ reviews: [...one.reviews, review], summary: { count: 2, average: 5 } })),
       ...[
         null,
         [],
@@ -95,6 +98,8 @@ for (const [name, page] of [
         { count: 0, average: "5" },
         { count: 0, average: -1 },
         { count: 0, average: 1 },
+        { count: 1, average: null },
+        { count: 1 },
         { count: 1, average: 0.5 },
         { count: 1, average: 999 },
         ...[-1, 0.5, 2 ** 53, "oops"].map((count) => ({ count })),
@@ -107,6 +112,23 @@ for (const [name, page] of [
       ["application/json", { reviews: [], summary: { count: 0, average: 0 } }, "0 reviews"],
       ["application/json", { reviews: [], summary: { count: 0 } }, "0 reviews"],
       ["application/json", one, "1 review "],
+      [
+        "application/json",
+        {
+          reviews: [
+            { id: "r1", rating: 4 },
+            { id: "r2", rating: 4 },
+            { id: "r3", rating: 3 },
+          ],
+          summary: { count: 3, average: 3.7 },
+        },
+        "3 reviews",
+      ],
+      [
+        "application/json",
+        { reviews: [{ id: "r1", rating: 1 }], summary: { count: 2, average: 3 } },
+        "2 reviews",
+      ],
       [
         "application/json",
         { reviews: [{ id: "rev-1", rating: 4 }], summary: { count: 2, average: 4.5 } },

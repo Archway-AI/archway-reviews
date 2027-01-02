@@ -9,6 +9,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminModerationHandler } from "../../src/api/admin-moderation.ts";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
+import { APP_VERSION } from "../../src/domain/app-version.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -707,7 +708,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       result: {
         protocolVersion: "2025-03-26",
         capabilities: { tools: {} },
-        serverInfo: { name: "archway-reviews", version: "0.1.0" },
+        serverInfo: { name: "archway-reviews", version: APP_VERSION },
       },
     });
 

@@ -1,4 +1,5 @@
 import { isLead, requireLead, type Actor } from "../domain/actor.ts";
+import { APP_VERSION } from "../domain/app-version.ts";
 import {
   requireCapability,
   requireSyndicationChannel,
@@ -890,12 +891,21 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: HEADERS });
 }
 
-const MCP_SERVER_INFO = { name: "archway-reviews", version: "0.1.0" } as const;
+export const MCP_SERVER_INFO = { name: "archway-reviews", version: APP_VERSION } as const;
 
 type JsonRpcId = string | number | null;
 
 /** Largest accepted serialized JSON-RPC id, reserved in full by response budgets. */
 export const MAX_JSONRPC_ID_BYTES = 1024;
+
+function paramsError(params: Record<string, unknown>, allowed: readonly string[]) {
+  const { _meta: meta } = params;
+  if (meta !== undefined && !isRecord(meta)) {
+    return "params._meta must be a JSON object";
+  }
+  const unknown = Object.keys(params).find((key) => !allowed.includes(key));
+  return unknown === undefined ? null : `Unknown params field: ${unknown}`;
+}
 
 const toolCallResult = (result: unknown) => ({
   content: [{ type: "text", text: JSON.stringify(result ?? null) }],
@@ -1021,9 +1031,11 @@ async function handleJsonRpc(
       if (!mcp.readResource) {
         return jsonRpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${body.method}`);
       }
-      if (typeof params.uri !== "string") {
+      if (typeof params.uri !== "string" || params.uri.length === 0) {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.uri is required");
       }
+      const invalidParams = paramsError(params, ["uri", "_meta"]);
+      if (invalidParams) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, invalidParams);
       const resource = mcp.readResource(params.uri);
       if (!resource) {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown resource: ${params.uri}`);
@@ -1047,15 +1059,17 @@ async function handleJsonRpc(
       });
 
     case "tools/call": {
-      if (typeof params.name !== "string") {
+      if (typeof params.name !== "string" || params.name.length === 0) {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.name is required");
       }
-      const tool = REVIEWS_MCP_TOOLS.find((t) => t.name === params.name);
-      if (!tool) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
       if (params.arguments !== undefined && !isRecord(params.arguments)) {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.arguments must be a JSON object");
       }
-      const args = isRecord(params.arguments) ? params.arguments : {};
+      const invalidParams = paramsError(params, ["name", "arguments", "_meta"]);
+      if (invalidParams) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, invalidParams);
+      const tool = REVIEWS_MCP_TOOLS.find((t) => t.name === params.name);
+      if (!tool) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
+      const args = params.arguments ?? {};
       try {
         // Same callTool path as the legacy endpoint, so moderation reads stay rating-blind.
         const result = await mcp.callTool(auth, tool.name, args);

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
-import { createConfigV1HttpHandler } from "../../src/api/config-v1.ts";
-import { createMcpHttpHandler } from "../../src/api/mcp.ts";
+import { buildMcpManifestDocument, createConfigV1HttpHandler } from "../../src/api/config-v1.ts";
+import { MCP_SERVER_INFO, createMcpHttpHandler } from "../../src/api/mcp.ts";
 import { STOREFRONT_ROUTES } from "../../src/api/public-routes.ts";
 import { getReviewsConfigJsonSchema } from "../../src/domain/config-v1.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -29,7 +29,8 @@ interface Schema {
   not?: Schema;
 }
 type Operation = { requestBody: { content: { "application/json": { schema: Schema } } } };
-const { paths, components } = JSON.parse(readFileSync("schemas/openapi.v1.json", "utf8")) as {
+const { info, paths, components } = JSON.parse(readFileSync("schemas/openapi.v1.json", "utf8")) as {
+  info: { version: string };
   paths: Record<string, Record<string, Operation>>;
   components: { schemas: Record<string, Schema> };
 };
@@ -73,6 +74,13 @@ function matches(s: Schema, value: unknown): boolean {
   }
   return true;
 }
+
+it("publishes the package version in MCP, its manifest and OpenAPI", () => {
+  const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+  expect(MCP_SERVER_INFO.version).toBe(version);
+  expect(buildMcpManifestDocument([]).server.version).toBe(version);
+  expect(info.version).toBe(version);
+});
 
 it("documents every storefront operation at both public URLs", () => {
   for (const route of STOREFRONT_ROUTES) {
@@ -125,6 +133,51 @@ it("allows prune only for diff in the schema and HTTP handlers", async () => {
   } finally {
     await w.close();
   }
+});
+
+it.each([
+  ["resources/read", { uri: "archway://reviews/config/schema" }],
+  ["tools/call", { name: "reviews_moderation_queue", arguments: {} }],
+] as const)("checks %s params in OpenAPI and POST /v1/mcp", async (method, params) => {
+  const path = "/v1/mcp";
+  const schema = requestSchema(path, "JsonRpcRequest");
+  const handler = createMcpHttpHandler({
+    authenticate: async () => ({ tenantId: "test", actor: lead }),
+    mcp: {
+      authorize: async () => {},
+      listTools: () => [],
+      callTool: async () => ({ items: [] }),
+      readResource: (uri) => ({ uri, mimeType: "application/schema+json", text: "{}" }),
+    },
+  });
+  const rpc = { jsonrpc: "2.0", id: 1, method };
+  const invalid: [Record<string, unknown>, string][] = [
+    [{ _meta: 1 }, "params._meta must be a JSON object"],
+    [{ extra: 1 }, "Unknown params field: extra"],
+  ];
+  if (method === "tools/call") {
+    invalid.push(
+      [{ name: "" }, "params.name is required"],
+      [{ arguments: [] }, "params.arguments must be a JSON object"],
+    );
+  } else {
+    invalid.push([{ uri: "" }, "params.uri is required"]);
+  }
+  for (const [fields, message] of invalid) {
+    const body = { ...rpc, params: { ...params, ...fields } };
+    expect(matches(schema, body)).toBe(false);
+    const response = await handler(post(path, body));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: 1, error: { code: -32602, message } });
+  }
+  const valid = { ...rpc, params: { ...params, _meta: { requestId: "r1" } } };
+  expect(matches(schema, valid)).toBe(true);
+  const response = await handler(post(path, valid));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    id: 1,
+    result: method === "tools/call" ? { structuredContent: { items: [] } } : { contents: [params] },
+  });
 });
 
 it("requires params.name only on tools/call", async () => {
@@ -238,3 +291,16 @@ it("enforces fixed currency and disclosure requirements", () => {
     }
   }
 });
+
+it.each([
+  ["percentage_off", 100, null, 101],
+  ["fixed_amount_off", 100_001, "USD", 10_000_001],
+] as const)(
+  "allows historical %s values only on disable PUTs",
+  (rewardType, rewardValue, currencyCode, overLimit) => {
+    const fields = { rewardType, rewardValue, currencyCode };
+    expect(accepts({ ...fields, enabled: false })).toBe(true);
+    expect(accepts({ ...fields, enabled: true })).toBe(false);
+    expect(accepts({ ...fields, enabled: false, rewardValue: overLimit })).toBe(false);
+  },
+);
