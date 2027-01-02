@@ -992,8 +992,11 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
         ],
         ["numeric array items", { properties: { tags: { type: "array", items: 123 } } }],
         [
-          "a bad tuple item",
-          { properties: { pair: { type: "array", items: [{ type: "string" }, 1] } } },
+          "a bad Draft-07 tuple item",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { pair: { type: "array", items: [{ type: "string" }, 1] } },
+          },
         ],
         [
           "a bad nested additionalProperties",
@@ -1031,15 +1034,112 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
         ["a numeric pattern", { properties: { id: { pattern: 7 } } }],
         ["a bad dependentSchemas entry", { dependentSchemas: { a: { type: 42 } } }],
         ["a bad dependentRequired list", { dependentRequired: { a: ["b", "b"] } }],
-        ["a bad dependencies entry", { dependencies: { a: [1] } }],
+        [
+          "a bad Draft-07 dependencies entry",
+          { $schema: "http://json-schema.org/draft-07/schema#", dependencies: { a: [1] } },
+        ],
         ["a numeric unevaluatedProperties", { unevaluatedProperties: 42 }],
         ["a bad unevaluatedItems", { properties: { t: { unevaluatedItems: { type: 1 } } } }],
-        ["a bad additionalItems", { properties: { t: { additionalItems: "no" } } }],
+        [
+          "a bad Draft-07 additionalItems",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { t: { additionalItems: "no" } },
+          },
+        ],
         ["a bad contains", { properties: { t: { contains: { minLength: -1 } } } }],
         ["a bad propertyNames", { propertyNames: { pattern: "(" } }],
         ["a bad contentSchema", { properties: { b: { contentSchema: { type: 9 } } } }],
         ["a string uniqueItems", { properties: { t: { uniqueItems: "yes" } } }],
         ["an empty $ref", { properties: { id: { $ref: "" } } }],
+        ["a $ref with a space", { properties: { id: { $ref: "#/$defs/an id" } } }],
+        ["an empty $id", { $id: "" }],
+        ["an $id with a line break", { $id: "urn:example:\nreviews" }],
+        ["a $dynamicRef with a tab", { properties: { id: { $dynamicRef: "#\tnode" } } }],
+        // Draft 2020-12, named or by default, spells tuples as prefixItems.
+        ...[
+          {},
+          { $schema: "https://json-schema.org/draft/2020-12/schema" },
+          { $schema: "http://json-schema.org/draft/2020-12/schema#" },
+        ].flatMap((dialect) =>
+          (
+            [
+              [
+                "Draft-07 tuple items",
+                { properties: { a: { type: "array", items: [{ type: "number" }] } } },
+              ],
+              ["additionalItems", { properties: { a: { type: "array", additionalItems: false } } }],
+              ["dependencies", { dependencies: { a: ["b"] } }],
+              ["an $anchor with spaces", { $defs: { a: { $anchor: "not a valid anchor" } } }],
+              ["an $anchor with a colon", { $defs: { a: { $anchor: "order:item" } } }],
+              ["a $dynamicAnchor led by a digit", { $defs: { a: { $dynamicAnchor: "123bad" } } }],
+            ] as const
+          ).map(([label, schema]): [string, object] => [
+            `${label} under ${dialect.$schema ?? "the default Draft 2020-12"}`,
+            { ...dialect, ...schema },
+          ]),
+        ),
+        [
+          "Draft 2020-12 prefixItems under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", prefixItems: [true] },
+        ],
+        [
+          "an $anchor under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", $defs: { a: { $anchor: "a" } } },
+        ],
+        [
+          "$defs under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", $defs: { a: true } },
+        ],
+        [
+          "unevaluatedProperties under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", unevaluatedProperties: false },
+        ],
+        [
+          "dependentRequired under Draft-07",
+          { $schema: "http://json-schema.org/draft-07/schema#", dependentRequired: { a: ["b"] } },
+        ],
+        [
+          "minContains under Draft-07",
+          {
+            $schema: "http://json-schema.org/draft-07/schema#",
+            properties: { t: { minContains: 1 } },
+          },
+        ],
+        [
+          "Draft 2020-12 prefixItems under Draft 2019-09",
+          { $schema: "https://json-schema.org/draft/2019-09/schema", prefixItems: [true] },
+        ],
+        [
+          "a $dynamicAnchor under Draft 2019-09",
+          {
+            $schema: "https://json-schema.org/draft/2019-09/schema",
+            $defs: { a: { $dynamicAnchor: "a" } },
+          },
+        ],
+        [
+          "an $anchor led by an underscore under Draft 2019-09",
+          {
+            $schema: "https://json-schema.org/draft/2019-09/schema",
+            $defs: { a: { $anchor: "_a" } },
+          },
+        ],
+        ["an unknown $schema", { $schema: "https://example.com/custom-schema" }],
+        ["a Draft-04 $schema", { $schema: "http://json-schema.org/draft-04/schema#" }],
+        ["a numeric $schema", { $schema: 2020 }],
+        [
+          "an unknown nested $schema",
+          { properties: { a: { $schema: "https://example.com/custom-schema" } } },
+        ],
+        [
+          "Draft-07 tuple items beside a nested Draft-07 $schema",
+          {
+            properties: {
+              a: { $schema: "http://json-schema.org/draft-07/schema#", type: "object" },
+              b: { type: "array", items: [{ type: "number" }] },
+            },
+          },
+        ],
         ["a numeric format", { properties: { id: { format: 1 } } }],
         ["a numeric title", { properties: { id: { title: 1 } } }],
         [
@@ -1117,7 +1217,10 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
               required: ["tags"],
               additionalProperties: false,
             },
-            pair: { type: "array", items: [{ type: "string" }, { type: ["integer", "null"] }] },
+            pair: {
+              type: "array",
+              prefixItems: [{ type: "string" }, { type: ["integer", "null"] }],
+            },
             kind: { enum: ["a", "b"] },
             id: { anyOf: [{ type: "string" }, { $ref: "#/$defs/id" }], not: { type: "null" } },
           },
@@ -1159,7 +1262,6 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
               uniqueItems: true,
               unevaluatedItems: false,
             },
-            pair: { type: "array", items: [{ type: "string" }], additionalItems: false },
             score: {
               type: "number",
               minimum: 1,
@@ -1180,11 +1282,68 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
           minProperties: 0,
           maxProperties: 20,
           dependentRequired: { name: ["body"] },
-          dependentSchemas: { tags: { required: ["name"] }, pair: true },
-          dependencies: { score: ["name"], when: { required: ["id"] } },
-          $defs: { id: { $anchor: "id", type: "integer", minimum: 1 }, never: false },
+          dependentSchemas: { tags: { required: ["name"] }, score: true },
+          $defs: {
+            id: { $anchor: "order_item", type: "integer", minimum: 1 },
+            node: { $dynamicAnchor: "_node", $id: "urn:example:node" },
+            tree: { $dynamicRef: "#_node" },
+            never: false,
+          },
+          $vocabulary: { "https://json-schema.org/draft/2020-12/vocab/core": true },
           definitions: { legacy: true },
           not: false,
+        },
+      },
+      {
+        name: "reviews_draft_07",
+        inputSchema: {
+          $schema: "http://json-schema.org/draft-07/schema#",
+          $id: "http://example.com/reviews.json",
+          type: "object",
+          properties: {
+            pair: {
+              type: "array",
+              items: [{ type: "number" }, { type: "string" }],
+              additionalItems: false,
+            },
+            list: { type: "array", items: { type: "string" } },
+            id: { $ref: "#/definitions/id" },
+          },
+          dependencies: { pair: ["id"], list: { required: ["id"] } },
+          definitions: { id: { type: "integer", minimum: 1 } },
+        },
+      },
+      {
+        name: "reviews_draft_2019_09",
+        inputSchema: {
+          $schema: "https://json-schema.org/draft/2019-09/schema#",
+          type: "object",
+          properties: {
+            pair: {
+              type: "array",
+              items: [{ type: "number" }],
+              additionalItems: { type: "string" },
+            },
+            list: { type: "array", items: true, unevaluatedItems: false, minContains: 0 },
+          },
+          $defs: { id: { $anchor: "order:item", type: "integer" } },
+          dependentRequired: { pair: ["list"] },
+        },
+      },
+      {
+        name: "reviews_nested_dialect",
+        inputSchema: {
+          type: "object",
+          properties: {
+            legacy: {
+              $schema: "http://json-schema.org/draft-07/schema#",
+              $id: "urn:example:legacy",
+              type: "array",
+              items: [{ type: "number" }],
+              additionalItems: false,
+            },
+            modern: { type: "array", prefixItems: [{ type: "number" }], items: false },
+          },
         },
       },
       { name: "reviews_a", inputSchema: { type: "object" } },

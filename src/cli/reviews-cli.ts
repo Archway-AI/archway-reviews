@@ -2289,28 +2289,111 @@ const JSON_SCHEMA_BOUNDS = [
   ["minimum", "maximum"],
 ] as const;
 
+/** The JSON Schema dialects a remote `inputSchema` may name in `$schema`. */
+type JsonSchemaDialect = "2020-12" | "2019-09" | "draft-07";
+
+interface JsonSchemaDialectRules {
+  /** The meta-schema URI, with or without an empty fragment, over http or https. */
+  readonly uri: RegExp;
+  /** Whether `items` may list one schema per position, as Draft 2020-12 `prefixItems` does. */
+  readonly tupleItems: boolean;
+  /** The plain names `$anchor` and `$dynamicAnchor` may take, in a dialect that has them. */
+  readonly anchor?: RegExp;
+  /** Keywords of another dialect, refused so a schema means one thing to every reader. */
+  readonly foreign: ReadonlySet<string>;
+}
+
+const JSON_SCHEMA_DIALECTS: Readonly<Record<JsonSchemaDialect, JsonSchemaDialectRules>> = {
+  "2020-12": {
+    uri: /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/,
+    tupleItems: false,
+    anchor: /^[A-Za-z_][A-Za-z0-9._-]*$/,
+    foreign: new Set(["additionalItems", "dependencies"]),
+  },
+  "2019-09": {
+    uri: /^https?:\/\/json-schema\.org\/draft\/2019-09\/schema#?$/,
+    tupleItems: true,
+    anchor: /^[A-Za-z][A-Za-z0-9._:-]*$/,
+    foreign: new Set(["prefixItems", "$dynamicRef", "$dynamicAnchor"]),
+  },
+  "draft-07": {
+    uri: /^https?:\/\/json-schema\.org\/draft-07\/schema#?$/,
+    tupleItems: true,
+    foreign: new Set([
+      "prefixItems",
+      "$defs",
+      "dependentSchemas",
+      "dependentRequired",
+      "unevaluatedItems",
+      "unevaluatedProperties",
+      "$anchor",
+      "$dynamicRef",
+      "$dynamicAnchor",
+      "minContains",
+      "maxContains",
+      "$vocabulary",
+      "$recursiveRef",
+      "$recursiveAnchor",
+    ]),
+  },
+};
+
+/** The dialect a `$schema` value names, or undefined for one this does not support. */
+const jsonSchemaDialect = (uri: unknown): JsonSchemaDialect | undefined =>
+  typeof uri === "string"
+    ? (Object.keys(JSON_SCHEMA_DIALECTS) as JsonSchemaDialect[]).find((dialect) =>
+        JSON_SCHEMA_DIALECTS[dialect].uri.test(uri),
+      )
+    : undefined;
+
+/** A URI reference for `$id`, `$ref` and `$dynamicRef`: not empty and no whitespace. */
+const isUriReference = (value: unknown) =>
+  typeof value === "string" && value.length > 0 && !/\s/.test(value);
+
 /**
- * Whether a JSON Schema is well formed under Draft 2020-12 and Draft-07, checked through every
- * nested schema: each subschema keyword holds a schema or a boolean (or a non-empty list or a map
- * of them), `patternProperties` keys and `pattern` compile as regular expressions, counts are whole
- * numbers of zero or more, numeric bounds are finite, `multipleOf` is above zero, paired bounds do
- * not cross, and names, strings and flags have their types. Beyond crossed bounds it does not ask
+ * Whether a JSON Schema is well formed under the dialect its `$schema` names, checked through
+ * every nested schema. Without `$schema` it is Draft 2020-12, the dialect MCP uses. A `$schema`
+ * naming anything but these three fails, at the root or nested, and a nested one sets the dialect
+ * for its own subschemas:
+ * - Draft 2020-12 (`https://json-schema.org/draft/2020-12/schema`): `items` is one schema and
+ *   tuples use `prefixItems`; `additionalItems` and `dependencies` fail; `$anchor` and
+ *   `$dynamicAnchor` match `^[A-Za-z_][A-Za-z0-9._-]*$`.
+ * - Draft 2019-09 (`https://json-schema.org/draft/2019-09/schema`): `items` is a schema or a
+ *   list, with `additionalItems`; `prefixItems`, `$dynamicRef` and `$dynamicAnchor` fail;
+ *   `$anchor` matches `^[A-Za-z][A-Za-z0-9._:-]*$`.
+ * - Draft-07 (`http://json-schema.org/draft-07/schema#`): `items` is a schema or a list, with
+ *   `additionalItems`, `definitions` and `dependencies`; the keywords 2019-09 and 2020-12 added
+ *   (`prefixItems`, `$defs`, `dependentSchemas`, `dependentRequired`, `unevaluatedItems`,
+ *   `unevaluatedProperties`, `$anchor`, `$dynamicRef`, `$dynamicAnchor`, `$recursiveRef`,
+ *   `$recursiveAnchor`, `minContains`, `maxContains`, `$vocabulary`) fail.
+ *
+ * In every dialect each subschema keyword holds a schema or a boolean (or a non-empty list or a
+ * map of them), `$id`, `$ref` and `$dynamicRef` are non-empty and hold no whitespace,
+ * `patternProperties` keys and `pattern` compile as regular expressions, counts are whole numbers
+ * of zero or more, numeric bounds are finite, `multipleOf` is above zero, paired bounds do not
+ * cross, and names, strings and flags have their types. Beyond crossed bounds it does not ask
  * whether any value satisfies the schema, and it does not resolve `$ref` or check `format` names.
- * Draft-04's boolean `exclusiveMinimum` and `exclusiveMaximum` fail. A keyword this does not know
- * passes, as JSON Schema ignores it, and its contents are not read. Schemas may nest
+ * Draft-04's boolean `exclusiveMinimum` and `exclusiveMaximum` fail. A keyword no dialect here
+ * knows passes, as JSON Schema ignores it, and its contents are not read. Schemas may nest
  * `MAX_JSON_SCHEMA_DEPTH` deep and hold `MAX_JSON_SCHEMA_NODES` object schemas in all.
  */
 function isValidJsonSchema(root: unknown): boolean {
   let nodes = 0;
-  const isSchema = (node: unknown, depth: number): boolean => {
+  const isSchema = (node: unknown, depth: number, outer: JsonSchemaDialect): boolean => {
     if (isBoolean(node)) return true;
     if (depth > MAX_JSON_SCHEMA_DEPTH || !isPlainObject(node)) return false;
     if (++nodes > MAX_JSON_SCHEMA_NODES) return false;
-    const schema = (value: unknown) => isSchema(value, depth + 1);
+    const dialect = node.$schema === undefined ? outer : jsonSchemaDialect(node.$schema);
+    if (!dialect) return false;
+    const rules = JSON_SCHEMA_DIALECTS[dialect];
+    if (Object.keys(node).some((keyword) => rules.foreign.has(keyword))) return false;
+    const schema = (value: unknown) => isSchema(value, depth + 1, dialect);
     const schemaList = (value: unknown) =>
       Array.isArray(value) && value.length > 0 && value.every(schema);
     const schemaMap = (value: unknown) =>
       isPlainObject(value) && Object.values(value).every(schema);
+    const anchor = (value: unknown) =>
+      typeof value === "string" && rules.anchor?.test(value) === true;
     // Pairs, not an object literal: an object with a `then` key is a thenable.
     const keywords: readonly (readonly [string, (value: unknown) => boolean])[] = [
       [
@@ -2343,7 +2426,7 @@ function isValidJsonSchema(root: unknown): boolean {
       ["anyOf", schemaList],
       ["oneOf", schemaList],
       ["prefixItems", schemaList],
-      ["items", (value) => schema(value) || schemaList(value)],
+      ["items", rules.tupleItems ? (value) => schema(value) || schemaList(value) : schema],
       ...(
         [
           "additionalItems",
@@ -2376,22 +2459,15 @@ function isValidJsonSchema(root: unknown): boolean {
       ),
       ["multipleOf", (value) => isFiniteNumber(value) && value > 0],
       ["pattern", isRegExpSource],
-      ["$ref", isNonBlankString],
-      ["$dynamicRef", isNonBlankString],
+      ["$id", isUriReference],
+      ["$ref", isUriReference],
+      ["$dynamicRef", isUriReference],
+      ["$anchor", anchor],
+      ["$dynamicAnchor", anchor],
       ["format", isNonBlankString],
-      ...(
-        [
-          "$id",
-          "$schema",
-          "$anchor",
-          "$dynamicAnchor",
-          "$comment",
-          "title",
-          "description",
-          "contentEncoding",
-          "contentMediaType",
-        ] as const
-      ).map((keyword) => [keyword, isString] as const),
+      ...(["$comment", "title", "description", "contentEncoding", "contentMediaType"] as const).map(
+        (keyword) => [keyword, isString] as const,
+      ),
       ...(["uniqueItems", "readOnly", "writeOnly", "deprecated"] as const).map(
         (keyword) => [keyword, isBoolean] as const,
       ),
@@ -2408,7 +2484,7 @@ function isValidJsonSchema(root: unknown): boolean {
       )
     );
   };
-  return isSchema(root, 0);
+  return isSchema(root, 0, "2020-12");
 }
 
 /** A tool's `inputSchema` as MCP requires it: an object schema, well formed all the way down. */
