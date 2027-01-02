@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ReviewError } from "../../src/domain/errors.ts";
+import { isRatingGatedCopy } from "../../src/domain/incentive-disclosure.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
@@ -270,9 +271,12 @@ describe("incentive programs", () => {
     "We welcome all opinions. Please don't leave a review containing personal information.",
     "Get a coupon for 5 or more photos.",
     "Get $10 whether you loved it or hated it.",
-  ])("accepts neutral quantity or balanced incentive disclosure %j", (disclosureText) => {
-    expect(validateIncentiveProgramInput({ ...program, disclosureText }).disclosureText).toBe(
-      disclosureText,
+  ])("reads %j as neutral copy, yet stores only a vetted disclosure", (disclosureText) => {
+    expect(isRatingGatedCopy(disclosureText)).toBe(false);
+    expect(() => validateIncentiveProgramInput({ ...program, disclosureText })).toThrow(
+      expect.objectContaining({
+        detail: { field: "disclosureText", reason: "unapproved_disclosure_template" },
+      }),
     );
   });
 

@@ -70,11 +70,11 @@ describe("renderSmsRequestText incentive disclosure", () => {
     link: "https://reviews.example.com/v1/collect/t",
   };
 
-  it("adds the offered program's disclosure above the opt-out line", () => {
+  it("adds the offered program's disclosure as its own block above the opt-out line", () => {
     expect(
       renderSmsRequestText({ ...input, incentiveDisclosure: DEFAULT_INCENTIVE_DISCLOSURE_TEXT }),
     ).toBe(
-      `Mug Co: share your honest review: https://reviews.example.com/v1/collect/t\n${DEFAULT_INCENTIVE_DISCLOSURE_TEXT}\n${SMS_OPT_OUT_LINE}`,
+      `Mug Co: share your honest review: https://reviews.example.com/v1/collect/t\n\n${DEFAULT_INCENTIVE_DISCLOSURE_TEXT}\n${SMS_OPT_OUT_LINE}`,
     );
   });
 
@@ -85,6 +85,7 @@ describe("renderSmsRequestText incentive disclosure", () => {
     });
     expect(text.split("\n")).toEqual([
       "Mug Co: share your honest review: https://reviews.example.com/v1/collect/t",
+      "",
       "Coupon for any honest review, positive or negative.",
       SMS_OPT_OUT_LINE,
     ]);

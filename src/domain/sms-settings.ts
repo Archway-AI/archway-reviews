@@ -8,6 +8,7 @@
  */
 import {
   isRatingGatedCopy,
+  joinDisclosureBlock,
   joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
   safeIncentiveDisclosureForReward,
@@ -319,9 +320,9 @@ export function assembledSmsCopyIsRatingGated(
   const storeAndBody =
     cleanStore && rendered && !hasStoreInRendered ? joinVisibleFieldPair(cleanStore, rendered) : "";
   const bodyAndDisclosure =
-    rendered && cleanDisclosure ? joinVisibleFieldPair(rendered, cleanDisclosure) : "";
+    rendered && cleanDisclosure ? joinDisclosureBlock(rendered, cleanDisclosure) : "";
   const storeBodyAndDisclosure =
-    storeAndBody && cleanDisclosure ? joinVisibleFieldPair(storeAndBody, cleanDisclosure) : "";
+    storeAndBody && cleanDisclosure ? joinDisclosureBlock(storeAndBody, cleanDisclosure) : "";
   const candidates = [
     rendered,
     cleanDisclosure,
@@ -333,8 +334,9 @@ export function assembledSmsCopyIsRatingGated(
 }
 
 /**
- * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure when a reward is
- * offered, and the opt-out line. Neither comes from the template.
+ * Fills `{{storeName}}` and `{{link}}`, then appends the incentive disclosure as its own block
+ * (after a blank line) when a reward is offered, and the opt-out line. Neither comes from the
+ * template.
  */
 export function renderSmsRequestText(input: {
   readonly template: string;
@@ -377,5 +379,5 @@ export function renderSmsRequestText(input: {
     }
     disclosure = safeIncentiveDisclosureForReward(input.incentiveRewardType);
   }
-  return `${body.trim()}\n${disclosure ? `${disclosure}\n` : ""}${SMS_OPT_OUT_LINE}`;
+  return `${body.trim()}\n${disclosure ? `\n${disclosure}\n` : ""}${SMS_OPT_OUT_LINE}`;
 }

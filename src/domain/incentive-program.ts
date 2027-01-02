@@ -1,22 +1,23 @@
 import { ReviewError } from "./errors.ts";
 import {
+  DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+  INCENTIVE_REWARD_TYPES,
   disclosureProblem,
-  normalizeIncentiveDisclosureForReward,
+  isDefaultIncentiveDisclosure,
+  isIncentiveDisclosurePresetId,
+  renderStructuredIncentiveDisclosure,
+  safeIncentiveDisclosureForReward,
+  vettedIncentiveDisclosureFor,
+  type IncentiveDisclosureFacts,
+  type IncentiveRewardType,
 } from "./incentive-disclosure.ts";
 import { isRecord } from "./policy.ts";
 
-export const DEFAULT_INCENTIVE_DISCLOSURE_TEXT =
-  "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).";
+export const DEFAULT_INCENTIVE_DISCLOSURE_TEXT = DEFAULT_SAFE_INCENTIVE_DISCLOSURE;
 
-/** `loyalty_points` awards points through the `loyalty` connector instead of minting a coupon. */
-export type RewardType = "percentage_off" | "fixed_amount_off" | "free_shipping" | "loyalty_points";
+export type RewardType = IncentiveRewardType;
 
-const REWARD_TYPES: ReadonlySet<unknown> = new Set<RewardType>([
-  "percentage_off",
-  "fixed_amount_off",
-  "free_shipping",
-  "loyalty_points",
-]);
+const REWARD_TYPES: ReadonlySet<unknown> = new Set<RewardType>(INCENTIVE_REWARD_TYPES);
 
 function isRewardType(value: unknown): value is RewardType {
   return REWARD_TYPES.has(value);
@@ -44,6 +45,7 @@ const allowedProgramKeys = new Set([
   "expiresInDays",
   "requireMedia",
   "disclosureText",
+  "disclosurePresetId",
 ]);
 
 const ratingGateTokens = new Set([
@@ -233,11 +235,11 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     invalid("codePrefix");
   if (!integerInRange(expiresInDays, 1, 365)) invalid("expiresInDays");
   if (typeof requireMedia !== "boolean") invalid("requireMedia");
-  if (typeof disclosureText !== "string") invalid("disclosureText");
-  const problem = disclosureProblem(disclosureText);
-  if (problem === "rating_gated")
-    throw new ReviewError("invalid_command", { reason: "rating_gated_incentive_forbidden" });
-  if (problem) invalid("disclosureText");
+  const disclosure = resolveDisclosureText(
+    { rewardType, rewardValue, currencyCode, requireMedia },
+    raw.disclosurePresetId,
+    disclosureText,
+  );
   return {
     enabled,
     rewardType,
@@ -247,6 +249,56 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     codePrefix,
     expiresInDays,
     requireMedia,
-    disclosureText: normalizeIncentiveDisclosureForReward(disclosureText.trim(), rewardType),
+    disclosureText: disclosure,
   };
+}
+
+/**
+ * The disclosure a program stores: always a vetted catalog text for its own reward facts. A
+ * `disclosurePresetId` renders one; a `disclosureText` must spell one (a built-in default of any
+ * reward type is mapped to this reward's default). Rating-gated copy is refused as
+ * `rating_gated_incentive_forbidden`; any other prose as `unapproved_disclosure_template`.
+ */
+function resolveDisclosureText(
+  facts: IncentiveDisclosureFacts,
+  presetId: unknown,
+  text: unknown,
+): string {
+  if (presetId !== undefined) {
+    if (!isIncentiveDisclosurePresetId(presetId)) {
+      throw new ReviewError("invalid_command", {
+        field: "disclosurePresetId",
+        reason: "unknown_preset",
+      });
+    }
+    if (presetId === "media_required" && facts.requireMedia !== true) {
+      throw new ReviewError("invalid_command", {
+        field: "disclosurePresetId",
+        reason: "media_not_required",
+      });
+    }
+    const rendered = renderStructuredIncentiveDisclosure({ ...facts, presetId });
+    if (
+      text !== undefined &&
+      (typeof text !== "string" || vettedIncentiveDisclosureFor(text, facts)?.text !== rendered)
+    ) {
+      throw new ReviewError("invalid_command", {
+        field: "disclosureText",
+        reason: "conflicts_with_preset",
+      });
+    }
+    return rendered;
+  }
+  if (typeof text !== "string") invalid("disclosureText");
+  if (isDefaultIncentiveDisclosure(text)) return safeIncentiveDisclosureForReward(facts.rewardType);
+  const vetted = vettedIncentiveDisclosureFor(text, facts);
+  if (vetted) return vetted.text;
+  const problem = disclosureProblem(text);
+  if (problem === "rating_gated")
+    throw new ReviewError("invalid_command", { reason: "rating_gated_incentive_forbidden" });
+  if (problem) invalid("disclosureText");
+  throw new ReviewError("invalid_command", {
+    field: "disclosureText",
+    reason: "unapproved_disclosure_template",
+  });
 }

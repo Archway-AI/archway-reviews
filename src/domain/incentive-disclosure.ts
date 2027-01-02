@@ -1,17 +1,170 @@
 /** Pure and browser-safe, so Studio validates disclosures and request copy with the exact API rules. */
 
 /** A reward tied to a rating. A range such as "1-5 star" is not a gate, so a leading `n-` or decimal `3.5` is allowed. */
-export const CONDITIONAL_DISCLOSURE =
+const CONDITIONAL_DISCLOSURE =
   /(?<!\d[-–—]\s*|\d[.,])\b(?:5[- ]?star|four[- ]?or[- ]?five|positive\s+reviews?|only\s+for\s+(?:[45]\b|positive))\b/i;
+
+/** `loyalty_points` awards points through the `loyalty` connector instead of minting a coupon. */
+export const INCENTIVE_REWARD_TYPES = [
+  "percentage_off",
+  "fixed_amount_off",
+  "free_shipping",
+  "loyalty_points",
+] as const;
+export type IncentiveRewardType = (typeof INCENTIVE_REWARD_TYPES)[number];
+
+/** The reward facts a structured disclosure states. Values use the program's units (cents, points). */
+export interface IncentiveDisclosureFacts {
+  readonly rewardType: IncentiveRewardType;
+  readonly rewardValue?: number | null;
+  readonly currencyCode?: string | null;
+  readonly requireMedia?: boolean | null;
+}
+
+/**
+ * The closed catalog of incentive disclosures (FTC 16 CFR 465.4): each preset turns a reward
+ * phrase into one sentence that states the reward, that the review is honest, and that every
+ * rating gets the same reward. A program's disclosure is always one of these renders.
+ */
+export const INCENTIVE_DISCLOSURE_PRESETS = {
+  standard: (reward: string) =>
+    `Reviewer received ${reward} after submitting an honest review (equal reward for all ratings).`,
+  concise: (reward: string) => `Reviewer received ${reward} (same reward for every rating).`,
+  media_required: (reward: string) =>
+    `Reviewer received ${reward} after submitting an honest review with a photo or video (equal reward for all ratings).`,
+} as const satisfies Readonly<Record<string, (reward: string) => string>>;
+
+export type IncentiveDisclosurePresetId = keyof typeof INCENTIVE_DISCLOSURE_PRESETS;
+
+export const INCENTIVE_DISCLOSURE_PRESET_IDS = Object.keys(
+  INCENTIVE_DISCLOSURE_PRESETS,
+) as readonly IncentiveDisclosurePresetId[];
+
+export function isIncentiveDisclosurePresetId(
+  value: unknown,
+): value is IncentiveDisclosurePresetId {
+  return typeof value === "string" && Object.hasOwn(INCENTIVE_DISCLOSURE_PRESETS, value);
+}
+
+function positiveInteger(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** "a thank-you coupon for 10% off", "a thank-you coupon for $5.00 off", "250 loyalty points". */
+function rewardPhrase(facts: IncentiveDisclosureFacts, withValue: boolean): string {
+  const value = withValue && positiveInteger(facts.rewardValue) ? facts.rewardValue : null;
+  switch (facts.rewardType) {
+    case "percentage_off":
+      return value === null ? "a thank-you coupon" : `a thank-you coupon for ${value}% off`;
+    case "fixed_amount_off": {
+      if (value === null || !facts.currencyCode) return "a thank-you coupon";
+      try {
+        const amount = new Intl.NumberFormat("en-US", {
+          style: "currency",
+          currency: facts.currencyCode,
+        }).format(value / 100);
+        return `a thank-you coupon for ${amount} off`;
+      } catch {
+        return "a thank-you coupon";
+      }
+    }
+    case "free_shipping":
+      return "a free-shipping reward";
+    case "loyalty_points":
+      return value === null
+        ? "loyalty points"
+        : `${new Intl.NumberFormat("en-US").format(value)} loyalty ${value === 1 ? "point" : "points"}`;
+  }
+}
+
+/** The preset a program uses when it names none: `media_required` when it asks for media. */
+function defaultPresetId(facts: IncentiveDisclosureFacts): IncentiveDisclosurePresetId {
+  return facts.requireMedia === true ? "media_required" : "standard";
+}
+
+/**
+ * The canonical disclosure for a program's reward facts. `media_required` states a media
+ * requirement, so a program that does not ask for media gets `standard` instead. The reward value
+ * is stated when the facts carry one (and, for an amount off, its currency).
+ */
+export function renderStructuredIncentiveDisclosure(
+  input: IncentiveDisclosureFacts & { readonly presetId?: IncentiveDisclosurePresetId | null },
+): string {
+  const presetId =
+    input.presetId === "media_required" && input.requireMedia !== true
+      ? "standard"
+      : (input.presetId ?? defaultPresetId(input));
+  return INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(input, true));
+}
+
+/** Trim, one space between words, no trailing period, case-folded: the key a vetted text is matched by. */
+function disclosureKey(text: string): string {
+  return text.trim().replace(/\s+/g, " ").replace(/\.$/, "").toLowerCase();
+}
+
+export interface VettedIncentiveDisclosure {
+  readonly presetId: IncentiveDisclosurePresetId;
+  /** False for the value-free wording (the built-in defaults are `standard` without a value). */
+  readonly statesValue: boolean;
+  readonly text: string;
+}
+
+/** Every vetted text for these facts: each preset the facts allow, with and without the value. */
+export function vettedIncentiveDisclosures(
+  facts: IncentiveDisclosureFacts,
+): readonly VettedIncentiveDisclosure[] {
+  const out: VettedIncentiveDisclosure[] = [];
+  for (const presetId of INCENTIVE_DISCLOSURE_PRESET_IDS) {
+    if (presetId === "media_required" && facts.requireMedia !== true) continue;
+    for (const statesValue of [true, false]) {
+      const text = INCENTIVE_DISCLOSURE_PRESETS[presetId](rewardPhrase(facts, statesValue));
+      if (!out.some((entry) => entry.text === text)) out.push({ presetId, statesValue, text });
+    }
+  }
+  return out;
+}
+
+/**
+ * The vetted entry a disclosure spells for these reward facts, or null. Case, spacing and a final
+ * period do not matter; the entry's `text` is the canonical spelling to store.
+ */
+export function vettedIncentiveDisclosureFor(
+  text: string,
+  facts: IncentiveDisclosureFacts,
+): VettedIncentiveDisclosure | null {
+  const key = disclosureKey(text);
+  return (
+    vettedIncentiveDisclosures(facts).find((entry) => disclosureKey(entry.text) === key) ?? null
+  );
+}
+
+/** Every reward phrase `rewardPhrase` can produce, as one strict pattern (en-US number formats). */
+const REWARD_PHRASE_SOURCE = String.raw`(?:a thank-you coupon(?: for (?:\d{1,2}%|(?:[A-Z]{0,3}\p{Sc}|(?:[A-Z]{1,4}|Cg\.)(?:\s[A-Z]{1,4})?\s)\d{1,3}(?:,\d{3})*(?:\.\d{1,3})?) off)?|a free-shipping reward|(?:\d{1,3}(?:,\d{3})* )?loyalty points?)`;
+const CATALOG_DISCLOSURE_RE = new RegExp(
+  `^(?:${INCENTIVE_DISCLOSURE_PRESET_IDS.map((id) =>
+    INCENTIVE_DISCLOSURE_PRESETS[id]("\u0000")
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace("\u0000", REWARD_PHRASE_SOURCE),
+  ).join("|")})$`,
+  "u",
+);
+
+/**
+ * True when `text` is a catalog render for some reward, whatever its value. Renderers and the
+ * cross-field guard show such a disclosure as its own block; any other stored text is joined to
+ * the merchant copy beside it, so legacy prose cannot pair with a split field.
+ */
+export function isCatalogIncentiveDisclosure(text: string): boolean {
+  return CATALOG_DISCLOSURE_RE.test(text.trim());
+}
 
 /** Neutral fallback disclosure text when a stored disclosure fails rating-neutral validation. */
 export const DEFAULT_SAFE_INCENTIVE_DISCLOSURE =
-  "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).";
+  INCENTIVE_DISCLOSURE_PRESETS.standard("a thank-you coupon");
 
-const LOYALTY_POINTS_SAFE_DISCLOSURE =
-  "Reviewer received loyalty points after submitting an honest review (equal reward for all ratings).";
+const LOYALTY_POINTS_SAFE_DISCLOSURE = INCENTIVE_DISCLOSURE_PRESETS.standard("loyalty points");
 const FREE_SHIPPING_SAFE_DISCLOSURE =
-  "Reviewer received a free-shipping reward after submitting an honest review (equal reward for all ratings).";
+  INCENTIVE_DISCLOSURE_PRESETS.standard("a free-shipping reward");
 
 /** Neutral fallback disclosure tailored to the configured reward type when a stored disclosure fails validation. */
 export function safeIncentiveDisclosureForReward(rewardType?: string | null): string {
@@ -32,16 +185,18 @@ export function isDefaultIncentiveDisclosure(text: string): boolean {
 
 /**
  * Normalizes a stored or rendered incentive disclosure for its configured reward type: replaces
- * rating-gated disclosures and mismatched built-in defaults while preserving custom neutral copy.
+ * rating-gated disclosures and mismatched built-in defaults while preserving other stored copy.
+ * New programs can only store vetted text (`vettedIncentiveDisclosureFor`); this read-side rule
+ * keeps rows written before the catalog rendering as they were saved.
  */
 export function normalizeIncentiveDisclosureForReward(
   text: string,
   rewardType?: string | null,
 ): string {
-  if (isRatingGatedCopy(text)) return safeIncentiveDisclosureForReward(rewardType);
   if (rewardType && isDefaultIncentiveDisclosure(text)) {
     return safeIncentiveDisclosureForReward(rewardType);
   }
+  if (isRatingGatedCopy(text)) return safeIncentiveDisclosureForReward(rewardType);
   return text;
 }
 
@@ -293,37 +448,88 @@ const RATING_THRESHOLD_PATTERNS: readonly RegExp[] = [
 ].map((branch) => new RegExp(`${RATING_THRESHOLD_PREFIX}${branch}${RATING_THRESHOLD_SUFFIX}`, "u"));
 const RATING_THRESHOLD_CUE_RE =
   /(?:^|[^\d])(?:[3459]|10)(?!\d)|\b(?:four|five|nine|ten|fours|fives|cuatro|cinco|diez|quatre|cinq|dix|vier|f(?:ü|ue)nf|zehn|quatro|dez|quattro|cinque|dieci|vijf|tien|three|tres|trois|drei|tr[êe]s|tre|drie|above|over|more|higher|greater|least|minimum|superior|mayor|sup[ée]rieur|dessus|plus|[üu]ber|mehr|h[öo]her|mindestens|acima|maior|superiore|pi[ùu]|sopra|almeno|boven|hoger|meer|minstens|minste|positive|good|great|glowing|favou?rable|happy|high|better|top|excellent|outstanding|superb|brilliant|phenomenal|exceptional|remarkable|terrific|marvel|splendid|awesome|amazing|wonderful|fantastic|stellar|perfect|rave|enthusiastic|satisfied|pleased|loving|flattering)\b/;
-const POSITIVE_REVIEW = new RegExp(
-  `(?<![${L}])(?:` +
-    [
-      // es
-      `${ES_NOUN}\\s+${ES_INTENSIFIER}(?:positiv[oa]s?|favorables?|excelentes?|buen[oa]s?|geniales?|fant[áa]stic[oa]s?|perfect[oa]s?)`,
-      `(?:buen[oa]s?|excelentes?|mejores|fant[áa]stic[oa]s?)\\s+${ES_NOUN}`,
-      // fr
-      `${FR_NOUN}\\s+${FR_INTENSIFIER}(?:positi(?:f|fs|ve|ves)|favorables?|[ée]logieu(?:x|se|ses)|excellents?|excellentes?|parfaits?|parfaites?|g[ée]nia(?:l|ux))`,
-      "(?:bons?|bonnes?|excellents?|excellentes?|meilleurs?|meilleures?|parfaits?|parfaites?)\\s+(?:avis|commentaires?|notes?)",
-      // de
-      `${DE_INTENSIFIER}(?:positiv|gut|hervorragend|ausgezeichnet|tolle?|super|perfekt)(?:e|en|er|es)?[-\\s]+(?:kunden)?(?:bewertung(?:en)?|rezension(?:en)?|reviews?|noten?)`,
-      // pt
-      `${PT_NOUN}\\s+${PT_INTENSIFIER}(?:positiv[oa]s?|favor[áa]ve(?:l|is)|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?|maravilhos[oa]s?)`,
-      "(?:boas?|bons?|bom|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?)\\s+(?:avalia[çc](?:[ãa]o|[õo]es)|resenhas?|coment[áa]rios?|notas?)",
-      // it
-      `${IT_NOUN}\\s+${IT_INTENSIFIER}(?:positiv[aeoi]|favorevol[ei]|ottim[aeoi]|eccellent[ei]|entusiast[aei]|perfett[aeoi])`,
-      "(?:buon[aeo]?|ottim[aeoi]|eccellent[ei]|perfett[aeoi])\\s+(?:recension[ei]|valutazion[ei]|giudiz(?:io|i)|vot[oi])",
-      // nl
-      `${NL_INTENSIFIER}(?:positieve|goede|lovende|uitstekende|geweldige|perfecte)\\s+${NL_NOUN}`,
-      // Conditional positive or high-score predicates across all 7 languages
-      `(?:if|when)\\s+(?:\\p{L}+\\s+){0,3}${EN_COORD}\\s+(?:is|are|was|were|looks?|stays?)\\s+(?:${EN_INTENSIFIER}${EN_POSITIVE_ADJ}|${NUMERIC_QUALIFIER}${EN_HIGH_VALUE}${EXPLICIT_RATING_END})`,
-      `(?:si|cuando)\\s+(?:\\p{L}+\\s+){0,3}${ES_COORD}\\s+(?:es|son|sea|sean|fue|fueron)\\s+(?:${ES_INTENSIFIER}(?:positiv[oa]s?|favorables?|excelentes?|buen[oa]s?|geniales?|fant[áa]stic[oa]s?|perfect[oa]s?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|cuatro|cinco|diez))`,
-      `(?:si|quand|lorsque)\\s+(?:\\p{L}+\\s+){0,3}${FR_COORD}\\s+(?:est|sont|soit|soient|[ée]tait)\\s+(?:${FR_INTENSIFIER}(?:positi(?:f|fs|ve|ves)|favorables?|[ée]logieu(?:x|se|ses)|excellents?|excellentes?|parfaits?|parfaites?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|quatre|cinq|dix))`,
-      `(?:wenn|falls|sofern)\\s+(?:\\p{L}+\\s+){0,3}${DE_COORD}\\s+(?:${DE_INTENSIFIER}(?:positiv|gut|hervorragend|ausgezeichnet|perfekt)|(?:${HIGH_NUMERIC_VALUE}|vier|f(?:ü|ue)nf|zehn)\\s+(?:ist|sind|war))`,
-      `(?:se|quando)\\s+(?:\\p{L}+\\s+){0,3}${PT_COORD}\\s+(?:for|forem|[ée]|s[ãa]o|seja|sejam|foi)\\s+(?:${PT_INTENSIFIER}(?:positiv[oa]s?|favor[áa]ve(?:l|is)|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|quatro|cinco|dez))`,
-      `(?:se|quando)\\s+(?:\\p{L}+\\s+){0,3}${IT_COORD}\\s+(?:[èé]|sono|sia|siano|era)\\s+(?:${IT_INTENSIFIER}(?:positiv[aeoi]|favorevol[ei]|ottim[aeoi]|eccellent[ei]|entusiast[aei]|perfett[aeoi])|(?:di\\s+)?(?:${HIGH_NUMERIC_VALUE}|quattro|cinque|dieci))`,
-      `(?:als|indien|wanneer)\\s+(?:\\p{L}+\\s+){0,3}${NL_COORD}\\s+(?:${NL_INTENSIFIER}(?:positief|goed|lovend|uitstekend|geweldig|perfect)|(?:een\\s+)?(?:${HIGH_NUMERIC_VALUE}|vier|vijf|tien)\\s+(?:is|zijn|was))`,
-    ].join("|") +
-    `)(?![${L}])${NOT_EITHER_OR}`,
-  "u",
-);
+/**
+ * A positive review or a high-score condition in Spanish, French, German, Portuguese, Italian,
+ * Dutch, and conditional English. Each branch is its own pattern behind a cue it cannot match
+ * without (its language's review noun or "if"-word), so copy in one language never compiles the
+ * other branches: compiling them all was most of the guard's cold start.
+ */
+const POSITIVE_REVIEW_BRANCHES: readonly (readonly [cue: string, branch: string])[] = [
+  [
+    ES_NOUN,
+    `${ES_NOUN}\\s+${ES_INTENSIFIER}(?:positiv[oa]s?|favorables?|excelentes?|buen[oa]s?|geniales?|fant[áa]stic[oa]s?|perfect[oa]s?)`,
+  ],
+  [ES_NOUN, `(?:buen[oa]s?|excelentes?|mejores|fant[áa]stic[oa]s?)\\s+${ES_NOUN}`],
+  [
+    FR_NOUN,
+    `${FR_NOUN}\\s+${FR_INTENSIFIER}(?:positi(?:f|fs|ve|ves)|favorables?|[ée]logieu(?:x|se|ses)|excellents?|excellentes?|parfaits?|parfaites?|g[ée]nia(?:l|ux))`,
+  ],
+  [
+    FR_NOUN,
+    "(?:bons?|bonnes?|excellents?|excellentes?|meilleurs?|meilleures?|parfaits?|parfaites?)\\s+(?:avis|commentaires?|notes?)",
+  ],
+  [
+    DE_NOUN,
+    `${DE_INTENSIFIER}(?:positiv|gut|hervorragend|ausgezeichnet|tolle?|super|perfekt)(?:e|en|er|es)?[-\\s]+(?:kunden)?(?:bewertung(?:en)?|rezension(?:en)?|reviews?|noten?)`,
+  ],
+  [
+    PT_NOUN,
+    `${PT_NOUN}\\s+${PT_INTENSIFIER}(?:positiv[oa]s?|favor[áa]ve(?:l|is)|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?|maravilhos[oa]s?)`,
+  ],
+  [
+    PT_NOUN,
+    "(?:boas?|bons?|bom|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?)\\s+(?:avalia[çc](?:[ãa]o|[õo]es)|resenhas?|coment[áa]rios?|notas?)",
+  ],
+  [
+    IT_NOUN,
+    `${IT_NOUN}\\s+${IT_INTENSIFIER}(?:positiv[aeoi]|favorevol[ei]|ottim[aeoi]|eccellent[ei]|entusiast[aei]|perfett[aeoi])`,
+  ],
+  [
+    IT_NOUN,
+    "(?:buon[aeo]?|ottim[aeoi]|eccellent[ei]|perfett[aeoi])\\s+(?:recension[ei]|valutazion[ei]|giudiz(?:io|i)|vot[oi])",
+  ],
+  [
+    NL_NOUN,
+    `${NL_INTENSIFIER}(?:positieve|goede|lovende|uitstekende|geweldige|perfecte)\\s+${NL_NOUN}`,
+  ],
+  [
+    "(?:if|when)\\s",
+    `(?:if|when)\\s+(?:\\p{L}+\\s+){0,3}${EN_COORD}\\s+(?:is|are|was|were|looks?|stays?)\\s+(?:${EN_INTENSIFIER}${EN_POSITIVE_ADJ}|${NUMERIC_QUALIFIER}${EN_HIGH_VALUE}${EXPLICIT_RATING_END})`,
+  ],
+  [
+    "(?:si|cuando)\\s",
+    `(?:si|cuando)\\s+(?:\\p{L}+\\s+){0,3}${ES_COORD}\\s+(?:es|son|sea|sean|fue|fueron)\\s+(?:${ES_INTENSIFIER}(?:positiv[oa]s?|favorables?|excelentes?|buen[oa]s?|geniales?|fant[áa]stic[oa]s?|perfect[oa]s?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|cuatro|cinco|diez))`,
+  ],
+  [
+    "(?:si|quand|lorsque)\\s",
+    `(?:si|quand|lorsque)\\s+(?:\\p{L}+\\s+){0,3}${FR_COORD}\\s+(?:est|sont|soit|soient|[ée]tait)\\s+(?:${FR_INTENSIFIER}(?:positi(?:f|fs|ve|ves)|favorables?|[ée]logieu(?:x|se|ses)|excellents?|excellentes?|parfaits?|parfaites?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|quatre|cinq|dix))`,
+  ],
+  [
+    "(?:wenn|falls|sofern)\\s",
+    `(?:wenn|falls|sofern)\\s+(?:\\p{L}+\\s+){0,3}${DE_COORD}\\s+(?:${DE_INTENSIFIER}(?:positiv|gut|hervorragend|ausgezeichnet|perfekt)|(?:${HIGH_NUMERIC_VALUE}|vier|f(?:ü|ue)nf|zehn)\\s+(?:ist|sind|war))`,
+  ],
+  [
+    "(?:se|quando)\\s",
+    `(?:se|quando)\\s+(?:\\p{L}+\\s+){0,3}${PT_COORD}\\s+(?:for|forem|[ée]|s[ãa]o|seja|sejam|foi)\\s+(?:${PT_INTENSIFIER}(?:positiv[oa]s?|favor[áa]ve(?:l|is)|[óo]tim[oa]s?|excelentes?|perfeit[oa]s?)|(?:de\\s+)?(?:${HIGH_NUMERIC_VALUE}|quatro|cinco|dez))`,
+  ],
+  [
+    "(?:se|quando)\\s",
+    `(?:se|quando)\\s+(?:\\p{L}+\\s+){0,3}${IT_COORD}\\s+(?:[èé]|sono|sia|siano|era)\\s+(?:${IT_INTENSIFIER}(?:positiv[aeoi]|favorevol[ei]|ottim[aeoi]|eccellent[ei]|entusiast[aei]|perfett[aeoi])|(?:di\\s+)?(?:${HIGH_NUMERIC_VALUE}|quattro|cinque|dieci))`,
+  ],
+  [
+    "(?:als|indien|wanneer)\\s",
+    `(?:als|indien|wanneer)\\s+(?:\\p{L}+\\s+){0,3}${NL_COORD}\\s+(?:${NL_INTENSIFIER}(?:positief|goed|lovend|uitstekend|geweldig|perfect)|(?:een\\s+)?(?:${HIGH_NUMERIC_VALUE}|vier|vijf|tien)\\s+(?:is|zijn|was))`,
+  ],
+];
+const POSITIVE_REVIEW: { readonly test: (text: string) => boolean } = (() => {
+  const patterns = POSITIVE_REVIEW_BRANCHES.map(([cue, branch]) => ({
+    cue: new RegExp(cue, "u"),
+    branch: new RegExp(`(?<![${L}])(?:${branch})(?![${L}])${NOT_EITHER_OR}`, "u"),
+  }));
+  return {
+    test: (text) => patterns.some(({ cue, branch }) => cue.test(text) && branch.test(text)),
+  };
+})();
 const ONLY_IF_PLEASED = new RegExp(
   `(?<![${L}])(?:` +
     [
@@ -442,7 +648,7 @@ const EXCLUDES_NEGATIVE_CORE_PATTERNS: readonly RegExp[] = [
   `(?:win|wins|winning|earn|earns|get|gets|receive|receives|award(?:ed|ing)?|prize|prizes|reward|rewards|coupon|coupons|gift\\s*cards?|giveaways?|bonuses?)[^.!?]{0,45}\\b(?:for|to)\\s+(?:(?:writing|leaving|posting|submitting|sharing|giving)\\s+)?(?:the\\s+)?(?:best|top|highest|most\\s+positive|most\\s+glowing|favou?rite|winning)(?:\\s+\\p{L}+){0,2}\\s+(?:reviews?|ratings?|scores?|feedback|testimonials?)`,
   `(?:${EN_ACTION_VERB_BASE}|${EN_ACTION_VERB_ING})\\s+(?:us\\s+)?(?:the\\s+|a\\s+)?(?:best|top|highest|most\\s+positive|most\\s+glowing|favou?rite|winning)(?:\\s+\\p{L}+){0,2}\\s+(?:reviews?|ratings?|scores?|feedback|testimonials?)[^.!?]{0,45}\\b(?:(?:to|and)\\s+)?(?:win|wins|earn|earns|get|gets|receive|receives|unlock|unlocks|claim|claims|for\\s+(?:a\\s+|the\\s+)?(?:prize|prizes|reward|rewards|coupon|coupons|gift\\s*cards?|giveaways?|bonuses?|points?))`,
 ].map((branch) => new RegExp(`\\b(?:${branch})\\b`, "u"));
-const HIGH_SCORE_CORE_PATTERNS: readonly RegExp[] = [
+const HIGH_SCORE_CORE_PATTERNS: readonly { readonly test: (text: string) => boolean }[] = [
   CONDITIONAL_DISCLOSURE,
   SOLICITS_POSITIVE,
   HIGH_STARS,
@@ -515,18 +721,6 @@ const ACTION_FIRST_PRAISE_RE = new RegExp(
 );
 const PRAISE_OR_REFERRAL_ACT_RE = new RegExp(`\\b${PRAISE_OR_REFERRAL_ACT_SOURCE}\\b`, "gu");
 const PRAISE_SENTENCE_SPLIT_RE = /[.!?\n]+/;
-const FINITE_CLAUSE_AFTER_COORD_RE =
-  /,\s*\band\b\s+(?=[^,.;!?]*\b(?:is|are|was|were|will|would|shall|should|can|could|may|might|must|awaits?|comes?|goes?|gets?|receives?|earns?|wins?|unlocks?|claims?|gives?|sends?|offers?|awards?|provides?|brings?|includes?|remains?|stays?)\b)/gu;
-const NEGATED_VERB_REWARD_ITEM = `${DISCLAIMER_REWARD_MOD}${DISCLAIMER_REWARD_NOUN}(?!\\s+(?:is|are|was|were|will|would|shall|should|can|could|may|might|must|awaits?|comes?|goes?|gets?|receives?|earns?|wins?|unlocks?|claims?|gives?|sends?|offers?|awards?|provides?|brings?|includes?|remains?|stays?)\\b)`;
-const NEGATED_VERB_REWARD_LIST = `${NEGATED_VERB_REWARD_ITEM}(?:(?:,\\s*(?:(?:or|and)\\s+)?|\\s+(?:or|and)\\s+)${NEGATED_VERB_REWARD_ITEM}){0,4}`;
-const NEGATED_VERB_REWARD_SPAN_RE = new RegExp(
-  `\\b(?:not|never|cannot)\\s+(?:ever\\s+|be\\s+|going\\s+to\\s+)?(?:offer|give|grant|award|send|issue|provide|receive|get|earn|win|claim)(?:s|ed|ing)?(?:\\s+out)?(?:\\s+(?:you|them|buyers?|customers?|reviewers?))?\\s+${NEGATED_VERB_REWARD_LIST}`,
-  "gu",
-);
-const NEGATED_NP_REWARD_SPAN_RE = new RegExp(
-  `\\b(?:no|zero)\\s+${NEGATED_VERB_REWARD_ITEM}(?:(?:,\\s*|\\s+)or\\s+${NEGATED_VERB_REWARD_ITEM}){0,4}`,
-  "gu",
-);
 const PRAISE_CLAUSE_CUE_RE =
   /\b(?:prais|endors|compliment|applaud|promot|hype|rav|shout|kudos|accolade|testimonial|recommend|refer|singing|friends?|family|followers?|readers?|audience|network|others|everyone|anyone|someone|people|shoppers|buyers|colleagues?|coworkers?|neighbors?)/;
 const ACTION_FIRST_NEGATED_PREFIX_RE =
@@ -587,7 +781,7 @@ function findUrlSpans(text: string): ReadonlyArray<readonly [number, number]> {
 }
 
 /** Replaces all http(s):// and gid:// URLs (case-insensitive, nested-paren safe) with ` __url__ `. */
-export function maskUrls(text: string): string {
+function maskUrls(text: string): string {
   const spans = findUrlSpans(text);
   if (spans.length === 0) return text;
   let out = "";
@@ -655,7 +849,6 @@ const SENTENCE_SPLIT_RE =
   /[!?;\n]+|\.(?=[\s:)]|$)|:\s+(?=(?:how|share|leave|tell|write|please|we|you|your|thank|visit|click|tap|see|view)\b)/;
 /** Sentence splitter for conditional negative-review consequences that preserves semicolons so coordinated clauses stay bound to their condition. */
 const CONSEQUENCE_SENTENCE_SPLIT_RE = /[!?\n]+|\.(?=[\s:)]|$)/;
-export const URL_OR_GID_RE = /(?:https?|gid):\/\/(?:[^\s<>()[\]"]+|\([^\s<>()[\]"]*\))+/giu;
 
 /** Splits text into sentences while preserving semicolons so coordinated negative-review consequences stay bound to their condition. */
 function splitConsequenceSentences(text: string): string[] {
@@ -704,7 +897,7 @@ function splitContrastiveClauses(text: string): string[] {
 }
 
 /** Splits text on protected sentence, contrastive, and clause-starting `and` boundaries. */
-export function splitPropositions(text: string): string[] {
+function splitPropositions(text: string): string[] {
   const { masked, restore } = maskProtectedTokens(text);
   const out: string[] = [];
   for (const sentence of masked.split(SENTENCE_SPLIT_RE)) {
@@ -719,28 +912,12 @@ export function splitPropositions(text: string): string[] {
 }
 
 /**
- * Fail-closed reward-attribution check for referral/praise copy: strips only the exact negated
- * reward phrases ("no points", "we do not offer a coupon, gift card, or points") and returns true
- * if ANY undisclaimed affirmative reward remains anywhere in the text ("Get a free sample and no
- * points", "No points and you get a free sample", "Get a free sample (no points)").
- */
-function hasAffirmativePraiseReward(text: string): boolean {
-  for (const clause of text.split(FINITE_CLAUSE_AFTER_COORD_RE)) {
-    const withoutDisclaimedRewards = clause
-      .replace(NEGATED_VERB_REWARD_SPAN_RE, " ")
-      .replace(NEGATED_NP_REWARD_SPAN_RE, " ");
-    if (EN_REWARD_NOUN_RE.test(withoutDisclaimedRewards)) return true;
-  }
-  return false;
-}
-
-/**
  * Clause-scoped bidirectional conditional praise guard shared by `isRatingGatedCopy` and sampling
  * validation. Checks reward-first, action-first, and punctuation-separated (`;`, `,`, `(...)`,
  * `&`, `—`) referral-plus-reward promises while resolving each reward disclaimer independently
  * and preserving balanced questions.
  */
-export function hasConditionalPraiseClause(folded: string): boolean {
+function hasConditionalPraiseClause(folded: string): boolean {
   const lower = folded.toLowerCase();
   const textNoUrls = maskUrls(lower);
   if (!PRAISE_CLAUSE_CUE_RE.test(textNoUrls)) return false;
@@ -790,11 +967,11 @@ export function hasConditionalPraiseClause(folded: string): boolean {
       sentenceHasPraise = true;
       hasUnshieldedPraiseAct = true;
       const surrounding = `${prefix} ; ${tail}`;
-      if (hasAffirmativePraiseReward(surrounding)) {
+      if (EN_REWARD_NOUN_RE.test(surrounding)) {
         return true;
       }
     }
-    if (!sentenceHasPraise && hasAffirmativePraiseReward(sentence)) {
+    if (!sentenceHasPraise && EN_REWARD_NOUN_RE.test(sentence)) {
       hasAffirmativeReward = true;
     }
   }
@@ -1002,7 +1179,7 @@ const NEGATED_HIGH_SCORE_ASK_RE =
  * require a good review") with no negative-review exclusion, positive imperative, or comma-spliced
  * reward offer.
  */
-export function isNegatedHighScoreAsk(prop: string): boolean {
+function isNegatedHighScoreAsk(prop: string): boolean {
   const lower = prop.toLowerCase();
   if (!HIGH_OR_POSITIVE_MENTION_RE.test(lower)) return false;
   if (!NEGATED_HIGH_SCORE_ASK_RE.test(lower)) return false;
@@ -1225,7 +1402,57 @@ function propositionIsRatingGated(prop: string): boolean {
   return false;
 }
 
+/**
+ * Fail-closed co-occurrence invariants (R31-01, R31-03, R31-04, R31-05). Each pairs two closed word
+ * classes and refuses copy that has both, without reading how the sentence relates them, so no
+ * wording of an exemption, negation or equality can carry a rating group, a referral or a
+ * withholding threat past the guard.
+ */
+const RATING_GROUP_RE = new RegExp(
+  // A star count used as a group of reviewers ("5s", "1's", "fives"), not a model or size name.
+  String.raw`(?<!\b(?:iphone|galaxy|pixel|model|size|sizes|version|gen|series|type|mark|mk|no|number)\s+)(?<![\p{L}\p{N}$.,'-])(?:[1-5]'?s|ones|twos|threes|fours|fives)(?![\p{L}\p{N}])` +
+    // "5-star", "one-star", "1 star reviewers"; never a full-scale range ("1-5 star") or a decimal.
+    String.raw`|(?<!(?:(?<![\p{L}\p{N}])[0-5]|\bzero|\bone)\s*(?:[-–—/]|to)\s*|\d[.,])(?<![\p{L}\p{N}])(?:[1-5]|one|two|three|four|five)(?:[-–—]stars?|\s+stars?\s+(?:reviewers?|raters?|reviews?|ratings?|customers?|buyers?))(?![\p{L}\p{N}])` +
+    String.raw`|\b(?:positive|negative|happy|unhappy|satisfied|dissatisfied|critical|glowing)\s+(?:reviewers?|raters?)\b` +
+    String.raw`|\b(?:lower|higher)[-\s]+(?:star\s+)?(?:ratings?|scores?|reviews?)\b`,
+  "u",
+);
+const WITHHOLD_VERB_SOURCE = String.raw`(?:tak(?:e|es|en|ing)|took|los(?:e|es|ing)|lost|withdr(?:aw|aws|awn|awing|ew)|revok(?:e|es|ed|ing)|cancel(?:s|led|ed|ling|ing)?|void(?:s|ed|ing)?|forfeit(?:s|ed|ing)?|remov(?:e|es|ed|ing)|deduct(?:s|ed|ing)?|claw(?:s|ed|ing)?\s+back|withh(?:old|olds|olding|eld)|confiscat(?:e|es|ed|ing)|rescind(?:s|ed|ing)?|reclaim(?:s|ed|ing)?|strip(?:s|ped|ping)?|disqualif(?:y|ies|ied|ying)|exclud(?:e|es|ed|ing))`;
+const REWARD_OR_EXCLUSION_RE = new RegExp(
+  `${EN_REWARD_ATOM}|\\b(?:only|except|ineligible|not\\s+eligible|${WITHHOLD_VERB_SOURCE})\\b`,
+  "u",
+);
+const REFERRAL_AUDIENCE_NOUN =
+  "(?:(?:(?:all|your|a|an|any|some|the|other|more|our)\\s+){0,2}(?:friends?|family|families|family\\s+members?|colleagues?|coworkers?|neighbou?rs?|followers?|network))";
+const REFERRAL_INVITATION_RE = new RegExp(
+  `\\b(?:recommend\\w*\\s+(?:[^.!?\\n]{0,40}?\\s)?to\\s+${REFERRAL_AUDIENCE_NOUN}` +
+    `|(?:refer|tell|invite|introduce)\\w*\\s+(?:[^.!?\\n]{0,20}?\\s)?${REFERRAL_AUDIENCE_NOUN}` +
+    `|share\\w*\\s+[^.!?\\n]{0,40}?\\bwith\\s+${REFERRAL_AUDIENCE_NOUN})\\b`,
+  "u",
+);
+const NEGATIVE_REVIEW_CONDITION_RE =
+  /\b(?:negative|bad|poor|low|critical|harsh|unfavou?rable)\s+(?:reviews?|ratings?|feedback|scores?|reviewers?)\b|(?<![\p{N}.,]|\bto\s)(?<![\p{L}\p{N}])(?:[1-3]|one|two|three)[-–—\s]?stars?(?![\p{L}\p{N}])/u;
+const WITHHELD_OBJECT_RE = new RegExp(
+  `${EN_REWARD_ATOM}|\\b(?:account|balance|wallet|membership|eligibility|from\\s+(?:you|them|your))\\b`,
+  "u",
+);
+const WITHHOLD_VERB_RE = new RegExp(`\\b${WITHHOLD_VERB_SOURCE}\\b`, "u");
+
+function breaksCooccurrenceInvariant(folded: string): boolean {
+  const text = maskUrls(folded);
+  if (RATING_GROUP_RE.test(text) && REWARD_OR_EXCLUSION_RE.test(text)) return true;
+  if (REFERRAL_INVITATION_RE.test(text) && EN_REWARD_NOUN_RE.test(text)) return true;
+  if (!NEGATIVE_REVIEW_CONDITION_RE.test(text) || !WITHHOLD_VERB_RE.test(text)) return false;
+  return splitConsequenceSentences(text).some(
+    (sentence) =>
+      NEGATIVE_REVIEW_CONDITION_RE.test(sentence) &&
+      WITHHOLD_VERB_RE.test(sentence) &&
+      WITHHELD_OBJECT_RE.test(sentence),
+  );
+}
+
 function matchesRatingGated(folded: string): boolean {
+  if (breaksCooccurrenceInvariant(folded)) return true;
   if (hasConditionalPraiseClause(folded)) return true;
   const foldedNoUrls = maskUrls(folded);
   if (REWARD_OFFER.test(foldedNoUrls) && SENTIMENT_CONDITION.test(foldedNoUrls)) return true;
@@ -1297,7 +1524,7 @@ const NONZERO_MONEY_TEST_RE = new RegExp(`[1-9]|\\b${SPELLED_NUMBER_WORD_SOURCE}
  * (optionally) numeric or spelled-out percentages (`20%`, `twenty percent`, `20 per cent`) into
  * canonical tokens (`$amount` / `$nonzero_amount` and `$percent`).
  */
-export function normalizeMonetaryAmounts(
+function normalizeMonetaryAmounts(
   text: string,
   options: { readonly nonzeroOnly?: boolean; readonly includePercent?: boolean } = {},
 ): string {
@@ -1330,7 +1557,56 @@ function expandEnglishContractions(text: string): string {
     .replace(/\b(do|does|did|would|could|should|is|are|was|were|has|have|had)n't\b/gi, "$1 not");
 }
 
-const CANONICAL_SHOPIFY_GID_RE = /^\s*gid:\/\/shopify\/[a-z0-9_]+\/\d+\s*$/i;
+/** The code points `String.prototype.trim` removes (ECMAScript WhiteSpace and LineTerminator). */
+function isTrimmedSpace(code: number): boolean {
+  return (
+    (code >= 9 && code <= 13) ||
+    code === 32 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+const GID_PREFIX = "gid://shopify/";
+
+/**
+ * The `[start, end)` of `gid://shopify/<Type>/<digits>` inside optional surrounding whitespace,
+ * case-insensitive, or null. It reads character codes only, with no regex or string method, so
+ * the first call in a fresh process stays cheap.
+ */
+function canonicalShopifyGidSpan(text: string): readonly [number, number] | null {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isTrimmedSpace(text.charCodeAt(start))) start++;
+  while (end > start && isTrimmedSpace(text.charCodeAt(end - 1))) end--;
+  let i = start;
+  for (let k = 0; k < GID_PREFIX.length; k++, i++) {
+    if (i >= end) return null;
+    const code = text.charCodeAt(i);
+    const want = GID_PREFIX.charCodeAt(k);
+    if (code !== want && (code | 32) !== want) return null;
+  }
+  const typeStart = i;
+  for (; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 47) break;
+    const lower = code | 32;
+    if (!(lower >= 97 && lower <= 122) && !(code >= 48 && code <= 57) && code !== 95) return null;
+  }
+  if (i === typeStart || i >= end - 1) return null;
+  for (i++; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+  }
+  return [start, end];
+}
 const NUMERIC_RANGE_TOKEN_RE = /\b\d+\s*[-–/]\s*\d+\b/g;
 const BALANCED_SLASH_PAIR_RE =
   /\b(?:(?:positive|good|great|high|favou?rable|happy|love|loved|like|liked)\/(?:negative|bad|poor|low|unfavou?rable|unhappy|hate|hated|dislike|disliked)|(?:negative|bad|poor|low|unfavou?rable|unhappy|hate|hated|dislike|disliked)\/(?:positive|good|great|high|favou?rable|happy|love|loved|like|liked))\b/gu;
@@ -1377,7 +1653,7 @@ function expandSeparatorRuns(text: string): string {
  * template placeholders (`{{storeName}}`, `{{productTitle}}`) are evaluated in composed form.
  */
 export function isRatingGatedCopy(text: string): boolean {
-  if (CANONICAL_SHOPIFY_GID_RE.test(text)) return false;
+  if (canonicalShopifyGidSpan(text)) return false;
   const folded = neutralizeCountedRecipients(
     normalizeMonetaryAmounts(
       expandEnglishContractions(
@@ -1402,47 +1678,26 @@ export function isRatingGatedCopy(text: string): boolean {
 }
 
 /**
- * Closed set of independent standalone sentence or CTA openers that may safely begin a new display
- * block after an unpunctuated complete balanced equal-reward clause (fail-closed: fragments like
- * "once received." or "along with a second coupon." stay space-joined so split-field tricks fail).
- */
-/**
- * Fail-closed set of explicit standalone FTC disclosures and neutral review CTAs that may safely
- * follow an unpunctuated complete balanced equal-reward block across a display boundary. Never
- * accepts open pronoun clauses ("we rewarded last year.", "We previously gave.") so split-field
- * temporal or asymmetric tricks stay space-joined and blocked.
- */
-const STANDALONE_BLOCK_START_RE =
-  /^(?:reviewers?\s+(?:received|receive|get|got|earn|earned)|(?:all|every)\s+reviewers?\s+(?:receive|receives|get|gets|earn|earns)|please\s+(?:share|leave|write|tell|rate)|share\s+(?:your|an|a|honest|thoughts)|write\s+(?:a|an|your)|leave\s+(?:a|an|your)|tell\s+us\s+(?:how|what|about)|thank\s+you|how\s+(?:was|did)\s+(?:your|the)|visit\s+|click\s+|tap\s+|submit(?:\s+(?:a|your|an)\s+(?:review|feedback))?$)/iu;
-
-/**
- * Joins two adjacent merchant-authored display blocks (such as email intro + CTA/disclosure or SMS
- * store name + body) for cross-field solicitation checks. Fails closed by keeping `" "` unless the
- * left block is already a complete balanced equal-reward clause without terminal punctuation AND
- * the right block begins an explicit standalone sentence or CTA (never a fragment like "once
- * received." or "along with a second coupon.").
+ * Joins two adjacent merchant-authored display blocks (email heading + intro, SMS store name +
+ * body) for cross-field solicitation checks. It always joins with one space and never adds a
+ * period, so a split field reads as the one sentence a buyer may take it for. The vetted system
+ * disclosure is never joined this way; see `joinDisclosureBlock`.
  */
 export function joinVisibleFieldPair(left: string, right: string): string {
   const a = left.trim();
   const b = right.trim();
-  if (!a) return b;
-  if (!b) return a;
-  if (/[.!?\n]$/.test(a)) return `${a} ${b}`;
-  if (!STANDALONE_BLOCK_START_RE.test(b)) return `${a} ${b}`;
-  const foldedA = normalizeMonetaryAmounts(
-    expandEnglishContractions(
-      a
-        .replace(/\p{Cf}/gu, "")
-        .normalize("NFKC")
-        .replace(/[\u2018\u2019\u02bc\u02b9]/g, "'")
-        .replace(/[\u2010\u2011\u2012\u2212\uFE63\uFF0D]/g, "-"),
-    ),
-    { includePercent: true },
-  );
-  if (isBalancedEqualReward(foldedA) && !isRatingGatedCopy(a)) {
-    return `${a}. ${b}`;
-  }
-  return `${a} ${b}`;
+  return a && b ? `${a} ${b}` : a || b;
+}
+
+/**
+ * Appends the incentive disclosure after merchant copy: as its own block (a blank line) when it is
+ * a catalog disclosure, else joined like another merchant field, which fails closed.
+ */
+export function joinDisclosureBlock(copy: string, disclosure: string): string {
+  if (!isCatalogIncentiveDisclosure(disclosure)) return joinVisibleFieldPair(copy, disclosure);
+  const a = copy.trim();
+  const b = disclosure.trim();
+  return a && b ? `${a}\n\n${b}` : a || b;
 }
 
 /**
@@ -1453,6 +1708,8 @@ export function safeProductDisplayTitle(
   title: string | null | undefined,
   fallback = "Your item",
 ): string {
+  const gid = title ? canonicalShopifyGidSpan(title) : null;
+  if (gid) return gid[0] === 0 && gid[1] === title!.length ? title! : title!.slice(gid[0], gid[1]);
   const clean = title ? title.replace(/[\p{Cc}\s]+/gu, " ").trim() : "";
   return clean && !isRatingGatedCopy(clean) ? clean : fallback;
 }

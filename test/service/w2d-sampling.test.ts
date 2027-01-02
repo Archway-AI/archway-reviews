@@ -321,20 +321,20 @@ describe("sampling invitations", () => {
   });
 });
 
-describe("sampling submissions", () => {
-  async function invited(
-    tenantId: string,
-    sampling: SamplingService,
-    mail: HtmlCapture,
-    email: string,
-  ) {
-    const campaign = await activeCampaign(sampling, tenantId, 1);
-    await enrollAndShip(sampling, tenantId, campaign.id, [email]);
-    w.clock.advance(2 * DAY);
-    await sampling.dispatchDueInvites(tenantId);
-    return { campaign, token: linkFrom(mail.htmls[mail.htmls.length - 1] as string) };
-  }
+async function invited(
+  tenantId: string,
+  sampling: SamplingService,
+  mail: HtmlCapture,
+  email: string,
+) {
+  const campaign = await activeCampaign(sampling, tenantId, 1);
+  await enrollAndShip(sampling, tenantId, campaign.id, [email]);
+  w.clock.advance(2 * DAY);
+  await sampling.dispatchDueInvites(tenantId);
+  return { campaign, token: linkFrom(mail.htmls[mail.htmls.length - 1] as string) };
+}
 
+describe("sampling submissions", () => {
   it("stores every rating as a verified free-product review", async () => {
     const { tenantId, sampling, mail } = await setup();
     const campaign = await activeCampaign(sampling, tenantId, 1);
@@ -499,7 +499,7 @@ describe("sampling submissions", () => {
         codePrefix: "THANKS",
         expiresInDays: 14,
         requireMedia: false,
-        disclosureText: "Reviewer received a thank-you coupon.",
+        disclosurePresetId: "concise",
       },
       lead,
     );

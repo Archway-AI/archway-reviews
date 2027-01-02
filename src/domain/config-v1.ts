@@ -24,8 +24,11 @@ import {
 } from "./config-preconditions.ts";
 import { DEFAULT_EMAIL_TEMPLATE, assembledEmailCopyIsRatingGated } from "./email-template.ts";
 import {
-  isDefaultIncentiveDisclosure,
-  safeIncentiveDisclosureForReward,
+  INCENTIVE_REWARD_TYPES,
+  renderStructuredIncentiveDisclosure,
+  vettedIncentiveDisclosureFor,
+  vettedIncentiveDisclosures,
+  type IncentiveRewardType,
 } from "./incentive-disclosure.ts";
 import { assembledSmsCopyIsRatingGated } from "./sms-settings.ts";
 import {
@@ -1875,6 +1878,45 @@ function findIncentiveRatingGatePath(raw: unknown, prefix: string): string | nul
   return null;
 }
 
+function restatedIncentiveDisclosure(
+  base: IncentiveProgramConfigV1,
+  merged: Readonly<Record<string, unknown>>,
+): unknown {
+  if (!isIncentiveRewardType(merged.reward_type)) return base.disclosure_text;
+  const stored = vettedIncentiveDisclosureFor(base.disclosure_text, {
+    rewardType: base.reward_type,
+    rewardValue: base.reward_value,
+    currencyCode: base.currency_code,
+    requireMedia: base.require_media,
+  });
+  if (!stored) return base.disclosure_text;
+  const facts = {
+    rewardType: merged.reward_type,
+    rewardValue:
+      stored.statesValue && typeof merged.reward_value === "number" ? merged.reward_value : null,
+    currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
+    requireMedia: merged.require_media === true,
+  };
+  return renderStructuredIncentiveDisclosure({ ...facts, presetId: stored.presetId });
+}
+
+/** The vetted texts a rejected section could use, quoted, so an agent can fix it in one step. */
+function incentiveDisclosureExamples(merged: Readonly<Record<string, unknown>>): string {
+  if (!isIncentiveRewardType(merged.reward_type)) return "see INCENTIVE_DISCLOSURE_PRESETS";
+  return vettedIncentiveDisclosures({
+    rewardType: merged.reward_type,
+    rewardValue: typeof merged.reward_value === "number" ? merged.reward_value : null,
+    currencyCode: typeof merged.currency_code === "string" ? merged.currency_code : null,
+    requireMedia: merged.require_media === true,
+  })
+    .map((entry) => JSON.stringify(entry.text))
+    .join(" or ");
+}
+
+function isIncentiveRewardType(value: unknown): value is IncentiveRewardType {
+  return (INCENTIVE_REWARD_TYPES as readonly unknown[]).includes(value);
+}
+
 function parseIncentiveProgramV1(
   raw: unknown,
   base: IncentiveProgramConfigV1,
@@ -1909,12 +1951,10 @@ function parseIncentiveProgramV1(
     ...base,
     ...raw,
   };
-  if (
-    raw.disclosure_text === undefined &&
-    typeof mergedSnake.reward_type === "string" &&
-    isDefaultIncentiveDisclosure(base.disclosure_text)
-  ) {
-    mergedSnake.disclosure_text = safeIncentiveDisclosureForReward(mergedSnake.reward_type);
+  // A section that changes the reward but not the disclosure keeps the stored preset and wording,
+  // restated for the new reward, so the vetted text never goes stale.
+  if (raw.disclosure_text === undefined) {
+    mergedSnake.disclosure_text = restatedIncentiveDisclosure(base, mergedSnake);
   }
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(INCENTIVE_SNAKE_TO_CAMEL)) {
@@ -1947,7 +1987,9 @@ function parseIncentiveProgramV1(
             ? "FTC 16 CFR 465 forbids rating- or sentiment-gated incentives"
             : mustBeNullForPoints
               ? `incentive_program.${field} must be null for loyalty_points; send "${field}": null to clear the current value`
-              : `Invalid incentive_program field (${field ?? error.code})`,
+              : reason === "unapproved_disclosure_template"
+                ? `incentive_program.disclosure_text must be a vetted disclosure for this reward: ${incentiveDisclosureExamples(mergedSnake)}`
+                : `Invalid incentive_program field (${field ?? error.code})`,
       });
       return base;
     }

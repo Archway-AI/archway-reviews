@@ -122,7 +122,7 @@ function fullFixtureInput() {
         expires_in_days: 30,
         require_media: false,
         disclosure_text:
-          "Reviewer received a thank-you coupon for submitting an honest review (equal reward for all ratings).",
+          "Reviewer received a thank-you coupon for 15% off after submitting an honest review (equal reward for all ratings).",
       },
       product_review_groups: [
         {

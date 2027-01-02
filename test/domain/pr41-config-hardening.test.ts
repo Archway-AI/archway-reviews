@@ -121,7 +121,10 @@ describe("config diff risk", () => {
     const plan = diffReviewsConfigV1(
       withIncentive,
       doc({
-        incentive_program: { ...incentive, disclosure_text: "Thanks for your honest review!" },
+        incentive_program: {
+          ...incentive,
+          disclosure_text: "Reviewer received a thank-you coupon (same reward for every rating).",
+        },
       }),
     );
     expect(plan.risk.level).not.toBe("high");
@@ -136,7 +139,12 @@ describe("config diff risk", () => {
     expect(noop.risk.level, noop.risk.reasons.join("; ")).toBe("low");
     const copy = diffReviewsConfigV1(
       current,
-      doc({ incentive_program: { ...program, disclosure_text: "Thanks for your honest review!" } }),
+      doc({
+        incentive_program: {
+          ...program,
+          disclosure_text: "Reviewer received a thank-you coupon (same reward for every rating).",
+        },
+      }),
     );
     expect(copy.has_changes).toBe(true);
     expect(copy.risk.level, copy.risk.reasons.join("; ")).toBe("low");

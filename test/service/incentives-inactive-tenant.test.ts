@@ -37,7 +37,7 @@ const PROGRAM = {
   codePrefix: "THANKS",
   expiresInDays: 30,
   requireMedia: false,
-  disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+  disclosureText: "Reviewer received a thank-you coupon (same reward for every rating).",
 } as const;
 
 class BodyCapture extends CaptureMailProvider {

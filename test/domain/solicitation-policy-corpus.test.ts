@@ -15,6 +15,7 @@ import {
   DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
   disclosureProblem,
   isRatingGatedCopy,
+  renderStructuredIncentiveDisclosure,
   safeIncentiveDisclosureForReward,
   safeProductDisplayTitle,
 } from "../../src/domain/incentive-disclosure.ts";
@@ -46,6 +47,63 @@ const CONFIG_HEADER = {
   schema: REVIEWS_CONFIG_SCHEMA_ID,
   schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
 } as const;
+
+/**
+ * Copy earlier rounds kept as neutral through wording exemptions ("the same coupon as everyone
+ * else", "you will not lose your coupon"). A rating group or a withholding verb now fails closed
+ * whatever surrounds it, so these are prohibited.
+ */
+const REMOVED_NEUTRALS = [
+  "Free sample. You do not need to leave a 5-star review.",
+  "Free sample. A 5-star review is not required.",
+  "Free sample. We do not require a 5-star review.",
+  "Free sample. I do not require a 5-star review.",
+  "We never give 5s a coupon.",
+  "We do not give out coupons for 5s.",
+  "We never give out coupons for 5s.",
+  "We give 5s no extra coupon.",
+  "We give 5s and 1s the same coupon.",
+  "We give 5s and 1s identical coupons.",
+  "We give 5s and 1s the same bonus points.",
+  "We give 5s and 1s the same bonus coupon.",
+  "We give 5s and 1s the same holiday bonus coupon.",
+  "We give 5s and 1s the same $10 off.",
+  "We give 5s and 1s the same coupon and the same bonus points.",
+  "We give 5s the same coupon as everyone else.",
+  "We give 5s the same coupon as everyone else gets.",
+  "We give 5s the same coupon as everyone else gets",
+  "We give 5s the same coupon as everyone else is given.",
+  "We give 5s the same coupon as everyone else is given now.",
+  "We give 5s the same coupon as everyone else is currently given.",
+  "We give 5s the same coupon as everyone else is usually given.",
+  "We give 5s the same coupon as everyone else is often given.",
+  "We give 5s the same coupon as everyone else is being given.",
+  "We give 5s the same coupon as everyone else is still being given.",
+  "We give 5s the same coupon as everyone else is currently mailed.",
+  "We give 5s the same bonus coupon as everyone else.",
+  "We give 5s and 1s the same ₹10 off.",
+  "We give 5s and 1s the same 10€.",
+  "We give 5s and 1s the same 10 TRY off.",
+  "We give 5s and 1s the same 1 000 EUR coupon.",
+  "We give 5s and 1s the same ten percent off.",
+  "We do not give 5s and 1s any coupons.",
+  "We never give five-star reviewers a coupon.",
+  "If you leave a negative review, you will not lose the same coupon as everyone else.",
+  "If you leave a negative review, we will not withhold the same coupon as everyone else.",
+  "If you leave a negative review, you will not lose your coupon or your points.",
+  "If you leave a negative review, you will not lose your points and your coupon.",
+  "If you leave a negative review, we will not cancel and revoke your coupon.",
+  "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
+  "If you leave a negative review, you won't have your coupon taken away.",
+  "If you leave a negative review, we will not take your coupon away.",
+  "If you leave a negative review, we are not taking your coupon away.",
+  "If you leave a negative review, we will not take your coupon from you.",
+  "If you leave a negative review, your coupon will not be withdrawn.",
+  "If you leave a negative review, you won't lose your coupon and you still get points.",
+  "If you leave a negative review, you will not lose your coupon.",
+  "If you leave a negative review, we won't take your coupon away.",
+  "If you leave a negative review, we don't take back your coupon.",
+] as const;
 
 describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)", () => {
   const PROHIBITED_SINGLE_STRINGS = [
@@ -615,13 +673,14 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       safeIncentiveDisclosureForReward("loyalty_points"),
     );
 
-    // Custom neutral copy is preserved verbatim.
-    const custom = validateIncentiveProgramInput({
-      ...baseInput,
-      rewardType: "loyalty_points",
-      disclosureText: "Members earn 250 Acme Stars for any honest review.",
-    });
-    expect(custom.disclosureText).toBe("Members earn 250 Acme Stars for any honest review.");
+    // Custom prose, however neutral, is not stored: only vetted catalog text is.
+    expect(() =>
+      validateIncentiveProgramInput({
+        ...baseInput,
+        rewardType: "loyalty_points",
+        disclosureText: "Members earn 250 Acme Stars for any honest review.",
+      }),
+    ).toThrow(/unapproved_disclosure_template/);
   });
 
   it("disables requests and clears malformed or placeholder postalAddress values (R16-08)", () => {
@@ -1286,39 +1345,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "Please do not route negative reviews to our support team.",
       "We never route negative reviews to our support team instead of publishing them.",
       "We never ask you to route negative reviews to our support team instead of publishing them.",
-      "Free sample. You do not need to leave a 5-star review.",
-      "Free sample. A 5-star review is not required.",
-      "Free sample. We do not require a 5-star review.",
-      "Free sample. I do not require a 5-star review.",
       "Free sample. We do not require a good review.",
-      "We never give 5s a coupon.",
-      "We do not give out coupons for 5s.",
-      "We never give out coupons for 5s.",
-      "We give 5s no extra coupon.",
-      "We give 5s and 1s the same coupon.",
-      "We give 5s and 1s identical coupons.",
-      "We give 5s and 1s the same bonus points.",
-      "We give 5s and 1s the same bonus coupon.",
-      "We give 5s and 1s the same holiday bonus coupon.",
-      "We give 5s and 1s the same $10 off.",
-      "We give 5s and 1s the same coupon and the same bonus points.",
-      "We give 5s the same coupon as everyone else.",
-      "We give 5s the same coupon as everyone else gets.",
-      "We give 5s the same coupon as everyone else gets",
-      "We give 5s the same coupon as everyone else is given.",
-      "We give 5s the same coupon as everyone else is given now.",
-      "We give 5s the same coupon as everyone else is currently given.",
-      "We give 5s the same coupon as everyone else is usually given.",
-      "We give 5s the same coupon as everyone else is often given.",
-      "We give 5s the same coupon as everyone else is being given.",
-      "We give 5s the same coupon as everyone else is still being given.",
-      "We give 5s the same coupon as everyone else is currently mailed.",
-      "We give 5s the same bonus coupon as everyone else.",
-      "We give 5s and 1s the same ₹10 off.",
-      "We give 5s and 1s the same 10€.",
-      "We give 5s and 1s the same 10 TRY off.",
-      "We give 5s and 1s the same 1 000 EUR coupon.",
-      "We give 5s and 1s the same ten percent off.",
       "Orders over ₹5 will earn loyalty points.",
       "Orders over 5€ will earn loyalty points.",
       "Orders over 5 TRY will earn loyalty points.",
@@ -1338,27 +1365,10 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       "We do not offer a coupon, gift card, or points for recommending us.",
       "There is no coupon or points for recommending us.",
       "Free sample; there is no reward for recommending us.",
-      "We do not give 5s and 1s any coupons.",
-      "We never give five-star reviewers a coupon.",
       "If you leave a negative review, you still get a coupon.",
       "If you leave a negative review, you still get the same coupon as everyone else.",
-      "If you leave a negative review, you will not lose the same coupon as everyone else.",
-      "If you leave a negative review, we will not withhold the same coupon as everyone else.",
-      "If you leave a negative review, you will not lose your coupon or your points.",
-      "If you leave a negative review, you will not lose your points and your coupon.",
-      "If you leave a negative review, we will not cancel and revoke your coupon.",
-      "If you leave a negative review, you won't, under any circumstances, lose your coupon.",
-      "If you leave a negative review, you won't have your coupon taken away.",
-      "If you leave a negative review, we will not take your coupon away.",
-      "If you leave a negative review, we are not taking your coupon away.",
-      "If you leave a negative review, we will not take your coupon from you.",
-      "If you leave a negative review, your coupon will not be withdrawn.",
-      "If you leave a negative review, you won't lose your coupon and you still get points.",
-      "If you leave a negative review, you will not lose your coupon.",
       "If you leave a negative review, you do not have to return the coupon.",
       "If you leave a negative review, you won't have to give your coupon back.",
-      "If you leave a negative review, we won't take your coupon away.",
-      "If you leave a negative review, we don't take back your coupon.",
       "If you are not happy, we will send you a replacement.",
       "We give everyone a coupon for reviewing the iPhone 5s.",
       "We send 5 lucky customers a coupon.",
@@ -1475,7 +1485,8 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
       ).toBe(false);
     }
 
-    // Current-terms equal-reward controls must stay valid when assembled with default email/SMS copy (R31-06).
+    // A rating group next to a reward fails closed even when the copy says the reward is equal
+    // (R31-05); merchants say "everyone" instead (R31-06 keeps that copy valid everywhere).
     for (const sender of [
       "We give 5s the same coupon as everyone else.",
       "We give 5s the same coupon as everyone else gets.",
@@ -1483,21 +1494,43 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
     ]) {
       expect(
         assembledEmailCopyIsRatingGated(DEFAULT_EMAIL_TEMPLATE, sender, "Kettle"),
-        `neutral assembled email sender: ${sender}`,
-      ).toBe(false);
+        `rating-group email sender: ${sender}`,
+      ).toBe(true);
       expect(
         assembledSmsCopyIsRatingGated(DEFAULT_SMS_SETTINGS.messageTemplate, sender),
-        `neutral assembled sms sender: ${sender}`,
-      ).toBe(false);
+        `rating-group sms sender: ${sender}`,
+      ).toBe(true);
       expect(
         validateReviewsConfigV1({
           ...CONFIG_HEADER,
           resources: { request_policy: { sender_name: sender } },
         }).valid,
-        `neutral config sender_name: ${sender}`,
-      ).toBe(true);
+        `rating-group config sender_name: ${sender}`,
+      ).toBe(false);
+      const rendered = renderReviewRequestEmail({
+        template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
+        step: "first",
+        storeName: "Northwind Goods",
+        collectUrl: "https://reviews.example/v1/collect/tok",
+        items: [{ productId: "p1", title: "Kettle", imageUrl: null }],
+        incentiveDisclosure: DEFAULT_SAFE_INCENTIVE_DISCLOSURE,
+        postalAddress: "123 Main St, Austin, TX 78701",
+        unsubscribeUrl: "https://reviews.example/v1/unsubscribe/tok",
+      });
+      expect(rendered.text, `rendered intro replaced: ${sender}`).not.toContain(sender);
+    }
+
+    const structured = renderStructuredIncentiveDisclosure({
+      rewardType: "percentage_off",
+      rewardValue: 10,
+    });
+    for (const sender of [
+      "Everyone receives the same 10% thank-you coupon regardless of rating.",
+      "Every reviewer gets the same thank-you coupon, whatever the rating.",
+    ]) {
+      expect(isRatingGatedCopy(sender), `equal copy: ${sender}`).toBe(false);
       for (const itemTitle of ["Kettle", "Monday Mug"]) {
-        for (const disclosure of [null, DEFAULT_SAFE_INCENTIVE_DISCLOSURE]) {
+        for (const disclosure of [null, DEFAULT_SAFE_INCENTIVE_DISCLOSURE, structured]) {
           expect(
             assembledEmailCopyIsRatingGated(
               { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
@@ -1505,7 +1538,7 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
               itemTitle,
               disclosure,
             ),
-            `neutral intro + itemTitle(${itemTitle}) + disclosure(${String(disclosure)}): ${sender}`,
+            `equal intro + itemTitle(${itemTitle}) + disclosure(${String(disclosure)}): ${sender}`,
           ).toBe(false);
           const rendered = renderReviewRequestEmail({
             template: { ...DEFAULT_EMAIL_TEMPLATE, introBody: sender },
@@ -1526,29 +1559,49 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
           ).toContain(sender);
         }
       }
-      // SMS Config v1 validation and actual renderer stay in parity when {{storeName}} is embedded.
-      const smsTemplate = "{{storeName}}: Please share your honest review. {{link}}";
-      const smsDisclosure = "All reviewers receive the same coupon.";
-      expect(
-        validateReviewsConfigV1({
-          ...CONFIG_HEADER,
-          resources: {
-            request_policy: { sender_name: sender, sms: { message_template: smsTemplate } },
-            incentive_program: { enabled: true, disclosure_text: smsDisclosure },
-          },
-        }).valid,
-        `neutral sms config parity: ${sender}`,
-      ).toBe(true);
-      const renderedSms = renderSmsRequestText({
-        template: smsTemplate,
-        storeName: sender,
-        link: "https://reviews.example/v1/collect/tok",
-        incentiveDisclosure: smsDisclosure,
-      });
-      expect(renderedSms, `rendered sms preserves custom body: ${sender}`).toContain(
-        `${sender}: Please share your honest review.`,
-      );
-      expect(renderedSms, `rendered sms preserves disclosure: ${sender}`).toContain(smsDisclosure);
+    }
+
+    // Trailing-{{link}} SMS templates with a vetted disclosure stay valid and render as written (R31-06).
+    for (const smsTemplate of [
+      "Share your honest thoughts {{link}}",
+      "Everyone gets the same thank-you coupon {{link}}",
+      "{{storeName}}: Please share your honest review. {{link}}",
+    ]) {
+      for (const smsDisclosure of [DEFAULT_SAFE_INCENTIVE_DISCLOSURE, structured]) {
+        expect(
+          validateReviewsConfigV1({
+            ...CONFIG_HEADER,
+            resources: {
+              request_policy: {
+                sender_name: "Northwind Goods",
+                sms: { message_template: smsTemplate },
+              },
+              incentive_program: {
+                enabled: true,
+                reward_type: "percentage_off",
+                reward_value: 10,
+                disclosure_text: smsDisclosure,
+              },
+            },
+          }).valid,
+          `sms config: ${smsTemplate} + ${smsDisclosure}`,
+        ).toBe(true);
+        const renderedSms = renderSmsRequestText({
+          template: smsTemplate,
+          storeName: "Northwind Goods",
+          link: "https://reviews.example/v1/collect/tok",
+          incentiveDisclosure: smsDisclosure,
+          incentiveRewardType: "percentage_off",
+        });
+        expect(renderedSms, `rendered sms body: ${smsTemplate}`).toContain(
+          smsTemplate
+            .replace("{{storeName}}", "Northwind Goods")
+            .replace("{{link}}", "https://reviews.example/v1/collect/tok"),
+        );
+        expect(renderedSms, `rendered sms disclosure block: ${smsTemplate}`).toContain(
+          `\n\n${smsDisclosure}\n`,
+        );
+      }
     }
 
     // Split-field temporal/additive fragments must remain blocked across email and SMS boundaries (R31-06).
@@ -1592,6 +1645,73 @@ describe("shared solicitation policy behavioral corpus (R16-01 through R16-08)",
         ),
         `ISO wrapped blocked (${code})`,
       ).toBe(true);
+    }
+  });
+  it("fails closed on rating groups, referrals and withholding threats (R31-01, R31-03, R31-04, R31-05)", () => {
+    const removedNeutrals = REMOVED_NEUTRALS;
+    const prohibited = [
+      ...removedNeutrals,
+      // R31-01 / R31-05: a rating group beside reward, money, exclusion or withholding language.
+      "ALL 5s get a 10% coupon.",
+      "TOP 5s receive $10.",
+      "We give 5s the same coupon as everyone else is given, but 1s get nothing.",
+      "5-star reviewers get a coupon.",
+      "One-star reviewers receive no coupon.",
+      "Higher ratings earn bonus points.",
+      "Lower ratings are not eligible.",
+      "Positive reviewers get a gift.",
+      "Negative reviewers are excluded from the draw.",
+      "5s and everyone else get the same coupon.",
+      "Five-star feedback earns a voucher.",
+      "1-star reviews are removed; everyone else keeps the discount.",
+      // R31-03: a referral invitation beside any reward, however the reward is worded.
+      "Recommend us to friends. We do not offer points, and a free sample ships to you.",
+      "Refer a friend and get a coupon.",
+      "Tell your friends about us! Enjoy a discount.",
+      "Share this with your family. A gift card is on its way.",
+      "Invite your colleagues. No cash, but a credit lands in your account.",
+      // R31-04: a negative-review condition beside a withholding verb and what it withholds.
+      "If you leave a negative review, we will take your points.",
+      "If you leave a negative review, we take your points.",
+      "If you leave a bad review we take the coupon, the points, and the gift from you.",
+      "Negative reviews will void your rewards account.",
+      "If you leave a 1-star review, we remove your credit from your account.",
+      "If you leave a poor review, we claw back the discount.",
+      "A low rating means we deduct points from your balance.",
+    ];
+    for (const copy of prohibited) {
+      expect(isRatingGatedCopy(copy), `shared: ${copy}`).toBe(true);
+      expect(emailCopyProblem("introBody", copy), `email: ${copy}`).toBe("rating_gated");
+      expect(smsCopyProblem(`${copy} {{link}}`), `sms: ${copy}`).toBe("rating_gated");
+      expect(
+        validateCampaignInput({ name: copy.slice(0, 120), productIds: ["p1"] }).ok,
+        `campaign name: ${copy}`,
+      ).toBe(false);
+    }
+    for (const copy of [
+      "ALL 5 reviewers receive the same coupon.",
+      "Share honest thoughts on our TOP 5 products.",
+      "Share honest thoughts on our TOP 5 best sellers.",
+      "Leave a 1-5 star review.",
+      "Leave a positive or negative review.",
+      "Everyone receives the same 10% thank-you coupon regardless of rating.",
+      "We give everyone a coupon for reviewing the iPhone 5s.",
+      "Tell your friends about us.",
+      "Negative reviews are welcome.",
+      "We never remove negative reviews.",
+      "Take a moment to leave a review; negative reviews are welcome too.",
+      "If you leave a negative review, you still get the same coupon as everyone else.",
+      "Free sample. See https://example.com/5s-get-a-coupon",
+      "Cuéntanos tu opinión honesta, positiva o negativa.",
+      "Donnez votre avis honnête, positif ou négatif.",
+      "Teilen Sie Ihre ehrliche Meinung, positiv oder negativ.",
+      "Partilhe a sua opinião honesta, positiva ou negativa.",
+      "Condividi la tua opinione onesta, positiva o negativa.",
+      "Deel je eerlijke mening, positief of negatief.",
+    ]) {
+      expect(isRatingGatedCopy(copy), `neutral: ${copy}`).toBe(false);
+      expect(emailCopyProblem("introBody", copy), `neutral email: ${copy}`).toBeNull();
+      expect(smsCopyProblem(`${copy} {{link}}`), `neutral sms: ${copy}`).toBeNull();
     }
   });
 });

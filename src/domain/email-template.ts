@@ -6,6 +6,7 @@
  */
 import {
   isRatingGatedCopy,
+  joinDisclosureBlock,
   joinVisibleFieldPair,
   normalizeIncentiveDisclosureForReward,
   safeIncentiveDisclosureForReward,
@@ -298,13 +299,16 @@ export function visibleEmailCopySequences(fields: VisibleEmailFields): readonly 
       out.push(text);
     }
   };
+  // Merchant fields join with a space; the system disclosure always starts its own block.
+  const join = (left: string, right: string) =>
+    right === disclosure ? joinDisclosureBlock(left, right) : joinVisibleFieldPair(left, right);
   for (const track of tracks) {
     const nonEmpty = track.filter(Boolean);
     for (let start = 0; start < nonEmpty.length; start++) {
       let joined = nonEmpty[start]!;
       add(joined);
       for (let end = start + 1; end < nonEmpty.length; end++) {
-        joined = joinVisibleFieldPair(joined, nonEmpty[end]!);
+        joined = join(joined, nonEmpty[end]!);
         add(joined);
       }
     }
