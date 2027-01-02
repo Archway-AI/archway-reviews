@@ -32,13 +32,6 @@ export function incentiveDisclosureText(
   style: IncentiveDisclosureStyle,
   reward: IncentiveDisclosureFacts,
 ): string {
-  if (style === "standard") {
-    return renderStructuredIncentiveDisclosure({
-      ...reward,
-      rewardValue: null,
-      presetId: "standard",
-    });
-  }
   if (style === "media_required") {
     return renderStructuredIncentiveDisclosure({
       ...reward,

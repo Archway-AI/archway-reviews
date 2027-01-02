@@ -42,16 +42,17 @@ import {
 import { DEFAULT_LOCALE, isLocale, type Locale } from "../../../../../src/domain/locales.ts";
 import { LOCALE_OPTIONS, localeOptionLabel } from "../locale-options.ts";
 import {
+  canonicalIncentiveDisclosureFallback,
   disclosureProblem,
   INCENTIVIZED_REVIEW_LABEL,
   isDefaultIncentiveDisclosure,
-  renderStructuredIncentiveDisclosure,
   vettedIncentiveDisclosureFor,
 } from "../../../../../src/domain/incentive-disclosure.ts";
 import {
   INCENTIVE_DISCLOSURE_STYLES,
   type IncentiveDisclosureStyle,
   incentiveDisclosureEntryOf,
+  incentiveDisclosureStyleOf,
   DisclosurePreview,
   incentiveDisclosureText,
   MATERIAL_CONNECTION_NOTE,
@@ -65,7 +66,6 @@ import {
   parseMinorUnitAmount,
   toMinorUnits,
   withinRewardCap,
-  withRewardValue,
 } from "../../../../../src/domain/incentive-program.ts";
 import type {
   ProfileExport,
@@ -1585,25 +1585,19 @@ export function IncentiveForm(props: {
   }));
   const amountInput = shownAmount(typedAmount, draft.rewardValue, draft.currencyCode);
   const minOrderInput = shownAmount(typedMinOrder, draft.minOrderCents, draft.currencyCode);
-  const matched = incentiveDisclosureEntryOf(draft.disclosureText, draft);
-  const style: IncentiveDisclosureStyle | null = matched?.presetId ?? null;
+  const style = incentiveDisclosureStyleOf(draft.disclosureText, draft);
   // A preset follows the reward, so a new value, currency or media rule rewrites the disclosure.
   const emit = (next: AdminIncentiveProgramInput) => {
     if (next.requireMedia) {
       onChange({ ...next, disclosureText: incentiveDisclosureText("media_required", next) });
       return;
     }
-    if (!matched) {
+    if (!style) {
       onChange(next);
       return;
     }
-    const nextPreset: IncentiveDisclosureStyle =
-      matched.presetId === "media_required" ? "standard" : matched.presetId;
-    const nextText =
-      nextPreset === "standard" && !matched.statesValue
-        ? renderStructuredIncentiveDisclosure({ ...next, rewardValue: null, presetId: "standard" })
-        : renderStructuredIncentiveDisclosure({ ...next, presetId: nextPreset });
-    onChange({ ...next, disclosureText: nextText });
+    const nextPreset = style === "media_required" ? "standard" : style;
+    onChange({ ...next, disclosureText: incentiveDisclosureText(nextPreset, next) });
   };
   const set = <K extends keyof AdminIncentiveProgramInput>(
     key: K,
@@ -1839,10 +1833,15 @@ function reconciledInput(program: AdminIncentiveProgram): AdminIncentiveProgramI
     const value = (hundredths * 10 ** digits) / 100;
     return Number.isSafeInteger(value) ? value : Number.NaN;
   };
-  return {
-    ...withRewardValue(saved, minorUnits(saved.rewardValue)),
+  const converted: AdminIncentiveProgramInput = {
+    ...saved,
+    rewardValue: minorUnits(saved.rewardValue),
     minOrderCents: saved.minOrderCents === null ? null : minorUnits(saved.minOrderCents),
   };
+  const style =
+    incentiveDisclosureStyleOf(saved.disclosureText, saved) ??
+    (converted.requireMedia ? "media_required" : "standard");
+  return { ...converted, disclosureText: incentiveDisclosureText(style, converted) };
 }
 
 /** "¥100.00": a hundredths amount the way Studio showed it before migration 0077. */
@@ -1889,7 +1888,7 @@ export function incentiveSubmission(
   const capped = withinRewardCap(base);
   const disclosureText =
     incentiveDisclosureEntryOf(capped.disclosureText, capped)?.text ??
-    incentiveDisclosureText(capped.requireMedia ? "media_required" : "standard", capped);
+    canonicalIncentiveDisclosureFallback(capped);
   return { blocking: {}, payload: { ...capped, enabled: false, disclosureText } };
 }
 
