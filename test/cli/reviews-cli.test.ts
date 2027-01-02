@@ -942,6 +942,57 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     }
   });
 
+  it.each([
+    ["null", [null]],
+    ["a number", [123]],
+    ["an empty object", [{}]],
+    ["an empty name", [{ name: "" }]],
+    ["a blank name", [{ name: "   " }]],
+    ["a numeric name", [{ name: 7 }]],
+    ["a non-string description", [{ name: "ok", description: 5 }]],
+    ["a string inputSchema", [{ name: "ok", inputSchema: "bad" }]],
+    ["an array inputSchema", [{ name: "ok", inputSchema: [] }]],
+    ["one bad entry among good ones", [{ name: "ok", inputSchema: {} }, null]],
+  ])("refuses a remote tools/list whose tools hold %s", async (_label, tools) => {
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(api.seen).toHaveLength(1);
+      expect(list).not.toHaveProperty("result");
+      expect(list?.error).toMatchObject({
+        code: -32000,
+        message: "tools_list_failed",
+        data: { error: { code: "UNEXPECTED_RESPONSE" } },
+      });
+    } finally {
+      await api.close();
+    }
+  });
+
+  it("relays a remote tools/list whose tools name themselves, with or without the optional fields", async () => {
+    const tools = [
+      { name: "reviews_a" },
+      { name: "reviews_b", description: "B.", inputSchema: { type: "object" } },
+    ];
+    const api = await startFakeApi({
+      "/v1/mcp": { status: 200, body: { jsonrpc: "2.0", id: 1, result: { tools } } },
+    });
+    try {
+      const [list] = await stdioMcp([{ jsonrpc: "2.0", id: 1, method: "tools/list" }], {
+        REVIEWS_URL: api.url,
+        REVIEWS_ADMIN_TOKEN: "tok",
+      });
+      expect(list).toEqual({ jsonrpc: "2.0", id: 1, result: { tools } });
+    } finally {
+      await api.close();
+    }
+  });
+
   it("keeps stdio MCP offline to the 4 config tools without REVIEWS_URL", async () => {
     const [list, queue, resources] = await stdioMcp(
       [

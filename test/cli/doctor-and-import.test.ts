@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
+import { hashCsvFile, splitCsv } from "../../apps/admin/src/studio/views/importing/parts.ts";
 import { isImportFormat } from "../../src/api/admin-moderation.ts";
 import { PREVIEW_FORMAT_NAMES } from "../../src/cli/migrate-preview.ts";
 import { CLI_EXIT_CODES, IMPORT_PART_ROWS, splitCsvForImport } from "../../src/cli/reviews-cli.ts";
@@ -42,6 +42,19 @@ const studioParts = (text: string, rows?: number, bytes?: number) => {
     part ? { payload, part } : { payload },
   );
 };
+
+/** What Studio uploads for a file: `fileId` hashes its raw bytes, the parts split its decoded text. */
+async function studioUpload(bytes: Buffer) {
+  const blob = new Blob([bytes]);
+  const fileId = await hashCsvFile(blob);
+  const parts = splitCsv(await blob.text(), undefined, undefined, fileId);
+  return {
+    fileId,
+    parts: parts.map(({ payload, part }) => (part ? { payload, part } : { payload })),
+  };
+}
+
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 const dirs: string[] = [];
 const closers: Array<() => Promise<void>> = [];
@@ -457,6 +470,144 @@ describe("archway-reviews migrate import", { timeout: 60_000 }, () => {
       expect(JSON.parse(result.stdout).error.message).toMatch(message);
     },
   );
+
+  const MALFORMED_RECEIPTS = [
+    '{"batchId":"","counts":{"total":-2.5}}',
+    '{"batchId":"   ","counts":{"total":1}}',
+    '{"batchId":"b1","counts":{"total":1,"created":-1}}',
+    '{"batchId":"b1","counts":{"total":1.5}}',
+    '{"batchId":"b1","counts":{"total":1,"merged":0.5}}',
+    '{"batchId":"b1","counts":{"total":1e999}}',
+    '{"batchId":"b1","counts":{"total":9007199254740992}}',
+    '{"batchId":"b1","counts":[]}',
+  ];
+
+  it.each(MALFORMED_RECEIPTS)("exits 1 when the import receipt is %s", async (body) => {
+    const api = await rawApi({ "/v1/admin/imports": { type: "application/json", body } });
+    const result = await runCliProcess(
+      ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],
+      { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+    );
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+    expect(JSON.parse(result.stdout).error.code).toBe("UNEXPECTED_RESPONSE");
+  });
+
+  const MALFORMED_PREVIEWS = [
+    '{"id":"","rows":[null]}',
+    '{"id":"p1","rows":[null]}',
+    '{"id":"p1","rows":[1]}',
+    '{"id":"p1","rows":[[]]}',
+    '{"id":"  ","rows":[]}',
+    '{"id":7,"rows":[]}',
+  ];
+
+  it.each(MALFORMED_PREVIEWS)("exits 1 when the dry-run preview is %s", async (body) => {
+    const api = await rawApi({ "/v1/admin/imports/preview": { type: "application/json", body } });
+    const result = await runCliProcess(
+      ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--dry-run", "--json"],
+      { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+    );
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+    expect(JSON.parse(result.stdout).error.code).toBe("UNEXPECTED_RESPONSE");
+  });
+
+  it("accepts a receipt whose counts hold zeroes and words", async () => {
+    const receipt = { batchId: "b1", counts: { total: 0, created: 0, note: "none new" } };
+    const api = await rawApi({ "/v1/admin/imports": jsonRoute(200, receipt) });
+    const result = await runCliProcess(
+      ["migrate", "import", csvFile(YOTPO_CSV), "--url", api.url, "--json"],
+      { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+    );
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(result.stdout).counts).toEqual({ total: 0, created: 0 });
+  });
+
+  it.each([500, 502, 503, 400, 422])(
+    "fails when a later part answers HTTP %i, even if its body names an already imported part",
+    async (status) => {
+      const completed = {
+        error: {
+          code: "internal",
+          message: "boom",
+          details: { reason: "import_batch_already_completed" },
+        },
+      };
+      const api = await rawApi({
+        "/v1/admin/imports": [jsonRoute(200, importReport), jsonRoute(status, completed)],
+      });
+      const result = await runCliProcess(
+        ["migrate", "import", csvFile(longExport(IMPORT_PART_ROWS + 10)), "--url", api.url],
+        { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+      );
+      expect(api.seen).toHaveLength(2);
+      expect(result.exitCode).not.toBe(CLI_EXIT_CODES.OK);
+      const out = JSON.parse(result.stdout) as Record<string, unknown>;
+      expect(out).not.toHaveProperty("parts_skipped");
+      expect(out.error).toMatchObject({ details: { parts: 2, parts_sent: 1 } });
+    },
+  );
+
+  it("fails when the first part answers HTTP 500 naming an already imported part", async () => {
+    const completed = { error: "internal", detail: { reason: "import_batch_already_completed" } };
+    const api = await rawApi({
+      "/v1/admin/imports": [jsonRoute(500, completed), jsonRoute(200, importReport)],
+    });
+    const result = await runCliProcess(
+      ["migrate", "import", csvFile(longExport(IMPORT_PART_ROWS + 10)), "--url", api.url],
+      { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+    );
+    expect(api.seen).toHaveLength(1);
+    expect(result.exitCode).toBe(CLI_EXIT_CODES.UPSTREAM);
+    expect(JSON.parse(result.stdout)).not.toHaveProperty("parts_skipped");
+  });
+
+  it.each([2, IMPORT_PART_ROWS + 2])(
+    "sends a BOM-prefixed file of %i rows byte for byte as Studio does",
+    async (rows) => {
+      const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(longExport(rows))]);
+      const studio = await studioUpload(bytes);
+      expect(studio.fileId).toBe(createHash("sha256").update(bytes).digest("hex"));
+      expect(studio.parts).toHaveLength(rows === 2 ? 1 : 2);
+      expect(studio.parts.every((p) => !p.payload.startsWith("\uFEFF"))).toBe(true);
+
+      const cli = splitCsvForImport(bytes.toString("utf8"));
+      expect(cli).toEqual(studio.parts);
+      expect(cli.map((p) => sha(p.payload))).toEqual(studio.parts.map((p) => sha(p.payload)));
+
+      const api = await fakeApi(routes);
+      const result = await runCliProcess(
+        ["migrate", "import", csvFile(bytes.toString("utf8")), "--url", api.url, "--json"],
+        { env: { REVIEWS_ADMIN_TOKEN: TOKEN } },
+      );
+      expect(result.exitCode).toBe(CLI_EXIT_CODES.OK);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        format: "yotpo",
+        file_id: rows === 2 ? null : studio.fileId,
+        parts: studio.parts.length,
+      });
+      const sent = api.seen.map((r) => JSON.parse(r.body) as { payload: string; part?: unknown });
+      expect(sent.map(({ payload, part }) => (part ? { payload, part } : { payload }))).toEqual(
+        studio.parts,
+      );
+    },
+  );
+
+  it("previews and dry-runs a BOM-prefixed export with its format detected", async () => {
+    const file = csvFile(`\uFEFF${YOTPO_CSV}`);
+    const offline = await runCliProcess(["migrate", "preview", file, "--json"]);
+    expect(offline.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(offline.stdout)).toMatchObject({
+      format: "yotpo",
+      formatDetected: true,
+      totalRows: 2,
+    });
+    const api = await fakeApi(routes);
+    const dry = await runCliProcess(["migrate", "import", file, "--url", api.url, "--dry-run"], {
+      env: { REVIEWS_ADMIN_TOKEN: TOKEN },
+    });
+    expect(dry.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(api.seen[0]!.body)).toEqual({ format: "yotpo", payload: YOTPO_CSV });
+  });
 
   it("sends a long export in header-led parts at record ends and adds up the receipts", async () => {
     const text = longExport(IMPORT_PART_ROWS * 2 + 500);
