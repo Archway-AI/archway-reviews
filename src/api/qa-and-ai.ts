@@ -30,7 +30,7 @@ import {
 } from "./rate-limit.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { isPublicKeySyntax } from "./path.ts";
-import { canonicalPublicPath } from "./public-read.ts";
+import { canonicalStorefrontPath } from "./public-routes.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 function fitQuery(params: URLSearchParams) {
@@ -126,7 +126,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
     const url = new URL(request.url);
     const match =
       /^\/v1\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics|fit-evidence)\/?$/.exec(
-        canonicalPublicPath(url.pathname),
+        canonicalStorefrontPath(url.pathname),
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
     const ip = clientIpFromRequest(request);

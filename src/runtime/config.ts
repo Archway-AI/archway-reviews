@@ -120,8 +120,12 @@ export interface RuntimeConfigProblem {
  */
 export class RuntimeConfigError extends Error {
   readonly problems: readonly RuntimeConfigProblem[];
-  constructor(message: string, problems: readonly RuntimeConfigProblem[]) {
-    super(message);
+  constructor(
+    message: string,
+    problems: readonly RuntimeConfigProblem[],
+    options?: { readonly cause?: Error },
+  ) {
+    super(message, options);
     this.problems = problems;
   }
 }
@@ -130,7 +134,7 @@ export class RuntimeConfigError extends Error {
 class ConfigProblem extends Error {
   readonly variable: string;
   readonly reason: string;
-  /** The error a validator from another module threw, rethrown as is when it is the only problem. */
+  /** The error a validator from another module threw; the `RuntimeConfigError` keeps it as `cause`. */
   readonly original: Error | undefined;
   constructor(message: string, variable: string, reason: string, original?: Error) {
     super(message);
@@ -174,11 +178,16 @@ function foreign<T>(variable: string, validate: () => T): T {
   }
 }
 
-function runtimeConfigError(problems: readonly ConfigProblem[]): Error {
+function runtimeConfigError(problems: readonly ConfigProblem[]): RuntimeConfigError {
   const summary = problems.map(({ variable, reason }) => ({ variable, reason }));
   const [only] = problems;
-  if (only && problems.length === 1)
-    return only.original ?? new RuntimeConfigError(only.message, summary);
+  if (only && problems.length === 1) {
+    return new RuntimeConfigError(
+      only.message,
+      summary,
+      only.original ? { cause: only.original } : undefined,
+    );
+  }
   const lines = problems.map(
     (problem) =>
       `- ${problem.original ? problem.message : `${problem.message}: ${problem.reason}`}`,

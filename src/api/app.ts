@@ -66,7 +66,14 @@ import { createAdminEmailTemplatesHandler, type SenderAdapterCheck } from "./ema
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
-import { canonicalPublicPath, createPublicReadHandler } from "./public-read.ts";
+import { createPublicReadHandler } from "./public-read.ts";
+import {
+  matchStorefrontRoute,
+  storefrontHandler,
+  withPathname,
+  type StorefrontHandler,
+  type StorefrontMatch,
+} from "./public-routes.ts";
 import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
@@ -782,7 +789,38 @@ export function createReviewsAppHandler(
     clock: deps.clock,
   });
 
+  /**
+   * Each storefront handler, and the spelling of the path it parses. Both spellings of every
+   * route reach the same handler with the same request, so they cannot diverge.
+   */
+  const storefrontHandlers: Record<
+    StorefrontHandler,
+    { readonly handle: ((request: Request) => Promise<Response>) | null; readonly alias: boolean }
+  > = {
+    read: { handle: publicRead, alias: false },
+    collection: { handle: collection, alias: false },
+    helpfulness: { handle: publicHelpfulness, alias: false },
+    qa: { handle: publicQaAndAi, alias: false },
+    "custom-questions": { handle: customQuestions, alias: true },
+    "product-groups": { handle: productGroups, alias: true },
+    "store-reviews": { handle: storeReviews, alias: false },
+    telemetry: { handle: publicTelemetry, alias: false },
+  };
+
+  function dispatchStorefront(request: Request, route: StorefrontMatch): Promise<Response> {
+    const owner = storefrontHandler(route, request.method);
+    const target = owner ? storefrontHandlers[owner] : null;
+    // A method or feature the route lacks answers the storefront 404.
+    if (!target?.handle) return publicRead(request);
+    const path = target.alias ? route.aliasPath : route.canonicalPath;
+    return target.handle(
+      new URL(request.url).pathname === path ? request : withPathname(request, path),
+    );
+  }
+
   async function dispatch(request: Request, path: string): Promise<Response> {
+    const storefront = matchStorefrontRoute(path);
+    if (storefront) return dispatchStorefront(request, storefront);
     if (request.method === "GET" && (path === "/healthz" || path === "/api/health")) {
       return new Response(JSON.stringify({ ok: true, service: "archway-reviews" }), {
         status: 200,
@@ -886,9 +924,6 @@ export function createReviewsAppHandler(
       customQuestions &&
       (path === "/v1/admin/custom-questions" ||
         path.startsWith("/v1/admin/custom-questions/") ||
-        /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:custom-questions|attribute-summary)$/.test(
-          path,
-        ) ||
         /^\/v1\/collect\/[^/]+\/reviews\/[^/]+\/attributes$/.test(path))
     ) {
       return customQuestions(request);
@@ -927,18 +962,8 @@ export function createReviewsAppHandler(
       return adminModeration(request);
     }
     if (
-      publicQaAndAi &&
-      /^\/v1\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics|fit-evidence)$/.test(
-        canonicalPublicPath(path),
-      )
-    ) {
-      return publicQaAndAi(request);
-    }
-    if (
       productGroups &&
-      (path === "/v1/admin/product-groups" ||
-        path.startsWith("/v1/admin/product-groups/") ||
-        /^\/v1\/public\/[^/]+\/products\/[^/]+\/group-(?:rollup|reviews)$/.test(path))
+      (path === "/v1/admin/product-groups" || path.startsWith("/v1/admin/product-groups/"))
     ) {
       return productGroups(request);
     }
@@ -955,22 +980,13 @@ export function createReviewsAppHandler(
       return deps.shopifyShellBridge(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
-    if (publicHelpfulness && /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)$/.test(path)) {
-      return publicHelpfulness(request);
-    }
-    if (publicTelemetry && /^\/v1\/(?!admin\/)[^/]+\/telemetry$/.test(path)) {
-      return publicTelemetry(request);
-    }
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||
-      path.startsWith("/v1/verify-review/") ||
-      (request.method === "POST" &&
-        /^\/v1\/(?!admin\/)[^/]+\/reviews(?:\/[^/]+\/media)?$/.test(path))
+      path.startsWith("/v1/verify-review/")
     ) {
       return collection(request);
     }
-    if (/^\/v1\/[^/]+\/store-reviews$/.test(path)) return storeReviews(request);
     if (PUBLIC_QR_ROUTE.test(path)) return publicQr(request);
     return publicRead(request);
   }

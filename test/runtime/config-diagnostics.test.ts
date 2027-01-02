@@ -87,6 +87,21 @@ describe("parseRuntimeConfig diagnostics", () => {
     ]);
   });
 
+  it("throws RuntimeConfigError with problems for a lone invalid CONSOLE_OIDC_ENABLED", () => {
+    const error = configError({ CONSOLE_OIDC_ENABLED: "maybe" });
+    expect(error.message).toBe("Invalid or missing CONSOLE_OIDC_ENABLED");
+    expect(error.problems).toHaveLength(1);
+    expect(error.problems[0]?.variable).toBe("CONSOLE_OIDC_ENABLED");
+    expect(error.message).not.toContain("maybe");
+    expect(JSON.stringify(error.problems)).not.toContain("maybe");
+  });
+
+  it("reports a lone invalid CONSOLE_OIDC_ENABLED the same way as one among several", () => {
+    const alone = configError({ CONSOLE_OIDC_ENABLED: "maybe" });
+    const together = configError({ CONSOLE_OIDC_ENABLED: "maybe", PORT: "0" });
+    expect(together.problems).toContainEqual(alone.problems[0]);
+  });
+
   it("keeps a lone problem to its single Invalid or missing line", () => {
     const error = configError({ WORKER_INTERVAL_MS: "1.5" });
     expect(error.message).toBe("Invalid or missing WORKER_INTERVAL_MS");

@@ -5,13 +5,31 @@
  *   node scripts/generate-openapi.ts           write the file
  *   node scripts/generate-openapi.ts --check   exit 1 when the file is stale
  *
- * Every operation is one row of `ROUTES`. Storefront rows marked `alias` also document the
- * `/v1/public/{publicKey}/...` spelling, which the server accepts everywhere the canonical
- * `/v1/{publicKey}/...` works.
+ * Every operation is one row of `ROUTES`. Every storefront row is marked `alias` and also documents
+ * the `/v1/public/{publicKey}/...` spelling: the server routes both spellings through one table,
+ * `STOREFRONT_ROUTES` in `src/api/public-routes.ts`.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { REVIEWS_MCP_TOOLS } from "../src/domain/mcp-catalog.ts";
+import { MAX_TELEMETRY_EVENTS } from "../src/domain/attribution.ts";
+import { ABUSE_REASONS, HELPFUL_VOTES, MAX_ABUSE_NOTE_LENGTH } from "../src/domain/helpfulness.ts";
+import {
+  INCENTIVE_DISCLOSURE_PRESET_IDS,
+  INCENTIVE_REWARD_TYPES,
+} from "../src/domain/incentive-disclosure.ts";
+import { CONFIG_SCHEMA_RESOURCE_URI, REVIEWS_MCP_TOOLS } from "../src/domain/mcp-catalog.ts";
+import {
+  CAMPAIGN_ACTIONS,
+  DEFAULT_INVITE_DELAY_DAYS,
+  MAX_CAMPAIGN_NAME_CHARS,
+  MAX_CAMPAIGN_PRODUCTS,
+  MAX_INVITE_DELAY_DAYS,
+  MAX_PRODUCT_ID_CHARS,
+  MAX_RECIPIENTS_PER_BATCH,
+  MAX_REFERENCE_CHARS,
+  RECIPIENT_STATUSES,
+  SAMPLING_DISCLOSURE_PRESET_IDS,
+} from "../src/domain/sampling.ts";
 
 export const OPENAPI_PATH = fileURLToPath(new URL("../schemas/openapi.v1.json", import.meta.url));
 
@@ -26,6 +44,8 @@ type Tag =
   | "Checkout"
   | "Customer account"
   | "Moderation"
+  | "Incentives"
+  | "Sampling"
   | "Remoderation"
   | "Imports"
   | "Orders"
@@ -38,12 +58,16 @@ type Tag =
 
 const TAG_DESCRIPTIONS: Record<Tag, string> = {
   Storefront:
-    "Public storefront reads. Canonical paths are `/v1/{publicKey}/...`; `/v1/public/{publicKey}/...` is an alias with the same behavior, rate limits and cache headers.",
+    "Public storefront reads and shopper signals. Canonical paths are `/v1/{publicKey}/...`; `/v1/public/{publicKey}/...` is an alias with the same behavior, rate limits and cache headers.",
   "Q&A": "Public product questions, buyer attributes, AI summaries, topics and fit evidence.",
   Collection: "Review submission: on-site, verified-buyer links, media uploads, unsubscribe.",
   Checkout: "Checkout conversion blocks for Shopify and Archway Commerce checkouts.",
   "Customer account": "Shopify Customer Accounts UI extension reads.",
   Moderation: "Admin moderation queue, decisions, replies, setup and requests.",
+  Incentives:
+    "Review incentive program: rating-blind rewards with a vetted FTC 16 CFR 465 disclosure, issuances and reservations.",
+  Sampling:
+    "Free-product sampling campaigns, their recipients, and the signed links reviewers submit through.",
   Remoderation: "Review conflicts that a re-import raised against a decided review.",
   Imports: "Admin imports from other review vendors.",
   Orders: "Historical order backfill and manual review requests.",
@@ -68,7 +92,10 @@ const SECURITY: Record<Auth, Json[]> = {
 };
 
 /** Path parameters by name. A `{name}` in a route path with no entry here fails the build. */
-const PATH_PARAMS: Record<string, { readonly component: string; readonly description: string }> = {
+const PATH_PARAMS: Record<
+  string,
+  { readonly component: string; readonly description: string; readonly schema?: JsonObject }
+> = {
   publicKey: {
     component: "PublicKey",
     description: "The store's public key, `pk_` then 8 to 64 of `[A-Za-z0-9_-]`.",
@@ -89,6 +116,13 @@ const PATH_PARAMS: Record<string, { readonly component: string; readonly descrip
   replyId: { component: "ReplyId", description: "A reply id." },
   exportId: { component: "ExportId", description: "A data request export id." },
   conflictId: { component: "ConflictId", description: "A remoderation conflict id." },
+  campaignId: { component: "CampaignId", description: "A sampling campaign id (UUID)." },
+  recipientId: { component: "RecipientId", description: "A sampling recipient id (UUID)." },
+  action: {
+    component: "CampaignAction",
+    description: "The campaign transition.",
+    schema: { type: "string", enum: [...CAMPAIGN_ACTIONS] },
+  },
 };
 
 const stringSchema: JsonObject = { type: "string" };
@@ -232,6 +266,24 @@ const OTHER_PARAMS: Record<string, JsonObject> = {
     description: "The cursor of the previous page.",
     schema: stringSchema,
   },
+  RecipientStatus: {
+    name: "status",
+    in: "query",
+    description: "Only recipients in this status.",
+    schema: { type: "string", enum: [...RECIPIENT_STATUSES] },
+  },
+  ReservationAfter: {
+    name: "after",
+    in: "query",
+    description: "The last reservation id of the previous page.",
+    schema: { type: "string", format: "uuid" },
+  },
+  ReservationLimit: {
+    name: "limit",
+    in: "query",
+    description: "Reservations to return, 1 to 200. Default 50.",
+    schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+  },
   CollectProductId: {
     name: "productId",
     in: "query",
@@ -256,7 +308,8 @@ const STOREFRONT_REVIEW_QUERY = [
 ] as const;
 
 type Status = "200" | "201" | "202" | "204" | "206";
-type ErrorStatus = "400" | "401" | "402" | "403" | "404" | "409" | "413" | "415" | "429" | "503";
+type ErrorStatus =
+  "400" | "401" | "402" | "403" | "404" | "409" | "410" | "413" | "415" | "429" | "503";
 
 interface Body {
   readonly schema: string;
@@ -357,12 +410,55 @@ const ROUTES: readonly Route[] = [
     ok: { "200": "RatingsBatchResponse" },
     errors: PUBLIC_ERRORS,
   },
+  // Shopper signals (src/api/helpfulness.ts, src/api/telemetry.ts)
+  {
+    method: "post",
+    path: "/v1/{publicKey}/reviews/{reviewId}/vote",
+    id: "voteReviewHelpful",
+    tag: "Storefront",
+    auth: "public",
+    alias: true,
+    summary: "Vote whether a published review was helpful",
+    description:
+      "One vote per shopper and review; a second vote replaces the first. Limited to 60 per client IP per minute by default.",
+    body: { schema: "HelpfulVoteRequest" },
+    ok: { "200": "OpenObject" },
+    errors: PUBLIC_ERRORS,
+  },
+  {
+    method: "post",
+    path: "/v1/{publicKey}/reviews/{reviewId}/report",
+    id: "reportReview",
+    tag: "Storefront",
+    auth: "public",
+    alias: true,
+    summary: "Report a published review to the store's moderators",
+    description: "Limited to 10 per client IP per minute by default.",
+    body: { schema: "AbuseReportRequest" },
+    ok: { "202": "AbuseReportResponse" },
+    errors: PUBLIC_ERRORS,
+  },
+  {
+    method: "post",
+    path: "/v1/{publicKey}/telemetry",
+    id: "recordWidgetTelemetry",
+    tag: "Storefront",
+    auth: "public",
+    alias: true,
+    summary: "Record storefront widget engagement",
+    description:
+      "The widget beacon. Takes `application/json` or `text/plain` (as `navigator.sendBeacon` sends). Over the store's budget, or on an internal error, the batch is dropped with the same 204.",
+    body: { schema: "TelemetryBatch" },
+    ok: { "204": null },
+    errors: ["400", "404", "413", "415", "429"],
+  },
   {
     method: "get",
     path: "/v1/{publicKey}/store-reviews",
     id: "listStoreReviews",
     tag: "Storefront",
     auth: "public",
+    alias: true,
     summary: "List published store reviews",
     query: ["Cursor", "PageLimit", "Language", "TranslateTo"],
     ok: { "200": "OpenObject" },
@@ -370,45 +466,45 @@ const ROUTES: readonly Route[] = [
   },
   {
     method: "get",
-    path: "/v1/public/{publicKey}/products/{productId}/custom-questions",
+    path: "/v1/{publicKey}/products/{productId}/custom-questions",
     id: "listCustomQuestions",
     tag: "Storefront",
     auth: "public",
+    alias: true,
     summary: "List the custom questions the review form asks",
-    description: "Served on the `/v1/public/` path only.",
     ok: { "200": "OpenObject" },
     errors: PUBLIC_ERRORS,
   },
   {
     method: "get",
-    path: "/v1/public/{publicKey}/products/{productId}/attribute-summary",
+    path: "/v1/{publicKey}/products/{productId}/attribute-summary",
     id: "getCustomAttributeSummary",
     tag: "Storefront",
     auth: "public",
+    alias: true,
     summary: "Summarize buyers' answers to custom questions",
-    description: "Served on the `/v1/public/` path only.",
     ok: { "200": "OpenObject" },
     errors: PUBLIC_ERRORS,
   },
   {
     method: "get",
-    path: "/v1/public/{publicKey}/products/{productId}/group-rollup",
+    path: "/v1/{publicKey}/products/{productId}/group-rollup",
     id: "getProductGroupRollup",
     tag: "Storefront",
     auth: "public",
+    alias: true,
     summary: "Get the rating rollup of a product's group",
-    description: "Served on the `/v1/public/` path only.",
     ok: { "200": "OpenObject" },
     errors: PUBLIC_ERRORS,
   },
   {
     method: "get",
-    path: "/v1/public/{publicKey}/products/{productId}/group-reviews",
+    path: "/v1/{publicKey}/products/{productId}/group-reviews",
     id: "listProductGroupReviews",
     tag: "Storefront",
     auth: "public",
+    alias: true,
     summary: "List reviews across a product's group",
-    description: "Served on the `/v1/public/` path only.",
     query: ["Limit", "Offset"],
     ok: { "200": "OpenObject" },
     errors: PUBLIC_ERRORS,
@@ -493,6 +589,7 @@ const ROUTES: readonly Route[] = [
     id: "submitReview",
     tag: "Collection",
     auth: "public",
+    alias: true,
     summary: "Submit an on-site review",
     description:
       "Limited to 30 per client IP per minute by default. A filled `website` honeypot answers 202 and saves nothing.",
@@ -506,11 +603,25 @@ const ROUTES: readonly Route[] = [
     id: "uploadReviewMedia",
     tag: "Collection",
     auth: "uploadToken",
+    alias: true,
     summary: "Attach a photo or video to an on-site review",
     description: "Images up to 10 MiB, video up to 50 MiB.",
     body: { schema: "Binary", contentType: "application/octet-stream" },
     ok: { "201": "MediaUploadResponse" },
     errors: ["401", "402", "404", "413", "415", "429"],
+  },
+  {
+    method: "post",
+    path: "/v1/{publicKey}/store-reviews",
+    id: "submitStoreReview",
+    tag: "Collection",
+    auth: "public",
+    alias: true,
+    summary: "Submit a review of the store",
+    description: "Held for moderation. A store review has no product and no buyer verification.",
+    body: { schema: "StoreReviewSubmitRequest" },
+    ok: { "201": "OpenObject" },
+    errors: ["400", "404", "429"],
   },
   {
     method: "get",
@@ -567,6 +678,32 @@ const ROUTES: readonly Route[] = [
     summary: "Stop review request emails (RFC 8058 one-click)",
     ok: { "200": "OpenObject" },
     errors: ["400", "429"],
+  },
+  // Public sampling links (src/api/sampling.ts)
+  {
+    method: "get",
+    path: "/v1/sample/{token}",
+    id: "getSampleForm",
+    tag: "Sampling",
+    auth: "public",
+    summary: "Open a sampling review form",
+    description:
+      "The free-product disclosure and the product. `Accept: text/html` returns the hosted form; otherwise JSON.",
+    ok: { "200": "OpenObject" },
+    errors: ["400", "401", "404", "409", "410", "429"],
+  },
+  {
+    method: "post",
+    path: "/v1/sample/{token}",
+    id: "submitSampleReview",
+    tag: "Sampling",
+    auth: "public",
+    summary: "Submit a review of a free sample",
+    description:
+      "Any rating from 1 to 5 is accepted the same way. Limited per client IP (30 per minute) and per link (10 per minute) by default.",
+    body: { schema: "SampleSubmitRequest" },
+    ok: { "200": "OpenObject", "201": "OpenObject" },
+    errors: ["400", "401", "404", "409", "410", "413", "429"],
   },
   // Checkout (src/api/checkout-blocks.ts, src/api/shopify-checkout-blocks.ts)
   {
@@ -731,6 +868,172 @@ const ROUTES: readonly Route[] = [
     auth: "admin",
     summary: "Get review request delivery health",
     ok: { "200": "OpenObject" },
+    errors: ADMIN_ERRORS,
+  },
+  // Incentives (src/api/incentives.ts)
+  {
+    method: "get",
+    path: "/v1/admin/incentives/program",
+    id: "getIncentiveProgram",
+    tag: "Incentives",
+    auth: "admin",
+    summary: "Get the review incentive program",
+    description: "A store with no saved program gets the disabled default.",
+    ok: { "200": "IncentiveProgram" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "put",
+    path: "/v1/admin/incentives/program",
+    id: "putIncentiveProgram",
+    tag: "Incentives",
+    auth: "admin",
+    summary: "Save the review incentive program",
+    description:
+      "Leads only. The stored disclosure is always a vetted catalog text for the program's reward: `disclosurePresetId` renders one, or `disclosureText` must spell one. Any key naming a rating, star or sentiment is refused as `rating_gated_incentive_forbidden`.",
+    body: { schema: "IncentiveProgramRequest" },
+    ok: { "200": "IncentiveProgram" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "get",
+    path: "/v1/admin/incentives/reservations",
+    id: "listIncentiveReservations",
+    tag: "Incentives",
+    auth: "admin",
+    summary: "List pending reward reservations",
+    description: "Leads only.",
+    query: ["ReservationAfter", "ReservationLimit"],
+    ok: { "200": "OpenObject" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "get",
+    path: "/v1/admin/incentives/issuances",
+    id: "listIncentiveIssuances",
+    tag: "Incentives",
+    auth: "admin",
+    summary: "List issued rewards",
+    description: "People only.",
+    query: ["Limit", "Offset"],
+    ok: { "200": "IncentiveIssuanceList" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "post",
+    path: "/v1/admin/incentives/issue/{reviewId}",
+    id: "issueIncentive",
+    tag: "Incentives",
+    auth: "admin",
+    summary: "Issue the reward for a review",
+    description:
+      "People only. 201 when a reward is newly issued; 200 when it was already issued or the review does not qualify (`issued: false` with a `reason`).",
+    ok: { "200": "IncentiveIssueResult", "201": "IncentiveIssueResult" },
+    errors: ADMIN_ERRORS,
+  },
+  // Sampling (src/api/sampling.ts)
+  {
+    method: "get",
+    path: "/v1/admin/sampling/campaigns",
+    id: "listSamplingCampaigns",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "List sampling campaigns",
+    query: ["Limit", "Offset"],
+    ok: { "200": "SamplingCampaignList" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "post",
+    path: "/v1/admin/sampling/campaigns",
+    id: "createSamplingCampaign",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Create a sampling campaign",
+    description:
+      "Leads only. The stored disclosure is always a vetted free-product preset text: name it with `disclosurePreset`, spell it with `disclosureText`, or let `shippingPaidByReviewer` pick one. Any other key is refused as `unknown_field`.",
+    body: { schema: "SamplingCampaignRequest" },
+    ok: { "201": "OpenObject" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "get",
+    path: "/v1/admin/sampling/campaigns/{campaignId}",
+    id: "getSamplingCampaign",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Get one sampling campaign",
+    ok: { "200": "OpenObject" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "patch",
+    path: "/v1/admin/sampling/campaigns/{campaignId}",
+    id: "updateSamplingCampaign",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Edit a sampling campaign",
+    description: "Leads only. The same keys and rules as creating one, at least one key.",
+    body: { schema: "SamplingCampaignPatch" },
+    ok: { "200": "OpenObject" },
+    errors: [...ADMIN_ERRORS, "409"],
+  },
+  {
+    method: "post",
+    path: "/v1/admin/sampling/campaigns/{campaignId}/{action}",
+    id: "transitionSamplingCampaign",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Activate, complete or cancel a sampling campaign",
+    description: "Leads only.",
+    ok: { "200": "OpenObject" },
+    errors: [...ADMIN_ERRORS, "409"],
+  },
+  {
+    method: "get",
+    path: "/v1/admin/sampling/campaigns/{campaignId}/recipients",
+    id: "listSamplingRecipients",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "List a campaign's recipients",
+    description: "People only.",
+    query: ["RecipientStatus", "Limit", "Offset"],
+    ok: { "200": "SamplingRecipientList" },
+    errors: ADMIN_ERRORS,
+  },
+  {
+    method: "post",
+    path: "/v1/admin/sampling/campaigns/{campaignId}/recipients",
+    id: "enrollSamplingRecipients",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Enroll recipients in a campaign",
+    description: "Leads only.",
+    body: { schema: "SamplingRecipientsRequest" },
+    ok: { "201": "OpenObject" },
+    errors: [...ADMIN_ERRORS, "409"],
+  },
+  {
+    method: "post",
+    path: "/v1/admin/sampling/campaigns/{campaignId}/recipients/ship",
+    id: "markSamplingShipped",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Mark recipients' samples as shipped",
+    description: "Leads only. Each review invite goes out `inviteDelayDays` after shipping.",
+    body: { schema: "SamplingShipRequest" },
+    ok: { "200": "SamplingShipResponse" },
+    errors: [...ADMIN_ERRORS, "409"],
+  },
+  {
+    method: "post",
+    path: "/v1/admin/sampling/campaigns/{campaignId}/recipients/{recipientId}/opt-out",
+    id: "optOutSamplingRecipient",
+    tag: "Sampling",
+    auth: "admin",
+    summary: "Opt a recipient out of a campaign",
+    description: "Leads only.",
+    ok: { "200": "OkResponse" },
     errors: ADMIN_ERRORS,
   },
   // Remoderation (src/api/admin-remoderation.ts)
@@ -1166,6 +1469,13 @@ const EXAMPLE_CONFIG: JsonObject = {
   theme: {},
 };
 
+/** The smallest `archway.reviews.config.v1` document. */
+const EXAMPLE_CONFIG_DOCUMENT: JsonObject = {
+  schema: "archway.reviews.config.v1",
+  schema_version: "1",
+  resources: {},
+};
+
 const SCHEMAS: Record<string, JsonObject> = {
   Error: obj(
     { error: { type: "string", description: "A stable, machine-readable code." } },
@@ -1497,9 +1807,17 @@ const SCHEMAS: Record<string, JsonObject> = {
     ["body", "shownOnSite", "emailed"],
   ),
   ReplyUpdateRequest: {
+    description: "Show or hide a reply, or edit its text. A body makes it an edit.",
     oneOf: [
-      obj({ shownOnSite: { type: "boolean" } }, ["shownOnSite"]),
-      obj({ body: stringSchema, leadOverride: { type: "boolean" } }, ["body"]),
+      obj({ shownOnSite: { type: "boolean" } }, ["shownOnSite"], {
+        not: { required: ["body"] },
+        additionalProperties: false,
+        examples: [{ shownOnSite: false }],
+      }),
+      obj({ body: stringSchema, leadOverride: { type: "boolean" } }, ["body"], {
+        additionalProperties: false,
+        examples: [{ body: "Thanks for the feedback.", leadOverride: true }],
+      }),
     ],
   },
   RemoderationList: obj(
@@ -1595,8 +1913,10 @@ const SCHEMAS: Record<string, JsonObject> = {
     oneOf: [
       {
         type: "object",
+        required: ["schema", "schema_version", "resources"],
         additionalProperties: true,
         description: "The document; its JSON Schema is `GET /v1/config/schema.json`.",
+        examples: [EXAMPLE_CONFIG_DOCUMENT],
       },
       obj(
         {
@@ -1605,7 +1925,11 @@ const SCHEMAS: Record<string, JsonObject> = {
           prune: { type: "boolean" },
         },
         ["config"],
-        { additionalProperties: false },
+        {
+          not: { required: ["resources"] },
+          additionalProperties: false,
+          examples: [{ config: EXAMPLE_CONFIG_DOCUMENT, prune: false }],
+        },
       ),
     ],
   },
@@ -1642,7 +1966,16 @@ const SCHEMAS: Record<string, JsonObject> = {
         description: "Methods under `notifications/` are accepted as notifications.",
       },
       params: {
-        oneOf: [ref("McpToolCallParams"), { type: "object", additionalProperties: true }],
+        oneOf: [
+          ref("McpToolCallParams"),
+          {
+            type: "object",
+            description: "The params of every other method.",
+            not: { required: ["name"] },
+            additionalProperties: true,
+            examples: [{}, { uri: CONFIG_SCHEMA_RESOURCE_URI }],
+          },
+        ],
       },
     },
     ["jsonrpc", "method"],
@@ -1661,8 +1994,13 @@ const SCHEMAS: Record<string, JsonObject> = {
     {
       name: ref("McpToolName"),
       arguments: { type: "object", additionalProperties: true },
+      _meta: { type: "object", additionalProperties: true },
     },
     ["name"],
+    {
+      additionalProperties: false,
+      examples: [{ name: "reviews_moderation_queue", arguments: {} }],
+    },
   ),
   JsonRpcResponse: obj(
     {
@@ -1701,6 +2039,227 @@ const SCHEMAS: Record<string, JsonObject> = {
     },
     ["tools"],
   ),
+  HelpfulVoteRequest: obj({ vote: { enum: [...HELPFUL_VOTES] } }, ["vote"]),
+  AbuseReportRequest: obj(
+    {
+      reason: { enum: [...ABUSE_REASONS] },
+      note: { type: ["string", "null"], maxLength: MAX_ABUSE_NOTE_LENGTH },
+    },
+    ["reason"],
+  ),
+  AbuseReportResponse: obj({ reviewId: stringSchema, reported: { const: true } }, [
+    "reviewId",
+    "reported",
+  ]),
+  TelemetryBatch: obj(
+    {
+      sessionToken: stringSchema,
+      cartToken: nullable("string"),
+      events: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_TELEMETRY_EVENTS,
+        items: { type: "object", additionalProperties: true },
+      },
+    },
+    ["sessionToken", "events"],
+  ),
+  StoreReviewSubmitRequest: obj(
+    {
+      rating: { type: "integer", minimum: 1, maximum: 5 },
+      body: stringSchema,
+      title: nullable("string"),
+      authorDisplayName: stringSchema,
+      email: { type: "string", format: "email" },
+      language: { type: "string", description: "A BCP 47 tag." },
+    },
+    ["rating", "body"],
+  ),
+  IncentiveRewardType: { enum: [...INCENTIVE_REWARD_TYPES] },
+  IncentiveDisclosurePresetId: {
+    enum: [...INCENTIVE_DISCLOSURE_PRESET_IDS],
+    description: "A vetted FTC 16 CFR 465 disclosure. `media_required` needs `requireMedia: true`.",
+  },
+  IncentiveProgram: obj(
+    {
+      tenantId: { type: "string", format: "uuid" },
+      enabled: { type: "boolean" },
+      rewardType: ref("IncentiveRewardType"),
+      rewardValue: { type: "integer", minimum: 0 },
+      currencyCode: nullable("string"),
+      minOrderCents: { type: ["integer", "null"], minimum: 0 },
+      codePrefix: stringSchema,
+      expiresInDays: { type: "integer", minimum: 1, maximum: 365 },
+      requireMedia: { type: "boolean" },
+      disclosureText: stringSchema,
+      updatedAt: { type: "string", format: "date-time" },
+    },
+    [
+      "tenantId",
+      "enabled",
+      "rewardType",
+      "rewardValue",
+      "currencyCode",
+      "minOrderCents",
+      "codePrefix",
+      "expiresInDays",
+      "requireMedia",
+      "disclosureText",
+    ],
+  ),
+  IncentiveProgramRequest: obj(
+    {
+      enabled: { type: "boolean" },
+      rewardType: ref("IncentiveRewardType"),
+      rewardValue: {
+        type: "integer",
+        minimum: 0,
+        description:
+          "Percent for `percentage_off`, cents for `fixed_amount_off`, points for `loyalty_points`, 0 for `free_shipping`.",
+      },
+      currencyCode: {
+        type: ["string", "null"],
+        description: "ISO 4217; required for `fixed_amount_off`, null otherwise.",
+      },
+      minOrderCents: { type: ["integer", "null"], minimum: 0 },
+      codePrefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
+      expiresInDays: { type: "integer", minimum: 1, maximum: 365 },
+      requireMedia: { type: "boolean" },
+      disclosurePresetId: ref("IncentiveDisclosurePresetId"),
+      disclosureText: {
+        type: "string",
+        description: "A vetted catalog text for this reward. Optional with `disclosurePresetId`.",
+      },
+    },
+    ["enabled", "rewardType", "rewardValue", "codePrefix", "expiresInDays", "requireMedia"],
+    {
+      additionalProperties: false,
+      anyOf: [{ required: ["disclosurePresetId"] }, { required: ["disclosureText"] }],
+      examples: [
+        {
+          enabled: true,
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          currencyCode: null,
+          minOrderCents: null,
+          codePrefix: "THANKS",
+          expiresInDays: 30,
+          requireMedia: false,
+          disclosurePresetId: "standard",
+        },
+      ],
+    },
+  ),
+  IncentiveIssuanceList: obj(
+    { issuances: arrayOf({ type: "object", additionalProperties: true }) },
+    ["issuances"],
+  ),
+  IncentiveIssueResult: obj(
+    {
+      issued: { type: "boolean" },
+      alreadyIssued: { type: "boolean" },
+      issuance: { type: "object", additionalProperties: true },
+      reason: stringSchema,
+    },
+    ["issued"],
+  ),
+  SamplingDisclosurePreset: { enum: [...SAMPLING_DISCLOSURE_PRESET_IDS] },
+  SamplingCampaignRequest: obj(
+    {
+      name: { type: "string", minLength: 1, maxLength: MAX_CAMPAIGN_NAME_CHARS },
+      productIds: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_CAMPAIGN_PRODUCTS,
+        items: { type: "string", minLength: 1, maxLength: MAX_PRODUCT_ID_CHARS },
+      },
+      disclosurePreset: ref("SamplingDisclosurePreset"),
+      disclosureText: { type: "string", description: "A vetted free-product preset text." },
+      shippingPaidByReviewer: {
+        type: "boolean",
+        description: "Picks the preset that says whether the reviewer paid shipping.",
+      },
+      inviteDelayDays: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_INVITE_DELAY_DAYS,
+        default: DEFAULT_INVITE_DELAY_DAYS,
+      },
+    },
+    ["name", "productIds"],
+    { additionalProperties: false },
+  ),
+  SamplingCampaignPatch: obj(
+    {
+      name: { type: "string", minLength: 1, maxLength: MAX_CAMPAIGN_NAME_CHARS },
+      productIds: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_CAMPAIGN_PRODUCTS,
+        items: { type: "string", minLength: 1, maxLength: MAX_PRODUCT_ID_CHARS },
+      },
+      disclosurePreset: ref("SamplingDisclosurePreset"),
+      disclosureText: stringSchema,
+      shippingPaidByReviewer: { type: "boolean" },
+      inviteDelayDays: { type: "integer", minimum: 0, maximum: MAX_INVITE_DELAY_DAYS },
+    },
+    [],
+    { additionalProperties: false, minProperties: 1 },
+  ),
+  SamplingCampaignList: obj(
+    { campaigns: arrayOf({ type: "object", additionalProperties: true }) },
+    ["campaigns"],
+  ),
+  SamplingRecipientList: obj(
+    { recipients: arrayOf({ type: "object", additionalProperties: true }) },
+    ["recipients"],
+  ),
+  SamplingRecipientsRequest: obj(
+    {
+      recipients: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_RECIPIENTS_PER_BATCH,
+        items: obj(
+          {
+            email: { type: "string", format: "email" },
+            productId: { type: "string", maxLength: MAX_PRODUCT_ID_CHARS },
+            orderReference: { type: ["string", "null"], maxLength: MAX_REFERENCE_CHARS },
+            shipmentReference: { type: ["string", "null"], maxLength: MAX_REFERENCE_CHARS },
+          },
+          ["email", "productId"],
+          { additionalProperties: false },
+        ),
+      },
+    },
+    ["recipients"],
+  ),
+  SamplingShipRequest: obj(
+    {
+      recipientIds: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_RECIPIENTS_PER_BATCH,
+        items: { type: "string", format: "uuid" },
+      },
+      shipmentReference: { type: ["string", "null"], maxLength: MAX_REFERENCE_CHARS },
+    },
+    ["recipientIds"],
+  ),
+  SamplingShipResponse: obj({ shipped: { type: "integer" }, skipped: { type: "integer" } }, [
+    "shipped",
+    "skipped",
+  ]),
+  SampleSubmitRequest: obj(
+    {
+      rating: { type: "integer", minimum: 1, maximum: 5 },
+      body: stringSchema,
+      title: nullable("string"),
+      authorDisplayName: stringSchema,
+    },
+    ["rating", "body"],
+  ),
+  OkResponse: obj({ ok: { const: true } }, ["ok"]),
   EmailOptOutEvent: obj(
     {
       schema: { const: "archway.email.opt_out.v1" },
@@ -1720,6 +2279,7 @@ const ERROR_RESPONSES: Record<ErrorStatus, readonly [string, string, string]> = 
   "403": ["Forbidden", "The caller may not do this.", "actor_not_allowed"],
   "404": ["NotFound", "No such resource, or it is not public.", "not_found"],
   "409": ["Conflict", "A stale revision or a conflicting command.", "command_conflict"],
+  "410": ["Gone", "The signed link has expired.", "expired_token"],
   "413": ["PayloadTooLarge", "The body is too large.", "payload_too_large"],
   "415": ["UnsupportedMediaType", "The media type is not accepted.", "unsupported_media_type"],
   "429": ["RateLimited", "Too many requests from this client.", "rate_limited"],
@@ -1842,10 +2402,10 @@ export function buildOpenApiDocument(): JsonObject {
   }
   const parameters = sortedObject<Json>([
     ...Object.entries(PATH_PARAMS).map(
-      ([name, { component, description }]) =>
+      ([name, { component, description, schema }]) =>
         [
           component,
-          { name, in: "path", required: true, description, schema: stringSchema },
+          { name, in: "path", required: true, description, schema: schema ?? stringSchema },
         ] as const,
     ),
     ...Object.entries(OTHER_PARAMS),
@@ -1878,7 +2438,7 @@ export function buildOpenApiDocument(): JsonObject {
       title: "Archway Reviews API",
       version: packageVersion(),
       description:
-        "Self-hostable product reviews and Q&A. Storefront reads use `/v1/{publicKey}/...`; `/v1/public/{publicKey}/...` is an alias that works on every storefront route. Generated by `node scripts/generate-openapi.ts`.",
+        "Self-hostable product reviews and Q&A. Storefront routes use `/v1/{publicKey}/...`; `/v1/public/{publicKey}/...` is an alias of every one of them, with the same methods, CORS, rate limits and cache headers. Generated by `node scripts/generate-openapi.ts`.",
       license: { name: "Apache-2.0", identifier: "Apache-2.0" },
     },
     tags: tags.map((name) => ({ name, description: TAG_DESCRIPTIONS[name] })),

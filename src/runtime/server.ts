@@ -41,6 +41,13 @@ import {
 } from "../api/host-oauth.ts";
 import { createShopifyShellBridgeHandler } from "../api/shopify-shell-bridge.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
+import {
+  canonicalStorefrontPath,
+  matchStorefrontRoute,
+  storefrontAllowMethods,
+  storefrontHandler,
+  type StorefrontMatch,
+} from "../api/public-routes.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
 import { FULL_ENTITLEMENTS, hasCapability } from "../domain/billing.ts";
@@ -453,7 +460,7 @@ async function toRequest(
     }
     return new Request(origin + path, { method, headers });
   }
-  if (method === "POST" && isMediaUploadPath(pathname)) {
+  if (method === "POST" && isMediaUploadPath(canonicalStorefrontPath(pathname))) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
     return new Request(origin + path, {
       method,
@@ -489,45 +496,9 @@ async function toRequest(
   });
 }
 
-/**
- * The `:publicKey` segment of a storefront route. Route families that share the `/v1/<segment>/`
- * shape are never a public key, so `/v1/admin/*` and friends can never get `Access-Control-Allow-Origin: *`.
- */
-const STOREFRONT_KEY = String.raw`(?!admin/|auth/|config/|collect/|feeds/|host/|import/|webhooks/|checkout-blocks/|customer-account/|unsubscribe/|public/|mcp(?:/|$))[^/]+`;
-const STOREFRONT_READ = new RegExp(
-  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
-);
-/** Review and store review submission, photo and video uploads, votes, reports and batch ratings. */
-const STOREFRONT_POST = new RegExp(
-  String.raw`^/v1/${STOREFRONT_KEY}/(?:reviews/?|store-reviews/?|reviews/[^/]+/(?:vote|report|media)/?|products/ratings-batch/?)$`,
-);
-
-function isPublicStorefrontRead(path: string): boolean {
-  return path.startsWith("/v1/public/") || STOREFRONT_READ.test(path);
-}
-
-/** The storefront routes a browser POSTs to. */
-function isPublicStorefrontPost(path: string): boolean {
-  return (
-    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) ||
-    STOREFRONT_POST.test(path) ||
-    isPublicTelemetryPost(path)
-  );
-}
-
-/** The review feeds also take a submission; every other POST route is POST only. */
-const STOREFRONT_FEED = new RegExp(String.raw`^/v1/${STOREFRONT_KEY}/(?:store-)?reviews/?$`);
-
-function storefrontPreflightMethods(path: string): string {
-  if (!isPublicStorefrontPost(path)) return "GET, OPTIONS";
-  return STOREFRONT_FEED.test(path) ? "GET, POST, OPTIONS" : "POST, OPTIONS";
-}
-
-/** The storefront widget beacon, `POST /v1/:publicKey/telemetry`. */
-function isPublicTelemetryPost(path: string): boolean {
-  return /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|public\/|mcp(?:\/|$))[^/]+\/telemetry\/?$/.test(
-    path,
-  );
+/** A string event property, or "" for anything else. */
+function stringOr(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 function setAdminHeaders(res: ServerResponse) {
@@ -566,16 +537,13 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     readyInFlight = probe;
     return probe;
   }
-  async function dispatch(request: Request, path: string) {
-    if (
-      request.method === "OPTIONS" &&
-      (isPublicStorefrontRead(path) || isPublicStorefrontPost(path))
-    ) {
+  async function dispatch(request: Request, path: string, storefront: StorefrontMatch | null) {
+    if (request.method === "OPTIONS" && storefront) {
       return new Response(null, {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": storefrontPreflightMethods(path),
+          "access-control-allow-methods": storefrontAllowMethods(storefront.route),
           "access-control-allow-headers": "content-type, x-upload-token",
           "access-control-max-age": "86400",
         },
@@ -593,12 +561,11 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   }
   async function route(request: Request) {
     const path = new URL(request.url).pathname;
+    const storefront = matchStorefrontRoute(path);
     return {
       path,
-      response: await dispatch(request, path),
-      allowAnyOrigin:
-        (request.method === "GET" && isPublicStorefrontRead(path)) ||
-        (request.method === "POST" && isPublicStorefrontPost(path)),
+      response: await dispatch(request, path, storefront),
+      allowAnyOrigin: storefront !== null && storefrontHandler(storefront, request.method) !== null,
     };
   }
   function isAdminRequest(req: IncomingMessage): boolean {
@@ -1638,20 +1605,19 @@ export function composeReviewsApp(
           onExperimentConvertedInTx: async (db, event) => {
             if (event.event_name !== "checkout_experiment_converted") return;
             const props = event.properties as Record<string, unknown>;
-            const text = (value: unknown) => (typeof value === "string" ? value : "");
             const eventId = `checkout-experiment-converted:${event.event_id}`;
             const delivery = await shopifyFlow.enqueueInTx(db, event.tenant_id, {
               eventId,
               trigger: {
                 handle: "checkout-experiment-converted",
-                orderId: text(props.order_id),
-                experimentKey: text(props.experiment_id),
-                variantKey: text(props.variant_key),
+                orderId: stringOr(props.order_id),
+                experimentKey: stringOr(props.experiment_id),
+                variantKey: stringOr(props.variant_key),
                 orderSubtotalMinor:
                   typeof props.order_subtotal_minor === "number"
                     ? props.order_subtotal_minor
                     : null,
-                currencyCode: text(props.currency_code),
+                currencyCode: stringOr(props.currency_code),
               },
             });
             rememberQueuedFlow(eventId, delivery);
@@ -1676,16 +1642,15 @@ export function composeReviewsApp(
             await shopifyFlow.sendLeased(event.tenant_id, recorded);
           } else {
             const props = event.properties as Record<string, unknown>;
-            const text = (value: unknown) => (typeof value === "string" ? value : "");
             // The event id derives from the experiment and the order, so a repeat converts once.
             await dispatchFlow(event.tenant_id, eventId, {
               handle: "checkout-experiment-converted",
-              orderId: text(props.order_id),
-              experimentKey: text(props.experiment_id),
-              variantKey: text(props.variant_key),
+              orderId: stringOr(props.order_id),
+              experimentKey: stringOr(props.experiment_id),
+              variantKey: stringOr(props.variant_key),
               orderSubtotalMinor:
                 typeof props.order_subtotal_minor === "number" ? props.order_subtotal_minor : null,
-              currencyCode: text(props.currency_code),
+              currencyCode: stringOr(props.currency_code),
             });
           }
         }
@@ -1930,11 +1895,11 @@ export function composeReviewsApp(
         });
       }
       if (event.kind === "question.submitted") {
-        const eventId = `question-submitted:${event.questionId}`;
-        const recorded = takeQueuedFlow(eventId);
+        const flowEventId = `question-submitted:${event.questionId}`;
+        const recorded = takeQueuedFlow(flowEventId);
         if (recorded) void shopifyFlow?.sendLeased(event.tenantId, recorded);
         else
-          void dispatchFlow(event.tenantId, eventId, {
+          void dispatchFlow(event.tenantId, flowEventId, {
             handle: "question-submitted",
             productId: event.productId,
             questionId: event.questionId,

@@ -21,6 +21,7 @@ import {
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { storeCacheTag } from "../store/outbox.ts";
 import { readJsonBody } from "./admin-moderation.ts";
+import { canonicalStorefrontPath } from "./public-routes.ts";
 import { localeFromTag, normalizeLanguageTag } from "../domain/locales.ts";
 import type { PublicReadLanguageOptions } from "../service/public-reads.ts";
 
@@ -56,16 +57,6 @@ export function badRequest(): Response {
 
 /** A page with translations still being made is cached briefly, so they show up soon. */
 export const PENDING_TRANSLATION_CACHE_CONTROL = "public, max-age=10, s-maxage=15";
-
-/**
- * `/v1/public/:publicKey/...` is an alias of the canonical `/v1/:publicKey/...`. A public key never
- * reads `public`, so dropping that one segment is unambiguous.
- */
-export function canonicalPublicPath(pathname: string): string {
-  return pathname.startsWith("/v1/public/")
-    ? `/v1${pathname.slice("/v1/public".length)}`
-    : pathname;
-}
 
 function decode(part: string | undefined): string | undefined {
   try {
@@ -225,7 +216,7 @@ export function createPublicReadHandler(deps: {
 
   return async (request) => {
     const url = new URL(request.url);
-    const parts = canonicalPublicPath(url.pathname)
+    const parts = canonicalStorefrontPath(url.pathname)
       .split("/")
       .filter((part) => part !== "");
     if (parts[0] !== "v1") return notFound();
