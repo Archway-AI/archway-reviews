@@ -9,6 +9,10 @@ import {
   type ReviewsConfigDocumentV1,
 } from "../../src/domain/config-v1.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
+import {
+  INCENTIVE_DISCLOSURE_PRESETS,
+  renderStructuredIncentiveDisclosure,
+} from "../../src/domain/incentive-disclosure.ts";
 import { MAX_SIGNAL_FINDINGS, findForbiddenSignals } from "../../src/domain/policy.ts";
 import { canonicalJson, diffProfile } from "../../src/domain/reviews-profile.ts";
 
@@ -26,7 +30,7 @@ const base = createDefaultReviewsConfigV1("shopify");
 const incentive = {
   ...base.resources.incentive_program,
   enabled: true,
-  reward_type: "percentage_off",
+  reward_type: "percentage_off" as const,
   reward_value: 10,
   require_media: true,
   min_order_cents: 2000,
@@ -36,7 +40,7 @@ const withIncentive = applied(base, { incentive_program: incentive });
 const largePercent = { ...incentive, reward_value: 50, min_order_cents: null };
 const largeFixed = {
   ...incentive,
-  reward_type: "fixed_amount_off",
+  reward_type: "fixed_amount_off" as const,
   reward_value: 50_000,
   currency_code: "USD",
 };
@@ -117,13 +121,32 @@ describe("config diff risk", () => {
     expect(plan.risk.level, plan.risk.reasons.join("; ")).toBe("high");
   });
 
+  const alternateMediaDisclosure = (
+    current: ReviewsConfigDocumentV1,
+    program: Pick<
+      ReviewsConfigDocumentV1["resources"]["incentive_program"],
+      "reward_type" | "reward_value" | "currency_code" | "require_media"
+    >,
+  ) => {
+    const specific = renderStructuredIncentiveDisclosure({
+      rewardType: program.reward_type,
+      rewardValue: program.reward_value,
+      currencyCode: program.currency_code,
+      requireMedia: program.require_media,
+      presetId: "media_required",
+    });
+    return specific === current.resources.incentive_program.disclosure_text
+      ? INCENTIVE_DISCLOSURE_PRESETS.media_required("a thank-you coupon")
+      : specific;
+  };
+
   it("keeps a harmless incentive copy change below high", () => {
     const plan = diffReviewsConfigV1(
       withIncentive,
       doc({
         incentive_program: {
           ...incentive,
-          disclosure_text: "Reviewer received a thank-you coupon (same reward for every rating).",
+          disclosure_text: alternateMediaDisclosure(withIncentive, incentive),
         },
       }),
     );
@@ -142,7 +165,7 @@ describe("config diff risk", () => {
       doc({
         incentive_program: {
           ...program,
-          disclosure_text: "Reviewer received a thank-you coupon (same reward for every rating).",
+          disclosure_text: alternateMediaDisclosure(current, program),
         },
       }),
     );

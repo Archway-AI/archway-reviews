@@ -15,7 +15,7 @@ the command to check a number on your own hardware.
 | SQL statements per warm, unfiltered product page | 1                                      | Measured | `pnpm exec vitest run test/store/product-rating-summary.test.ts`       |
 | JPEG marker scan, 10 MiB mixed stream            | 37.9 ms Wasm, 64.1 ms scalar (medians) | Measured | `node tools/reviews-jpeg/benchmark.mjs 5`                              |
 | Tables with `FORCE ROW LEVEL SECURITY`           | 104 of 105                             | Measured | See [the contract gate](#row-level-security-contract-gate)             |
-| Root test suite                                  | 4,971 tests in 476 files               | Measured | `pnpm exec vitest list --json=<file>`                                  |
+| Root test suite                                  | 5,030 tests in 477 files               | Measured | `pnpm exec vitest list --json=<file>`                                  |
 | Studio test suite                                | 1,481 tests in 101 files               | Measured | `cd apps/admin && pnpm exec vitest list --json=<file>`                 |
 | Ratings comparison tool tests                    | 12 Rust tests, 12 passed               | Measured | `cargo test --locked --manifest-path tools/reviews-ratings/Cargo.toml` |
 
@@ -175,10 +175,10 @@ pnpm exec vitest list --json=/tmp/root-tests.json
 node -e 'for (const f of ["/tmp/root-tests.json","/tmp/admin-tests.json"]) { const j = require(f); console.log(f, j.length, new Set(j.map((t) => t.file)).size); }'
 ```
 
-The list holds 4,971 root tests in 476 files, which include the widget package tests, and 1,481
-Studio tests in 101 files. That is 6,452 tests in total. The list needs no PostgreSQL server.
+The list holds 5,030 root tests in 477 files, which include the widget package tests, and 1,481
+Studio tests in 101 files. That is 6,511 tests in total. The list needs no PostgreSQL server.
 
-The root suite has 482 `*.test.ts` files on disk, and 475 of them list tests. The 476th listed file
+The root suite has 483 `*.test.ts` files on disk, and 476 of them list tests. The 477th listed file
 is the type test `test/domain/decision-types.test-d.ts`. Five of the 7 unlisted files run only when
 an opt-in variable such as `REVIEWS_TEST_NATIVE_RATINGS=1` or `REVIEWS_INBOX_BASELINE` is set.
 `test/service/import-fk-plan.test.ts` and `test/service/migration-switch-recovery.test.ts` also list

@@ -22,6 +22,7 @@ import {
   createMemoryCouponProvider,
 } from "../../src/service/incentives.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { createWorld, DAY, lead, moderator, reviewInput, type World } from "../support/world.ts";
@@ -345,7 +346,21 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
     });
     expect(await t.incentives.issueForReview(t.id, t.reviewId)).toMatchObject({ issued: true });
     await automation.enqueue(t.id, t.reviewId, "media_attached");
-    await t.incentives.upsertProgram(t.id, { ...PROGRAM, requireMedia: true }, lead);
+    await t.incentives.upsertProgram(
+      t.id,
+      {
+        ...PROGRAM,
+        requireMedia: true,
+        disclosureText: renderStructuredIncentiveDisclosure({
+          rewardType: PROGRAM.rewardType,
+          rewardValue: PROGRAM.rewardValue,
+          currencyCode: null,
+          requireMedia: true,
+          presetId: "media_required",
+        }),
+      },
+      lead,
+    );
     expect(await automation.processDueJobs("changed")).toBe(0);
     expect(t.capture.payloads).toEqual([]);
     await automation.enqueue(t.id, t.reviewId, "media_attached");
