@@ -14,7 +14,11 @@ import {
   capStoredRewardOnDisable,
   couponEmail,
   formatMinorUnitAmount,
+  isProgramOfferable,
   needsAmountReconciliation,
+  sameMonetaryTerms,
+  withRewardValue,
+  withinRewardCap,
   type AmountUnitScale,
 } from "../domain/incentive-program.ts";
 import {
@@ -558,15 +562,22 @@ export function createIncentiveService(deps: {
     },
     async upsertProgram(tenantId: string, rawInput: unknown, actor: Actor) {
       requireLead(actor);
-      // Turning off a program saved under an older, higher cap sends back its stored value.
-      const input =
+      const stored =
         isRecord(rawInput) && rawInput.enabled === false
-          ? capStoredRewardOnDisable(
-              rawInput,
-              await withTenantTransaction(pool, tenantId, (db) => store.getProgram(db, tenantId)),
-            )
-          : rawInput;
-      const program = validateIncentiveProgramInput(input);
+          ? await withTenantTransaction(pool, tenantId, (db) => store.getRawProgram(db, tenantId))
+          : null;
+      // Turning off a program saved under an older, higher cap sends back its stored value.
+      const program = validateIncentiveProgramInput(capStoredRewardOnDisable(rawInput, stored));
+      // Turning off a legacy program with its stored amounts confirms nothing: they stay in
+      // hundredths, uncapped, until the merchant saves an amount in the currency's own unit.
+      const legacy =
+        stored &&
+        !program.enabled &&
+        needsAmountReconciliation(stored.amountUnitScale, stored.currencyCode) &&
+        sameMonetaryTerms(program, withinRewardCap(stored))
+          ? stored
+          : null;
+      const saving = legacy ? withRewardValue(program, legacy.rewardValue) : program;
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
@@ -600,7 +611,13 @@ export function createIncentiveService(deps: {
             }
           }
         }
-        const saved = await store.upsertProgram(db, tenantId, program, clock.now());
+        const saved = await store.upsertProgram(
+          db,
+          tenantId,
+          saving,
+          clock.now(),
+          legacy ? { amountUnitScale: "legacy_hundredths" } : {},
+        );
         await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
         return saved;
       });
@@ -742,6 +759,9 @@ export function createIncentiveService(deps: {
             if (existing.externalDiscountId !== null)
               throw new ReviewError("command_conflict", { reason: "coupon_expired" });
             requireReconciledAmounts(program, existing);
+            // A reservation made before 0078 after its program changed has no known minimum.
+            if (existing.minOrderSnapshotted === false)
+              throw new ReviewError("command_conflict", { reason: "reservation_terms_incomplete" });
             return {
               done: false,
               reservation: {
@@ -750,7 +770,7 @@ export function createIncentiveService(deps: {
                 rewardType: existing.rewardType,
                 rewardValue: existing.rewardValue,
                 currencyCode: existing.currencyCode,
-                minOrderCents: program.minOrderCents,
+                minOrderCents: existing.minOrderCents ?? null,
                 startsAt: existing.issuedAt,
                 expiresAt: existing.expiresAt,
               },
@@ -777,6 +797,7 @@ export function createIncentiveService(deps: {
             rewardValue: program.rewardValue,
             currencyCode: program.currencyCode,
             amountUnitScale: program.amountUnitScale ?? "iso4217_minor",
+            minOrderCents: program.minOrderCents,
             couponCode: code,
             provider: provider.name,
             issuedAt: startsAt,
@@ -790,7 +811,7 @@ export function createIncentiveService(deps: {
               rewardType: reserved.rewardType,
               rewardValue: reserved.rewardValue,
               currencyCode: reserved.currencyCode,
-              minOrderCents: program.minOrderCents,
+              minOrderCents: reserved.minOrderCents ?? null,
               startsAt: reserved.issuedAt,
               expiresAt: reserved.expiresAt,
             },
@@ -832,7 +853,7 @@ export function createIncentiveService(deps: {
           if (dispatch) {
             if (!dispatch.active) reason = "tenant_inactive";
             else if (!dispatch.orderActive) reason = "order_inactive";
-            else if (!dispatch.enabled) reason = "program_disabled";
+            else if (!isProgramOfferable(dispatch)) reason = "program_disabled";
             else if (!dispatch.passedChecks) reason = "checks_not_passed";
             else if (
               (trigger !== undefined && dispatch.offerRef === null) ||
@@ -1154,6 +1175,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         rewardType: RewardType;
         rewardValue: number;
         currencyCode: string | null;
+        minOrderCents: number | null;
+        minOrderSnapshotted: boolean;
         expiresAt: Date;
         emailedAt: Date | null;
         offerRef: string | null;
@@ -1163,6 +1186,7 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       }>(
         `select i.id as "issuanceId", i.coupon_code as "couponCode", i.reward_type as "rewardType",
            i.reward_value as "rewardValue", i.currency_code as "currencyCode",
+           i.min_order_cents as "minOrderCents", i.min_order_snapshotted as "minOrderSnapshotted",
            i.expires_at as "expiresAt", i.emailed_at as "emailedAt",
            r.incentive ->> 'offerRef' as "offerRef", r.order_id as "orderId",
            r.author_customer_id as "authorCustomerId", r.author_email_hmac as "authorEmailHmac"
@@ -1194,9 +1218,9 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       }
       const program = await store.getProgram(db, tenantId);
       // A workflow may resume an issue step completed before the program changed.
-      if (trigger === "media_attached" && (!program?.enabled || !program.requireMedia))
+      if (trigger === "media_attached" && (!isProgramOfferable(program) || !program.requireMedia))
         return { reason: "media_not_required" } as const;
-      if (!program?.enabled || invitationOffer(program).ref !== issuance.offerRef) {
+      if (!isProgramOfferable(program) || invitationOffer(program).ref !== issuance.offerRef) {
         return { reason: "offer_changed" } as const;
       }
       const toEmail = decryptTenantText(
@@ -1228,11 +1252,13 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         (await activeRequestPolicy(db, tenantId))?.config ??
         (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
         DEFAULT_REQUEST_POLICY;
+      const { minOrderSnapshotted, ...issued } = issuance;
       return {
         issuance: {
-          ...issuance,
+          ...issued,
           couponCode: issuance.couponCode,
-          minOrderCents: program?.minOrderCents ?? null,
+          // The minimum reserved with the coupon. Only a reservation from before 0078 has none.
+          minOrderCents: minOrderSnapshotted ? issuance.minOrderCents : program.minOrderCents,
         },
         toEmail,
         policy,

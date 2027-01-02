@@ -6,6 +6,7 @@ import {
   MAX_FIXED_AMOUNT_OFF_CENTS,
   MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
+  isProgramOfferable,
   validateIncentiveProgramInput,
   type AmountUnitScale,
   type IncentiveProgramInput,
@@ -17,6 +18,7 @@ export {
   MAX_FIXED_AMOUNT_OFF_CENTS,
   MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
+  isProgramOfferable,
   validateIncentiveProgramInput,
   type AmountUnitScale,
   type IncentiveProgramInput,
@@ -67,6 +69,13 @@ export interface IncentiveIssuance {
   readonly currencyCode: string | null;
   /** The unit of `rewardValue`, copied from the program when the coupon was reserved. */
   readonly amountUnitScale?: AmountUnitScale;
+  /** The minimum order reserved with the reward, in the same unit. */
+  readonly minOrderCents?: number | null;
+  /**
+   * Whether `minOrderCents` was recorded with the reward. A reservation made before 0078 whose
+   * program had changed since has no known minimum, so it is never sent to a provider.
+   */
+  readonly minOrderSnapshotted?: boolean;
   readonly couponCode: string | null;
   readonly externalDiscountId: string | null;
   readonly provider: string;

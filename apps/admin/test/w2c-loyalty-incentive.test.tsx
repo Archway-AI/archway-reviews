@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   couponEmail,
+  formatMinorUnitAmount,
   validateIncentiveProgramInput,
 } from "../../../src/domain/incentive-program.ts";
 import {
@@ -569,5 +570,144 @@ describe("a program saved before amounts used the currency's own decimals", () =
         program.currencyCode === "USD" ? "100.00" : "10000",
       );
     }
+  });
+});
+
+const rewardSelect = (root: HTMLElement) => root.querySelector<HTMLElement>('[role="combobox"]')!;
+
+describe("a new reward type keeps the minimum order the merchant typed (R39-P2-01)", () => {
+  it("reads ¥5,000 again as 5000.00 when an amount off in JPY becomes a percent off", () => {
+    const yen: AdminIncentiveProgramInput = {
+      ...FIXED_USD,
+      currencyCode: "JPY",
+      rewardValue: 100,
+      minOrderCents: 5000,
+      disclosureText: renderStructuredIncentiveDisclosure({
+        rewardType: "fixed_amount_off",
+        rewardValue: 100,
+        currencyCode: "JPY",
+        presetId: "standard",
+      }),
+    };
+    let draft = yen;
+    const view = mount(<StatefulForm initial={yen} onDraft={(next) => (draft = next)} />);
+    mounted.push(view);
+    const root = view.container;
+    expect(inputByLabel(root, "Minimum order").value).toBe("5000");
+    chooseOption(rewardSelect(root), "Percent off");
+    expect(draft).toMatchObject({
+      rewardType: "percentage_off",
+      currencyCode: null,
+      minOrderCents: 500_000,
+    });
+    expect(formatMinorUnitAmount(draft.minOrderCents!, draft.currencyCode)).toBe("5000.00");
+    expect(inputByLabel(root, "Minimum order").value).toBe("5000");
+    expect(validateIncentive(draft)).toEqual({});
+  });
+
+  it("refuses a KWD minimum with 3 decimals once the reward has no currency, instead of scaling it", () => {
+    const kwd: AdminIncentiveProgramInput = {
+      ...FIXED_USD,
+      currencyCode: "KWD",
+      rewardValue: 5000,
+      minOrderCents: 50_125,
+    };
+    let draft = kwd;
+    const view = mount(<StatefulForm initial={kwd} onDraft={(next) => (draft = next)} />);
+    mounted.push(view);
+    const root = view.container;
+    expect(inputByLabel(root, "Minimum order").value).toBe("50.125");
+    chooseOption(rewardSelect(root), "Percent off");
+    expect(draft.minOrderCents).toBeNaN();
+    expect(inputByLabel(root, "Minimum order").value).toBe("50.125");
+    expect(validateIncentive(draft).minOrderCents).toMatch(/Enter 0 or more/);
+  });
+
+  it("keeps a 50.00 minimum as 5000 when a percent off becomes an amount off in USD", () => {
+    let draft = PERCENT;
+    const view = mount(<StatefulForm initial={PERCENT} onDraft={(next) => (draft = next)} />);
+    mounted.push(view);
+    const root = view.container;
+    chooseOption(rewardSelect(root), "Amount off");
+    expect(draft).toMatchObject({
+      rewardType: "fixed_amount_off",
+      currencyCode: "USD",
+      minOrderCents: 5000,
+    });
+    expect(inputByLabel(root, "Minimum order").value).toBe("50.00");
+    expect(validateIncentive(draft)).toEqual({});
+  });
+});
+
+describe("turning off a program whose legacy amount has no reading in minor units (R39-P2-02)", () => {
+  const fractional: AdminIncentiveProgram = {
+    ...legacy("JPY"),
+    rewardValue: 1050,
+    minOrderCents: 2050,
+  };
+
+  it("sends the stored amounts, never NaN, when the form cannot read them", () => {
+    const stored: AdminIncentiveProgramInput = {
+      enabled: true,
+      rewardType: fractional.rewardType,
+      rewardValue: fractional.rewardValue,
+      currencyCode: fractional.currencyCode,
+      minOrderCents: fractional.minOrderCents,
+      codePrefix: fractional.codePrefix,
+      expiresInDays: fractional.expiresInDays,
+      requireMedia: fractional.requireMedia,
+      disclosureText: fractional.disclosureText,
+    };
+    // ¥10.50 has no yen reading, so the form starts with no amount.
+    const saved = { ...stored, rewardValue: Number.NaN, minOrderCents: Number.NaN };
+    const { blocking, payload } = incentiveSubmission({ ...saved, enabled: false }, saved, stored);
+    expect(blocking).toEqual({});
+    expect(payload).toMatchObject({ enabled: false, rewardValue: 1050, minOrderCents: 2050 });
+    expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
+    expect(validateIncentiveProgramInput(payload)).toMatchObject({
+      enabled: false,
+      rewardValue: 1050,
+      minOrderCents: 2050,
+      currencyCode: "JPY",
+    });
+  });
+
+  it("falls back to a valid amount when even the stored one cannot be sent", () => {
+    const broken = { ...PERCENT, rewardValue: Number.NaN, minOrderCents: -1 };
+    const { blocking, payload } = incentiveSubmission(
+      { ...broken, enabled: false },
+      broken,
+      broken,
+    );
+    expect(blocking).toEqual({});
+    expect(payload).toMatchObject({ enabled: false, rewardValue: 1, minOrderCents: null });
+    expect(() => validateIncentiveProgramInput(payload)).not.toThrow();
+  });
+
+  it("saves the switch-off from the editor with the stored yen amounts", async () => {
+    const { root, save } = await mountEditor(fractional);
+    expect(inputByLabel(root, "Amount off").value).toBe("");
+    click(root.querySelector<HTMLElement>('[aria-label="Enable the reward"]')!);
+    await settle();
+    click(byText(root, "button", "Save"));
+    await settle();
+    click(
+      byText(
+        document.querySelector<HTMLElement>('[role="dialog"]')!,
+        "button",
+        "Approve and apply",
+      ),
+    );
+    await settle();
+    expect(save).toHaveBeenCalledTimes(1);
+    const sent = save.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      enabled: false,
+      rewardType: "fixed_amount_off",
+      currencyCode: "JPY",
+      rewardValue: 1050,
+      minOrderCents: 2050,
+    });
+    expect(validateIncentiveProgramInput(sent)).toMatchObject({ enabled: false });
   });
 });

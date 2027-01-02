@@ -20,10 +20,8 @@ import {
 } from "../domain/email-template.ts";
 import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
-import {
-  canonicalIncentiveDisclosureFallback,
-  normalizeIncentiveDisclosureForReward,
-} from "../domain/incentive-disclosure.ts";
+import type { IncentiveProgram } from "../domain/incentives.ts";
+import { canonicalIncentiveDisclosureFallback } from "../domain/incentive-disclosure.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
   DEFAULT_REQUEST_POLICY,
@@ -106,6 +104,8 @@ export async function readCurrentConfigInTx(
   readonly hasProfileRevision: boolean;
   readonly requestPolicyRepaired: boolean;
   readonly incentiveProgramRepaired: boolean;
+  /** The incentive program row as stored, before any cap or disclosure repair. */
+  readonly storedIncentiveProgram: IncentiveProgram | null;
   readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
   readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
   readonly storedIntegrationConnectors: readonly integrationStore.StoredIntegrationConnector[];
@@ -128,15 +128,7 @@ export async function readCurrentConfigInTx(
     !options.profileOverride && profileRev?.requestPolicyRepaired,
   );
   let incentiveConfig = incentiveRow
-    ? incentiveProgramFromDomain({
-        ...incentiveRow,
-        disclosureText: normalizeIncentiveDisclosureForReward(incentiveRow.disclosureText, {
-          rewardType: incentiveRow.rewardType,
-          rewardValue: incentiveRow.rewardValue,
-          currencyCode: incentiveRow.currencyCode,
-          requireMedia: incentiveRow.requireMedia,
-        }),
-      })
+    ? incentiveProgramFromDomain(incentiveRow)
     : DEFAULT_INCENTIVE_PROGRAM_V1;
 
   // Normalize historical cross-resource combinations (e.g. individually valid SMS/email +
@@ -148,7 +140,7 @@ export async function readCurrentConfigInTx(
     // The stored text counts too: a legacy disclosure replaced on read must not leave behind the
     // merchant fragment it combined with.
     const disclosures = [
-      ...new Set([incentiveConfig.disclosure_text, incentiveFound?.storedDisclosureText ?? ""]),
+      ...new Set([incentiveConfig.disclosure_text, incentiveFound?.stored.disclosureText ?? ""]),
     ].filter(Boolean);
     const emailTpl = exportedRequestPolicy.emailTemplate ?? DEFAULT_EMAIL_TEMPLATE;
     const smsSettings = exportedRequestPolicy.sms;
@@ -253,6 +245,7 @@ export async function readCurrentConfigInTx(
     hasProfileRevision: Boolean(profileRev),
     requestPolicyRepaired,
     incentiveProgramRepaired,
+    storedIncentiveProgram: incentiveFound?.stored ?? null,
     storedWebhooks,
     storedSyndicationTargets: storedTargets,
     storedIntegrationConnectors,

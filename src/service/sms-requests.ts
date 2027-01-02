@@ -14,7 +14,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { allowsCapability } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { invitationOffer } from "../domain/incentives.ts";
+import { invitationOffer, isProgramOfferable } from "../domain/incentives.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { requestStepEnabled } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
@@ -403,7 +403,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       }
       const program = await getProgram(db, tenantId);
       const offered =
-        program?.enabled && allowsCapability(plan, "incentiveCoupons") ? program : null;
+        isProgramOfferable(program) && allowsCapability(plan, "incentiveCoupons") ? program : null;
       const token = mintCollectionLinkToken(
         keyring,
         {

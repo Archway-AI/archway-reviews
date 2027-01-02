@@ -730,13 +730,22 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
     async (_label, rewardType, rewardValue, currencyCode, capped) => {
       const w = await createWorld();
       try {
+        const couponProvider = createMemoryCouponProvider();
         const deps = composeReviewsApp(w.pool, parseRuntimeConfig(baseEnv), w.clock, {
           confirmOrderOwnership: async () => true,
-          couponProvider: createMemoryCouponProvider(),
+          couponProvider,
         });
         const app = createReviewsAppHandler(deps);
         const configV1 = deps.configV1!;
         const path = "/v1/admin/incentives/program";
+        const put = (tenantId: string, body: string) =>
+          app(
+            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
+              method: "PUT",
+              headers: adminHeaders("PUT", path, tenantId, w.clock.now().getTime(), body),
+              body,
+            }),
+          );
         for (const enabled of [true, false]) {
           const tenant = await deps.core.createTenant({
             host: "shopify",
@@ -779,40 +788,71 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           };
           expect(validateReviewsConfigV1(asked).valid).toBe(false);
 
-          const stored = await deps.incentives.getProgram(tenant.id);
-          const body = JSON.stringify({
-            enabled: false,
-            rewardType: stored.rewardType,
-            rewardValue: stored.rewardValue,
-            currencyCode: stored.currencyCode,
-            minOrderCents: stored.minOrderCents,
-            codePrefix: stored.codePrefix,
-            expiresInDays: stored.expiresInDays,
-            requireMedia: stored.requireMedia,
-            disclosureText: stored.disclosureText,
-          });
-          const res = await app(
+          // The admin API reads the same capped reward the export states (R39 P1-03).
+          const read = await app(
             new Request(`${baseEnv.APP_BASE_URL}${path}`, {
-              method: "PUT",
-              headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), body),
-              body,
+              headers: adminHeaders("GET", path, tenant.id, w.clock.now().getTime()),
             }),
           );
-          expect(res.status, await res.clone().text()).toBe(200);
-          expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
-            enabled: false,
+          expect(read.status).toBe(200);
+          const stored = (await read.json()) as Awaited<
+            ReturnType<typeof deps.incentives.getProgram>
+          >;
+          expect(stored).toMatchObject({
+            enabled,
             rewardValue: capped,
+            disclosureText: exported.config.resources.incentive_program.disclosure_text,
           });
-          // Only turning it off is allowed: an enabled save of the old value is still refused.
-          const enable = JSON.stringify({ ...JSON.parse(body), enabled: true, rewardValue });
-          const refused = await app(
-            new Request(`${baseEnv.APP_BASE_URL}${path}`, {
-              method: "PUT",
-              headers: adminHeaders("PUT", path, tenant.id, w.clock.now().getTime(), enable),
-              body: enable,
-            }),
+          expect(stored.disclosureText).toContain(
+            rewardType === "percentage_off" ? "95% off" : "$1,000.00 off",
           );
-          expect(refused.status).toBe(400);
+
+          if (enabled) {
+            // The live provider gets the capped reward too, never the stored 100% or 100001.
+            const { reviewId } = await deps.core.submitReview(tenant.id, {
+              subject: { kind: "product", productId: "p-cap" },
+              content: { rating: 5, body: "Great build quality!" },
+            });
+            expect(await deps.incentives.issueForReview(tenant.id, reviewId)).toMatchObject({
+              issued: true,
+              issuance: { rewardValue: capped },
+            });
+            expect(couponProvider.issued.at(-1)).toMatchObject({
+              tenantId: tenant.id,
+              rewardType,
+              rewardValue: capped,
+              currencyCode,
+            });
+          }
+
+          const disabled = (value: number) =>
+            JSON.stringify({
+              enabled: false,
+              rewardType: stored.rewardType,
+              rewardValue: value,
+              currencyCode: stored.currencyCode,
+              minOrderCents: stored.minOrderCents,
+              codePrefix: stored.codePrefix,
+              expiresInDays: stored.expiresInDays,
+              requireMedia: stored.requireMedia,
+              disclosureText: stored.disclosureText,
+            });
+          // Turning it off works with the stored raw value or the capped one it reads as.
+          for (const value of [rewardValue, capped]) {
+            const res = await put(tenant.id, disabled(value));
+            expect(res.status, await res.clone().text()).toBe(200);
+            expect(await deps.incentives.getProgram(tenant.id)).toMatchObject({
+              enabled: false,
+              rewardValue: capped,
+            });
+          }
+          // Only turning it off is allowed: an enabled save of the old value is still refused.
+          const enable = JSON.stringify({
+            ...JSON.parse(disabled(capped)),
+            enabled: true,
+            rewardValue,
+          });
+          expect((await put(tenant.id, enable)).status).toBe(400);
         }
       } finally {
         await w.close();

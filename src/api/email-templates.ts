@@ -19,6 +19,7 @@ import {
 } from "../domain/email-template.ts";
 import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
 import type { IncentiveDisclosureFacts } from "../domain/incentive-disclosure.ts";
+import { isProgramOfferable } from "../domain/incentives.ts";
 import type { RequestStep } from "../domain/request.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -183,7 +184,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       const program = await withTenantTransaction(deps.pool, tenantId, (db) =>
         getProgram(db, tenantId),
       );
-      if (program?.enabled) {
+      if (isProgramOfferable(program)) {
         incentiveDisclosure = program.disclosureText;
         incentiveRewardType = program.rewardType;
         incentiveFacts = {

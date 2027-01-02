@@ -1614,7 +1614,13 @@ export function IncentiveForm(props: {
     const updated = { ...draft, requireMedia: next === "media_required" };
     onChange({ ...updated, disclosureText: incentiveDisclosureText(next, updated) });
   };
-  const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) =>
+  const changeType = (rewardType: AdminIncentiveProgramInput["rewardType"]) => {
+    const currencyCode = rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null;
+    // The minimum keeps its text and is read again in the new currency's decimals: ¥5,000 stays
+    // 5000 of the major unit. A points reward has no order threshold, so it keeps none.
+    const minOrderText = rewardType === "loyalty_points" ? "" : minOrderInput;
+    const minOrderCents = parseMinorUnitAmount(minOrderText, currencyCode);
+    setTypedMinOrder({ text: minOrderText, value: minOrderCents, currencyCode });
     emit({
       ...draft,
       rewardType,
@@ -1622,14 +1628,14 @@ export function IncentiveForm(props: {
         rewardType === "percentage_off"
           ? 10
           : rewardType === "fixed_amount_off"
-            ? toMinorUnits(5, draft.currencyCode ?? "USD")
+            ? toMinorUnits(5, currencyCode)
             : rewardType === "loyalty_points"
               ? 100
               : 0,
-      currencyCode: rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null,
-      // A points reward has no order threshold, so the saved program must not keep one.
-      minOrderCents: rewardType === "loyalty_points" ? null : draft.minOrderCents,
+      currencyCode,
+      minOrderCents,
     });
+  };
   return (
     <div className="min-w-0 space-y-4">
       <PolicySelect
@@ -1852,12 +1858,14 @@ function legacyAmountText(hundredths: number, currencyCode: string): string {
 
 /**
  * What saving may send. Turning the program off never needs a valid draft: it saves the stored
- * program, switched off and within today's caps, so a bad edit or a value saved under an older,
- * higher cap cannot block it or reach the API.
+ * program as stored, switched off and within today's caps, so a bad edit, a value saved under an
+ * older, higher cap, or a legacy amount with no reading in minor units (¥10.50) cannot block it.
+ * `saved` is what the form started from, and `stored` the program as the API returned it.
  */
 export function incentiveSubmission(
   draft: AdminIncentiveProgramInput,
   saved: AdminIncentiveProgramInput,
+  stored: AdminIncentiveProgramInput = saved,
 ): {
   readonly blocking: FieldErrors<AdminIncentiveProgramInput>;
   readonly payload: AdminIncentiveProgramInput;
@@ -1865,7 +1873,21 @@ export function incentiveSubmission(
   const errors = validateIncentive(draft);
   if (draft.enabled) return { blocking: errors, payload: draft };
   if (!saved.enabled && !hasErrors(errors)) return { blocking: {}, payload: draft };
-  const capped = withinRewardCap(saved);
+  const base = {
+    ...stored,
+    rewardValue:
+      Number.isSafeInteger(stored.rewardValue) && stored.rewardValue >= 1
+        ? stored.rewardValue
+        : stored.rewardType === "free_shipping"
+          ? 0
+          : 1,
+    minOrderCents:
+      stored.minOrderCents !== null &&
+      (!Number.isSafeInteger(stored.minOrderCents) || stored.minOrderCents < 0)
+        ? null
+        : stored.minOrderCents,
+  };
+  const capped = withinRewardCap(base);
   const disclosureText =
     incentiveDisclosureEntryOf(capped.disclosureText, capped)?.text ??
     incentiveDisclosureText(capped.requireMedia ? "media_required" : "standard", capped);
@@ -1891,7 +1913,7 @@ function IncentiveEditor(props: {
     : null;
   const [draft, setDraft] = useState<AdminIncentiveProgramInput>(saved);
   const errors = validateIncentive(draft);
-  const { blocking, payload } = incentiveSubmission(draft, saved);
+  const { blocking, payload } = incentiveSubmission(draft, saved, stored);
   const unchanged = JSON.stringify(payload) === JSON.stringify(stored);
   const save = useAction(
     (input: AdminIncentiveProgramInput) => client.updateIncentiveProgram(input),

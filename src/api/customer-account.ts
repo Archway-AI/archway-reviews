@@ -3,6 +3,7 @@ import type pg from "pg";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { safeProductDisplayTitle } from "../domain/incentive-disclosure.ts";
+import { isProgramOfferable } from "../domain/incentives.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -227,7 +228,7 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
         totalLineItems: result.totalLineItems,
         hasMore: result.hasMore,
         nextOffset: result.nextOffset,
-        incentiveOffered: program?.enabled === true,
+        incentiveOffered: isProgramOfferable(program),
       });
     } catch {
       return respond(500, { error: "internal_error" });

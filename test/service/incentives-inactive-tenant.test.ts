@@ -1,6 +1,6 @@
 // A coupon issuance spans a remote call, and the automation emails it in a later step. A shop that
 // uninstalls or asks for shop/redact in either gap gets no finalized coupon and no email.
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -11,6 +11,16 @@ import {
   signFlowBody,
 } from "../../src/api/shopify-flow-actions.ts";
 import { createAdminIncentivesHandler } from "../../src/api/incentives.ts";
+import { createCustomerAccountReviewsHandler } from "../../src/api/customer-account.ts";
+import { createAdminEmailTemplatesHandler } from "../../src/api/email-templates.ts";
+import {
+  mintCollectionLinkToken,
+  verifyCollectionLinkToken,
+} from "../../src/domain/collection-link.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
+import { invitationDispatch } from "../../src/service/invitation-dispatch.ts";
+import { CaptureSmsProvider } from "../../src/service/sms-providers.ts";
+import { readRequestOrder } from "../../src/store/requests.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
@@ -1567,5 +1577,371 @@ describe("incentive coupons on a shop that ends mid-issuance", () => {
         expect.objectContaining({ issued: true, emailed: false, reason: "tenant_inactive" }),
       ]);
     });
+  });
+});
+
+/** The claims in a collection link's signed body. */
+function claimsOf(token: string): { readonly offer?: unknown } {
+  return JSON.parse(Buffer.from(token.split(".")[0]!, "base64url").toString());
+}
+const jwtPart = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+// R39-P1-02: a program saved in hundredths before 0077 issues no coupon until the merchant confirms
+// its amount, so no surface may promise one. Each case runs once with the legacy JPY 10000 row and
+// once with the same program confirmed in minor units (¥100), which every surface does offer.
+describe("a legacy_hundredths JPY program is never offered (R39-P1-02)", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+    // 15:00 in New York, outside the SMS quiet hours, on every day the cases advance to.
+    w.clock.set("2027-01-04T20:00:00.000Z");
+  });
+  afterAll(() => w.close());
+
+  const JPY_100 = {
+    enabled: true,
+    rewardType: "fixed_amount_off",
+    rewardValue: 100,
+    currencyCode: "JPY",
+    minOrderCents: null,
+    codePrefix: "THANKS",
+    expiresInDays: 30,
+    requireMedia: false,
+    disclosurePresetId: "standard",
+  } as const;
+  const LEGACY_DISCLOSURE = renderStructuredIncentiveDisclosure({
+    rewardType: "fixed_amount_off",
+    rewardValue: 10_000,
+    currencyCode: "JPY",
+    requireMedia: false,
+    presetId: "standard",
+  });
+  const policy = {
+    schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+    requestPolicy: {
+      enabled: true,
+      delayBasis: "delivered",
+      delayDays: 7,
+      fallbackDays: 14,
+      reminders: 0,
+      reminderDelayDays: 7,
+      dedupWindowDays: 7,
+      consentMode: "subscribed_only",
+      senderName: "Mug Store",
+      senderDomain: "mail.mug-store.example.com",
+      postalAddress: "100 Main St, Austin, TX 78701",
+      senderAdapter: "capture",
+      sms: {
+        enabled: true,
+        provider: "capture",
+        senderNumber: "+15550001111",
+        quietHoursStart: "21:00",
+        quietHoursEnd: "09:00",
+        timeZone: "America/New_York",
+        messageTemplate: "{{storeName}}: how was your order? Share your honest review: {{link}}",
+      },
+    },
+  } as const;
+
+  /** A store whose ¥100 program is confirmed in minor units, or left as pre-0077 JPY 10000. */
+  async function store(scale: "legacy_hundredths" | "iso4217_minor") {
+    const n = randomUUID();
+    const shopDomain = `jpy-${n}.myshopify.com`;
+    const { id } = await w.tenant(shopDomain);
+    await w.core.applyProfile(id, policy, await w.core.planProfile(id, policy), lead);
+    const capture = new BodyCapture();
+    const sms = new CaptureSmsProvider();
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: capture,
+      smsProvider: sms,
+      senderHmacSecret: SENDER_SECRET,
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const couponProvider = createMemoryCouponProvider();
+    const incentives = createIncentiveService({ pool: w.pool, clock: w.clock, couponProvider });
+    await incentives.upsertProgram(id, JPY_100, lead);
+    if (scale === "legacy_hundredths") {
+      await w.pool.query(
+        `update incentive_program
+            set reward_value = 10000, amount_unit_scale = 'legacy_hundredths', disclosure_text = $2
+          where tenant_id = $1`,
+        [id, LEGACY_DISCLOSURE],
+      );
+    }
+    const program = await incentives.getProgram(id);
+    expect(program).toMatchObject({ amountUnitScale: scale, enabled: true });
+    const order = async (
+      orderId: string,
+      contact: { email?: string; phone?: string; customerId?: string },
+    ) =>
+      requests.recordOrderCreated(id, {
+        orderId,
+        customerId: contact.customerId ?? null,
+        email: contact.email ?? null,
+        ...(contact.phone ? { phone: contact.phone, hasSmsConsent: true } : {}),
+        displayName: "Buyer",
+        hasMarketingConsent: contact.email !== undefined,
+        isTestOrder: false,
+        items: [
+          {
+            lineItemId: `li-${orderId}`,
+            productId: `prod-${orderId}`,
+            title: "Mug",
+            imageUrl: null,
+          },
+        ],
+      });
+    return {
+      id,
+      n,
+      shopDomain,
+      program,
+      requests,
+      incentives,
+      couponProvider,
+      capture,
+      sms,
+      order,
+    };
+  }
+
+  const cases = [
+    ["legacy_hundredths", false],
+    ["iso4217_minor", true],
+  ] as const;
+
+  it.each(cases)(
+    "%s: email and SMS invitations and the hosted form offer a reward only when offered=%s",
+    async (scale, offered) => {
+      const s = await store(scale);
+      await s.order(`email-${s.n}`, { email: `buyer-${s.n}@example.com`, customerId: `c-${s.n}` });
+      await s.order(`sms-${s.n}`, { phone: "+1 (555) 010-0001" });
+      await s.requests.handleFulfillmentDelivered(s.id, `email-${s.n}`);
+      await s.requests.handleFulfillmentDelivered(s.id, `sms-${s.n}`);
+      w.clock.advance(7 * DAY);
+      await s.requests.processDueJobs("first");
+
+      const emails = s.capture.payloads.filter((p) => p.toEmail === `buyer-${s.n}@example.com`);
+      expect(emails).toHaveLength(1);
+      const emailToken = [...emails[0]!.html.matchAll(/\/v1\/collect\/([^"?]+)[?"]/g)].at(-1)?.[1];
+      const texts = s.sms.sent.filter((m) => m.tenantId === s.id);
+      expect(texts).toHaveLength(1);
+      const smsToken = /\/v1\/collect\/(\S+)/.exec(texts[0]!.body)?.[1];
+      const promise = offered ? invitationOffer(s.program) : null;
+      expect(claimsOf(emailToken!).offer).toEqual(promise);
+      expect(claimsOf(smsToken!).offer).toEqual(promise);
+      if (offered) {
+        expect(emails[0]!.html).toContain("¥100 off");
+        expect(texts[0]!.body).toContain("¥100 off");
+      } else {
+        expect(emails[0]!.html).not.toContain("¥");
+        expect(emails[0]!.text).not.toContain("coupon");
+        expect(texts[0]!.body).not.toContain("¥");
+      }
+
+      // A link that carries no terms, as a customer-account link does, shows the current program.
+      const verified = verifyCollectionLinkToken(
+        keyring,
+        emailToken!,
+        w.clock.now().getTime() / 1000,
+      );
+      if (!verified.ok) throw new Error("the emailed link must verify");
+      const termless = mintCollectionLinkToken(
+        keyring,
+        {
+          tenantId: s.id,
+          requestId: verified.requestId,
+          orderId: `email-${s.n}`,
+          ...(verified.boundIdentity ? { boundIdentity: verified.boundIdentity } : {}),
+        },
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+      const collection = createCollectionService({
+        pool: w.pool,
+        keyring,
+        clock: w.clock,
+        core: w.core,
+      });
+      const form = await collection.loadFormByToken(termless);
+      if (offered) {
+        expect(form.incentiveDisclosure).toContain("¥100 off");
+        expect(form).toHaveProperty("incentiveVersion", invitationOffer(s.program).ref);
+      } else {
+        expect(form.incentiveDisclosure).toBeNull();
+        expect(form).not.toHaveProperty("incentiveVersion");
+      }
+    },
+  );
+
+  it.each(cases)(
+    "%s: the email preview states the reward only when offered=%s",
+    async (scale, offered) => {
+      const s = await store(scale);
+      const handler = createAdminEmailTemplatesHandler({
+        pool: w.pool,
+        core: w.core,
+        sender: s.requests.sender,
+        authenticate: async () => ({ tenantId: s.id, actor: lead }),
+      });
+      const res = await handler(
+        new Request("https://reviews.example.com/v1/admin/requests/email-preview", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        }),
+      );
+      expect(res.status).toBe(200);
+      const email = (await res.json()) as { html: string; text: string };
+      if (offered) expect(email.html).toContain("¥100 off");
+      else {
+        expect(email.html).not.toContain("¥");
+        expect(email.text).not.toContain("coupon");
+      }
+    },
+  );
+
+  it.each(cases)(
+    "%s: the customer-account order answers incentiveOffered=%s",
+    async (scale, offered) => {
+      const s = await store(scale);
+      await w.pool.query(
+        `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
+         values ($1, 'shopify', $2, 'installed', $3, $3)`,
+        [s.id, s.shopDomain, w.clock.now()],
+      );
+      await s.order(`ca-${s.n}`, { email: `ca-${s.n}@example.com`, customerId: "42" });
+      const secret = "customer-account-legacy-secret";
+      const nowSec = Math.floor(w.clock.now().getTime() / 1000);
+      const head = `${jwtPart({ alg: "HS256", typ: "JWT" })}.${jwtPart({
+        dest: `https://${s.shopDomain}`,
+        aud: "ca-legacy-client",
+        sub: "gid://shopify/Customer/42",
+        exp: nowSec + 60,
+        nbf: nowSec - 5,
+      })}`;
+      const jwt = `${head}.${createHmac("sha256", secret).update(head).digest("base64url")}`;
+      const handler = createCustomerAccountReviewsHandler({
+        pool: w.pool,
+        keyring,
+        clock: w.clock,
+        appBaseUrl: "https://reviews.example.com",
+        shopifyClientId: "ca-legacy-client",
+        shopifyClientSecret: secret,
+        incentives: s.incentives,
+      });
+      const res = await handler(
+        new Request(`https://reviews.example.com/v1/customer-account/orders/ca-${s.n}/reviews`, {
+          headers: { authorization: `Bearer ${jwt}` },
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ incentiveOffered: offered });
+    },
+  );
+
+  it.each(cases)(
+    "%s: an invitation rendered with the current offer is sent only when offered=%s",
+    async (scale, offered) => {
+      const s = await store(scale);
+      const orderId = `dispatch-${s.n}`;
+      await s.order(orderId, { email: `d-${s.n}@example.com`, customerId: `d-${s.n}` });
+      const order = await withTenantTransaction(w.pool, s.id, (db) =>
+        readRequestOrder(db, s.id, orderId),
+      );
+      const { rows } = await w.pool.query<{ version: number }>(
+        "select version from request_policy where tenant_id = $1 order by version desc limit 1",
+        [s.id],
+      );
+      const requestPolicy = (await w.core.exportProfile(s.id)).profile.requestPolicy;
+      const mail = new BodyCapture();
+      // The offer is the program's own, so only the legacy amount can withhold the send.
+      const dispatch = invitationDispatch(
+        w.pool,
+        order!,
+        {
+          requestId: randomUUID(),
+          policy: requestPolicy,
+          offer: invitationOffer(s.program),
+          billing: {},
+          senderAdapter: null,
+          policyVersion: rows[0]?.version ?? null,
+          plannedNextStep: null,
+          items: order!.items,
+        },
+        `sender-${s.n}`,
+        mail,
+        createPgSendIdempotencyStore(w.pool, w.clock),
+      );
+      const payload = {
+        to: `d-${s.n}@example.com`,
+        from: "reviews@mail.mug-store.example.com",
+        fromName: "Mug Store",
+        subject: "How was your mug?",
+        html: "<p>Review</p>",
+        text: "Review",
+      } as unknown as MailProviderSendPayload;
+      const sent = dispatch.marketingProvider.sendRaw(payload);
+      if (offered) await sent;
+      else await expect(sent).rejects.toThrow("Invitation withheld before provider dispatch");
+      expect(mail.payloads).toHaveLength(offered ? 1 : 0);
+    },
+  );
+
+  it("sends no coupon email once the issued coupon's program reads as legacy hundredths", async () => {
+    for (const legacyAfterIssue of [false, true]) {
+      const s = await store("iso4217_minor");
+      const orderId = `coupon-${s.n}`;
+      const email = `coupon-${s.n}@example.com`;
+      await s.order(orderId, { email, customerId: `cc-${s.n}` });
+      const { reviewId } = await w.core.submitReview(
+        s.id,
+        reviewInput({
+          subject: { kind: "product", productId: `prod-${orderId}` },
+          author: { customerId: `cc-${s.n}`, displayName: "Buyer", email },
+          order: { orderId, lineItemId: `li-${orderId}` },
+          verification: { status: "verified_buyer", method: "signed_link" },
+          incentive: { kind: "coupon", disclosed: true, offerRef: invitationOffer(s.program).ref },
+        }),
+      );
+      const automation = createIncentiveAutomation({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        incentives: {
+          issueForReview: async (tenantId, id) => {
+            const issued = await s.incentives.issueForReview(tenantId, id);
+            // Same amounts and terms, so the offer reference still matches: only the unit changed.
+            if (legacyAfterIssue)
+              await w.pool.query(
+                "update incentive_program set amount_unit_scale = 'legacy_hundredths' where tenant_id = $1",
+                [tenantId],
+              );
+            return issued;
+          },
+        },
+        sender: s.requests.sender,
+      });
+      await automation.enqueue(s.id, reviewId, "submitted");
+      expect(await automation.processDueJobs(`coupon-${legacyAfterIssue}`)).toBe(1);
+      const { rows } = await w.pool.query<{ output: unknown }>(
+        `select output_json as output from workflow_runs
+         where workspace_id = $1 and workflow_name = 'reviews.issue_incentive'`,
+        [s.id],
+      );
+      expect(s.couponProvider.issued).toHaveLength(1);
+      expect(rows.map((row) => row.output)).toEqual([
+        legacyAfterIssue
+          ? expect.objectContaining({ issued: true, emailed: false, reason: "offer_changed" })
+          : expect.objectContaining({ issued: true, emailed: true }),
+      ]);
+      expect(s.capture.payloads.filter((p) => p.toEmail === email)).toHaveLength(
+        legacyAfterIssue ? 0 : 1,
+      );
+    }
   });
 });

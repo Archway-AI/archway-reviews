@@ -10,7 +10,7 @@ import {
   type GetEntitlements,
   type TenantEntitlements,
 } from "../domain/billing.ts";
-import { invitationOffer, type InvitationOffer } from "../domain/incentives.ts";
+import { invitationOffer, isProgramOfferable, type InvitationOffer } from "../domain/incentives.ts";
 import { getProgram } from "../store/incentives.ts";
 import { isTenantInactiveError } from "../domain/errors.ts";
 import type { RequestStep } from "../domain/request.ts";
@@ -125,7 +125,10 @@ export function invitationDispatch(
           if (invitation.offer) {
             if (!allowsCapability(plan, "incentiveCoupons")) return { reason: "paused" } as const;
             const current = await getProgram(db, tenantId, "share");
-            if (!current?.enabled || invitationOffer(current).ref !== invitation.offer.ref)
+            if (
+              !isProgramOfferable(current) ||
+              invitationOffer(current).ref !== invitation.offer.ref
+            )
               return { reason: "paused" } as const;
           }
           if (await isSuppressedInDb(db, tenantId, recipientEmailHmacs, customerId, senderHash)) {

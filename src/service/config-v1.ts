@@ -44,6 +44,11 @@ import {
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import {
+  needsAmountReconciliation,
+  sameMonetaryTerms,
+  withRewardValue,
+} from "../domain/incentive-program.ts";
 import { encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
@@ -807,6 +812,31 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           );
         }
 
+        // A program saved in hundredths before 0077 exports amounts nobody has confirmed in the
+        // currency's own unit. Config v1 may carry them unchanged but never restate them.
+        const legacyIncentive =
+          state.storedIncentiveProgram &&
+          needsAmountReconciliation(
+            state.storedIncentiveProgram.amountUnitScale,
+            state.storedIncentiveProgram.currencyCode,
+          )
+            ? state.storedIncentiveProgram
+            : null;
+        if (
+          legacyIncentive &&
+          !sameMonetaryTerms(
+            incentiveProgramToDomain(current.resources.incentive_program),
+            incentiveProgramToDomain(plan.effective_desired.resources.incentive_program),
+          )
+        ) {
+          throw new ConfigV1Error(
+            "LEGACY_CURRENCY_RECONCILIATION_REQUIRED",
+            "Incentive program amounts were saved in pre-0077 hundredths and must be confirmed in Studio or via PUT /v1/admin/incentives/program before changing monetary terms through Config v1.",
+            409,
+            { currencyCode: legacyIncentive.currencyCode },
+          );
+        }
+
         if (dryRun) {
           return {
             schema: REVIEWS_CONFIG_SCHEMA_ID,
@@ -928,11 +958,20 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             canonicalJson(current.resources.incentive_program) !==
               canonicalJson(target.resources.incentive_program)
           ) {
+            const input = incentiveProgramToDomain(target.resources.incentive_program);
+            // The export capped the stored amounts as if they were minor units. Write back the
+            // stored hundredths, still marked as such, so they wait for the merchant to confirm.
             await incentiveStore.upsertProgram(
               db,
               tenantId,
-              incentiveProgramToDomain(target.resources.incentive_program),
+              legacyIncentive
+                ? {
+                    ...withRewardValue(input, legacyIncentive.rewardValue),
+                    minOrderCents: legacyIncentive.minOrderCents,
+                  }
+                : input,
               now,
+              legacyIncentive ? { amountUnitScale: "legacy_hundredths" } : {},
             );
           }
 

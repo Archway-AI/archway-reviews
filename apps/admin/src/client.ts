@@ -1947,6 +1947,8 @@ const isIssuanceBase = {
   erasedAt: nullable(isDate),
   revocationPending: optional(isBoolean),
   amountUnitScale: optional(isAmountUnitScale),
+  minOrderCents: optional(nullable(isNumber)),
+  minOrderSnapshotted: optional(isBoolean),
 } as const;
 const isIssuance = shape<IncentiveIssuance>({
   ...isIssuanceBase,

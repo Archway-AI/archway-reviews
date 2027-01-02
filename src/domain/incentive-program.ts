@@ -203,6 +203,33 @@ export function needsAmountReconciliation(
   );
 }
 
+/**
+ * Whether a program may be offered to buyers: enabled, and with amounts that read the same in the
+ * currency's minor units. A legacy JPY 10000 meant ¥100.00 and issues nothing, so no invitation,
+ * form or preview may promise it.
+ */
+export function isProgramOfferable<
+  P extends {
+    readonly enabled: boolean;
+    readonly amountUnitScale?: AmountUnitScale;
+    readonly currencyCode: string | null;
+  },
+>(program: P | null | undefined): program is P {
+  return Boolean(
+    program?.enabled && !needsAmountReconciliation(program.amountUnitScale, program.currencyCode),
+  );
+}
+
+/** Whether two programs promise the same reward: its type, value, currency and minimum order. */
+export function sameMonetaryTerms(a: IncentiveProgramInput, b: IncentiveProgramInput): boolean {
+  return (
+    a.rewardType === b.rewardType &&
+    a.rewardValue === b.rewardValue &&
+    a.currencyCode === b.currencyCode &&
+    a.minOrderCents === b.minOrderCents
+  );
+}
+
 /** The largest reward value a program may be saved with today. */
 export function maxRewardValue(rewardType: RewardType): number {
   switch (rewardType) {

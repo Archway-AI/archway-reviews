@@ -3,12 +3,18 @@
 // program still issues the same coupon, while JPY and KWD amounts, which read 100 or 10 times too
 // large or small in minor units, stay marked legacy_hundredths and issue nothing until the merchant
 // saves the program again. Every currency Intl gives other than 2 decimals is caught.
+import { randomSecret } from "@archwayai/host-kit/testing";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import type { AdminIncentiveProgramInput } from "../../apps/admin/src/client.ts";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { currencyMinorUnitDigits } from "../../src/domain/incentive-disclosure.ts";
 import { renderStructuredIncentiveDisclosure } from "../../src/domain/incentive-disclosure.ts";
+import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
 import {
   createIncentiveService,
   createShopifyDiscountCouponProvider,
@@ -21,6 +27,47 @@ const MIGRATIONS_DIR = new URL("../../migrations/", import.meta.url);
 const UPGRADE = "0077_incentive_minor_unit_scale.sql";
 const clock = { now: () => new Date() };
 const DAY = 86_400_000;
+const adminSecret = randomSecret();
+const runtimeEnv = {
+  DATABASE_URL: "postgresql://localhost/reviews",
+  APP_BASE_URL: "https://reviews.example.org",
+  KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
+  KEYRING_PRIMARY_KEY_ID: "primary",
+  CHECKOUT_SIGNING_SECRET: randomSecret(),
+  SENDER_HMAC_SECRET: randomSecret(),
+  ADMIN_HMAC_SECRET: adminSecret,
+  SHOPIFY_CLIENT_ID: "shopify-app-upg77",
+  SHOPIFY_CLIENT_SECRET: randomSecret(),
+};
+
+/** A lead's signed admin request, as Studio's server sends it. */
+function adminRequest(method: string, path: string, tenantId: string, body?: string) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = signAdminS2SRequest({
+    secret: adminSecret,
+    timestamp,
+    method,
+    pathnameAndQuery: path,
+    rawBody: body ?? "",
+    tenantId,
+    actorId: lead.id,
+    actorKind: "person",
+    role: "lead",
+  });
+  return new Request(`${runtimeEnv.APP_BASE_URL}${path}`, {
+    method,
+    headers: {
+      "content-type": "application/json",
+      "x-archway-timestamp": String(timestamp),
+      "x-archway-tenant": tenantId,
+      "x-archway-actor": lead.id,
+      "x-archway-actor-kind": "person",
+      "x-archway-role": "lead",
+      "x-archway-admin-signature": signature,
+    },
+    ...(body === undefined ? {} : { body }),
+  });
+}
 
 /** Applies the migration files `include` selects, in name order, each in its own transaction. */
 async function applyMigrations(pool: pg.Pool, include: (file: string) => boolean) {
@@ -74,6 +121,8 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
   const jpy: Store = { tenantId: randomUUID(), reviewId: randomUUID(), currencyCode: "JPY" };
   const kwd: Store = { tenantId: randomUUID(), reviewId: randomUUID(), currencyCode: "KWD" };
   const percent = { tenantId: randomUUID(), reviewId: randomUUID() };
+  // ¥10.50 off over ¥20.50, saved in hundredths: no whole number of yen reads the same.
+  const jpyFraction = { tenantId: randomUUID() };
   // One store per currency the runtime knows, each with a 1.00 amount off saved in hundredths.
   const sweep = Intl.supportedValuesOf("currency").map((currencyCode) => ({
     tenantId: randomUUID(),
@@ -233,6 +282,15 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
       currencyCode: null,
       minOrderCents: 5000,
     });
+    await seedTenant(jpyFraction.tenantId);
+    await pool.query(
+      `insert into incentive_program
+         (tenant_id, enabled, reward_type, reward_value, currency_code, min_order_cents,
+          code_prefix, expires_in_days, require_media, disclosure_text, updated_at)
+       values ($1, true, 'fixed_amount_off', 1050, 'JPY', 2050, 'THANKS', 30, false,
+               'Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).', now())`,
+      [jpyFraction.tenantId],
+    );
     for (const { tenantId, currencyCode } of sweep) {
       await seedTenant(tenantId);
       await pool.query(
@@ -247,6 +305,8 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
 
     // Stage 3: the upgrade and the grant script a deploy runs after migrating.
     expect(await applyMigrations(pool, (file) => file === UPGRADE)).toEqual([UPGRADE]);
+    // The migrations after it, so today's code finds the schema it reads.
+    await applyMigrations(pool, (file) => file > UPGRADE);
     app = await reviewsAppPool(pool);
   }, 300_000);
 
@@ -394,6 +454,68 @@ describe("populated 0076 database upgrading through 0077 (incentive amount units
       detail: { reason: "legacy_currency_amount_reconciliation_required" },
     });
     expect(shop.discounts).toHaveLength(1);
+  });
+
+  it("lets Studio turn off a fractional JPY program over HTTP, keeping its hundredths (R39 P2-02)", async () => {
+    const deps = composeReviewsApp(app!, parseRuntimeConfig(runtimeEnv), clock, {
+      confirmOrderOwnership: async () => true,
+    });
+    const handler = createReviewsAppHandler(deps);
+    const path = "/v1/admin/incentives/program";
+    const read = await handler(adminRequest("GET", path, jpyFraction.tenantId));
+    expect(read.status).toBe(200);
+    const program = (await read.json()) as AdminIncentiveProgramInput & {
+      readonly amountUnitScale: string;
+    };
+    expect(program).toMatchObject({
+      enabled: true,
+      rewardValue: 1050,
+      minOrderCents: 2050,
+      amountUnitScale: "legacy_hundredths",
+    });
+    const stored: AdminIncentiveProgramInput = {
+      enabled: program.enabled,
+      rewardType: program.rewardType,
+      rewardValue: program.rewardValue,
+      currencyCode: program.currencyCode,
+      minOrderCents: program.minOrderCents,
+      codePrefix: program.codePrefix,
+      expiresInDays: program.expiresInDays,
+      requireMedia: program.requireMedia,
+      disclosureText: program.disclosureText,
+    };
+    // What Studio sends to turn it off: the stored amounts, switched off. ¥10.50 has no yen
+    // reading, and apps/admin/test/w2c-loyalty-incentive.test.tsx proves Studio sends this payload.
+    const payload = { ...stored, enabled: false };
+    const body = JSON.stringify(payload);
+
+    const res = await handler(adminRequest("PUT", path, jpyFraction.tenantId, body));
+    expect(res.status, await res.clone().text()).toBe(200);
+    const row = async () =>
+      (
+        await pool.query(
+          `select enabled, amount_unit_scale, reward_value, min_order_cents
+           from incentive_program where tenant_id = $1`,
+          [jpyFraction.tenantId],
+        )
+      ).rows[0];
+    expect(await row()).toEqual({
+      enabled: false,
+      amount_unit_scale: "legacy_hundredths",
+      reward_value: 1050,
+      min_order_cents: 2050,
+    });
+
+    // A new amount is entered in yen, so it is saved in minor units even while off.
+    const confirmed = JSON.stringify({ ...payload, rewardValue: 11, minOrderCents: 21 });
+    const resaved = await handler(adminRequest("PUT", path, jpyFraction.tenantId, confirmed));
+    expect(resaved.status, await resaved.clone().text()).toBe(200);
+    expect(await row()).toEqual({
+      enabled: false,
+      amount_unit_scale: "iso4217_minor",
+      reward_value: 11,
+      min_order_cents: 21,
+    });
   });
 
   it("lets reviews_app read the scale only inside its tenant", async () => {

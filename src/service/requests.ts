@@ -35,7 +35,7 @@ import {
 } from "../domain/email.ts";
 import { renderReviewRequestEmail } from "../domain/email-template.ts";
 import { isRatingGatedCopy } from "../domain/incentive-disclosure.ts";
-import { invitationOffer } from "../domain/incentives.ts";
+import { invitationOffer, isProgramOfferable } from "../domain/incentives.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   REQUEST_STEPS,
@@ -1123,7 +1123,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const nowSec = Math.floor(now.getTime() / 1000);
         const offered =
-          program?.enabled &&
+          isProgramOfferable(program) &&
           allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
             ? program
             : null;

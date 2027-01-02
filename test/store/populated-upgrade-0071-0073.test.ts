@@ -21,8 +21,17 @@ const UPGRADE = [
   "0075_oss_r5_hardening.sql",
   "0076_oss_r6_lifecycle_hardening.sql",
   "0077_incentive_minor_unit_scale.sql",
+  "0078_incentive_issuance_min_order.sql",
 ] as const;
 const T0 = new Date("2026-05-01T12:00:00Z");
+
+function insertPendingOrderEvent(db: pg.PoolClient, tenant: string, eventKey: string) {
+  return db.query(
+    `insert into pending_host_order_event (tenant_id, order_id, topic, event_key, payload_json, received_at)
+     values ($1, 'order-2002', 'orders/fulfilled', $2, '{"id":2002}', $3)`,
+    [tenant, eventKey, T0],
+  );
+}
 const PRODUCT = "gid://shopify/Product/7001";
 
 // Each seeded table, with the columns 0071..0076 add to it. A snapshot reads every row with those
@@ -302,6 +311,7 @@ describe("populated 0070 database upgrading through 0071, 0072, 0073, 0074, 0075
     await seed0075FlowDeliveries(pool);
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0076_"))));
     upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0077_"))));
+    upgraded.push(...(await applyMigrations(pool, (file) => file.startsWith("0078_"))));
     expect(upgraded).toEqual(UPGRADE);
     app = await reviewsAppPool(pool);
   }, 300_000);
@@ -687,19 +697,17 @@ describe("populated 0070 database upgrading through 0071, 0072, 0073, 0074, 0075
     );
     expect(forced.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
 
-    const insert = (db: pg.PoolClient, tenant: string, eventKey: string) =>
-      db.query(
-        `insert into pending_host_order_event (tenant_id, order_id, topic, event_key, payload_json, received_at)
-         values ($1, 'order-2002', 'orders/fulfilled', $2, '{"id":2002}', $3)`,
-        [tenant, eventKey, T0],
-      );
-    await scoped((db) => insert(db, tenantId, "evt-1"));
+    await scoped((db) => insertPendingOrderEvent(db, tenantId, "evt-1"));
     // The same event delivered twice is one row.
-    await expect(scoped((db) => insert(db, tenantId, "evt-1"))).rejects.toMatchObject({
+    await expect(
+      scoped((db) => insertPendingOrderEvent(db, tenantId, "evt-1")),
+    ).rejects.toMatchObject({
       code: "23505",
     });
     // Writing another store's row is refused by the policy.
-    await expect(scoped((db) => insert(db, pendingTenantId, "evt-2"))).rejects.toMatchObject({
+    await expect(
+      scoped((db) => insertPendingOrderEvent(db, pendingTenantId, "evt-2")),
+    ).rejects.toMatchObject({
       code: "42501",
     });
 

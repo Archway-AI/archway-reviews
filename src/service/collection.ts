@@ -29,6 +29,7 @@ import {
 } from "../domain/incentive-disclosure.ts";
 import {
   invitationOffer,
+  isProgramOfferable,
   type IncentiveProgram,
   type InvitationOffer,
 } from "../domain/incentives.ts";
@@ -86,7 +87,8 @@ function offeredProgram(
   entitlements: TenantEntitlements | undefined,
   promised: InvitationOffer | null | undefined,
 ) {
-  if (!program?.enabled || !allowsCapability(entitlements, "incentiveCoupons")) return null;
+  if (!isProgramOfferable(program) || !allowsCapability(entitlements, "incentiveCoupons"))
+    return null;
   if (promised !== undefined && promised?.ref !== invitationOffer(program).ref) return null;
   return program;
 }
